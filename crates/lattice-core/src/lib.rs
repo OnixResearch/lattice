@@ -14,6 +14,7 @@ pub mod content_identity;
 pub mod control_flow;
 // r[impl lattice.execution_binding.port_boundary]
 pub mod execution_binding;
+pub mod guest_reconnect;
 #[path = "expression/dependencies.rs"]
 pub mod mapping;
 #[allow(
