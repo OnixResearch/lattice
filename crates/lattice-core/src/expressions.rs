@@ -11,6 +11,8 @@ use crate::value::ValueData;
 
 const OPEN_DELIMITER: &str = "{{";
 const CLOSE_DELIMITER: &str = "}}";
+const ESCAPED_OPEN_DELIMITER: &str = "\\{{";
+const ESCAPED_CLOSE_DELIMITER: &str = "\\}}";
 const NODE_PREFIX: &str = "node:";
 const PORT_SEPARATOR: &str = ":port:";
 const TRANSFORM_SEPARATOR: char = '|';
@@ -100,7 +102,44 @@ impl fmt::Display for ExpressionError {
 }
 
 pub fn contains_expression(input: &str) -> bool {
-    input.contains(OPEN_DELIMITER) || input.contains(CLOSE_DELIMITER)
+    let mut rest = input;
+    while !rest.is_empty() {
+        if rest.starts_with(ESCAPED_OPEN_DELIMITER) {
+            rest = &rest[ESCAPED_OPEN_DELIMITER.len()..];
+        } else if rest.starts_with(ESCAPED_CLOSE_DELIMITER) {
+            rest = &rest[ESCAPED_CLOSE_DELIMITER.len()..];
+        } else if rest.starts_with(OPEN_DELIMITER) || rest.starts_with(CLOSE_DELIMITER) {
+            return true;
+        } else if let Some(ch) = rest.chars().next() {
+            rest = &rest[ch.len_utf8()..];
+        } else {
+            break;
+        }
+    }
+    false
+}
+
+fn unescape_literal_delimiters(input: &str) -> String {
+    if !input.contains(ESCAPED_OPEN_DELIMITER) && !input.contains(ESCAPED_CLOSE_DELIMITER) {
+        return input.to_string();
+    }
+    let mut output = String::with_capacity(input.len());
+    let mut rest = input;
+    while !rest.is_empty() {
+        if rest.starts_with(ESCAPED_OPEN_DELIMITER) {
+            output.push_str(OPEN_DELIMITER);
+            rest = &rest[ESCAPED_OPEN_DELIMITER.len()..];
+        } else if rest.starts_with(ESCAPED_CLOSE_DELIMITER) {
+            output.push_str(CLOSE_DELIMITER);
+            rest = &rest[ESCAPED_CLOSE_DELIMITER.len()..];
+        } else if let Some(ch) = rest.chars().next() {
+            output.push(ch);
+            rest = &rest[ch.len_utf8()..];
+        } else {
+            break;
+        }
+    }
+    output
 }
 
 // r[impl n8nclone.workflow_execution.expression_mapping.syntax]
@@ -108,50 +147,118 @@ pub fn parse_expression_template(input: &str) -> Result<ExpressionTemplate, Expr
     debug_assert!(!OPEN_DELIMITER.is_empty());
     debug_assert!(!CLOSE_DELIMITER.is_empty());
     let mut segments = Vec::new();
+    let mut literal = String::new();
     let mut rest = input;
-    loop {
-        let Some(open_index) = rest.find(OPEN_DELIMITER) else {
-            if rest.contains(CLOSE_DELIMITER) {
-                return Err(ExpressionError::InvalidSyntax("unexpected closing delimiter".to_string()));
+    while !rest.is_empty() {
+        if rest.starts_with(ESCAPED_OPEN_DELIMITER) {
+            literal.push_str(OPEN_DELIMITER);
+            rest = &rest[ESCAPED_OPEN_DELIMITER.len()..];
+        } else if rest.starts_with(ESCAPED_CLOSE_DELIMITER) {
+            literal.push_str(CLOSE_DELIMITER);
+            rest = &rest[ESCAPED_CLOSE_DELIMITER.len()..];
+        } else if rest.starts_with(OPEN_DELIMITER) {
+            if !literal.is_empty() {
+                segments.push(ExpressionSegment::Literal(std::mem::take(&mut literal)));
             }
-            if !rest.is_empty() {
-                segments.push(ExpressionSegment::Literal(rest.to_string()));
+            let after_open = &rest[OPEN_DELIMITER.len()..];
+            let Some(close_index) = after_open.find(CLOSE_DELIMITER) else {
+                return Err(ExpressionError::InvalidSyntax("missing closing delimiter".to_string()));
+            };
+            let body = after_open[..close_index].trim();
+            if body.is_empty() {
+                return Err(ExpressionError::InvalidSyntax("empty expression body".to_string()));
             }
-            return Ok(ExpressionTemplate { segments });
-        };
-
-        let literal = &rest[..open_index];
-        if literal.contains(CLOSE_DELIMITER) {
+            segments.push(ExpressionSegment::Reference(parse_reference(body)?));
+            rest = &after_open[close_index + CLOSE_DELIMITER.len()..];
+        } else if rest.starts_with(CLOSE_DELIMITER) {
             return Err(ExpressionError::InvalidSyntax("unexpected closing delimiter".to_string()));
+        } else if let Some(ch) = rest.chars().next() {
+            literal.push(ch);
+            rest = &rest[ch.len_utf8()..];
+        } else {
+            break;
         }
-        if !literal.is_empty() {
-            segments.push(ExpressionSegment::Literal(literal.to_string()));
-        }
-
-        let after_open = &rest[open_index + OPEN_DELIMITER.len()..];
-        let Some(close_index) = after_open.find(CLOSE_DELIMITER) else {
-            return Err(ExpressionError::InvalidSyntax("missing closing delimiter".to_string()));
-        };
-        let body = after_open[..close_index].trim();
-        if body.is_empty() {
-            return Err(ExpressionError::InvalidSyntax("empty expression body".to_string()));
-        }
-        segments.push(ExpressionSegment::Reference(parse_reference(body)?));
-        rest = &after_open[close_index + CLOSE_DELIMITER.len()..];
     }
+    if !literal.is_empty() {
+        segments.push(ExpressionSegment::Literal(literal));
+    }
+    Ok(ExpressionTemplate { segments })
+}
+
+pub fn rewrite_expression_references<F>(input: &str, mut remap: F) -> String
+where
+    F: FnMut(u64, ExpressionPortId) -> (u64, ExpressionPortId),
+{
+    if !contains_expression(input) {
+        return input.to_string();
+    }
+    let mut output = String::with_capacity(input.len());
+    let mut rest = input;
+    while !rest.is_empty() {
+        if rest.starts_with(ESCAPED_OPEN_DELIMITER) {
+            output.push_str(ESCAPED_OPEN_DELIMITER);
+            rest = &rest[ESCAPED_OPEN_DELIMITER.len()..];
+        } else if rest.starts_with(ESCAPED_CLOSE_DELIMITER) {
+            output.push_str(ESCAPED_CLOSE_DELIMITER);
+            rest = &rest[ESCAPED_CLOSE_DELIMITER.len()..];
+        } else if rest.starts_with(OPEN_DELIMITER) {
+            let after_open = &rest[OPEN_DELIMITER.len()..];
+            let Some(close_index) = after_open.find(CLOSE_DELIMITER) else {
+                output.push_str(rest);
+                break;
+            };
+            let body = after_open[..close_index].trim();
+            if let Ok(reference) = parse_reference(body) {
+                let (new_node_id, new_port_id) = remap(reference.node_id, reference.port_id);
+                output.push_str(OPEN_DELIMITER);
+                output.push(' ');
+                output.push_str(NODE_PREFIX);
+                output.push_str(&new_node_id.to_string());
+                output.push_str(PORT_SEPARATOR);
+                output.push_str(&new_port_id.0.to_string());
+                for transform in &reference.transforms {
+                    output.push(TRANSFORM_SEPARATOR);
+                    match transform {
+                        ExpressionTransform::Trim => output.push_str("trim"),
+                        ExpressionTransform::Upper => output.push_str("upper"),
+                        ExpressionTransform::Lower => output.push_str("lower"),
+                        ExpressionTransform::JsonField(field) => {
+                            output.push_str(TRANSFORM_JSON_PREFIX);
+                            output.push_str(field);
+                        }
+                    }
+                }
+                output.push(' ');
+                output.push_str(CLOSE_DELIMITER);
+            } else {
+                let consumed = OPEN_DELIMITER.len() + close_index + CLOSE_DELIMITER.len();
+                output.push_str(&rest[..consumed]);
+            }
+            rest = &after_open[close_index + CLOSE_DELIMITER.len()..];
+        } else if let Some(ch) = rest.chars().next() {
+            output.push(ch);
+            rest = &rest[ch.len_utf8()..];
+        } else {
+            break;
+        }
+    }
+    output
 }
 
 fn parse_reference(body: &str) -> Result<ExpressionReference, ExpressionError> {
     let mut parts = body.split(TRANSFORM_SEPARATOR);
-    let reference = parts.next().ok_or_else(|| ExpressionError::InvalidSyntax("missing reference".to_string()))?;
+    let reference = parts
+        .next()
+        .map(str::trim)
+        .ok_or_else(|| ExpressionError::InvalidSyntax("missing reference".to_string()))?;
     let Some(after_node) = reference.strip_prefix(NODE_PREFIX) else {
         return Err(ExpressionError::InvalidSyntax("reference must start with node:".to_string()));
     };
     let Some((node, port)) = after_node.split_once(PORT_SEPARATOR) else {
         return Err(ExpressionError::InvalidSyntax("reference must contain :port:".to_string()));
     };
-    let node_id = parse_identifier(node, "node id")?;
-    let port_id = parse_identifier(port, "port id")?;
+    let node_id = parse_identifier(node.trim(), "node id")?;
+    let port_id = parse_identifier(port.trim(), "port id")?;
     let transforms = parts.map(parse_transform).collect::<Result<Vec<_>, _>>()?;
     Ok(ExpressionReference {
         node_id,
@@ -201,7 +308,7 @@ pub fn evaluate_expression_template(
 pub fn resolve_expression_string(input: &str, context: &ExpressionContext) -> Result<ExpressionValue, ExpressionError> {
     if !contains_expression(input) {
         return Ok(ExpressionValue {
-            text: input.to_string(),
+            text: unescape_literal_delimiters(input),
             sensitive_fragments: Vec::new(),
         });
     }

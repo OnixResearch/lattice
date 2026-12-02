@@ -288,7 +288,10 @@ pub struct WorkflowRequest {
     pub idempotency_key: Identity,
     pub profile_identity: Identity,
     pub platform: Label,
-    pub kiln: KilnLinkage,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kiln: Option<KilnLinkage>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub consumer_ref: Option<SourceValue>,
     #[serde(default)]
     pub source: Option<SourceContext>,
     pub graph: WorkflowGraph,

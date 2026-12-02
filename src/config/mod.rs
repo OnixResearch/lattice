@@ -532,6 +532,29 @@ fn validate_number_constraints(parameter: &TemplateParameter, value: f64) -> Res
     Ok(())
 }
 
+/// Expand leading `~` / `~/` and resolve relative `data_dir` paths against the config file's parent directory.
+pub fn normalize_data_dir(data_dir: std::path::PathBuf, config_path: &std::path::Path) -> std::path::PathBuf {
+    if let Some(raw) = data_dir.to_str() {
+        if raw == "~"
+            && let Some(home) = home::home_dir()
+        {
+            return home;
+        }
+        if let Some(stripped) = raw.strip_prefix("~/")
+            && let Some(home) = home::home_dir()
+        {
+            return home.join(stripped);
+        }
+    }
+    if data_dir.is_relative()
+        && let Some(parent) = config_path.parent().filter(|parent| !parent.as_os_str().is_empty())
+    {
+        let cleaned = data_dir.strip_prefix(".").unwrap_or(&data_dir);
+        return parent.join(cleaned);
+    }
+    data_dir
+}
+
 /// Load an existing selected config without silently discarding invalid settings.
 /// A missing default config preserves the existing unconfigured behavior.
 pub fn load_app_config(path: &std::path::Path) -> crate::error::Result<AppConfig> {
@@ -544,7 +567,7 @@ pub fn load_app_config(path: &std::path::Path) -> crate::error::Result<AppConfig
 
     let json = load_nickel_as_json(path).map_err(|_| config_error("app_config_evaluation_failed"))?;
     let mut config: AppConfig = serde_json::from_value(json).map_err(|_| config_error("app_config_invalid_shape"))?;
-    config.data_dir = expand_home(config.data_dir);
+    config.data_dir = normalize_data_dir(config.data_dir, path);
     config.validated_credential_hosts().map_err(|error| config_error(error.code()))?;
     Ok(config)
 }

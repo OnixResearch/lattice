@@ -9,22 +9,57 @@ use super::ApplicationHandler;
 #[cfg(target_os = "linux")]
 use super::HandlerListener;
 use super::HandlerProfile;
+use super::ProfileLoadFailure;
 use super::VersionedHandlerProfile;
+
+const MAX_DECODE_ERROR_CHARS: usize = 320;
+
+fn sanitize_decode_error(error: &serde_json::Error) -> String {
+    let raw = error.to_string();
+    let cleaned = raw
+        .split_whitespace()
+        .map(|word| {
+            let lower = word.to_ascii_lowercase();
+            let sensitive = lower.contains("token")
+                || lower.contains("secret")
+                || lower.contains("password")
+                || lower.contains("authorization")
+                || lower.contains("http://")
+                || lower.contains("https://");
+            if sensitive { "[redacted]" } else { word }
+        })
+        .collect::<Vec<_>>()
+        .join(" ");
+    if cleaned.chars().count() > MAX_DECODE_ERROR_CHARS {
+        let mut truncated: String = cleaned.chars().take(MAX_DECODE_ERROR_CHARS).collect();
+        truncated.push_str("...");
+        truncated
+    } else {
+        cleaned
+    }
+}
 
 /// Loads a typed Nickel handler profile. The evaluated `schema` selects version
 /// two; every other value is decoded and validated as version one.
 // r[impl lattice.workflow_interchange.handler_profile_v2]
 pub fn load_profile(path: &std::path::Path) -> Result<VersionedHandlerProfile, ApplicationError> {
-    let value = crate::nickel::evaluate_file(path).map_err(|_| ApplicationError::Profile)?;
+    let value = crate::nickel::evaluate_file(path)
+        .map_err(|error| ApplicationError::Profile(ProfileLoadFailure::Nickel(error.to_string())))?;
     let is_version_two =
         value.get("schema").and_then(serde_json::Value::as_str) == Some(super::HANDLER_PROFILE_V2_SCHEMA);
     let profile = if is_version_two {
-        VersionedHandlerProfile::V2(serde_json::from_value(value).map_err(|_| ApplicationError::Profile)?)
+        VersionedHandlerProfile::V2(
+            serde_json::from_value(value)
+                .map_err(|error| ApplicationError::Profile(ProfileLoadFailure::Decode(sanitize_decode_error(&error))))?,
+        )
     } else {
-        let profile: HandlerProfile = serde_json::from_value(value).map_err(|_| ApplicationError::Profile)?;
+        let profile: HandlerProfile = serde_json::from_value(value)
+            .map_err(|error| ApplicationError::Profile(ProfileLoadFailure::Decode(sanitize_decode_error(&error))))?;
         VersionedHandlerProfile::V1(profile)
     };
-    profile.validate().map_err(|_| ApplicationError::Profile)?;
+    profile
+        .validate()
+        .map_err(|error| ApplicationError::Profile(ProfileLoadFailure::Validation(error)))?;
     Ok(profile)
 }
 

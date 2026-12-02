@@ -146,6 +146,43 @@ pub enum ProfileError {
     Encoding,
 }
 
+impl std::fmt::Display for ProfileError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let description = match self {
+            Self::Schema => "Schema: handler profile schema must match lattice.workflow-exchange-handler-profile.v1",
+            Self::SocketPath => "SocketPath: socket_path must be an absolute path without parent directory segments",
+            Self::Transport => "Transport: transport profile failed validation",
+            Self::ActiveLimit => "ActiveLimit: maximum_active_executions must be greater than zero",
+            Self::Controls => "Controls: handler profile controls configuration failed validation",
+            Self::RouteLimit => "RouteLimit: routes must be non-empty and within MAXIMUM_ROUTES",
+            Self::RouteOrder => "RouteOrder: routes must be strictly ordered by (profile_identity, graph_identity)",
+            Self::RouteValue => "RouteValue: route workflow_name is invalid or empty",
+            Self::NodeOrder => "NodeOrder: route nodes must be strictly ordered by request_node_id",
+            Self::NodeValue => "NodeValue: route node count is empty/oversized or workflow_node_id is duplicated",
+            Self::NonClaims => "NonClaims: non_claims must exactly match REQUIRED_NON_CLAIMS",
+            Self::Encoding => "Encoding: handler profile canonical identity encoding failed",
+        };
+        formatter.write_str(description)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProfileLoadFailure {
+    Nickel(String),
+    Decode(String),
+    Validation(ProfileError),
+}
+
+impl std::fmt::Display for ProfileLoadFailure {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Nickel(detail) => write!(formatter, "nickel evaluation: {detail}"),
+            Self::Decode(detail) => write!(formatter, "profile decode: {detail}"),
+            Self::Validation(error) => write!(formatter, "validation ({error})"),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WorkflowFacts {
     pub revision: Identity,
@@ -266,9 +303,9 @@ pub enum AdmissionResolution {
     Existing(ExecutionRecord),
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ApplicationError {
-    Profile,
+    Profile(ProfileLoadFailure),
     Store,
     Workflow,
     Route,
@@ -279,16 +316,15 @@ pub enum ApplicationError {
 
 impl std::fmt::Display for ApplicationError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let message = match self {
-            Self::Profile => "workflow exchange handler profile is invalid",
-            Self::Store => "workflow exchange durable store is unavailable",
-            Self::Workflow => "workflow exchange saved workflow is unavailable or invalid",
-            Self::Route => "workflow exchange route does not match the saved workflow",
-            Self::Runtime => "workflow exchange runtime could not start",
-            Self::Transport => "workflow exchange transport failed",
-            Self::UnsupportedHost => "workflow exchange service requires Linux",
-        };
-        formatter.write_str(message)
+        match self {
+            Self::Profile(detail) => write!(formatter, "workflow exchange handler profile is invalid: {detail}"),
+            Self::Store => formatter.write_str("workflow exchange durable store is unavailable"),
+            Self::Workflow => formatter.write_str("workflow exchange saved workflow is unavailable or invalid"),
+            Self::Route => formatter.write_str("workflow exchange route does not match the saved workflow"),
+            Self::Runtime => formatter.write_str("workflow exchange runtime could not start"),
+            Self::Transport => formatter.write_str("workflow exchange transport failed"),
+            Self::UnsupportedHost => formatter.write_str("workflow exchange service requires Linux"),
+        }
     }
 }
 

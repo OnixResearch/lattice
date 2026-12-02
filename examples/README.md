@@ -62,12 +62,12 @@ lattice --config ./demo/config.ncl orchestration validate examples/orchestration
 lattice --config ./demo/config.ncl orchestration start examples/orchestrations/llm-review-loop.ncl --actor operator:local
 ```
 
-Import and run one with a temporary config/store:
+Import and run one with a temporary config/store (pass `--allow-local-effects` to explicitly authorize local shell/file/network nodes; default `lattice run` fails closed with `AuthorityUnavailable`):
 
 ```bash
 lattice --config ./demo/config.ncl --init
 lattice --config ./demo/config.ncl import examples/workflows/daily-digest.ncl
-lattice --config ./demo/config.ncl run daily-digest --output json
+lattice --config ./demo/config.ncl run daily-digest --allow-local-effects --output json
 ```
 
 ## Bounded planner/generator/evaluator build loop
@@ -163,7 +163,7 @@ Regenerate, import, and run the model-only Animus example against an explicitly 
 ```bash
 cargo run --example generate_animus_workflow
 lattice --config examples/config/animus-agent.ncl import examples/workflows/animus-bounded-agent.ncl
-lattice --config examples/config/animus-agent.ncl run animus-bounded-agent --output json
+lattice --config examples/config/animus-agent.ncl run animus-bounded-agent --allow-local-effects --output json
 ```
 
 This example is one Lattice agent node, not an Animus workflow orchestrator. Tools, sessions, arbitrary Steel, provider fallback, and Animus persistence remain disabled.

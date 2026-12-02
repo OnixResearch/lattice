@@ -30,6 +30,7 @@ use tokio::net::TcpListener;
 use tokio::net::TcpStream;
 use tracing::info;
 
+const LOG_FILE_ENV: &str = "LATTICE_LOG_FILE";
 const LOG_FILE_NAME: &str = "lattice.log";
 const DEFAULT_TRIGGER_HISTORY_LIMIT: usize = 20;
 const ENV_CREDENTIAL_PROVIDER_ID: &str = "env";
@@ -100,8 +101,8 @@ enum CliCommand {
     Protocol(lattice::protocol_cli::CommandArgs),
     /// Inspect and decide durable workflow approvals
     Approvals(lattice::workflow::gate::cli::CommandArgs),
-    /// Resume a durably suspended workflow
-    Workflow(lattice::workflow::gate::cli::ResumeGroupArgs),
+    /// Inspect saved workflows or resume a durably suspended workflow
+    Workflow(WorkflowCommandArgs),
     /// Run fixed guarded-round discovery, probe, and progress adapters
     Guarded(lattice::guarded::CommandArgs),
     /// Execute or reconcile one exact coordinator-admitted coding attempt
@@ -137,6 +138,14 @@ struct RunCommandArgs {
 
     #[command(flatten)]
     input: InputArgs,
+
+    /// Explicitly authorize local effectful node execution (shell, file, network) for this workflow revision and run
+    #[arg(long)]
+    allow_local_effects: bool,
+
+    /// Explicit runtime environment variable overrides (KEY=VAL), repeatable
+    #[arg(long = "env", value_name = "KEY=VAL")]
+    env: Vec<String>,
 }
 
 /// Typed inputs for a saved workflow retained from a parameterized workflow-template bundle.
@@ -170,6 +179,37 @@ impl InputArgs {
         let raw = request.read()?;
         Ok(Some(ReadInputs { catalog_root, raw }))
     }
+}
+
+#[derive(clap::Args, Debug)]
+struct WorkflowCommandArgs {
+    #[command(subcommand)]
+    command: WorkflowCliCommand,
+}
+
+#[derive(Subcommand, Debug)]
+enum WorkflowCliCommand {
+    /// List saved workflows in the store
+    List {
+        #[arg(long, value_enum, default_value_t = RunOutputFormat::Text)]
+        output: RunOutputFormat,
+    },
+    /// Show a saved workflow's exact workflow_revision hash, nodes, and edges
+    Show {
+        name: String,
+        #[arg(long, value_enum, default_value_t = RunOutputFormat::Text)]
+        output: RunOutputFormat,
+    },
+    /// Forward additional workflow subcommands (such as `resume`)
+    #[command(external_subcommand)]
+    External(Vec<String>),
+}
+
+#[derive(Parser, Debug)]
+#[command(name = "workflow")]
+struct WorkflowResumeParser {
+    #[command(flatten)]
+    args: lattice::workflow::gate::cli::ResumeGroupArgs,
 }
 
 #[derive(clap::Args, Debug)]
@@ -512,6 +552,7 @@ async fn run_main() -> Result<ExitCode, lattice::error::Error> {
     let config_path = resolve_config_path(args.config.as_deref(), args.init);
 
     if args.init {
+        setup_logging(args.verbose, None);
         init_config(&config_path)?;
         println!("Initialized config at {}", config_path.display());
         return Ok(ExitCode::SUCCESS);
@@ -524,6 +565,7 @@ async fn run_main() -> Result<ExitCode, lattice::error::Error> {
     }
 
     if let Some(CliCommand::Doctor(doctor_args)) = &args.command {
+        setup_logging(args.verbose, None);
         return Ok(run_doctor_command(&config_path, doctor_args));
     }
     if let Some(CliCommand::ImplementationAttempt(attempt_args)) = &args.command {
@@ -550,6 +592,7 @@ async fn run_main() -> Result<ExitCode, lattice::error::Error> {
             .map_err(|message| lattice::error::Error::Config { message });
     }
     if let Some(CliCommand::Guarded(guarded_args)) = &args.command {
+        setup_logging(args.verbose, None);
         return lattice::guarded::run_command(guarded_args).map_err(|error| lattice::error::Error::Config {
             message: error.to_string(),
         });
@@ -558,18 +601,22 @@ async fn run_main() -> Result<ExitCode, lattice::error::Error> {
     let app_config = config::load_app_config(&config_path)?;
 
     if let Some(CliCommand::Runs(runs_args)) = &args.command {
+        setup_logging(args.verbose, Some(&app_config.data_dir));
         return Ok(run_runs_command(&app_config, runs_args));
     }
     if let Some(CliCommand::Authority(authority_args)) = &args.command {
         return Ok(run_authority_command(&app_config, &workflow_templates_root(&config_path), authority_args));
     }
     if let Some(CliCommand::Operation(operation_args)) = &args.command {
+        setup_logging(args.verbose, Some(&app_config.data_dir));
         return Ok(lattice::operation::cli::run(&app_config, operation_args));
     }
     if let Some(CliCommand::OperationData(operation_data_args)) = &args.command {
+        setup_logging(args.verbose, Some(&app_config.data_dir));
         return Ok(lattice::operation_data::cli::run(&app_config, operation_data_args));
     }
     if let Some(CliCommand::Pack(pack_args)) = &args.command {
+        setup_logging(args.verbose, Some(&app_config.data_dir));
         return Ok(lattice::operation_pack::cli::run(&app_config, pack_args));
     }
     if let Some(CliCommand::Render(render_args)) = &args.command {
@@ -587,7 +634,7 @@ async fn run_main() -> Result<ExitCode, lattice::error::Error> {
     if let Err(e) = std::fs::create_dir_all(&app_config.data_dir) {
         tracing::warn!(error = %e, "failed to create data dir");
     }
-    setup_logging(args.verbose, &app_config.data_dir);
+    setup_logging(args.verbose, Some(&app_config.data_dir));
 
     info!(config = ?config_path, data_dir = ?app_config.data_dir, "starting lattice");
 
@@ -627,9 +674,7 @@ async fn run_main() -> Result<ExitCode, lattice::error::Error> {
         Some(CliCommand::Approvals(approval_args)) => {
             Ok(lattice::workflow::gate::cli::run_approvals(&app_config, &approval_args))
         }
-        Some(CliCommand::Workflow(workflow_args)) => {
-            Ok(lattice::workflow::gate::cli::run_resume(&app_config, &workflow_args).await)
-        }
+        Some(CliCommand::Workflow(workflow_args)) => Ok(run_workflow_command(&app_config, &workflow_args).await),
         Some(CliCommand::Evaluation(evaluation_args)) => {
             Ok(lattice::agent_evaluation::cli::run(&app_config, &evaluation_args))
         }
@@ -693,39 +738,50 @@ async fn run_main() -> Result<ExitCode, lattice::error::Error> {
 #[cfg(unix)]
 const PRIVATE_LOG_FILE_MODE: u32 = 0o600;
 
-fn open_log_file(data_dir: &Path) -> std::io::Result<std::fs::File> {
-    let log_path = data_dir.join(LOG_FILE_NAME);
+fn resolve_log_file_path(data_dir: Option<&Path>) -> Option<PathBuf> {
+    if let Some(override_path) = std::env::var_os(LOG_FILE_ENV).filter(|value| !value.is_empty()) {
+        return Some(PathBuf::from(override_path));
+    }
+    data_dir.filter(|dir| dir.is_dir()).map(|dir| dir.join(LOG_FILE_NAME))
+}
+
+fn open_log_file(log_path: &Path) -> std::io::Result<std::fs::File> {
     let mut options = std::fs::OpenOptions::new();
-    options.create(true).write(true).truncate(true);
+    options.create(true).append(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(PRIVATE_LOG_FILE_MODE).custom_flags(libc::O_NOFOLLOW);
     }
-    let file = options.open(&log_path)?;
+    let file = options.open(log_path)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&log_path, std::fs::Permissions::from_mode(PRIVATE_LOG_FILE_MODE))?;
+        std::fs::set_permissions(log_path, std::fs::Permissions::from_mode(PRIVATE_LOG_FILE_MODE))?;
     }
     Ok(file)
 }
 
-fn setup_logging(verbose: bool, data_dir: &Path) {
-    if std::fs::create_dir_all(data_dir).is_err() {
-        return;
-    }
-    let Ok(file) = open_log_file(data_dir) else {
+fn setup_logging(verbose: bool, data_dir: Option<&Path>) {
+    let Some(log_path) = resolve_log_file_path(data_dir) else {
         return;
     };
-    tracing_subscriber::fmt()
+    if let Some(parent) = log_path.parent().filter(|parent| !parent.as_os_str().is_empty())
+        && std::fs::create_dir_all(parent).is_err()
+    {
+        return;
+    }
+    let Ok(file) = open_log_file(&log_path) else {
+        return;
+    };
+    let _ = tracing_subscriber::fmt()
         .with_env_filter(tracing_subscriber::EnvFilter::from_default_env().add_directive(if verbose {
             tracing::Level::DEBUG.into()
         } else {
             tracing::Level::INFO.into()
         }))
         .with_writer(file)
-        .init();
+        .try_init();
 }
 
 // r[impl n8nclone.operator_diagnostics.doctor_command]
@@ -753,10 +809,11 @@ fn load_app_config_checked_for_doctor(config_path: &Path) -> Result<config::AppC
     }
     let value =
         lattice::nickel::evaluate_file(config_path).map_err(|error| format!("Nickel config failed: {error}"))?;
-    let config: config::AppConfig =
+    let mut app_config: config::AppConfig =
         serde_json::from_value(value).map_err(|_| "Nickel config schema decode failed".to_string())?;
-    config.validated_credential_hosts().map_err(|error| error.code().to_string())?;
-    Ok(config)
+    app_config.data_dir = config::normalize_data_dir(app_config.data_dir, config_path);
+    app_config.validated_credential_hosts().map_err(|error| error.code().to_string())?;
+    Ok(app_config)
 }
 
 // r[impl n8nclone.operator_diagnostics.doctor_checks]
@@ -1263,6 +1320,117 @@ fn run_runs_command(app_config: &config::AppConfig, args: &RunsCommandArgs) -> E
     }
 }
 
+const RUN_DETAILS_TABLE: redb::TableDefinition<u64, &[u8]> = redb::TableDefinition::new("run_details");
+
+fn classify_redacted_error_code(error: &str) -> &'static str {
+    let lower = error.to_ascii_lowercase();
+    if lower.contains("authorityunavailable") || lower.contains("authority-unavailable") {
+        "authority_unavailable"
+    } else if lower.contains("authoritydenied") || lower.contains("authority-denied") {
+        "authority_denied"
+    } else if lower.contains("unknownroot") || lower.contains("unknown-root") {
+        "unknown_root"
+    } else if lower.contains("invalidpath") || lower.contains("invalid-path") {
+        "invalid_path"
+    } else if lower.contains("adapterrejected") || lower.contains("adapter-rejected") {
+        "adapter_rejected"
+    } else if lower.contains("timed out") || lower.contains("timeout") {
+        "timeout"
+    } else if lower.contains("exit") || lower.contains("non-zero") || lower.contains("nonzero") {
+        "exit_nonzero"
+    } else if lower.contains("validation")
+        || lower.contains("invalid")
+        || lower.contains("missing")
+        || lower.contains("expression")
+    {
+        "validation_error"
+    } else {
+        "execution_error"
+    }
+}
+
+fn load_run_node_error_codes_readonly(
+    store_path: &Path,
+    run_id: u64,
+) -> std::collections::BTreeMap<u64, &'static str> {
+    use redb::ReadableDatabase as _;
+    let Ok(database) = redb::ReadOnlyDatabase::open(store_path) else {
+        return std::collections::BTreeMap::new();
+    };
+    let Ok(transaction) = database.begin_read() else {
+        return std::collections::BTreeMap::new();
+    };
+    let Ok(table) = transaction.open_table(RUN_DETAILS_TABLE) else {
+        return std::collections::BTreeMap::new();
+    };
+    let Ok(Some(guard)) = table.get(run_id) else {
+        return std::collections::BTreeMap::new();
+    };
+    let Ok(details) = serde_json::from_slice::<lattice::store::RunDetailRecord>(guard.value()) else {
+        return std::collections::BTreeMap::new();
+    };
+    details
+        .nodes
+        .iter()
+        .filter_map(|node| {
+            node.error
+                .as_deref()
+                .map(|err| (node.node_id.0, classify_redacted_error_code(err)))
+        })
+        .collect()
+}
+
+fn enrich_run_inspection_json(
+    report: &lattice::run::inspection::Report,
+    error_codes: &std::collections::BTreeMap<u64, &'static str>,
+) -> Result<String, serde_json::Error> {
+    let mut value = serde_json::to_value(report)?;
+    if let Some(nodes) = value
+        .get_mut("details")
+        .and_then(|details| details.get_mut("nodes"))
+        .and_then(serde_json::Value::as_array_mut)
+    {
+        for node in nodes {
+            if let Some(node_obj) = node.as_object_mut() {
+                let code = node_obj
+                    .get("node_id")
+                    .and_then(serde_json::Value::as_u64)
+                    .and_then(|id| error_codes.get(&id).copied());
+                node_obj.insert(
+                    "error_code".to_string(),
+                    match code {
+                        Some(code) => serde_json::Value::String(code.to_string()),
+                        None => serde_json::Value::Null,
+                    },
+                );
+            }
+        }
+    }
+    serde_json::to_string_pretty(&value).map(|json| format!("{json}\n"))
+}
+
+fn enrich_run_inspection_text(
+    rendered: String,
+    error_codes: &std::collections::BTreeMap<u64, &'static str>,
+) -> String {
+    if error_codes.is_empty() {
+        return rendered;
+    }
+    let mut output = String::with_capacity(rendered.len() + error_codes.len() * 32);
+    for line in rendered.lines() {
+        output.push_str(line);
+        if let Some(rest) = line.strip_prefix("node ")
+            && let Some(node_id_str) = rest.split_whitespace().next()
+            && let Ok(node_id) = node_id_str.parse::<u64>()
+            && let Some(code) = error_codes.get(&node_id)
+        {
+            output.push_str(&format!(" error_code={code}"));
+        }
+        output.push('\n');
+    }
+    output
+}
+
 // r[impl lattice.workflow_execution.safe_run_inspection]
 fn run_show_command(app_config: &config::AppConfig, run_id: u64, output: RunOutputFormat) -> ExitCode {
     let store_path = config::store_path(&app_config.data_dir);
@@ -1273,9 +1441,12 @@ fn run_show_command(app_config: &config::AppConfig, run_id: u64, output: RunOutp
             return ExitCode::FAILURE;
         }
     };
+    let error_codes = load_run_node_error_codes_readonly(&store_path, run_id);
     let rendered = match output {
-        RunOutputFormat::Text => lattice::run::inspection::render_text(&result),
-        RunOutputFormat::Json => match lattice::run::inspection::render_json(&result) {
+        RunOutputFormat::Text => {
+            enrich_run_inspection_text(lattice::run::inspection::render_text(&result), &error_codes)
+        }
+        RunOutputFormat::Json => match enrich_run_inspection_json(&result, &error_codes) {
             Ok(rendered) => rendered,
             Err(error) => {
                 eprintln!("Run inspection failed: JSON render failed: {error}");
@@ -1315,6 +1486,81 @@ fn run_repair_command(app_config: &config::AppConfig) -> ExitCode {
     ExitCode::SUCCESS
 }
 
+#[derive(serde::Serialize)]
+struct CliRunSummaryJson<'a> {
+    #[serde(flatten)]
+    summary: &'a headless::HeadlessRunSummary,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    error_codes: Vec<&'static str>,
+}
+
+fn parse_env_overrides(entries: &[String]) -> Result<Vec<(String, String)>, String> {
+    let mut parsed = Vec::with_capacity(entries.len());
+    for entry in entries {
+        let Some((key, value)) = entry.split_once('=') else {
+            return Err("invalid --env argument: expected KEY=VAL".to_string());
+        };
+        if key.is_empty() || key.contains('\0') {
+            return Err("invalid --env argument: key must be non-empty".to_string());
+        }
+        parsed.push((key.to_string(), value.to_string()));
+    }
+    Ok(parsed)
+}
+
+fn apply_env_overrides(workflow: &mut lattice::engine::Workflow, overrides: &[(String, String)]) {
+    if overrides.is_empty() {
+        return;
+    }
+    let updates: Vec<(lattice::engine::workflow::NodeId, lattice::engine::workflow::NodeConfig)> = workflow
+        .graph
+        .nodes()
+        .filter_map(|node| {
+            if let Some(lattice::engine::workflow::NodeConfig::Shell {
+                command,
+                cwd,
+                env,
+                timeout_secs,
+                pipe_stdin,
+            }) = workflow.node_config(node.id)
+            {
+                let mut merged_env = env.clone();
+                for (key, value) in overrides {
+                    merged_env.insert(key.clone(), value.clone());
+                }
+                Some((
+                    node.id,
+                    lattice::engine::workflow::NodeConfig::Shell {
+                        command: command.clone(),
+                        cwd: cwd.clone(),
+                        env: merged_env,
+                        timeout_secs: *timeout_secs,
+                        pipe_stdin: *pipe_stdin,
+                    },
+                ))
+            } else {
+                None
+            }
+        })
+        .collect();
+    for (node_id, config) in updates {
+        workflow.set_node_config(node_id, config);
+    }
+}
+
+fn collect_redacted_run_error_codes(store: &Store, run_id: lattice::engine::RunId) -> Vec<&'static str> {
+    let Ok(Some(details)) = store.load_run_details(run_id) else {
+        return Vec::new();
+    };
+    let mut codes = std::collections::BTreeSet::new();
+    for node in &details.nodes {
+        if let Some(error) = node.error.as_deref() {
+            codes.insert(classify_redacted_error_code(error));
+        }
+    }
+    codes.into_iter().collect()
+}
+
 /// Admit inputs when any were read, then reserve the run; without inputs, the run path and
 /// its records are unchanged. `None` means a failure was already reported.
 async fn execute_headless_run(
@@ -1322,6 +1568,7 @@ async fn execute_headless_run(
     app_config: &config::AppConfig,
     args: &RunCommandArgs,
     inputs: Option<ReadInputs<'_>>,
+    env_overrides: &[(String, String)],
 ) -> Option<Result<lattice::headless::HeadlessRunSummary, headless::HeadlessRunError>> {
     if let Some(read) = inputs {
         // Every input check runs before a run id is reserved or any record is written.
@@ -1332,10 +1579,59 @@ async fn execute_headless_run(
         return Some(admitted.run_with_app_config(store, app_config).await);
     }
     let run_id = store.next_run_id().inspect_err(|error| eprintln!("Run failed: {error}")).ok()?;
+    if args.allow_local_effects || !env_overrides.is_empty() {
+        let mut workflow = match store.load_workflow(&args.workflow) {
+            Ok(Some(workflow)) => workflow,
+            Ok(None) => {
+                print_headless_run_error(&headless::HeadlessRunError::WorkflowNotFound(args.workflow.clone()));
+                return None;
+            }
+            Err(error) => {
+                eprintln!("Run failed: {error}");
+                return None;
+            }
+        };
+        apply_env_overrides(&mut workflow, env_overrides);
+        let request = headless::SnapshotRunRequest {
+            workflow: workflow.clone(),
+            run_id,
+            owner: lattice::store::RunOwner::Unscoped,
+            agent_runtime: app_config.effective_agent_runtime(),
+            cancellation: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        };
+        if args.allow_local_effects {
+            let provider =
+                match headless::local_authority::LocalExactWorkflowAuthorityProvider::for_workflow(&workflow, run_id) {
+                Ok(provider) => provider,
+                Err(error) => {
+                    eprintln!("Run failed: local authority binding failed: {error}");
+                    return None;
+                }
+            };
+            return Some(
+                headless::run_workflow_snapshot_with_authority_provider_and_cancellation(store, request, &provider)
+                    .await
+                    .map(|outcome| outcome.summary),
+            );
+        }
+        let provider = lattice::engine::effect::execution::UnavailableRunContextSource;
+        return Some(
+            headless::run_workflow_snapshot_with_authority_provider_and_cancellation(store, request, &provider)
+                .await
+                .map(|outcome| outcome.summary),
+        );
+    }
     Some(headless::run_saved_workflow_with_app_config(store, &args.workflow, run_id, app_config).await)
 }
 
 async fn run_headless_command(app_config: &config::AppConfig, catalog_root: &Path, args: &RunCommandArgs) -> ExitCode {
+    let env_overrides = match parse_env_overrides(&args.env) {
+        Ok(overrides) => overrides,
+        Err(error) => {
+            eprintln!("Run failed: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
     // Read inputs before opening the store, so a refused input file never holds its lock.
     let inputs = match args.input.read(catalog_root) {
         Ok(inputs) => inputs,
@@ -1351,21 +1647,42 @@ async fn run_headless_command(app_config: &config::AppConfig, catalog_root: &Pat
             return ExitCode::FAILURE;
         }
     };
-    let Some(result) = execute_headless_run(&store, app_config, args, inputs).await else {
+    let Some(result) = execute_headless_run(&store, app_config, args, inputs, &env_overrides).await else {
         return ExitCode::FAILURE;
     };
 
     match result {
         Ok(summary) => {
+            let error_codes = if summary.failures > 0 {
+                collect_redacted_run_error_codes(&store, summary.run_id)
+            } else {
+                Vec::new()
+            };
             match args.output {
                 RunOutputFormat::Text => println!("{}", headless::render_run_summary_text(&summary)),
-                RunOutputFormat::Json => match serde_json::to_string(&summary) {
-                    Ok(json) => println!("{json}"),
-                    Err(error) => {
-                        eprintln!("Run failed: {error}");
-                        return ExitCode::FAILURE;
+                RunOutputFormat::Json => {
+                    let payload = CliRunSummaryJson {
+                        summary: &summary,
+                        error_codes: error_codes.clone(),
+                    };
+                    match serde_json::to_string(&payload) {
+                        Ok(json) => println!("{json}"),
+                        Err(error) => {
+                            eprintln!("Run failed: {error}");
+                            return ExitCode::FAILURE;
+                        }
                     }
-                },
+                }
+            }
+            if summary.failures > 0 && !error_codes.is_empty() {
+                if error_codes.contains(&"authority_unavailable") {
+                    eprintln!(
+                        "Run failed (AuthorityUnavailable): effectful nodes require explicit authorization; re-run with --allow-local-effects to authorize local execution (error_codes={})",
+                        error_codes.join(","),
+                    );
+                } else {
+                    eprintln!("Run failed: error_codes={}", error_codes.join(","));
+                }
             }
             process_result_to_exit_code(headless::process_result_for_summary(&summary))
         }
@@ -1373,6 +1690,245 @@ async fn run_headless_command(app_config: &config::AppConfig, catalog_root: &Pat
             print_headless_run_error(&error);
             ExitCode::FAILURE
         }
+    }
+}
+
+#[derive(serde::Serialize)]
+struct WorkflowListEntry {
+    name: String,
+    workflow_revision: String,
+    content_hash: String,
+    node_count: usize,
+    edge_count: usize,
+}
+
+#[derive(serde::Serialize)]
+struct WorkflowShowNode {
+    id: u64,
+    label: String,
+    kind: &'static str,
+}
+
+#[derive(serde::Serialize)]
+struct WorkflowShowEdge {
+    from_node: u64,
+    from_port: u64,
+    to_node: u64,
+    to_port: u64,
+}
+
+#[derive(serde::Serialize)]
+struct WorkflowShowReport {
+    name: String,
+    workflow_revision: String,
+    content_hash: String,
+    node_count: usize,
+    edge_count: usize,
+    nodes: Vec<WorkflowShowNode>,
+    edges: Vec<WorkflowShowEdge>,
+}
+
+fn node_config_kind_label(config: &lattice::engine::workflow::NodeConfig) -> &'static str {
+    match config {
+        lattice::engine::workflow::NodeConfig::Shell { .. } => "shell",
+        lattice::engine::workflow::NodeConfig::Http { .. } => "http",
+        lattice::engine::workflow::NodeConfig::File { .. } => "file",
+        lattice::engine::workflow::NodeConfig::ImageInput { .. } => "image_input",
+        lattice::engine::workflow::NodeConfig::Agent(_) => "agent",
+        lattice::engine::workflow::NodeConfig::Operation(_) => "operation",
+        lattice::engine::workflow::NodeConfig::Condition(_) => "condition",
+        lattice::engine::workflow::NodeConfig::Merge(_) => "merge",
+        lattice::engine::workflow::NodeConfig::Subworkflow(_) => "subworkflow",
+        lattice::engine::workflow::NodeConfig::Approval(_) => "approval",
+    }
+}
+
+async fn run_workflow_command(app_config: &config::AppConfig, args: &WorkflowCommandArgs) -> ExitCode {
+    match &args.command {
+        WorkflowCliCommand::List { output } => run_workflow_list_command(app_config, *output),
+        WorkflowCliCommand::Show { name, output } => run_workflow_show_command(app_config, name, *output),
+        WorkflowCliCommand::External(raw_args) => {
+            let argv = std::iter::once("workflow".to_string()).chain(raw_args.iter().cloned());
+            match WorkflowResumeParser::try_parse_from(argv) {
+                Ok(parsed) => lattice::workflow::gate::cli::run_resume(app_config, &parsed.args).await,
+                Err(error) => {
+                    let _ = error.print();
+                    if error.exit_code() == 0 {
+                        ExitCode::SUCCESS
+                    } else {
+                        ExitCode::FAILURE
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn run_workflow_list_command(app_config: &config::AppConfig, output: RunOutputFormat) -> ExitCode {
+    let store = match open_store(app_config) {
+        Ok(store) => store,
+        Err(error) => {
+            eprintln!("Workflow list failed: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let mut names = match store.list_workflows() {
+        Ok(names) => names,
+        Err(error) => {
+            eprintln!("Workflow list failed: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    names.sort();
+    let mut entries = Vec::with_capacity(names.len());
+    for name in names {
+        let workflow = match store.load_workflow(&name) {
+            Ok(Some(workflow)) => workflow,
+            Ok(None) => continue,
+            Err(error) => {
+                eprintln!("Workflow list failed for '{name}': {error}");
+                return ExitCode::FAILURE;
+            }
+        };
+        let revision = match orchestration::workflow_revision(&workflow) {
+            Ok(revision) => revision,
+            Err(error) => {
+                eprintln!("Workflow list failed for '{name}': {error}");
+                return ExitCode::FAILURE;
+            }
+        };
+        let content_hash = revision.content_hash.to_string();
+        entries.push(WorkflowListEntry {
+            name: workflow.meta.name,
+            workflow_revision: format!("blake3:{content_hash}"),
+            content_hash,
+            node_count: workflow.graph.node_count(),
+            edge_count: workflow.graph.edges().len(),
+        });
+    }
+    match output {
+        RunOutputFormat::Text => {
+            if entries.is_empty() {
+                println!("No saved workflows");
+            } else {
+                for entry in &entries {
+                    println!(
+                        "{} | {} | {} nodes | {} edges",
+                        entry.name, entry.workflow_revision, entry.node_count, entry.edge_count,
+                    );
+                }
+            }
+            ExitCode::SUCCESS
+        }
+        RunOutputFormat::Json => match serde_json::to_string_pretty(&entries) {
+            Ok(rendered) => {
+                println!("{rendered}");
+                ExitCode::SUCCESS
+            }
+            Err(error) => {
+                eprintln!("Workflow list failed: {error}");
+                ExitCode::FAILURE
+            }
+        },
+    }
+}
+
+fn run_workflow_show_command(app_config: &config::AppConfig, name: &str, output: RunOutputFormat) -> ExitCode {
+    let store = match open_store(app_config) {
+        Ok(store) => store,
+        Err(error) => {
+            eprintln!("Workflow show failed: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let workflow = match store.load_workflow(name) {
+        Ok(Some(workflow)) => workflow,
+        Ok(None) => {
+            eprintln!("Workflow show failed: workflow not found: {name}");
+            return ExitCode::FAILURE;
+        }
+        Err(error) => {
+            eprintln!("Workflow show failed: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let revision = match orchestration::workflow_revision(&workflow) {
+        Ok(revision) => revision,
+        Err(error) => {
+            eprintln!("Workflow show failed: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let content_hash = revision.content_hash.to_string();
+    let mut port_owners = std::collections::HashMap::new();
+    let mut nodes: Vec<WorkflowShowNode> = workflow
+        .graph
+        .nodes()
+        .map(|node| {
+            for port in &node.input_ports {
+                port_owners.insert(port.id, node.id.0);
+            }
+            for port in &node.output_ports {
+                port_owners.insert(port.id, node.id.0);
+            }
+            WorkflowShowNode {
+                id: node.id.0,
+                label: node.label.clone(),
+                kind: workflow
+                    .node_config(node.id)
+                    .map_or("unknown", node_config_kind_label),
+            }
+        })
+        .collect();
+    nodes.sort_by_key(|node| node.id);
+    let edges: Vec<WorkflowShowEdge> = workflow
+        .graph
+        .edges()
+        .iter()
+        .map(|edge| WorkflowShowEdge {
+            from_node: port_owners.get(&edge.source).copied().unwrap_or(0),
+            from_port: edge.source.0,
+            to_node: port_owners.get(&edge.target).copied().unwrap_or(0),
+            to_port: edge.target.0,
+        })
+        .collect();
+    let report = WorkflowShowReport {
+        name: workflow.meta.name.clone(),
+        workflow_revision: format!("blake3:{content_hash}"),
+        content_hash,
+        node_count: nodes.len(),
+        edge_count: edges.len(),
+        nodes,
+        edges,
+    };
+    match output {
+        RunOutputFormat::Text => {
+            println!("name: {}", report.name);
+            println!("workflow_revision: {}", report.workflow_revision);
+            println!("content_hash: {}", report.content_hash);
+            println!("nodes: {}", report.node_count);
+            for node in &report.nodes {
+                println!("  node {} | {} | {}", node.id, node.kind, node.label);
+            }
+            println!("edges: {}", report.edge_count);
+            for edge in &report.edges {
+                println!(
+                    "  edge {}:{} -> {}:{}",
+                    edge.from_node, edge.from_port, edge.to_node, edge.to_port,
+                );
+            }
+            ExitCode::SUCCESS
+        }
+        RunOutputFormat::Json => match serde_json::to_string_pretty(&report) {
+            Ok(rendered) => {
+                println!("{rendered}");
+                ExitCode::SUCCESS
+            }
+            Err(error) => {
+                eprintln!("Workflow show failed: {error}");
+                ExitCode::FAILURE
+            }
+        },
     }
 }
 

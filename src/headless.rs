@@ -13,6 +13,7 @@ use crate::triggers;
 use crate::triggers::TriggerRunPlan;
 use crate::workflow_validation::WorkflowDiagnostic;
 
+pub mod local_authority;
 mod shell;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

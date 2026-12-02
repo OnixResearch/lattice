@@ -10,6 +10,8 @@ pub(crate) const CORE_VERSION: &str = nickel_eval::NICKEL_LANG_CORE_VERSION;
 pub use nickel_eval::captured::Evaluated;
 pub const CAPTURED_PROFILE: &str = nickel_eval::captured::PROFILE;
 
+const MAX_SAFE_DETAIL_CHARS: usize = 512;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SafeFailure {
     InvalidRequest,
@@ -18,6 +20,20 @@ pub enum SafeFailure {
     ContractViolation,
     TargetDecode,
     Serialization,
+}
+
+impl SafeFailure {
+    #[must_use]
+    pub const fn short_label(self) -> &'static str {
+        match self {
+            Self::InvalidRequest => "invalid request",
+            Self::FileAccess => "file access",
+            Self::Evaluation => "evaluation error",
+            Self::ContractViolation => "contract violation",
+            Self::TargetDecode => "decode error",
+            Self::Serialization => "serialization error",
+        }
+    }
 }
 
 impl std::fmt::Display for SafeFailure {
@@ -35,6 +51,210 @@ impl std::fmt::Display for SafeFailure {
 }
 
 // r[impl lattice.nickel_eval_adoption.boundary]
+/// Bounded, secret-redacted Nickel diagnostic error that preserves actionable
+/// syntax, contract, field, and line/column details without disclosing host
+/// paths or secret values.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SafeError {
+    failure: SafeFailure,
+    detail: Option<String>,
+    line: Option<u32>,
+    column: Option<u32>,
+    contract: Option<String>,
+    field: Option<String>,
+}
+
+impl SafeError {
+    #[must_use]
+    pub const fn failure(&self) -> SafeFailure {
+        self.failure
+    }
+
+    #[must_use]
+    pub fn detail(&self) -> Option<&str> {
+        self.detail.as_deref()
+    }
+
+    #[must_use]
+    pub const fn line(&self) -> Option<u32> {
+        self.line
+    }
+
+    #[must_use]
+    pub const fn column(&self) -> Option<u32> {
+        self.column
+    }
+
+    #[must_use]
+    pub fn contract(&self) -> Option<&str> {
+        self.contract.as_deref()
+    }
+
+    #[must_use]
+    pub fn field(&self) -> Option<&str> {
+        self.field.as_deref()
+    }
+
+    #[must_use]
+    pub fn from_nickel_error(error: &nickel_eval::NickelError, source_path: Option<&std::path::Path>) -> Self {
+        let failure = classify_failure(error);
+        if failure == SafeFailure::FileAccess {
+            return Self {
+                failure,
+                detail: None,
+                line: None,
+                column: None,
+                contract: None,
+                field: None,
+            };
+        }
+
+        let diagnostic = error.diagnostic();
+        let explicit_location = match error {
+            nickel_eval::NickelError::Evaluation { location, .. }
+            | nickel_eval::NickelError::ContractViolation { location, .. } => location.as_ref(),
+            _ => None,
+        };
+        let sanitized = sanitize_detail(&diagnostic.safe_message, source_path);
+        let (line, column) = explicit_location
+            .map(|loc| (Some(loc.line), Some(loc.col)))
+            .unwrap_or_else(|| extract_line_col(&sanitized));
+
+        let contract = diagnostic
+            .contract_family
+            .filter(|value| !value.trim().is_empty())
+            .map(|value| sanitize_detail(&value, source_path));
+        let field = diagnostic
+            .field_context
+            .filter(|value| !value.trim().is_empty())
+            .map(|value| sanitize_detail(&value, source_path));
+        let detail = if sanitized.is_empty() { None } else { Some(sanitized) };
+
+        Self {
+            failure,
+            detail,
+            line,
+            column,
+            contract,
+            field,
+        }
+    }
+}
+
+impl PartialEq<SafeFailure> for SafeError {
+    fn eq(&self, other: &SafeFailure) -> bool {
+        self.failure == *other
+    }
+}
+
+impl PartialEq<SafeError> for SafeFailure {
+    fn eq(&self, other: &SafeError) -> bool {
+        *self == other.failure
+    }
+}
+
+impl std::fmt::Display for SafeError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Some(detail) = self.detail.as_deref() else {
+            return self.failure.fmt(formatter);
+        };
+        formatter.write_str(self.failure.short_label())?;
+        if let Some(contract) = self.contract.as_deref() {
+            write!(formatter, " [contract={contract}]")?;
+        }
+        if let Some(field) = self.field.as_deref() {
+            write!(formatter, " [field={field}]")?;
+        }
+        if let Some(line) = self.line {
+            if let Some(column) = self.column {
+                write!(formatter, " (line {line}, col {column})")?;
+            } else {
+                write!(formatter, " (line {line})")?;
+            }
+        }
+        write!(formatter, ": {detail}")
+    }
+}
+
+impl std::error::Error for SafeError {}
+
+fn sanitize_detail(raw: &str, source_path: Option<&std::path::Path>) -> String {
+    let mut text = raw.to_string();
+    if let Some(path) = source_path {
+        let full = path.to_string_lossy();
+        if !full.is_empty() {
+            text = text.replace(full.as_ref(), "<source>");
+        }
+        if let Some(parent) = path.parent() {
+            let parent_str = parent.to_string_lossy();
+            if parent_str.len() > 1 {
+                text = text.replace(parent_str.as_ref(), "<dir>");
+            }
+        }
+    }
+
+    let cleaned = text
+        .split_whitespace()
+        .map(redact_extra_sensitive_word)
+        .collect::<Vec<_>>()
+        .join(" ");
+
+    if cleaned.chars().count() > MAX_SAFE_DETAIL_CHARS {
+        let mut truncated: String = cleaned.chars().take(MAX_SAFE_DETAIL_CHARS).collect();
+        truncated.push_str("...");
+        truncated
+    } else {
+        cleaned
+    }
+}
+
+fn redact_extra_sensitive_word(word: &str) -> String {
+    let lower = word.to_ascii_lowercase();
+    let sensitive = lower.contains("token")
+        || lower.contains("secret")
+        || lower.contains("password")
+        || lower.contains("passwd")
+        || lower.contains("api_key")
+        || lower.contains("apikey")
+        || lower.contains("private_key")
+        || lower.contains("authorization")
+        || lower.contains("bearer");
+    if !sensitive {
+        return word.to_string();
+    }
+    if let Some((key, _)) = word.split_once('=') {
+        let trimmed = key.trim_matches('"').trim_matches('\'');
+        return format!("{trimmed}=[redacted]");
+    }
+    "[redacted]".to_string()
+}
+
+fn extract_line_col(text: &str) -> (Option<u32>, Option<u32>) {
+    for token in text.split_whitespace() {
+        let cleaned = token.trim_matches(|ch: char| matches!(ch, '[' | ']' | '(' | ')' | ',' | ';'));
+        let mut parts = cleaned.rsplitn(3, ':');
+        let Some(col_str) = parts.next() else {
+            continue;
+        };
+        let Some(line_str) = parts.next() else {
+            continue;
+        };
+        let Some(prefix) = parts.next() else {
+            continue;
+        };
+        if prefix.is_empty() {
+            continue;
+        }
+        if let (Ok(line), Ok(col)) = (line_str.parse::<u32>(), col_str.parse::<u32>())
+            && line > 0
+            && col > 0
+        {
+            return (Some(line), Some(col));
+        }
+    }
+    (None, None)
+}
+
 #[must_use]
 pub const fn classify_failure(error: &nickel_eval::NickelError) -> SafeFailure {
     match error.category() {
@@ -142,13 +362,13 @@ pub fn evaluate_captured(
     Ok((evaluated, artifact))
 }
 
-pub fn evaluate_file(path: &std::path::Path) -> Result<serde_json::Value, SafeFailure> {
-    nickel_eval::evaluate_to_json(path).map_err(|error| classify_failure(&error))
+pub fn evaluate_file(path: &std::path::Path) -> Result<serde_json::Value, SafeError> {
+    nickel_eval::evaluate_to_json(path).map_err(|error| SafeError::from_nickel_error(&error, Some(path)))
 }
 
 /// Evaluate an already captured UTF-8 Nickel source without reopening a path.
-pub fn evaluate_source(source: &str) -> Result<serde_json::Value, SafeFailure> {
-    nickel_eval::evaluate_to_json_str(source).map_err(|error| classify_failure(&error))
+pub fn evaluate_source(source: &str) -> Result<serde_json::Value, SafeError> {
+    nickel_eval::evaluate_to_json_str(source).map_err(|error| SafeError::from_nickel_error(&error, None))
 }
 
 #[cfg(test)]
@@ -180,6 +400,8 @@ mod tests {
         let error = evaluate_source("let x = in").expect_err("invalid captured Nickel fails");
 
         assert_eq!(error, SafeFailure::Evaluation);
+        assert!(error.detail().is_some());
+        assert!(!error.to_string().contains("Nickel evaluation failed"));
     }
 
     #[test]
@@ -193,6 +415,8 @@ mod tests {
         // r[verify lattice.nickel_eval_adoption.compatibility.scenario.differ]
         assert_eq!(error, SafeFailure::Evaluation);
         assert!(!error.to_string().contains(path.to_string_lossy().as_ref()));
+        assert!(error.line().is_some());
+        assert!(error.column().is_some());
     }
 
     #[test]

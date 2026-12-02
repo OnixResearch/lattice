@@ -60,7 +60,11 @@ impl ApplicationHandler {
         mut self,
         binding: crate::checkpoint::CheckpointBinding,
     ) -> Result<Self, ApplicationError> {
-        crate::checkpoint::validate_binding(&binding).map_err(|_| ApplicationError::Profile)?;
+        crate::checkpoint::validate_binding(&binding).map_err(|_| {
+            ApplicationError::Profile(crate::workflow_exchange::ProfileLoadFailure::Validation(
+                crate::workflow_exchange::ProfileError::RouteValue,
+            ))
+        })?;
         let matching = self.profile.routes().iter().filter(|route| binds_route(&binding, route)).count();
         if matching != 1 {
             return Err(ApplicationError::Route);
@@ -138,8 +142,11 @@ impl ApplicationHandler {
         let Some(binding) = self.checkpoint.clone() else {
             return Ok(());
         };
-        let maximum_active =
-            usize::try_from(self.profile.maximum_active_executions()).map_err(|_| ApplicationError::Profile)?;
+        let maximum_active = usize::try_from(self.profile.maximum_active_executions()).map_err(|_| {
+            ApplicationError::Profile(crate::workflow_exchange::ProfileLoadFailure::Validation(
+                crate::workflow_exchange::ProfileError::ActiveLimit,
+            ))
+        })?;
         let reads = HandlerAdoptions {
             store: &self.store,
             workers: &self.workers,

@@ -53,8 +53,12 @@ impl ApplicationHandler {
         agent_runtime: crate::agent_node::RuntimeOptions,
     ) -> Result<Self, ApplicationError> {
         let profile = profile.into();
-        profile.validate().map_err(|_| ApplicationError::Profile)?;
-        let profile_identity = profile.identity().map_err(|_| ApplicationError::Profile)?;
+        profile
+            .validate()
+            .map_err(|error| ApplicationError::Profile(super::ProfileLoadFailure::Validation(error)))?;
+        let profile_identity = profile
+            .identity()
+            .map_err(|error| ApplicationError::Profile(super::ProfileLoadFailure::Validation(error)))?;
         Ok(Self {
             store,
             profile,

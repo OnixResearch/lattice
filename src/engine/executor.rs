@@ -2744,7 +2744,9 @@ impl Executor {
 
         let has_approval_gate =
             topo.iter().any(|node_id| matches!(workflow.node_config(*node_id), Some(NodeConfig::Approval(_))));
-        if (!control.stop_at_approval || !has_approval_gate) && control.checkpoint.is_empty() {
+        let has_condition =
+            topo.iter().any(|node_id| matches!(workflow.node_config(*node_id), Some(NodeConfig::Condition(_))));
+        if (!control.stop_at_approval || !has_approval_gate) && !has_condition && control.checkpoint.is_empty() {
             let outcome = crate::engine::frontier::runtime::run(crate::engine::frontier::runtime::RunRequest {
                 executor: self,
                 workflow,
@@ -2778,6 +2780,7 @@ impl Executor {
             .map(|step| (step.node_id.0, runner_step_state(&step.status)))
             .collect::<BTreeMap<_, _>>();
         let mut checkpoint_nodes = std::collections::HashSet::with_capacity(control.checkpoint.len());
+        let mut branch_skipped_nodes = std::collections::HashSet::new();
         for step in control.checkpoint {
             checkpoint_nodes.insert(step.node_id);
             if let NodeStatus::Completed { outputs, .. } = &step.status {
@@ -2818,8 +2821,29 @@ impl Executor {
             };
 
             let decision = runner::durable_runner_decision(&runner_plan, &runner_states, node_id.0);
-            if decision != runner::DurableRunnerDecision::Execute {
-                debug!(node = ?node_id, ?decision, "shared graph lifecycle blocked node execution");
+            let branch_deactivated =
+                is_branch_deactivated(workflow, &runner_plan, node_id, &port_values, &branch_skipped_nodes);
+            let allow_after_skipped_branches = product_session.is_none()
+                && !branch_skipped_nodes.is_empty()
+                && can_execute_after_skipped_branches(
+                    workflow,
+                    &runner_plan,
+                    &runner_states,
+                    &branch_skipped_nodes,
+                    node_id,
+                );
+            if branch_deactivated
+                || (decision != runner::DurableRunnerDecision::Execute && !allow_after_skipped_branches)
+            {
+                debug!(
+                    node = ?node_id,
+                    ?decision,
+                    branch_deactivated,
+                    "shared graph lifecycle or unselected condition branch blocked node execution"
+                );
+                if branch_deactivated {
+                    branch_skipped_nodes.insert(node_id);
+                }
                 runner_states.insert(node_id.0, runner::RunnerStepState::Cancelled);
                 if let Some(session) = product_session.as_ref()
                     && let Err(error) = session.lock().cancel(node_id)
@@ -3011,6 +3035,9 @@ impl Executor {
                 }
             }
 
+            if matches!(step.status, NodeStatus::Skipped) {
+                branch_skipped_nodes.insert(node_id);
+            }
             runner_states.insert(node_id.0, runner_step_state(&step.status));
             results.push(step);
         }
@@ -3187,6 +3214,69 @@ pub(super) fn gather_inputs(
     }
 
     inputs
+}
+
+fn is_branch_deactivated(
+    workflow: &Workflow,
+    runner_plan: &runner::RunnerWorkflow,
+    node_id: crate::engine::workflow::NodeId,
+    port_values: &HashMap<PortId, crate::engine::value::Value>,
+    branch_skipped_nodes: &std::collections::HashSet<crate::engine::workflow::NodeId>,
+) -> bool {
+    if matches!(workflow.node_config(node_id), Some(NodeConfig::Merge(_))) {
+        return false;
+    }
+    let inactive_data_edge = runner_plan.edges.iter().any(|edge| {
+        if edge.target_node != node_id.0 {
+            return false;
+        }
+        let source_node = crate::engine::workflow::NodeId(edge.source_node);
+        let source_port = PortId(edge.source_port);
+        branch_skipped_nodes.contains(&source_node)
+            || (matches!(workflow.node_config(source_node), Some(NodeConfig::Condition(_)))
+                && !port_values.contains_key(&source_port))
+    });
+    if inactive_data_edge {
+        return true;
+    }
+    runner_plan.expression_dependencies.iter().any(|dependency| {
+        if dependency.consumer_node != node_id.0 {
+            return false;
+        }
+        let producer_node = crate::engine::workflow::NodeId(dependency.producer_node);
+        let producer_port = PortId(dependency.producer_output_port.0);
+        branch_skipped_nodes.contains(&producer_node)
+            || (matches!(workflow.node_config(producer_node), Some(NodeConfig::Condition(_)))
+                && !port_values.contains_key(&producer_port))
+    })
+}
+
+fn can_execute_after_skipped_branches(
+    workflow: &Workflow,
+    runner_plan: &runner::RunnerWorkflow,
+    runner_states: &BTreeMap<u64, runner::RunnerStepState>,
+    branch_skipped_nodes: &std::collections::HashSet<crate::engine::workflow::NodeId>,
+    node_id: crate::engine::workflow::NodeId,
+) -> bool {
+    let is_merge = matches!(workflow.node_config(node_id), Some(NodeConfig::Merge(_)));
+    let predecessor_ok = |source_node: u64| -> bool {
+        let state = runner_states.get(&source_node).copied();
+        if state == Some(runner::RunnerStepState::Completed) {
+            return true;
+        }
+        is_merge && branch_skipped_nodes.contains(&crate::engine::workflow::NodeId(source_node))
+    };
+    for edge in &runner_plan.edges {
+        if edge.target_node == node_id.0 && !predecessor_ok(edge.source_node) {
+            return false;
+        }
+    }
+    for dependency in &runner_plan.expression_dependencies {
+        if dependency.consumer_node == node_id.0 && !predecessor_ok(dependency.producer_node) {
+            return false;
+        }
+    }
+    true
 }
 
 fn approval_gate_outputs_valid(node: &Node, outputs: &HashMap<PortId, crate::engine::value::Value>) -> bool {

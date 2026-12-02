@@ -261,11 +261,11 @@ impl Step {
         let observation = self.host.run(&native, &self.worker, cancellation, services)?;
         let outcome = verify_candidate(&self.request, &self.worker.boundary.root, &before, &before_modes,
             observation.outcome);
-        if let Some(lineage) = &observation.lineage {
-            if lineage.validate(&native).is_ok() {
-                let bytes = serde_json::to_vec(lineage).map_err(|error| error.to_string())?;
-                super::artifacts::write_once(&self.directory.join(RETAINED_FILE), &bytes)?;
-            }
+        if let Some(lineage) = &observation.lineage
+            && lineage.validate(&native).is_ok()
+        {
+            let bytes = serde_json::to_vec(lineage).map_err(|error| error.to_string())?;
+            super::artifacts::write_once(&self.directory.join(RETAINED_FILE), &bytes)?;
         }
         let window = super::binding::usage::WorkerWindow {
             started_epoch_ms,

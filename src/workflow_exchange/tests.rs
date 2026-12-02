@@ -80,13 +80,14 @@ fn request(profile: &CapabilityProfile, operation_identity: Identity) -> Workflo
         idempotency_key: identity('2'),
         profile_identity: profile_identity(profile),
         platform: label("linux-x86_64"),
-        kiln: KilnLinkage {
+        kiln: Some(KilnLinkage {
             effect_identity: identity('3'),
             attempt_identity: identity('4'),
             candidate_identity: identity('5'),
             pipeline_revision_identity: identity('6'),
             workflow_policy_identity: identity('7'),
-        },
+        }),
+        consumer_ref: None,
         source: None,
         graph,
         controls: RequestedControls {
@@ -576,7 +577,7 @@ fn reused_idempotency_key_with_changed_request_is_rejected() {
     assert!(matches!(first, super::AdmissionResolution::Inserted(_)));
 
     let mut changed = request;
-    changed.kiln.attempt_identity = identity('a');
+    changed.kiln.as_mut().expect("fixture request has kiln linkage").attempt_identity = identity('a');
     changed.identity = lattice_workflow_contract::request_identity(&changed);
     let error = store
         .admit_workflow_exchange(changed, &route, route.workflow_revision.clone(), profile_identity)
@@ -748,8 +749,8 @@ fn typed_handler_profile_loads_and_negative_profiles_fail() {
     let zero_active = root.join("tests/fixtures/workflow-exchange-handler/negative/profile-zero-active.ncl");
     let empty_routes = root.join("tests/fixtures/workflow-exchange-handler/negative/profile-empty-routes.ncl");
     assert!(super::load_profile(&valid).is_ok());
-    assert_eq!(super::load_profile(&zero_active), Err(super::ApplicationError::Profile));
-    assert_eq!(super::load_profile(&empty_routes), Err(super::ApplicationError::Profile));
+    assert!(matches!(super::load_profile(&zero_active), Err(super::ApplicationError::Profile(_))));
+    assert!(matches!(super::load_profile(&empty_routes), Err(super::ApplicationError::Profile(_))));
 }
 
 // r[verify lattice.workflow_interchange.application_command]

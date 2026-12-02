@@ -82,13 +82,14 @@ fn workflow_request(profile: &CapabilityProfile) -> WorkflowRequest {
         idempotency_key: identity('2'),
         profile_identity: profile_identity(profile),
         platform: label("linux-x86_64"),
-        kiln: KilnLinkage {
+        kiln: Some(KilnLinkage {
             effect_identity: identity('3'),
             attempt_identity: identity('4'),
             candidate_identity: identity('5'),
             pipeline_revision_identity: identity('6'),
             workflow_policy_identity: identity('7'),
-        },
+        }),
+        consumer_ref: None,
         source: None,
         graph,
         controls: RequestedControls {
@@ -212,7 +213,7 @@ fn request_identity_is_deterministic_and_body_bound() {
 
     let mut changed = request;
     if let ExchangeCommand::Dispatch { request, .. } = &mut changed.command {
-        request.kiln.effect_identity = identity('e');
+        request.kiln.as_mut().expect("fixture request has kiln linkage").effect_identity = identity('e');
     }
     assert_eq!(validate_exchange_request(&changed), Err(AdmissionError::RequestIdentity));
 }

@@ -54,7 +54,7 @@ let configured_process_limits = {
   teardown_grace_millis = default_process_teardown_grace_millis,
 } | ProcessLimits in
 {
-  data_dir = "~/.lattice",
+  data_dir = "./data",
   default_timeout_secs = 60,
   shell = "sh",
   # Select only an absolute operator-owned profile path; null keeps effects unavailable.

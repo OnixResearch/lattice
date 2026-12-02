@@ -87,7 +87,7 @@ fn transport_profile() -> TransportProfile {
 fn rejected_fixtures(profile: &TransportProfile, request: &ExchangeRequest) -> RejectedFixtures {
     let mut changed = request.clone();
     if let ExchangeCommand::Dispatch { request, .. } = &mut changed.command {
-        request.idempotency_key = request.kiln.effect_identity.clone();
+        request.idempotency_key = request.kiln.as_ref().expect("fixture request has kiln linkage").effect_identity.clone();
     }
     let mut oversized_profile = profile.clone();
     oversized_profile.limits.maximum_frame_bytes = MAXIMUM_FRAME_BYTES.saturating_add(1);

@@ -145,8 +145,11 @@ pub struct PortableNodeConfig {
     pub retry_policy: String,
     #[serde(default)]
     pub artifact_policy: String,
+    #[serde(default)]
     pub command: String,
+    #[serde(default)]
     pub cwd: Vec<String>,
+    #[serde(default)]
     pub env: Vec<PortableEnvVar>,
     #[serde(default)]
     pub secret_env: Vec<PortableSecretEnvVar>,
@@ -208,8 +211,20 @@ pub struct PortableNodeConfig {
     pub approval: Vec<crate::workflow::gate::ApprovalNodeConfig>,
     #[serde(default = "empty_operation_plans", skip_serializing_if = "Vec::is_empty")]
     pub operation_plan: Vec<crate::operation::InvocationPlan>,
+    #[serde(default = "default_timeout_secs")]
     pub timeout_secs: u64,
+    #[serde(default = "default_pipe_stdin")]
     pub pipe_stdin: bool,
+}
+
+const DEFAULT_PORTABLE_TIMEOUT_SECS: u64 = 60;
+
+fn default_timeout_secs() -> u64 {
+    DEFAULT_PORTABLE_TIMEOUT_SECS
+}
+
+fn default_pipe_stdin() -> bool {
+    true
 }
 
 fn empty_approval_configs() -> Vec<crate::workflow::gate::ApprovalNodeConfig> {
@@ -1449,8 +1464,9 @@ fn portable_to_runtime_with_agent_prompts(
     for config in &portable.configs {
         let new_node_id =
             *node_id_map.get(&config.node_id).ok_or(WorkflowFormatError::UnknownConfigNode(config.node_id))?;
-        let node_config =
+        let mut node_config =
             portable_config_to_node_config(config, resolved_agent_prompts.get(&config.node_id).map(String::as_str))?;
+        remap_node_config_expressions(&mut node_config, &node_id_map, &port_id_map);
         let runner_settings = portable_config_to_runner_settings(config, &node_config);
         workflow.set_node_config(new_node_id, node_config);
         workflow.set_node_credentials(new_node_id, portable_config_to_node_credentials(config)?);
@@ -1491,6 +1507,96 @@ fn portable_control_dependencies(
         admitted.push((source, target));
     }
     Ok(admitted)
+}
+
+fn remap_node_config_expressions(
+    config: &mut NodeConfig,
+    node_id_map: &HashMap<u64, crate::engine::workflow::NodeId>,
+    port_id_map: &HashMap<u64, crate::engine::workflow::PortId>,
+) {
+    let missing_node_id = node_id_map.values().map(|id| id.0).max().unwrap_or(0).saturating_add(1);
+    let missing_port_id = port_id_map.values().map(|id| id.0).max().unwrap_or(0).saturating_add(1);
+    let remap_text = |value: &mut String| {
+        if !lattice_core::expressions::contains_expression(value) {
+            return;
+        }
+        *value = lattice_core::expressions::rewrite_expression_references(value, |old_node, old_port| {
+            let new_node = node_id_map.get(&old_node).map_or(missing_node_id, |id| id.0);
+            let new_port = port_id_map.get(&old_port.0).map_or(missing_port_id, |id| id.0);
+            (new_node, lattice_core::expressions::ExpressionPortId(new_port))
+        });
+    };
+
+    match config {
+        NodeConfig::Shell { command, cwd, env, .. } => {
+            remap_text(command);
+            if let Some(cwd) = cwd.as_mut() {
+                remap_text(cwd);
+            }
+            for value in env.values_mut() {
+                remap_text(value);
+            }
+        }
+        NodeConfig::Http {
+            method,
+            url,
+            headers,
+            body,
+            ..
+        } => {
+            remap_text(method);
+            remap_text(url);
+            for value in headers.values_mut() {
+                remap_text(value);
+            }
+            if let Some(body) = body.as_mut() {
+                remap_text(body);
+            }
+        }
+        NodeConfig::File {
+            path,
+            content,
+            allowed_roots,
+            ..
+        } => {
+            remap_text(path);
+            if let Some(content) = content.as_mut() {
+                remap_text(content);
+            }
+            for root in allowed_roots.iter_mut() {
+                remap_text(root);
+            }
+        }
+        NodeConfig::ImageInput {
+            path, allowed_roots, ..
+        } => {
+            remap_text(path);
+            for root in allowed_roots.iter_mut() {
+                remap_text(root);
+            }
+        }
+        NodeConfig::Agent(settings) => {
+            remap_text(&mut settings.prompt);
+            if let Some(model_hint) = settings.model_hint.as_mut() {
+                remap_text(model_hint);
+            }
+            remap_text(&mut settings.tool_policy);
+            for context_ref in &mut settings.context_refs {
+                remap_text(context_ref);
+            }
+            if let Some(cwd) = settings.cwd.as_mut() {
+                remap_text(cwd);
+            }
+            if let Some(session) = settings.session.as_mut() {
+                remap_text(session);
+            }
+        }
+        NodeConfig::Operation(_)
+        | NodeConfig::Condition(_)
+        | NodeConfig::Merge(_)
+        | NodeConfig::Subworkflow(_)
+        | NodeConfig::Approval(_) => {}
+    }
 }
 
 fn validate_portable_identity(portable: &PortableWorkflow) -> Result<(), WorkflowFormatError> {

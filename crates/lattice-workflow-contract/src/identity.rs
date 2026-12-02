@@ -145,11 +145,18 @@ pub fn request_identity(request: &WorkflowRequest) -> Identity {
     frame.identity("idempotency_key", &request.idempotency_key);
     frame.identity("profile_identity", &request.profile_identity);
     frame.string("platform", request.platform.as_str());
-    frame.identity("effect_identity", &request.kiln.effect_identity);
-    frame.identity("attempt_identity", &request.kiln.attempt_identity);
-    frame.identity("candidate_identity", &request.kiln.candidate_identity);
-    frame.identity("pipeline_revision_identity", &request.kiln.pipeline_revision_identity);
-    frame.identity("workflow_policy_identity", &request.kiln.workflow_policy_identity);
+    if let Some(kiln) = &request.kiln {
+        frame.identity("effect_identity", &kiln.effect_identity);
+        frame.identity("attempt_identity", &kiln.attempt_identity);
+        frame.identity("candidate_identity", &kiln.candidate_identity);
+        frame.identity("pipeline_revision_identity", &kiln.pipeline_revision_identity);
+        frame.identity("workflow_policy_identity", &kiln.workflow_policy_identity);
+    } else {
+        frame.boolean("has_kiln_linkage", false);
+    }
+    if let Some(consumer_ref) = &request.consumer_ref {
+        frame.string("consumer_ref", consumer_ref.as_str());
+    }
     frame.boolean("has_source_context", request.source.is_some());
     if let Some(source) = &request.source {
         frame.string("source_provider", source.provider.as_str());

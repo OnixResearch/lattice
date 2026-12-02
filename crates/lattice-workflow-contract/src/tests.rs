@@ -94,13 +94,14 @@ fn request(profile: &CapabilityProfile) -> WorkflowRequest {
         idempotency_key: identity('3'),
         profile_identity: profile_identity(profile),
         platform: label("linux-x86_64"),
-        kiln: KilnLinkage {
+        kiln: Some(KilnLinkage {
             effect_identity: identity('4'),
             attempt_identity: identity('5'),
             candidate_identity: identity('6'),
             pipeline_revision_identity: identity('7'),
             workflow_policy_identity: identity('8'),
-        },
+        }),
+        consumer_ref: None,
         source: None,
         graph,
         controls: RequestedControls {
