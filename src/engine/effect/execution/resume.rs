@@ -31,7 +31,13 @@ impl super::Session {
         }
         debug_assert_eq!(observed.len(), checkpoint.len(), "checkpoint steps are unique");
         debug_assert_eq!(states.len(), session.machine.node_ids().len(), "restoration only replaces machine nodes");
-        session.state = choregraph_core::model::automaton::MachineState::new(states);
+        let restored_state = choregraph_core::model::automaton::MachineState::new(states);
+        if let Some(pruned) =
+            super::branch_join::prune_restored_merge_edges(workflow, &session.machine, &restored_state)?
+        {
+            session.machine = pruned;
+        }
+        session.state = restored_state;
         Ok(session)
     }
 }

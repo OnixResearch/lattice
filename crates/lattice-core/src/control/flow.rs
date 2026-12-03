@@ -51,6 +51,40 @@ pub enum MergePolicy {
     Collect,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MergeSkipBehavior {
+    /// Every upstream branch must complete; any skipped predecessor blocks the merge.
+    RequireAllBranches,
+    /// Skipped conditional branches are allowed when at least one upstream branch completes
+    /// and no predecessor fails or remains incomplete.
+    AllowSkippedBranches,
+}
+
+impl MergePolicy {
+    #[must_use]
+    pub const fn skip_behavior(self) -> MergeSkipBehavior {
+        match self {
+            Self::All => MergeSkipBehavior::RequireAllBranches,
+            Self::First | Self::Last | Self::Collect => MergeSkipBehavior::AllowSkippedBranches,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MergePredecessorState {
+    Completed,
+    BranchSkipped,
+    Failed,
+    Incomplete,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MergePredecessorAdmission {
+    Ready,
+    BlockedBySkippedBranches,
+    BlockedByFailureOrIncomplete,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MergeNodeConfig {
     pub policy: MergePolicy,
@@ -294,6 +328,45 @@ pub fn merge_decision(
     })
 }
 
+// r[impl n8nclone.workflow_execution.control_flow.merge]
+#[must_use]
+pub fn evaluate_merge_predecessors(
+    policy: MergePolicy,
+    predecessors: &[MergePredecessorState],
+) -> MergePredecessorAdmission {
+    let mut completed_count = 0usize;
+    let mut branch_skipped_count = 0usize;
+    for state in predecessors {
+        match state {
+            MergePredecessorState::Completed => {
+                completed_count = completed_count.saturating_add(1);
+            }
+            MergePredecessorState::BranchSkipped => {
+                branch_skipped_count = branch_skipped_count.saturating_add(1);
+            }
+            MergePredecessorState::Failed | MergePredecessorState::Incomplete => {
+                return MergePredecessorAdmission::BlockedByFailureOrIncomplete;
+            }
+        }
+    }
+    match policy.skip_behavior() {
+        MergeSkipBehavior::RequireAllBranches => {
+            if branch_skipped_count == 0 {
+                MergePredecessorAdmission::Ready
+            } else {
+                MergePredecessorAdmission::BlockedBySkippedBranches
+            }
+        }
+        MergeSkipBehavior::AllowSkippedBranches => {
+            if branch_skipped_count == 0 || completed_count > 0 {
+                MergePredecessorAdmission::Ready
+            } else {
+                MergePredecessorAdmission::BlockedBySkippedBranches
+            }
+        }
+    }
+}
+
 // r[impl n8nclone.workflow_validation.control_flow]
 pub fn validate_merge_config(config: &MergeNodeConfig) -> Result<(), ControlFlowError> {
     let mut seen = BTreeSet::new();
@@ -357,4 +430,84 @@ pub fn merge_output_port_label() -> &'static str {
 
 pub fn subworkflow_default_output_port_label() -> &'static str {
     SUBWORKFLOW_DEFAULT_OUTPUT_PORT_LABEL
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn merge_predecessors_allow_skipped_conditional_branches_for_first_last_and_collect() {
+        for policy in [MergePolicy::First, MergePolicy::Last, MergePolicy::Collect] {
+            assert_eq!(policy.skip_behavior(), MergeSkipBehavior::AllowSkippedBranches);
+            assert_eq!(
+                evaluate_merge_predecessors(policy, &[
+                    MergePredecessorState::Completed,
+                    MergePredecessorState::BranchSkipped,
+                ]),
+                MergePredecessorAdmission::Ready
+            );
+            assert_eq!(
+                evaluate_merge_predecessors(policy, &[
+                    MergePredecessorState::BranchSkipped,
+                    MergePredecessorState::Completed,
+                ]),
+                MergePredecessorAdmission::Ready
+            );
+            assert_eq!(
+                evaluate_merge_predecessors(policy, &[
+                    MergePredecessorState::BranchSkipped,
+                    MergePredecessorState::BranchSkipped,
+                ]),
+                MergePredecessorAdmission::BlockedBySkippedBranches
+            );
+            assert_eq!(
+                evaluate_merge_predecessors(policy, &[
+                    MergePredecessorState::Failed,
+                    MergePredecessorState::BranchSkipped,
+                ]),
+                MergePredecessorAdmission::BlockedByFailureOrIncomplete
+            );
+            assert_eq!(
+                evaluate_merge_predecessors(
+                    policy,
+                    &[MergePredecessorState::Completed, MergePredecessorState::Failed,]
+                ),
+                MergePredecessorAdmission::BlockedByFailureOrIncomplete
+            );
+            assert_eq!(
+                evaluate_merge_predecessors(policy, &[
+                    MergePredecessorState::Completed,
+                    MergePredecessorState::Incomplete,
+                ]),
+                MergePredecessorAdmission::BlockedByFailureOrIncomplete
+            );
+        }
+    }
+
+    #[test]
+    fn merge_all_requires_all_upstream_branches_to_complete() {
+        assert_eq!(MergePolicy::All.skip_behavior(), MergeSkipBehavior::RequireAllBranches);
+        assert_eq!(
+            evaluate_merge_predecessors(MergePolicy::All, &[
+                MergePredecessorState::Completed,
+                MergePredecessorState::Completed,
+            ]),
+            MergePredecessorAdmission::Ready
+        );
+        assert_eq!(
+            evaluate_merge_predecessors(MergePolicy::All, &[
+                MergePredecessorState::Completed,
+                MergePredecessorState::BranchSkipped,
+            ]),
+            MergePredecessorAdmission::BlockedBySkippedBranches
+        );
+        assert_eq!(
+            evaluate_merge_predecessors(MergePolicy::All, &[
+                MergePredecessorState::Completed,
+                MergePredecessorState::Failed,
+            ]),
+            MergePredecessorAdmission::BlockedByFailureOrIncomplete
+        );
+    }
 }

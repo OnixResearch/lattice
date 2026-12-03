@@ -28,11 +28,7 @@ fn step_status(
     results: &[lattice::engine::executor::StepResult],
     node_id: lattice::engine::workflow::NodeId,
 ) -> &NodeStatus {
-    &results
-        .iter()
-        .find(|step| step.node_id == node_id)
-        .expect("step result for node")
-        .status
+    &results.iter().find(|step| step.node_id == node_id).expect("step result for node").status
 }
 
 #[tokio::test]
@@ -44,21 +40,18 @@ async fn condition_non_matching_branch_skips_downstream_effectful_nodes() {
 
     let mut workflow = Workflow::new("condition-skip-test", WorkflowTimestamp::epoch());
     let src = workflow.add_shell_node("src", "printf PROMOTE");
-    let cond = workflow.add_condition_node(
-        "gate",
-        ConditionNodeConfig {
-            branches: vec![
-                ConditionBranch {
-                    label: "promote".to_string(),
-                    predicate: ConditionPredicate::StringEquals("PROMOTE".to_string()),
-                },
-                ConditionBranch {
-                    label: "hold".to_string(),
-                    predicate: ConditionPredicate::StringEquals("HOLD".to_string()),
-                },
-            ],
-        },
-    );
+    let cond = workflow.add_condition_node("gate", ConditionNodeConfig {
+        branches: vec![
+            ConditionBranch {
+                label: "promote".to_string(),
+                predicate: ConditionPredicate::StringEquals("PROMOTE".to_string()),
+            },
+            ConditionBranch {
+                label: "hold".to_string(),
+                predicate: ConditionPredicate::StringEquals("HOLD".to_string()),
+            },
+        ],
+    });
     let branch_a = workflow.add_shell_node("branch_a", format!("touch '{}' && printf A", a_file.display()));
     let branch_b = workflow.add_shell_node("branch_b", format!("touch '{}' && printf B", b_file.display()));
     let branch_b2 = workflow.add_shell_node("branch_b2", format!("touch '{}' && printf B2", b2_file.display()));
@@ -99,21 +92,18 @@ async fn condition_no_match_skips_all_downstream_branches() {
 
     let mut workflow = Workflow::new("condition-no-match", WorkflowTimestamp::epoch());
     let src = workflow.add_shell_node("src", "printf NEITHER");
-    let cond = workflow.add_condition_node(
-        "gate",
-        ConditionNodeConfig {
-            branches: vec![
-                ConditionBranch {
-                    label: "promote".to_string(),
-                    predicate: ConditionPredicate::StringEquals("PROMOTE".to_string()),
-                },
-                ConditionBranch {
-                    label: "hold".to_string(),
-                    predicate: ConditionPredicate::StringEquals("HOLD".to_string()),
-                },
-            ],
-        },
-    );
+    let cond = workflow.add_condition_node("gate", ConditionNodeConfig {
+        branches: vec![
+            ConditionBranch {
+                label: "promote".to_string(),
+                predicate: ConditionPredicate::StringEquals("PROMOTE".to_string()),
+            },
+            ConditionBranch {
+                label: "hold".to_string(),
+                predicate: ConditionPredicate::StringEquals("HOLD".to_string()),
+            },
+        ],
+    });
     let branch_a = workflow.add_shell_node("branch_a", format!("touch '{}'", a_file.display()));
     let branch_b = workflow.add_shell_node("branch_b", format!("touch '{}'", b_file.display()));
 
@@ -145,30 +135,24 @@ async fn condition_exclusive_branches_join_cleanly_at_merge_first_and_skip_at_me
     // 1. MergePolicy::First should succeed with the active branch without deadlocking.
     let mut workflow = Workflow::new("condition-merge-first", WorkflowTimestamp::epoch());
     let src = workflow.add_shell_node("src", "printf PROMOTE");
-    let cond = workflow.add_condition_node(
-        "gate",
-        ConditionNodeConfig {
-            branches: vec![
-                ConditionBranch {
-                    label: "promote".to_string(),
-                    predicate: ConditionPredicate::StringEquals("PROMOTE".to_string()),
-                },
-                ConditionBranch {
-                    label: "hold".to_string(),
-                    predicate: ConditionPredicate::StringEquals("HOLD".to_string()),
-                },
-            ],
-        },
-    );
+    let cond = workflow.add_condition_node("gate", ConditionNodeConfig {
+        branches: vec![
+            ConditionBranch {
+                label: "promote".to_string(),
+                predicate: ConditionPredicate::StringEquals("PROMOTE".to_string()),
+            },
+            ConditionBranch {
+                label: "hold".to_string(),
+                predicate: ConditionPredicate::StringEquals("HOLD".to_string()),
+            },
+        ],
+    });
     let branch_a = workflow.add_shell_node("branch_a", "printf ACTIVE_A");
     let branch_b = workflow.add_shell_node("branch_b", format!("touch '{}' && printf ACTIVE_B", b_file.display()));
-    let merge = workflow.add_merge_node(
-        "join",
-        MergeNodeConfig {
-            policy: MergePolicy::First,
-            required_inputs: vec!["left".to_string(), "right".to_string()],
-        },
-    );
+    let merge = workflow.add_merge_node("join", MergeNodeConfig {
+        policy: MergePolicy::First,
+        required_inputs: vec!["left".to_string(), "right".to_string()],
+    });
     let after = workflow.add_shell_node("after", "cat");
 
     let src_out = workflow.graph.node(src).expect("src").output_ports[0].id;
@@ -434,7 +418,8 @@ fn portable_node_config_defaults_shell_fields_on_control_flow_and_shell_nodes() 
         ]
     });
 
-    let portable: PortableWorkflow = serde_json::from_value(portable_json).expect("control-flow nodes omit shell fields");
+    let portable: PortableWorkflow =
+        serde_json::from_value(portable_json).expect("control-flow nodes omit shell fields");
     let workflow = portable_to_workflow(portable).expect("portable_to_workflow succeeds");
     let src = workflow.graph.nodes().find(|n| n.label == "src").expect("src");
     let Some(NodeConfig::Shell {
@@ -452,4 +437,439 @@ fn portable_node_config_defaults_shell_fields_on_control_flow_and_shell_nodes() 
     assert!(env.is_empty());
     assert_eq!(*timeout_secs, 60);
     assert!(*pipe_stdin);
+}
+
+fn authorized_context(
+    workflow: &Workflow,
+    run_id: lattice::engine::executor::RunId,
+    store_dir: &std::path::Path,
+) -> lattice::engine::effect::execution::RunContext {
+    use lattice::engine::effect::execution::RunContextProvider as _;
+
+    let store = lattice::store::Store::new(store_dir.join(format!("run-{}.redb", run_id.0))).expect("effect store");
+    let provider =
+        lattice::headless::local_authority::LocalExactWorkflowAuthorityProvider::for_workflow(workflow, run_id)
+            .expect("local authority provider");
+    provider.load(run_id, Some(store)).expect("local run context")
+}
+
+fn build_chained_conditional_merge_workflow(
+    ws: &std::path::Path,
+    gate1_decision: &str,
+    gate2_decision: &str,
+) -> Workflow {
+    let portable_json = serde_json::json!({
+        "meta": {
+            "name": "chained-conditional-merge",
+            "description": "Mirrors nemotron-phase3-live-rsi.ncl chained Condition -> Merge(First) topology",
+            "created": "2026-12-03T00:00:00Z",
+            "modified": "2026-12-03T00:00:00Z"
+        },
+        "nodes": [
+            {
+                "id": 0, "label": "init", "x": 0, "y": 0,
+                "input_ports": [{ "id": 0, "label": "stdin", "type_tag": "string" }],
+                "output_ports": [
+                    { "id": 1, "label": "stdout", "type_tag": "string" },
+                    { "id": 2, "label": "stderr", "type_tag": "string" },
+                    { "id": 3, "label": "exit", "type_tag": "exitcode" }
+                ]
+            },
+            {
+                "id": 1, "label": "decide-g1", "x": 1, "y": 0,
+                "input_ports": [{ "id": 4, "label": "stdin", "type_tag": "string" }],
+                "output_ports": [
+                    { "id": 5, "label": "stdout", "type_tag": "string" },
+                    { "id": 6, "label": "stderr", "type_tag": "string" },
+                    { "id": 7, "label": "exit", "type_tag": "exitcode" }
+                ]
+            },
+            {
+                "id": 2, "label": "gate-g1", "x": 2, "y": 0,
+                "input_ports": [{ "id": 8, "label": "value", "type_tag": "any" }],
+                "output_ports": [
+                    { "id": 9, "label": "promote", "type_tag": "any" },
+                    { "id": 10, "label": "hold", "type_tag": "any" }
+                ]
+            },
+            {
+                "id": 3, "label": "promote-g2", "x": 3, "y": 0,
+                "input_ports": [{ "id": 11, "label": "stdin", "type_tag": "string" }],
+                "output_ports": [
+                    { "id": 12, "label": "stdout", "type_tag": "string" },
+                    { "id": 13, "label": "stderr", "type_tag": "string" },
+                    { "id": 14, "label": "exit", "type_tag": "exitcode" }
+                ]
+            },
+            {
+                "id": 4, "label": "hold-g1", "x": 3, "y": 1,
+                "input_ports": [{ "id": 15, "label": "stdin", "type_tag": "string" }],
+                "output_ports": [
+                    { "id": 16, "label": "stdout", "type_tag": "string" },
+                    { "id": 17, "label": "stderr", "type_tag": "string" },
+                    { "id": 18, "label": "exit", "type_tag": "exitcode" }
+                ]
+            },
+            {
+                "id": 5, "label": "join-g2", "x": 4, "y": 0,
+                "input_ports": [
+                    { "id": 19, "label": "promote_branch", "type_tag": "any" },
+                    { "id": 20, "label": "hold_branch", "type_tag": "any" }
+                ],
+                "output_ports": [{ "id": 21, "label": "merged", "type_tag": "any" }]
+            },
+            {
+                "id": 6, "label": "controls", "x": 5, "y": 0,
+                "input_ports": [{ "id": 22, "label": "stdin", "type_tag": "string" }],
+                "output_ports": [
+                    { "id": 23, "label": "stdout", "type_tag": "string" },
+                    { "id": 24, "label": "stderr", "type_tag": "string" },
+                    { "id": 25, "label": "exit", "type_tag": "exitcode" }
+                ]
+            },
+            {
+                "id": 7, "label": "gate-lockbox", "x": 6, "y": 0,
+                "input_ports": [{ "id": 26, "label": "value", "type_tag": "any" }],
+                "output_ports": [
+                    { "id": 27, "label": "promote", "type_tag": "any" },
+                    { "id": 28, "label": "hold", "type_tag": "any" }
+                ]
+            },
+            {
+                "id": 8, "label": "lockbox", "x": 7, "y": 0,
+                "input_ports": [{ "id": 29, "label": "stdin", "type_tag": "string" }],
+                "output_ports": [
+                    { "id": 30, "label": "stdout", "type_tag": "string" },
+                    { "id": 31, "label": "stderr", "type_tag": "string" },
+                    { "id": 32, "label": "exit", "type_tag": "exitcode" }
+                ]
+            },
+            {
+                "id": 9, "label": "lockbox-held", "x": 7, "y": 1,
+                "input_ports": [{ "id": 33, "label": "stdin", "type_tag": "string" }],
+                "output_ports": [
+                    { "id": 34, "label": "stdout", "type_tag": "string" },
+                    { "id": 35, "label": "stderr", "type_tag": "string" },
+                    { "id": 36, "label": "exit", "type_tag": "exitcode" }
+                ]
+            },
+            {
+                "id": 10, "label": "join-lockbox", "x": 8, "y": 0,
+                "input_ports": [
+                    { "id": 37, "label": "promote_branch", "type_tag": "any" },
+                    { "id": 38, "label": "hold_branch", "type_tag": "any" }
+                ],
+                "output_ports": [{ "id": 39, "label": "merged", "type_tag": "any" }]
+            },
+            {
+                "id": 11, "label": "summary", "x": 9, "y": 0,
+                "input_ports": [{ "id": 40, "label": "stdin", "type_tag": "string" }],
+                "output_ports": [
+                    { "id": 41, "label": "stdout", "type_tag": "string" },
+                    { "id": 42, "label": "stderr", "type_tag": "string" },
+                    { "id": 43, "label": "exit", "type_tag": "exitcode" }
+                ]
+            }
+        ],
+        "edges": [
+            { "source": 1, "target": 4 },
+            { "source": 5, "target": 8 },
+            { "source": 9, "target": 11 },
+            { "source": 10, "target": 15 },
+            { "source": 12, "target": 19 },
+            { "source": 16, "target": 20 },
+            { "source": 21, "target": 22 },
+            { "source": 23, "target": 26 },
+            { "source": 27, "target": 29 },
+            { "source": 28, "target": 33 },
+            { "source": 30, "target": 37 },
+            { "source": 34, "target": 38 },
+            { "source": 39, "target": 40 }
+        ],
+        "configs": [
+            { "node_id": 0, "kind": "shell", "command": format!("printf '%s' '{}'", ws.display()) },
+            { "node_id": 1, "kind": "shell", "command": format!("printf '%s' '{gate1_decision}'") },
+            {
+                "node_id": 2,
+                "kind": "condition",
+                "condition_branches": [
+                    { "label": "promote", "predicate": "eq:PROMOTE" },
+                    { "label": "hold", "predicate": "eq:HOLD" }
+                ]
+            },
+            { "node_id": 3, "kind": "shell", "command": "W='{{ node:0:port:1|trim }}'; touch \"$W/promote1.marker\"; printf 'G2_PROMOTED'" },
+            { "node_id": 4, "kind": "shell", "command": "W='{{ node:0:port:1|trim }}'; touch \"$W/hold1.marker\"; printf 'G1_HELD'" },
+            { "node_id": 5, "kind": "merge", "merge_policy": "first", "merge_required_inputs": [] },
+            { "node_id": 6, "kind": "shell", "command": format!("W='{{{{ node:0:port:1|trim }}}}'; cat > \"$W/controls_in.txt\"; printf '%s' '{gate2_decision}'") },
+            {
+                "node_id": 7,
+                "kind": "condition",
+                "condition_branches": [
+                    { "label": "promote", "predicate": "eq:PROMOTE" },
+                    { "label": "hold", "predicate": "eq:HOLD" }
+                ]
+            },
+            { "node_id": 8, "kind": "shell", "command": "W='{{ node:0:port:1|trim }}'; touch \"$W/promote2.marker\"; printf 'LOCKBOX_GRADED'" },
+            { "node_id": 9, "kind": "shell", "command": "W='{{ node:0:port:1|trim }}'; touch \"$W/hold2.marker\"; printf 'LOCKBOX_HELD'" },
+            { "node_id": 10, "kind": "merge", "merge_policy": "first", "merge_required_inputs": [] },
+            { "node_id": 11, "kind": "shell", "command": "W='{{ node:0:port:1|trim }}'; IN=$(cat); printf '%s' \"$IN\" > \"$W/summary.txt\"; printf '%s' \"$IN\"" }
+        ]
+    });
+    let portable: PortableWorkflow = serde_json::from_value(portable_json).expect("valid portable workflow");
+    portable_to_workflow(portable).expect("portable_to_workflow")
+}
+
+#[tokio::test]
+async fn authorized_condition_merge_first_executes_downstream_on_promote_and_hold_paths() {
+    for (gate1, gate2, expected_controls_in, expected_summary) in [
+        ("PROMOTE", "PROMOTE", "G2_PROMOTED", "LOCKBOX_GRADED"),
+        ("HOLD", "HOLD", "G1_HELD", "LOCKBOX_HELD"),
+        ("HOLD", "PROMOTE", "G1_HELD", "LOCKBOX_GRADED"),
+    ] {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let workflow = build_chained_conditional_merge_workflow(temp.path(), gate1, gate2);
+        let run_id = lattice::engine::executor::RunId(1);
+        let context = authorized_context(&workflow, run_id, temp.path());
+        let mut executor = Executor::new();
+        let (_id, results) = executor.run_authorized(&workflow, &HashMap::new(), &context).await;
+
+        let by_label = |label: &str| {
+            let node = workflow.graph.nodes().find(|n| n.label == label).expect("node");
+            step_status(&results, node.id)
+        };
+
+        assert!(
+            matches!(by_label("join-g2"), NodeStatus::Completed { .. }),
+            "join-g2 must complete ({gate1}/{gate2})"
+        );
+        assert!(
+            matches!(by_label("controls"), NodeStatus::Completed { .. }),
+            "controls must complete ({gate1}/{gate2})"
+        );
+        assert!(
+            matches!(by_label("join-lockbox"), NodeStatus::Completed { .. }),
+            "join-lockbox must complete ({gate1}/{gate2})"
+        );
+        assert!(
+            matches!(by_label("summary"), NodeStatus::Completed { .. }),
+            "summary must complete ({gate1}/{gate2})"
+        );
+
+        if gate1 == "PROMOTE" {
+            assert!(matches!(by_label("promote-g2"), NodeStatus::Completed { .. }));
+            assert!(matches!(by_label("hold-g1"), NodeStatus::Skipped));
+            assert!(temp.path().join("promote1.marker").exists());
+            assert!(!temp.path().join("hold1.marker").exists());
+        } else {
+            assert!(matches!(by_label("promote-g2"), NodeStatus::Skipped));
+            assert!(matches!(by_label("hold-g1"), NodeStatus::Completed { .. }));
+            assert!(!temp.path().join("promote1.marker").exists());
+            assert!(temp.path().join("hold1.marker").exists());
+        }
+
+        if gate2 == "PROMOTE" {
+            assert!(matches!(by_label("lockbox"), NodeStatus::Completed { .. }));
+            assert!(matches!(by_label("lockbox-held"), NodeStatus::Skipped));
+            assert!(temp.path().join("promote2.marker").exists());
+            assert!(!temp.path().join("hold2.marker").exists());
+        } else {
+            assert!(matches!(by_label("lockbox"), NodeStatus::Skipped));
+            assert!(matches!(by_label("lockbox-held"), NodeStatus::Completed { .. }));
+            assert!(!temp.path().join("promote2.marker").exists());
+            assert!(temp.path().join("hold2.marker").exists());
+        }
+
+        assert_eq!(
+            std::fs::read_to_string(temp.path().join("controls_in.txt")).expect("controls_in"),
+            expected_controls_in
+        );
+        assert_eq!(std::fs::read_to_string(temp.path().join("summary.txt")).expect("summary"), expected_summary);
+    }
+}
+
+#[tokio::test]
+async fn authorized_merge_policies_last_collect_and_all_respect_skipped_branches() {
+    for (policy, required_inputs, expect_completed) in [
+        (MergePolicy::First, Vec::new(), true),
+        (MergePolicy::Last, Vec::new(), true),
+        (MergePolicy::Collect, Vec::new(), true),
+        (MergePolicy::All, Vec::new(), false),
+        (MergePolicy::All, vec!["left".to_string(), "right".to_string()], false),
+    ] {
+        let mut workflow = Workflow::new("authorized-merge-policy", WorkflowTimestamp::epoch());
+        let src = workflow.add_shell_node("src", "printf HOLD");
+        let cond = workflow.add_condition_node("gate", ConditionNodeConfig {
+            branches: vec![
+                ConditionBranch {
+                    label: "promote".to_string(),
+                    predicate: ConditionPredicate::StringEquals("PROMOTE".to_string()),
+                },
+                ConditionBranch {
+                    label: "hold".to_string(),
+                    predicate: ConditionPredicate::StringEquals("HOLD".to_string()),
+                },
+            ],
+        });
+        let branch_a = workflow.add_shell_node("branch_a", "printf FROM_A");
+        let branch_b = workflow.add_shell_node("branch_b", "printf FROM_B");
+        let merge = workflow.add_merge_node("join", MergeNodeConfig {
+            policy,
+            required_inputs: vec!["left".to_string(), "right".to_string()],
+        });
+        // Optionally clear required_inputs while retaining the two input ports (as portable Nickel does).
+        workflow.set_node_config(
+            merge,
+            NodeConfig::Merge(MergeNodeConfig {
+                policy,
+                required_inputs,
+            }),
+        );
+        let after = workflow.add_shell_node("after", "cat");
+
+        let src_out = workflow.graph.node(src).expect("src").output_ports[0].id;
+        let cond_in = workflow.graph.node(cond).expect("cond").input_ports[0].id;
+        let cond_promote = workflow.graph.node(cond).expect("cond").output_ports[0].id;
+        let cond_hold = workflow.graph.node(cond).expect("cond").output_ports[1].id;
+        let a_in = workflow.graph.node(branch_a).expect("a").input_ports[0].id;
+        let a_out = workflow.graph.node(branch_a).expect("a").output_ports[0].id;
+        let b_in = workflow.graph.node(branch_b).expect("b").input_ports[0].id;
+        let b_out = workflow.graph.node(branch_b).expect("b").output_ports[0].id;
+        let merge_left = workflow.graph.node(merge).expect("merge").input_ports[0].id;
+        let merge_right = workflow.graph.node(merge).expect("merge").input_ports[1].id;
+        let merge_out = workflow.graph.node(merge).expect("merge").output_ports[0].id;
+        let after_in = workflow.graph.node(after).expect("after").input_ports[0].id;
+        let after_out = workflow.graph.node(after).expect("after").output_ports[0].id;
+
+        workflow.graph.add_edge(src_out, cond_in).expect("src -> cond");
+        workflow.graph.add_edge(cond_promote, a_in).expect("promote -> a");
+        workflow.graph.add_edge(cond_hold, b_in).expect("hold -> b");
+        workflow.graph.add_edge(a_out, merge_left).expect("a -> merge.left");
+        workflow.graph.add_edge(b_out, merge_right).expect("b -> merge.right");
+        workflow.graph.add_edge(merge_out, after_in).expect("merge -> after");
+
+        let store_dir = tempfile::tempdir().expect("store tempdir");
+        let context = authorized_context(&workflow, lattice::engine::executor::RunId(1), store_dir.path());
+        let mut executor = Executor::new();
+        let (_run_id, results) = executor.run_authorized(&workflow, &HashMap::new(), &context).await;
+
+        assert!(matches!(step_status(&results, branch_a), NodeStatus::Skipped));
+        assert!(matches!(step_status(&results, branch_b), NodeStatus::Completed { .. }));
+        if expect_completed {
+            assert!(
+                matches!(step_status(&results, merge), NodeStatus::Completed { .. }),
+                "policy {policy:?} should complete merge"
+            );
+            let NodeStatus::Completed { outputs, .. } = step_status(&results, after) else {
+                panic!("policy {policy:?} should execute downstream node, got {:?}", step_status(&results, after));
+            };
+            let after_text = outputs.get(&after_out).expect("after stdout").as_display_string();
+            if policy == MergePolicy::Collect {
+                assert!(after_text.contains("FROM_B"), "collect output should contain active branch: {after_text}");
+            } else {
+                assert_eq!(after_text, "FROM_B");
+            }
+        } else {
+            assert!(matches!(step_status(&results, merge), NodeStatus::Skipped));
+            assert!(matches!(step_status(&results, after), NodeStatus::Skipped));
+        }
+    }
+}
+
+#[tokio::test]
+async fn authorized_merge_first_blocks_on_branch_failure_and_on_no_match() {
+    for (src_val, fail_branch_a) in [("PROMOTE", true), ("NEITHER", false)] {
+        let mut workflow = Workflow::new("merge-safety", WorkflowTimestamp::epoch());
+        let src = workflow.add_shell_node("src", format!("printf {src_val}"));
+        let cond = workflow.add_condition_node("gate", ConditionNodeConfig {
+            branches: vec![
+                ConditionBranch {
+                    label: "promote".to_string(),
+                    predicate: ConditionPredicate::StringEquals("PROMOTE".to_string()),
+                },
+                ConditionBranch {
+                    label: "hold".to_string(),
+                    predicate: ConditionPredicate::StringEquals("HOLD".to_string()),
+                },
+            ],
+        });
+        let branch_a = workflow.add_shell_node("branch_a", "printf OK");
+        if fail_branch_a {
+            workflow.set_node_config(branch_a, NodeConfig::Shell {
+                command: "printf OK".to_string(),
+                cwd: Some("/nonexistent/lattice-merge-failure-test-path".to_string()),
+                env: HashMap::new(),
+                timeout_secs: 60,
+                pipe_stdin: true,
+            });
+        }
+        let branch_b = workflow.add_shell_node("branch_b", "printf B");
+        let merge = workflow.add_merge_node("join", MergeNodeConfig {
+            policy: MergePolicy::First,
+            required_inputs: vec!["left".to_string(), "right".to_string()],
+        });
+        let after = workflow.add_shell_node("after", "cat");
+
+        let src_out = workflow.graph.node(src).expect("src").output_ports[0].id;
+        let cond_in = workflow.graph.node(cond).expect("cond").input_ports[0].id;
+        let cond_promote = workflow.graph.node(cond).expect("cond").output_ports[0].id;
+        let cond_hold = workflow.graph.node(cond).expect("cond").output_ports[1].id;
+        let a_in = workflow.graph.node(branch_a).expect("a").input_ports[0].id;
+        let a_out = workflow.graph.node(branch_a).expect("a").output_ports[0].id;
+        let b_in = workflow.graph.node(branch_b).expect("b").input_ports[0].id;
+        let b_out = workflow.graph.node(branch_b).expect("b").output_ports[0].id;
+        let merge_left = workflow.graph.node(merge).expect("merge").input_ports[0].id;
+        let merge_right = workflow.graph.node(merge).expect("merge").input_ports[1].id;
+        let merge_out = workflow.graph.node(merge).expect("merge").output_ports[0].id;
+        let after_in = workflow.graph.node(after).expect("after").input_ports[0].id;
+
+        workflow.graph.add_edge(src_out, cond_in).expect("src -> cond");
+        workflow.graph.add_edge(cond_promote, a_in).expect("promote -> a");
+        workflow.graph.add_edge(cond_hold, b_in).expect("hold -> b");
+        workflow.graph.add_edge(a_out, merge_left).expect("a -> merge.left");
+        workflow.graph.add_edge(b_out, merge_right).expect("b -> merge.right");
+        workflow.graph.add_edge(merge_out, after_in).expect("merge -> after");
+
+        let store_dir = tempfile::tempdir().expect("store tempdir");
+        let context = authorized_context(&workflow, lattice::engine::executor::RunId(1), store_dir.path());
+        let mut executor = Executor::new();
+        let (_run_id, results) = executor.run_authorized(&workflow, &HashMap::new(), &context).await;
+
+        if fail_branch_a {
+            assert!(matches!(step_status(&results, branch_a), NodeStatus::Failed { .. }));
+        } else {
+            assert!(matches!(step_status(&results, branch_a), NodeStatus::Skipped));
+        }
+        assert!(matches!(step_status(&results, branch_b), NodeStatus::Skipped));
+        assert!(matches!(step_status(&results, merge), NodeStatus::Skipped));
+        assert!(matches!(step_status(&results, after), NodeStatus::Skipped));
+    }
+}
+
+#[tokio::test]
+async fn authorized_checkpoint_resume_downstream_of_conditional_merge_first() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let workflow = build_chained_conditional_merge_workflow(temp.path(), "PROMOTE", "HOLD");
+    let run1_ctx = authorized_context(&workflow, lattice::engine::executor::RunId(1), temp.path());
+    let mut executor1 = Executor::new();
+    let (_id, full_results) = executor1.run_authorized(&workflow, &HashMap::new(), &run1_ctx).await;
+
+    // Take checkpoint through join-g2 (nodes 0..=5), then resume to execute controls..=summary.
+    let join_g2_id = workflow.graph.nodes().find(|n| n.label == "join-g2").expect("join-g2").id;
+    let join_pos = full_results.iter().position(|step| step.node_id == join_g2_id).expect("join-g2 step");
+    let checkpoint = full_results[..=join_pos].to_vec();
+
+    // Remove downstream artifacts to prove resumed execution actually runs them.
+    let _ = std::fs::remove_file(temp.path().join("controls_in.txt"));
+    let _ = std::fs::remove_file(temp.path().join("hold2.marker"));
+    let _ = std::fs::remove_file(temp.path().join("summary.txt"));
+
+    let run2_ctx = authorized_context(&workflow, lattice::engine::executor::RunId(2), temp.path());
+    let mut executor2 = Executor::new();
+    let resumed = executor2.run_authorized_from_checkpoint(&workflow, &HashMap::new(), &run2_ctx, &checkpoint).await;
+
+    let summary_id = workflow.graph.nodes().find(|n| n.label == "summary").expect("summary").id;
+    assert!(matches!(step_status(&resumed.results, summary_id), NodeStatus::Completed { .. }));
+    assert!(temp.path().join("hold2.marker").exists());
+    assert_eq!(std::fs::read_to_string(temp.path().join("controls_in.txt")).expect("controls_in"), "G2_PROMOTED");
+    assert_eq!(std::fs::read_to_string(temp.path().join("summary.txt")).expect("summary"), "LOCKBOX_HELD");
 }

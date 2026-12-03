@@ -1,5 +1,6 @@
 //! Run-scoped Choregraph authority composition for product workflow execution.
 
+mod branch_join;
 mod provider;
 mod resume;
 
@@ -147,6 +148,21 @@ impl Session {
         );
         self.apply_without_bindings(&event)?;
         self.ready_nodes.insert(node_id.0);
+        Ok(())
+    }
+
+    /// Waive incoming edges from branch-skipped (`Cancelled`) predecessors into
+    /// a `Merge` node whose policy permits skipped conditional branches.
+    pub fn waive_skipped_merge_predecessors(
+        &mut self,
+        merge_node: crate::engine::workflow::NodeId,
+        skipped_predecessors: &std::collections::BTreeSet<crate::engine::workflow::NodeId>,
+    ) -> Result<(), Error> {
+        if let Some(pruned) =
+            branch_join::waive_skipped_merge_predecessors(&self.machine, &self.state, merge_node, skipped_predecessors)?
+        {
+            self.machine = pruned;
+        }
         Ok(())
     }
 
