@@ -125,6 +125,10 @@ enum CliCommand {
     Authoring(lattice::authoring::cli::Args),
     /// Advance an exactly bound artifact-backed Aspen render operation
     Render(lattice::render::cli::Args),
+    /// Manage durable Continue-As-New generation lineage
+    Lineage(LineageCommandArgs),
+    /// Manage capability-tagged multi-host fleet task queues and lease heartbeats
+    Queue(QueueCommandArgs),
 }
 
 #[derive(clap::Args, Debug)]
@@ -146,6 +150,18 @@ struct RunCommandArgs {
     /// Explicit runtime environment variable overrides (KEY=VAL), repeatable
     #[arg(long = "env", value_name = "KEY=VAL")]
     env: Vec<String>,
+
+    /// Record completed node outputs into <DIR>/cassette.json after the run completes
+    #[arg(long, value_name = "DIR")]
+    record_cassette: Option<PathBuf>,
+
+    /// Cryptographically verify and replay <DIR>/cassette.json with zero live side effects
+    #[arg(long, value_name = "DIR")]
+    replay_cassette: Option<PathBuf>,
+
+    /// Typed indexed search attributes (KEY=VAL: bool, int, or string), repeatable
+    #[arg(long = "attr", value_name = "KEY=VAL")]
+    attr: Vec<String>,
 }
 
 /// Typed inputs for a saved workflow retained from a parameterized workflow-template bundle.
@@ -226,8 +242,159 @@ enum RunsCliCommand {
         #[arg(long, value_enum, default_value_t = RunOutputFormat::Text)]
         output: RunOutputFormat,
     },
+    /// List indexed runs, optionally filtered by --where KEY=VAL search attributes
+    List {
+        /// Filter runs by indexed search attribute (KEY=VAL), repeatable
+        #[arg(long = "where", value_name = "KEY=VAL")]
+        where_filters: Vec<String>,
+        #[arg(long, value_enum, default_value_t = RunOutputFormat::Text)]
+        output: RunOutputFormat,
+    },
+    /// Persist an ordered live signal for a run (fail-closed without --allow-local-effects)
+    Signal {
+        run_id: u64,
+        signal_name: String,
+        /// JSON payload for the signal
+        #[arg(long, value_name = "JSON")]
+        payload: String,
+        /// Explicitly authorize mutating local signal state
+        #[arg(long)]
+        allow_local_effects: bool,
+        #[arg(long, value_enum, default_value_t = RunOutputFormat::Json)]
+        output: RunOutputFormat,
+    },
+    /// Execute a pure read-only query against a run (status, pending_signals, latest_heartbeat, full)
+    Query {
+        run_id: u64,
+        query_name: String,
+        #[arg(long, value_enum, default_value_t = RunOutputFormat::Json)]
+        output: RunOutputFormat,
+    },
     /// Explicitly repair an existing redb store after an unclean writer exit
     Repair,
+}
+
+#[derive(clap::Args, Debug)]
+struct LineageCommandArgs {
+    #[command(subcommand)]
+    command: LineageCliCommand,
+}
+
+#[derive(Subcommand, Debug)]
+enum LineageCliCommand {
+    /// Atomically admit a Continue-As-New generation handoff
+    Admit {
+        #[arg(long)]
+        parent_run_id: u64,
+        #[arg(long)]
+        workflow: String,
+        #[arg(long)]
+        generation: u32,
+        /// Optional legacy cap hint (authoritative limit is always taken from the workflow's pinned continue_as_new policy)
+        #[arg(long)]
+        max_generations: Option<u32>,
+        #[arg(long)]
+        remaining_budget: u64,
+        /// JSON payload of next-generation inputs
+        #[arg(long, value_name = "JSON")]
+        inputs: Option<String>,
+        /// Explicit operator approval flag
+        #[arg(long)]
+        approved: bool,
+        /// Require explicit operator approval under the Continue-As-New policy
+        #[arg(long)]
+        require_approval: bool,
+        /// Optional explicit workflow revision override
+        #[arg(long)]
+        workflow_revision: Option<String>,
+        #[arg(long, value_enum, default_value_t = RunOutputFormat::Json)]
+        output: RunOutputFormat,
+    },
+    /// Show the ordered Continue-As-New generation chain starting at ROOT_RUN_ID
+    Show {
+        root_run_id: u64,
+        #[arg(long, value_enum, default_value_t = RunOutputFormat::Json)]
+        output: RunOutputFormat,
+    },
+}
+
+#[derive(clap::Args, Debug)]
+struct QueueCommandArgs {
+    #[command(subcommand)]
+    command: QueueCliCommand,
+}
+
+#[derive(Subcommand, Debug)]
+enum QueueCliCommand {
+    /// Enqueue a capability-tagged work item on a fleet task queue
+    Enqueue {
+        #[arg(long)]
+        queue: String,
+        #[arg(long)]
+        item_id: String,
+        #[arg(long)]
+        workflow: String,
+        #[arg(long)]
+        run_id: u64,
+        #[arg(long)]
+        node_id: u64,
+        /// Required worker capability tag (repeatable)
+        #[arg(long = "cap", value_name = "CAP")]
+        cap: Vec<String>,
+        /// Optional explicit workflow revision override
+        #[arg(long)]
+        workflow_revision: Option<String>,
+        #[arg(long, value_enum, default_value_t = RunOutputFormat::Json)]
+        output: RunOutputFormat,
+    },
+    /// Lease the next eligible work item matching worker capabilities
+    Lease {
+        #[arg(long)]
+        queue: String,
+        #[arg(long)]
+        worker_id: String,
+        /// Worker capability tag (repeatable)
+        #[arg(long = "cap", value_name = "CAP")]
+        cap: Vec<String>,
+        #[arg(long, default_value_t = 1)]
+        max_concurrent: u32,
+        #[arg(long, default_value_t = 30_000)]
+        lease_timeout_ms: u64,
+        #[arg(long, value_enum, default_value_t = RunOutputFormat::Json)]
+        output: RunOutputFormat,
+    },
+    /// Extend an active lease and optionally record structured worker progress
+    Heartbeat {
+        #[arg(long)]
+        item_id: String,
+        #[arg(long)]
+        lease_token: String,
+        #[arg(long, default_value_t = 30_000)]
+        extend_ms: u64,
+        /// Structured JSON progress payload
+        #[arg(long, value_name = "JSON")]
+        progress: Option<String>,
+        #[arg(long, value_enum, default_value_t = RunOutputFormat::Json)]
+        output: RunOutputFormat,
+    },
+    /// Complete an active lease with its output digest
+    Complete {
+        #[arg(long)]
+        item_id: String,
+        #[arg(long)]
+        lease_token: String,
+        #[arg(long)]
+        output_digest: String,
+        #[arg(long, value_enum, default_value_t = RunOutputFormat::Json)]
+        output: RunOutputFormat,
+    },
+    /// Reclaim expired leases on a queue so healthy workers can fail over cleanly
+    Reclaim {
+        #[arg(long)]
+        queue: String,
+        #[arg(long, value_enum, default_value_t = RunOutputFormat::Json)]
+        output: RunOutputFormat,
+    },
 }
 
 #[derive(clap::Args, Debug)]
@@ -601,8 +768,28 @@ async fn run_main() -> Result<ExitCode, lattice::error::Error> {
     let app_config = config::load_app_config(&config_path)?;
 
     if let Some(CliCommand::Runs(runs_args)) = &args.command {
-        setup_logging(args.verbose, Some(&app_config.data_dir));
+        let log_dir = match &runs_args.command {
+            RunsCliCommand::Show { .. } | RunsCliCommand::List { .. } | RunsCliCommand::Query { .. } => None,
+            RunsCliCommand::Signal { .. } | RunsCliCommand::Repair => Some(app_config.data_dir.as_path()),
+        };
+        setup_logging(args.verbose, log_dir);
         return Ok(run_runs_command(&app_config, runs_args));
+    }
+    if let Some(CliCommand::Run(run_args)) = &args.command
+        && run_args.replay_cassette.is_some()
+    {
+        setup_logging(args.verbose, None);
+        return Ok(run_cassette_replay_command(
+            &app_config,
+            &workflow_templates_root(&config_path),
+            run_args,
+        ));
+    }
+    if let Some(CliCommand::Lineage(lineage_args)) = &args.command
+        && matches!(&lineage_args.command, LineageCliCommand::Show { .. })
+    {
+        setup_logging(args.verbose, None);
+        return Ok(run_lineage_show_read_only(&app_config, &lineage_args.command));
     }
     if let Some(CliCommand::Authority(authority_args)) = &args.command {
         return Ok(run_authority_command(&app_config, &workflow_templates_root(&config_path), authority_args));
@@ -700,6 +887,8 @@ async fn run_main() -> Result<ExitCode, lattice::error::Error> {
         Some(CliCommand::WorkflowIntent(_) | CliCommand::Authoring(_) | CliCommand::Render(_)) => {
             unreachable!("specialized command returns before generic data-directory side effects")
         }
+        Some(CliCommand::Lineage(lineage_args)) => Ok(run_lineage_command(&app_config, &lineage_args)),
+        Some(CliCommand::Queue(queue_args)) => Ok(run_queue_command(&app_config, &queue_args)),
         None => {
             let config_root = config_path.parent().unwrap_or_else(|| std::path::Path::new("."));
             let templates_dir = config_root.join("templates");
@@ -1316,6 +1505,19 @@ fn run_authority_command(app_config: &config::AppConfig, catalog_root: &Path, ar
 fn run_runs_command(app_config: &config::AppConfig, args: &RunsCommandArgs) -> ExitCode {
     match &args.command {
         RunsCliCommand::Show { run_id, output } => run_show_command(app_config, *run_id, *output),
+        RunsCliCommand::List { where_filters, output } => run_runs_list_command(app_config, where_filters, *output),
+        RunsCliCommand::Signal {
+            run_id,
+            signal_name,
+            payload,
+            allow_local_effects,
+            output,
+        } => run_runs_signal_command(app_config, *run_id, signal_name, payload, *allow_local_effects, *output),
+        RunsCliCommand::Query {
+            run_id,
+            query_name,
+            output,
+        } => run_runs_query_command(app_config, *run_id, query_name, *output),
         RunsCliCommand::Repair => run_repair_command(app_config),
     }
 }
@@ -1625,8 +1827,19 @@ async fn execute_headless_run(
 }
 
 async fn run_headless_command(app_config: &config::AppConfig, catalog_root: &Path, args: &RunCommandArgs) -> ExitCode {
+    if args.record_cassette.is_some() && args.replay_cassette.is_some() {
+        eprintln!("Run failed: --record-cassette and --replay-cassette cannot be used together");
+        return ExitCode::FAILURE;
+    }
     let env_overrides = match parse_env_overrides(&args.env) {
         Ok(overrides) => overrides,
+        Err(error) => {
+            eprintln!("Run failed: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let search_attributes = match parse_search_attributes(&args.attr) {
+        Ok(attrs) => attrs,
         Err(error) => {
             eprintln!("Run failed: {error}");
             return ExitCode::FAILURE;
@@ -1640,6 +1853,7 @@ async fn run_headless_command(app_config: &config::AppConfig, catalog_root: &Pat
             return ExitCode::FAILURE;
         }
     };
+    let workflow_inputs_blake3 = compute_workflow_inputs_blake3(inputs.as_ref(), &env_overrides);
     let store = match open_store(app_config) {
         Ok(store) => store,
         Err(error) => {
@@ -1653,6 +1867,23 @@ async fn run_headless_command(app_config: &config::AppConfig, catalog_root: &Pat
 
     match result {
         Ok(summary) => {
+            // Post-commit auxiliary indexing & cassette export must never suppress the
+            // committed run_id or misreport committed work as a run failure.
+            let mut auxiliary_warnings = Vec::new();
+            if let Err(error) = index_run_search_record(&app_config.data_dir, &summary, &search_attributes) {
+                auxiliary_warnings.push(format!("search attribute indexing failed: {error}"));
+            }
+            if let Some(cassette_dir) = &args.record_cassette
+                && let Err(error) = record_run_cassette(
+                    &store,
+                    &app_config.data_dir,
+                    &summary,
+                    &workflow_inputs_blake3,
+                    cassette_dir,
+                )
+            {
+                auxiliary_warnings.push(format!("cassette recording failed: {error}"));
+            }
             let error_codes = if summary.failures > 0 {
                 collect_redacted_run_error_codes(&store, summary.run_id)
             } else {
@@ -1673,6 +1904,12 @@ async fn run_headless_command(app_config: &config::AppConfig, catalog_root: &Pat
                         }
                     }
                 }
+            }
+            for warning in &auxiliary_warnings {
+                eprintln!(
+                    "Warning: run {} committed ({:?}), auxiliary step failed: {warning}",
+                    summary.run_id.0, summary.status
+                );
             }
             if summary.failures > 0 && !error_codes.is_empty() {
                 if error_codes.contains(&"authority_unavailable") {
@@ -2861,6 +3098,1119 @@ fn init_config(config_path: &Path) -> Result<(), lattice::error::Error> {
         .map_err(|error| lattice::error::Error::Config {
             message: error.to_string(),
         })
+}
+
+fn now_epoch_ms_u64() -> u64 {
+    u64::try_from(chrono::Utc::now().timestamp_millis()).unwrap_or(0)
+}
+
+fn parse_typed_search_attr_value(raw: &str) -> lattice_core::temporal::SearchAttributeValue {
+    match raw {
+        "true" => lattice_core::temporal::SearchAttributeValue::Bool(true),
+        "false" => lattice_core::temporal::SearchAttributeValue::Bool(false),
+        other => match other.parse::<i64>() {
+            Ok(int_val) => lattice_core::temporal::SearchAttributeValue::Int(int_val),
+            Err(_) => lattice_core::temporal::SearchAttributeValue::String(other.to_string()),
+        },
+    }
+}
+
+fn search_attr_value_to_json(value: &lattice_core::temporal::SearchAttributeValue) -> serde_json::Value {
+    match value {
+        lattice_core::temporal::SearchAttributeValue::String(s) => serde_json::Value::String(s.clone()),
+        lattice_core::temporal::SearchAttributeValue::Int(i) => serde_json::Value::Number((*i).into()),
+        lattice_core::temporal::SearchAttributeValue::Bool(b) => serde_json::Value::Bool(*b),
+    }
+}
+
+fn parse_search_attributes(entries: &[String]) -> Result<lattice_core::temporal::SearchAttributes, String> {
+    let mut attrs = lattice_core::temporal::SearchAttributes::new();
+    for entry in entries {
+        let Some((key, raw_val)) = entry.split_once('=') else {
+            return Err("invalid --attr argument: expected KEY=VAL".to_string());
+        };
+        let value = parse_typed_search_attr_value(raw_val);
+        attrs
+            .insert(key.to_string(), value)
+            .map_err(|error| format!("invalid --attr `{key}`: {error}"))?;
+    }
+    attrs.validate().map_err(|error| error.to_string())?;
+    Ok(attrs)
+}
+
+fn parse_where_filters(entries: &[String]) -> Result<Vec<(String, serde_json::Value)>, String> {
+    let mut filters = Vec::with_capacity(entries.len());
+    for entry in entries {
+        let Some((key, raw_val)) = entry.split_once('=') else {
+            return Err("invalid --where argument: expected KEY=VAL".to_string());
+        };
+        let typed = parse_typed_search_attr_value(raw_val);
+        filters.push((key.to_string(), search_attr_value_to_json(&typed)));
+    }
+    Ok(filters)
+}
+
+fn resolve_workflow_revision_strict(
+    app_config: &config::AppConfig,
+    workflow_name: &str,
+    explicit: Option<&str>,
+) -> Result<String, String> {
+    if let Some(rev) = explicit.filter(|value| !value.trim().is_empty()) {
+        if !rev.starts_with("blake3:") {
+            return Err(format!(
+                "invalid explicit workflow_revision '{rev}': must be a blake3:<hex> digest"
+            ));
+        }
+        return Ok(rev.to_string());
+    }
+    let store_path = config::store_path(&app_config.data_dir);
+    let workflow = Store::load_workflow_read_only(&store_path, workflow_name)
+        .map_err(|error| format!("could not load workflow '{workflow_name}': {error}"))?
+        .ok_or_else(|| format!("workflow '{workflow_name}' not found in store"))?;
+    let revision = orchestration::workflow_revision(&workflow)
+        .map_err(|error| format!("could not compute revision for '{workflow_name}': {error}"))?;
+    Ok(format!("blake3:{}", revision.content_hash))
+}
+
+fn compute_workflow_inputs_blake3(
+    inputs: Option<&ReadInputs<'_>>,
+    env_overrides: &[(String, String)],
+) -> String {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"lattice.cassette.workflow-inputs.v1\0");
+    if let Some(read_inputs) = inputs {
+        hasher.update(&(read_inputs.raw.len() as u64).to_le_bytes());
+        for (name, raw_val) in &read_inputs.raw {
+            hasher.update(&(name.len() as u64).to_le_bytes());
+            hasher.update(name.as_bytes());
+            let debug_val = format!("{raw_val:?}");
+            hasher.update(&(debug_val.len() as u64).to_le_bytes());
+            hasher.update(debug_val.as_bytes());
+        }
+    } else {
+        hasher.update(&0u64.to_le_bytes());
+    }
+    let mut canonical_env = std::collections::BTreeMap::new();
+    for (key, value) in env_overrides {
+        canonical_env.insert(key.as_str(), value.as_str());
+    }
+    hasher.update(&(canonical_env.len() as u64).to_le_bytes());
+    for (key, value) in canonical_env {
+        hasher.update(&(key.len() as u64).to_le_bytes());
+        hasher.update(key.as_bytes());
+        hasher.update(&(value.len() as u64).to_le_bytes());
+        hasher.update(value.as_bytes());
+    }
+    hasher.finalize().to_hex().to_string()
+}
+
+fn record_run_cassette(
+    store: &Store,
+    data_dir: &Path,
+    summary: &headless::HeadlessRunSummary,
+    workflow_inputs_blake3: &str,
+    cassette_dir: &Path,
+) -> Result<PathBuf, String> {
+    let workflow = store
+        .load_workflow(&summary.workflow_name)
+        .map_err(|error| error.to_string())?
+        .ok_or_else(|| format!("workflow not found: {}", summary.workflow_name))?;
+    let revision = orchestration::workflow_revision(&workflow).map_err(|error| error.to_string())?;
+    let workflow_revision = format!("blake3:{}", revision.content_hash);
+    let details = store
+        .load_run_details(summary.run_id)
+        .map_err(|error| error.to_string())?
+        .ok_or_else(|| format!("run details not found for run {}", summary.run_id.0))?;
+    let replay_events = store
+        .load_run_replay_events(summary.run_id)
+        .map_err(|error| error.to_string())?
+        .unwrap_or_default();
+
+    let mut artifacts_by_node: std::collections::BTreeMap<u64, std::collections::BTreeMap<String, String>> =
+        std::collections::BTreeMap::new();
+    for event in &replay_events {
+        if let (Some(node_id), Some(artifact)) = (event.node_id, &event.artifact) {
+            artifacts_by_node
+                .entry(node_id)
+                .or_default()
+                .insert(artifact.backend_ref.clone(), artifact.content_hash.clone());
+        }
+    }
+
+    let run_status = serde_json::to_value(summary.status)
+        .ok()
+        .and_then(|value| value.as_str().map(str::to_owned))
+        .unwrap_or_else(|| format!("{:?}", summary.status).to_ascii_lowercase());
+
+    let mut recorder = lattice::temporal_runtime::CassetteRecorder::new(
+        &summary.workflow_name,
+        &workflow_revision,
+        summary.run_id.0,
+    )
+    .with_workflow_inputs_blake3(workflow_inputs_blake3)
+    .with_run_status(run_status);
+
+    let mut nodes = details.nodes;
+    nodes.sort_by_key(|node| node.node_id.0);
+    for node in &nodes {
+        let input_hash = node.input_hash.clone().ok_or_else(|| {
+            format!(
+                "missing executor-produced StepResult.input_hash for node {}",
+                node.node_id.0
+            )
+        })?;
+        let mut ports = std::collections::BTreeMap::new();
+        for output in &node.outputs {
+            ports.insert(
+                format!("{}:{}", output.port_id.0, output.port_label),
+                output.text.clone(),
+            );
+        }
+        let stdout = node
+            .outputs
+            .iter()
+            .map(|output| output.text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        let stderr = node.error.as_deref().unwrap_or("");
+        let (node_status, exit_code) = match node.status {
+            lattice::store::RunNodeDetailStatus::Completed => ("completed", 0),
+            lattice::store::RunNodeDetailStatus::Failed => ("failed", 1),
+            lattice::store::RunNodeDetailStatus::Skipped => ("skipped", 0),
+            lattice::store::RunNodeDetailStatus::Pending => ("pending", 1),
+            lattice::store::RunNodeDetailStatus::Running => ("running", 1),
+        };
+        let node_artifacts = artifacts_by_node
+            .remove(&node.node_id.0)
+            .unwrap_or_default();
+        recorder
+            .record_node_detailed(
+                node.node_id.0,
+                &node.node_label,
+                input_hash,
+                node_status,
+                &stdout,
+                stderr,
+                exit_code,
+                ports,
+                node_artifacts,
+            )
+            .map_err(|error| error.to_string())?;
+    }
+    let (path, manifest) = recorder
+        .write_to_dir(cassette_dir)
+        .map_err(|error| error.to_string())?;
+
+    // Pin the manifest digest in the trusted control DB; remove the cassette if pinning fails
+    // so an unauthenticated cassette is never published.
+    let pin_result = (|| -> Result<(), String> {
+        let db = lattice::temporal_control::open_shared_database(data_dir)?;
+        let signal_store = lattice::temporal_control::SignalQueryStore::from_database(db)
+            .map_err(|error| error.to_string())?;
+        signal_store
+            .save_cassette_receipt(&lattice::temporal_control::CassetteReceipt {
+                run_id: manifest.run_id,
+                workflow_name: manifest.workflow_name.clone(),
+                workflow_revision: manifest.workflow_revision.clone(),
+                manifest_blake3: manifest.manifest_blake3.clone(),
+            })
+            .map_err(|error| error.to_string())
+    })();
+    if let Err(err) = pin_result {
+        let _ = std::fs::remove_file(&path);
+        return Err(err);
+    }
+
+    Ok(path)
+}
+
+#[derive(serde::Serialize)]
+struct CassetteReplaySummaryJson {
+    replay: bool,
+    workflow_name: String,
+    workflow_revision: String,
+    workflow_inputs_blake3: String,
+    run_id: u64,
+    nodes_replayed: usize,
+    status: String,
+    entries: Vec<lattice::temporal_runtime::CassetteEntry>,
+}
+
+fn run_cassette_replay_command(
+    app_config: &config::AppConfig,
+    catalog_root: &Path,
+    args: &RunCommandArgs,
+) -> ExitCode {
+    if args.record_cassette.is_some() {
+        eprintln!("Replay failed: --record-cassette and --replay-cassette cannot be used together");
+        return ExitCode::FAILURE;
+    }
+    let Some(cassette_dir) = args.replay_cassette.as_deref() else {
+        return ExitCode::FAILURE;
+    };
+    let env_overrides = match parse_env_overrides(&args.env) {
+        Ok(overrides) => overrides,
+        Err(error) => {
+            eprintln!("Replay failed: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let inputs = match args.input.read(catalog_root) {
+        Ok(inputs) => inputs,
+        Err(error) => {
+            eprintln!("Replay failed: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let expected_inputs_blake3 = compute_workflow_inputs_blake3(inputs.as_ref(), &env_overrides);
+
+    // Strictly read-only workflow load: never opens a writer, creates tables, or calls fence_pending.
+    let store_path = config::store_path(&app_config.data_dir);
+    let workflow = match Store::load_workflow_read_only(&store_path, &args.workflow) {
+        Ok(Some(workflow)) => workflow,
+        Ok(None) => {
+            eprintln!("Replay failed: workflow not found: {}", args.workflow);
+            return ExitCode::FAILURE;
+        }
+        Err(error) => {
+            eprintln!("Replay failed: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let revision = match orchestration::workflow_revision(&workflow) {
+        Ok(revision) => revision,
+        Err(error) => {
+            eprintln!("Replay failed: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let expected_revision = format!("blake3:{}", revision.content_hash);
+
+    // Load cassette first to read its run_id, then check for a trusted pinned receipt read-only.
+    let adapter = match lattice::temporal_runtime::CassetteReplayAdapter::load_from_dir(
+        cassette_dir,
+        &expected_revision,
+    ) {
+        Ok(adapter) => adapter,
+        Err(error) => {
+            eprintln!("Replay failed: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    // Require a matching trusted cassette receipt in the read-only control DB (never accept an unpinned cassette).
+    let pinned_receipt = match lattice::temporal_control::open_shared_database_read_only(&app_config.data_dir) {
+        Ok(Some(ro_db)) => {
+            match lattice::temporal_control::SignalQueryStore::load_cassette_receipt_read_only(
+                &ro_db,
+                adapter.manifest().run_id,
+            ) {
+                Ok(Some(receipt)) => receipt,
+                Ok(None) => {
+                    eprintln!(
+                        "Replay failed: no trusted cassette receipt pinned for run {}; refusing unauthenticated cassette",
+                        adapter.manifest().run_id
+                    );
+                    return ExitCode::FAILURE;
+                }
+                Err(error) => {
+                    eprintln!("Replay failed: could not read cassette receipt: {error}");
+                    return ExitCode::FAILURE;
+                }
+            }
+        }
+        Ok(None) => {
+            eprintln!("Replay failed: trusted control receipt database not found; refusing unauthenticated cassette");
+            return ExitCode::FAILURE;
+        }
+        Err(error) => {
+            eprintln!("Replay failed: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    if pinned_receipt.workflow_name != workflow.meta.name
+        || pinned_receipt.workflow_revision != expected_revision
+    {
+        eprintln!(
+            "Replay failed: trusted receipt binding mismatch (expected {}@{}, receipt {}@{})",
+            workflow.meta.name,
+            expected_revision,
+            pinned_receipt.workflow_name,
+            pinned_receipt.workflow_revision
+        );
+        return ExitCode::FAILURE;
+    }
+
+    if let Err(error) = adapter.verify_binding(
+        &workflow.meta.name,
+        Some(&expected_inputs_blake3),
+        Some(&pinned_receipt.manifest_blake3),
+    ) {
+        eprintln!("Replay failed: {error}");
+        return ExitCode::FAILURE;
+    }
+
+    let mut node_ids: Vec<u64> = workflow.graph.nodes().map(|node| node.id.0).collect();
+    node_ids.sort_unstable();
+    let mut replayed_entries = Vec::with_capacity(node_ids.len());
+    let mut any_node_failed = false;
+    for node_id in node_ids {
+        let Some(recorded) = adapter.manifest().entries.iter().find(|e| e.node_id == node_id) else {
+            eprintln!("Replay failed: cassette missing recorded entry for node {node_id}");
+            return ExitCode::FAILURE;
+        };
+        match adapter.replay_node(node_id, &recorded.input_hash) {
+            Ok(entry) => {
+                if entry.exit_code != 0 || entry.node_status == "failed" {
+                    any_node_failed = true;
+                }
+                replayed_entries.push(entry.clone());
+            }
+            Err(error) => {
+                eprintln!("Replay failed: {error}");
+                return ExitCode::FAILURE;
+            }
+        }
+    }
+
+    let recorded_status = adapter.manifest().run_status.clone();
+    let succeeded = matches!(recorded_status.as_str(), "succeeded" | "completed") && !any_node_failed;
+    let summary = CassetteReplaySummaryJson {
+        replay: true,
+        workflow_name: workflow.meta.name.clone(),
+        workflow_revision: expected_revision,
+        workflow_inputs_blake3: expected_inputs_blake3,
+        run_id: adapter.manifest().run_id,
+        nodes_replayed: replayed_entries.len(),
+        status: recorded_status,
+        entries: replayed_entries,
+    };
+    let exit_code = if succeeded {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    };
+    match args.output {
+        RunOutputFormat::Text => {
+            println!(
+                "Replayed workflow '{}' (run_id={}, nodes_replayed={}, status={})",
+                summary.workflow_name, summary.run_id, summary.nodes_replayed, summary.status,
+            );
+            exit_code
+        }
+        RunOutputFormat::Json => match serde_json::to_string_pretty(&summary) {
+            Ok(rendered) => {
+                println!("{rendered}");
+                exit_code
+            }
+            Err(error) => {
+                eprintln!("Replay failed: {error}");
+                ExitCode::FAILURE
+            }
+        },
+    }
+}
+
+fn index_run_search_record(
+    data_dir: &Path,
+    summary: &headless::HeadlessRunSummary,
+    attrs: &lattice_core::temporal::SearchAttributes,
+) -> Result<(), String> {
+    let db = lattice::temporal_control::open_shared_database(data_dir)?;
+    let store = lattice::temporal_control::SignalQueryStore::from_database(db)
+        .map_err(|error| error.to_string())?;
+    let mut search_attributes = std::collections::BTreeMap::new();
+    for (key, value) in attrs.iter() {
+        search_attributes.insert(key.clone(), search_attr_value_to_json(value));
+    }
+    let status = serde_json::to_value(summary.status)
+        .ok()
+        .and_then(|value| value.as_str().map(str::to_owned))
+        .unwrap_or_else(|| format!("{:?}", summary.status).to_ascii_lowercase());
+    let record = lattice::temporal_control::RunSearchRecord {
+        run_id: summary.run_id.0,
+        workflow_name: summary.workflow_name.clone(),
+        status,
+        search_attributes,
+        latest_heartbeat: None,
+    };
+    store
+        .upsert_run_record(record)
+        .map_err(|error| error.to_string())
+}
+
+fn run_runs_list_command(
+    app_config: &config::AppConfig,
+    where_filters: &[String],
+    output: RunOutputFormat,
+) -> ExitCode {
+    let filters = match parse_where_filters(where_filters) {
+        Ok(filters) => filters,
+        Err(error) => {
+            eprintln!("Runs list failed: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let records = match lattice::temporal_control::open_shared_database_read_only(&app_config.data_dir) {
+        Ok(None) => Vec::new(),
+        Ok(Some(ro_db)) => {
+            match lattice::temporal_control::SignalQueryStore::query_runs_where_clauses_read_only(
+                &ro_db,
+                &filters,
+            ) {
+                Ok(records) => records,
+                Err(error) => {
+                    eprintln!("Runs list failed: {error}");
+                    return ExitCode::FAILURE;
+                }
+            }
+        }
+        Err(error) => {
+            eprintln!("Runs list failed: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    match output {
+        RunOutputFormat::Text => {
+            if records.is_empty() {
+                println!("No matching runs");
+            } else {
+                for record in &records {
+                    println!(
+                        "run {} | {} | {} | attrs={}",
+                        record.run_id,
+                        record.workflow_name,
+                        record.status,
+                        serde_json::to_string(&record.search_attributes).unwrap_or_else(|_| "{}".to_string()),
+                    );
+                }
+            }
+            ExitCode::SUCCESS
+        }
+        RunOutputFormat::Json => match serde_json::to_string_pretty(&records) {
+            Ok(rendered) => {
+                println!("{rendered}");
+                ExitCode::SUCCESS
+            }
+            Err(error) => {
+                eprintln!("Runs list failed: {error}");
+                ExitCode::FAILURE
+            }
+        },
+    }
+}
+
+fn run_runs_signal_command(
+    app_config: &config::AppConfig,
+    run_id: u64,
+    signal_name: &str,
+    payload_raw: &str,
+    allow_local_effects: bool,
+    output: RunOutputFormat,
+) -> ExitCode {
+    if !allow_local_effects {
+        eprintln!(
+            "Signal failed: unauthorized signal '{signal_name}' for run {run_id}; pass --allow-local-effects to authorize mutating local signal state"
+        );
+        return ExitCode::FAILURE;
+    }
+    let payload: serde_json::Value = match serde_json::from_str(payload_raw) {
+        Ok(value) => value,
+        Err(error) => {
+            eprintln!("Signal failed: invalid JSON payload: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    // Resolve authoritative active run and pinned workflow signal declaration before mutating state.
+    let store_path = config::store_path(&app_config.data_dir);
+    let run_record = match Store::load_run_read_only(&store_path, lattice::engine::RunId(run_id)) {
+        Ok(Some(record)) => record,
+        Ok(None) => {
+            eprintln!("Signal failed: run {run_id} not found in authoritative store");
+            return ExitCode::FAILURE;
+        }
+        Err(error) => {
+            eprintln!("Signal failed: could not load run {run_id}: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    if run_record.finished_epoch_ms.is_some() {
+        eprintln!("Signal failed: run {run_id} is already terminal and cannot accept signals");
+        return ExitCode::FAILURE;
+    }
+    let workflow = match Store::load_workflow_read_only(&store_path, &run_record.workflow_name) {
+        Ok(Some(workflow)) => workflow,
+        Ok(None) => {
+            eprintln!(
+                "Signal failed: workflow '{}' for run {run_id} not found",
+                run_record.workflow_name
+            );
+            return ExitCode::FAILURE;
+        }
+        Err(error) => {
+            eprintln!("Signal failed: could not load workflow: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let Some(spec) = workflow.signals.iter().find(|s| s.name == signal_name) else {
+        eprintln!(
+            "Signal failed: signal '{signal_name}' is not declared on workflow '{}'",
+            workflow.meta.name
+        );
+        return ExitCode::FAILURE;
+    };
+
+    let db = match lattice::temporal_control::open_shared_database(&app_config.data_dir) {
+        Ok(db) => db,
+        Err(error) => {
+            eprintln!("Signal failed: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let store = match lattice::temporal_control::SignalQueryStore::from_database(db) {
+        Ok(store) => store,
+        Err(error) => {
+            eprintln!("Signal failed: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let event = match store.send_signal(run_id, spec, payload, now_epoch_ms_u64(), allow_local_effects) {
+        Ok(event) => event,
+        Err(error) => {
+            eprintln!("Signal failed: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    match output {
+        RunOutputFormat::Text => {
+            println!(
+                "signal seq={} run={} name={} blake3={}",
+                event.seq, event.run_id, event.signal_name, event.event_blake3,
+            );
+            ExitCode::SUCCESS
+        }
+        RunOutputFormat::Json => match serde_json::to_string_pretty(&event) {
+            Ok(rendered) => {
+                println!("{rendered}");
+                ExitCode::SUCCESS
+            }
+            Err(error) => {
+                eprintln!("Signal failed: {error}");
+                ExitCode::FAILURE
+            }
+        },
+    }
+}
+
+fn run_runs_query_command(
+    app_config: &config::AppConfig,
+    run_id: u64,
+    query_name: &str,
+    output: RunOutputFormat,
+) -> ExitCode {
+    let ro_db = match lattice::temporal_control::open_shared_database_read_only(&app_config.data_dir) {
+        Ok(Some(db)) => db,
+        Ok(None) => {
+            eprintln!("Query failed: run {run_id} not found");
+            return ExitCode::FAILURE;
+        }
+        Err(error) => {
+            eprintln!("Query failed: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let result = match lattice::temporal_control::SignalQueryStore::query_run_read_only(
+        &ro_db,
+        run_id,
+        query_name,
+    ) {
+        Ok(value) => value,
+        Err(error) => {
+            eprintln!("Query failed: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    match output {
+        RunOutputFormat::Text => {
+            println!("{result}");
+            ExitCode::SUCCESS
+        }
+        RunOutputFormat::Json => match serde_json::to_string_pretty(&result) {
+            Ok(rendered) => {
+                println!("{rendered}");
+                ExitCode::SUCCESS
+            }
+            Err(error) => {
+                eprintln!("Query failed: {error}");
+                ExitCode::FAILURE
+            }
+        },
+    }
+}
+
+fn run_lineage_show_read_only(app_config: &config::AppConfig, command: &LineageCliCommand) -> ExitCode {
+    let LineageCliCommand::Show { root_run_id, output } = command else {
+        unreachable!("run_lineage_show_read_only handles only LineageCliCommand::Show");
+    };
+    let chain = match lattice::temporal_control::open_shared_database_read_only(&app_config.data_dir) {
+        Ok(None) => Vec::new(),
+        Ok(Some(ro_db)) => {
+            match lattice::temporal_control::ContinueAsNewLedger::lineage_read_only(&ro_db, *root_run_id) {
+                Ok(chain) => chain,
+                Err(error) => {
+                    eprintln!("Lineage show failed: {error}");
+                    return ExitCode::FAILURE;
+                }
+            }
+        }
+        Err(error) => {
+            eprintln!("Lineage show failed: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    render_lineage_chain(*root_run_id, &chain, *output)
+}
+
+fn render_lineage_chain(
+    root_run_id: u64,
+    chain: &[lattice::temporal_control::GenerationEdge],
+    output: RunOutputFormat,
+) -> ExitCode {
+    match output {
+        RunOutputFormat::Text => {
+            if chain.is_empty() {
+                println!("No lineage edges for root run {root_run_id}");
+            } else {
+                for edge in chain {
+                    println!(
+                        "G{} | {} -> {} | {} | budget={} | blake3={}",
+                        edge.generation_index,
+                        edge.parent_run_id,
+                        edge.child_run_id,
+                        edge.workflow_name,
+                        edge.remaining_budget_units,
+                        edge.handoff_blake3,
+                    );
+                }
+            }
+            ExitCode::SUCCESS
+        }
+        RunOutputFormat::Json => match serde_json::to_string_pretty(chain) {
+            Ok(rendered) => {
+                println!("{rendered}");
+                ExitCode::SUCCESS
+            }
+            Err(error) => {
+                eprintln!("Lineage show failed: {error}");
+                ExitCode::FAILURE
+            }
+        },
+    }
+}
+
+fn run_lineage_command(app_config: &config::AppConfig, args: &LineageCommandArgs) -> ExitCode {
+    match &args.command {
+        LineageCliCommand::Show { .. } => run_lineage_show_read_only(app_config, &args.command),
+        LineageCliCommand::Admit {
+            parent_run_id,
+            workflow,
+            generation,
+            max_generations: _caller_max_generations,
+            remaining_budget,
+            inputs,
+            approved,
+            require_approval: _caller_require_approval,
+            workflow_revision,
+            output,
+        } => {
+            let next_inputs = match inputs.as_deref() {
+                Some(raw) => match serde_json::from_str::<serde_json::Value>(raw) {
+                    Ok(value) => value,
+                    Err(error) => {
+                        eprintln!("Lineage admit failed: invalid --inputs JSON: {error}");
+                        return ExitCode::FAILURE;
+                    }
+                },
+                None => serde_json::json!({}),
+            };
+
+            // Verify authoritative terminal parent run and pinned ContinueAsNewPolicy.
+            let store_path = config::store_path(&app_config.data_dir);
+            let parent_record = match Store::load_run_read_only(&store_path, lattice::engine::RunId(*parent_run_id)) {
+                Ok(Some(record)) => record,
+                Ok(None) => {
+                    eprintln!("Lineage admit failed: parent run {parent_run_id} not found in authoritative store");
+                    return ExitCode::FAILURE;
+                }
+                Err(error) => {
+                    eprintln!("Lineage admit failed: could not load parent run {parent_run_id}: {error}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            if parent_record.finished_epoch_ms.is_none() {
+                eprintln!(
+                    "Lineage admit failed: parent run {parent_run_id} is not terminal and cannot continue-as-new"
+                );
+                return ExitCode::FAILURE;
+            }
+            if parent_record.workflow_name != *workflow {
+                eprintln!(
+                    "Lineage admit failed: parent run {parent_run_id} belongs to workflow '{}', not '{workflow}'",
+                    parent_record.workflow_name
+                );
+                return ExitCode::FAILURE;
+            }
+            let saved_workflow = match Store::load_workflow_read_only(&store_path, workflow) {
+                Ok(Some(wf)) => wf,
+                Ok(None) => {
+                    eprintln!("Lineage admit failed: workflow '{workflow}' not found");
+                    return ExitCode::FAILURE;
+                }
+                Err(error) => {
+                    eprintln!("Lineage admit failed: could not load workflow '{workflow}': {error}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            let Some(pinned_policy) = saved_workflow.continue_as_new.as_ref() else {
+                eprintln!(
+                    "Lineage admit failed: workflow '{workflow}' does not declare a pinned continue_as_new policy"
+                );
+                return ExitCode::FAILURE;
+            };
+            let resolved_revision = match resolve_workflow_revision_strict(
+                app_config,
+                workflow,
+                workflow_revision.as_deref(),
+            ) {
+                Ok(rev) => rev,
+                Err(error) => {
+                    eprintln!("Lineage admit failed: {error}");
+                    return ExitCode::FAILURE;
+                }
+            };
+
+            let db = match lattice::temporal_control::open_shared_database(&app_config.data_dir) {
+                Ok(db) => db,
+                Err(error) => {
+                    eprintln!("Lineage admit failed: {error}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            let ledger = match lattice::temporal_control::ContinueAsNewLedger::from_database(db) {
+                Ok(ledger) => ledger,
+                Err(error) => {
+                    eprintln!("Lineage admit failed: {error}");
+                    return ExitCode::FAILURE;
+                }
+            };
+
+            let handoff = lattice::temporal_control::ContinueAsNewHandoff {
+                parent_run_id: *parent_run_id,
+                workflow_name: workflow.clone(),
+                workflow_revision: resolved_revision,
+                generation_index: *generation,
+                remaining_budget_units: *remaining_budget,
+                next_inputs,
+                operator_approved: *approved,
+            };
+            let edge = match ledger.admit_next_generation(handoff, pinned_policy) {
+                Ok(edge) => edge,
+                Err(error) => {
+                    eprintln!("Lineage admit failed: {error}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            match output {
+                RunOutputFormat::Text => {
+                    println!(
+                        "admitted G{}: parent={} -> child={} workflow={} budget={}",
+                        edge.generation_index,
+                        edge.parent_run_id,
+                        edge.child_run_id,
+                        edge.workflow_name,
+                        edge.remaining_budget_units,
+                    );
+                    ExitCode::SUCCESS
+                }
+                RunOutputFormat::Json => match serde_json::to_string_pretty(&edge) {
+                    Ok(rendered) => {
+                        println!("{rendered}");
+                        ExitCode::SUCCESS
+                    }
+                    Err(error) => {
+                        eprintln!("Lineage admit failed: {error}");
+                        ExitCode::FAILURE
+                    }
+                },
+            }
+        }
+    }
+}
+
+fn compute_queue_payload_blake3(
+    queue_name: &str,
+    item_id: &str,
+    workflow_name: &str,
+    run_id: u64,
+    node_id: u64,
+    caps: &[String],
+) -> String {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"lattice.fleet_task_queue.item_payload.v1\0");
+    hasher.update(queue_name.as_bytes());
+    hasher.update(&[0]);
+    hasher.update(item_id.as_bytes());
+    hasher.update(&[0]);
+    hasher.update(workflow_name.as_bytes());
+    hasher.update(&run_id.to_le_bytes());
+    hasher.update(&node_id.to_le_bytes());
+    for cap in caps {
+        hasher.update(cap.as_bytes());
+        hasher.update(&[0]);
+    }
+    hasher.finalize().to_hex().to_string()
+}
+
+fn run_queue_command(app_config: &config::AppConfig, args: &QueueCommandArgs) -> ExitCode {
+    let db = match lattice::temporal_control::open_shared_database(&app_config.data_dir) {
+        Ok(db) => db,
+        Err(error) => {
+            eprintln!("Queue failed: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let task_queue = match lattice::temporal_control::FleetTaskQueue::from_database(db) {
+        Ok(queue) => queue,
+        Err(error) => {
+            eprintln!("Queue failed: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    match &args.command {
+        QueueCliCommand::Enqueue {
+            queue,
+            item_id,
+            workflow,
+            run_id,
+            node_id,
+            cap,
+            workflow_revision,
+            output,
+        } => {
+            let resolved_revision = match resolve_workflow_revision_strict(
+                app_config,
+                workflow,
+                workflow_revision.as_deref(),
+            ) {
+                Ok(rev) => rev,
+                Err(error) => {
+                    eprintln!("Queue enqueue failed: {error}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            let item = lattice::temporal_control::QueuedWorkItem {
+                item_id: item_id.clone(),
+                queue_name: queue.clone(),
+                workflow_name: workflow.clone(),
+                workflow_revision: resolved_revision,
+                run_id: *run_id,
+                node_id: *node_id,
+                required_capabilities: cap.clone(),
+                payload_blake3: compute_queue_payload_blake3(queue, item_id, workflow, *run_id, *node_id, cap),
+            };
+            let record = match task_queue.enqueue(item, now_epoch_ms_u64()) {
+                Ok(record) => record,
+                Err(error) => {
+                    eprintln!("Queue enqueue failed: {error}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            match output {
+                RunOutputFormat::Text => {
+                    println!(
+                        "enqueued item={} queue={} seq={} state={:?}",
+                        record.item.item_id, record.item.queue_name, record.enqueue_seq, record.state,
+                    );
+                    ExitCode::SUCCESS
+                }
+                RunOutputFormat::Json => match serde_json::to_string_pretty(&record) {
+                    Ok(rendered) => {
+                        println!("{rendered}");
+                        ExitCode::SUCCESS
+                    }
+                    Err(error) => {
+                        eprintln!("Queue enqueue failed: {error}");
+                        ExitCode::FAILURE
+                    }
+                },
+            }
+        }
+        QueueCliCommand::Lease {
+            queue,
+            worker_id,
+            cap,
+            max_concurrent,
+            lease_timeout_ms,
+            output,
+        } => {
+            let queue_config = lattice::temporal_control::TaskQueueConfig {
+                queue_name: queue.clone(),
+                max_concurrent: *max_concurrent,
+                lease_timeout_ms: *lease_timeout_ms,
+            };
+            let lease = match task_queue.lease_next(worker_id, cap, &queue_config, now_epoch_ms_u64()) {
+                Ok(lease) => lease,
+                Err(error) => {
+                    eprintln!("Queue lease failed: {error}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            match output {
+                RunOutputFormat::Text => {
+                    match &lease {
+                        Some(lease) => println!(
+                            "leased item={} worker={} token={} expires_at_ms={}",
+                            lease.item_id, lease.worker_id, lease.lease_token, lease.expires_at_ms,
+                        ),
+                        None => println!("No eligible work items on queue '{queue}'"),
+                    }
+                    ExitCode::SUCCESS
+                }
+                RunOutputFormat::Json => match serde_json::to_string_pretty(&lease) {
+                    Ok(rendered) => {
+                        println!("{rendered}");
+                        ExitCode::SUCCESS
+                    }
+                    Err(error) => {
+                        eprintln!("Queue lease failed: {error}");
+                        ExitCode::FAILURE
+                    }
+                },
+            }
+        }
+        QueueCliCommand::Heartbeat {
+            item_id,
+            lease_token,
+            extend_ms,
+            progress,
+            output,
+        } => {
+            let progress_json = match progress.as_deref() {
+                Some(raw) => match serde_json::from_str::<serde_json::Value>(raw) {
+                    Ok(value) => Some(value),
+                    Err(error) => {
+                        eprintln!("Queue heartbeat failed: invalid --progress JSON: {error}");
+                        return ExitCode::FAILURE;
+                    }
+                },
+                None => None,
+            };
+            let lease = match task_queue.heartbeat_lease(
+                item_id,
+                lease_token,
+                now_epoch_ms_u64(),
+                *extend_ms,
+                progress_json,
+            ) {
+                Ok(lease) => lease,
+                Err(error) => {
+                    eprintln!("Queue heartbeat failed: {error}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            match output {
+                RunOutputFormat::Text => {
+                    println!(
+                        "heartbeat item={} worker={} expires_at_ms={}",
+                        lease.item_id, lease.worker_id, lease.expires_at_ms,
+                    );
+                    ExitCode::SUCCESS
+                }
+                RunOutputFormat::Json => match serde_json::to_string_pretty(&lease) {
+                    Ok(rendered) => {
+                        println!("{rendered}");
+                        ExitCode::SUCCESS
+                    }
+                    Err(error) => {
+                        eprintln!("Queue heartbeat failed: {error}");
+                        ExitCode::FAILURE
+                    }
+                },
+            }
+        }
+        QueueCliCommand::Complete {
+            item_id,
+            lease_token,
+            output_digest,
+            output,
+        } => {
+            let record = match task_queue.complete_lease(
+                item_id,
+                lease_token,
+                output_digest,
+                now_epoch_ms_u64(),
+            ) {
+                Ok(record) => record,
+                Err(error) => {
+                    eprintln!("Queue complete failed: {error}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            match output {
+                RunOutputFormat::Text => {
+                    println!(
+                        "completed item={} state={:?} output_digest={}",
+                        record.item.item_id,
+                        record.state,
+                        record.output_digest.as_deref().unwrap_or(""),
+                    );
+                    ExitCode::SUCCESS
+                }
+                RunOutputFormat::Json => match serde_json::to_string_pretty(&record) {
+                    Ok(rendered) => {
+                        println!("{rendered}");
+                        ExitCode::SUCCESS
+                    }
+                    Err(error) => {
+                        eprintln!("Queue complete failed: {error}");
+                        ExitCode::FAILURE
+                    }
+                },
+            }
+        }
+        QueueCliCommand::Reclaim { queue, output } => {
+            let reclaimed = match task_queue.reclaim_expired_leases_for_queue(queue, now_epoch_ms_u64()) {
+                Ok(ids) => ids,
+                Err(error) => {
+                    eprintln!("Queue reclaim failed: {error}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            let report = serde_json::json!({
+                "queue": queue,
+                "reclaimed_item_ids": reclaimed,
+            });
+            match output {
+                RunOutputFormat::Text => {
+                    println!("reclaimed {} expired leases for queue '{}'", reclaimed.len(), queue);
+                    ExitCode::SUCCESS
+                }
+                RunOutputFormat::Json => match serde_json::to_string_pretty(&report) {
+                    Ok(rendered) => {
+                        println!("{rendered}");
+                        ExitCode::SUCCESS
+                    }
+                    Err(error) => {
+                        eprintln!("Queue reclaim failed: {error}");
+                        ExitCode::FAILURE
+                    }
+                },
+            }
+        }
+    }
 }
 
 #[cfg(test)]

@@ -134,6 +134,7 @@ fn operation_run_details(record: &crate::operation::RunRecord) -> RunDetailRecor
             outputs: Vec::new(),
             error: (record.state != crate::operation::RunState::Completed).then(|| record.diagnostic.clone()),
             policy_decision: None,
+            input_hash: None,
         }],
         observed_completion_order: vec![node_id],
     }

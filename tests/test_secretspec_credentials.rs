@@ -1138,6 +1138,7 @@ async fn hostile_sentinel_never_leaks_across_nickel_redb_plans_history_replay_or
             outputs: vec![],
             error: result_error,
             policy_decision: None,
+            input_hash: None,
         }],
         observed_completion_order: vec![node_id],
     };

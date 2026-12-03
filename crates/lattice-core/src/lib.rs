@@ -27,4 +27,12 @@ pub use mapping as expression_dependencies;
 pub mod expressions;
 #[path = "frontier/planner.rs"]
 pub mod scheduling;
+pub mod temporal;
 pub mod value;
+
+pub use temporal::{
+    HeartbeatError, HeartbeatPolicy, HeartbeatRecord, HeartbeatStatus, RetryDecision, RetryError,
+    RetryPolicy, ScatterError, ScatterItem, ScatterPlan, ScatterPolicy, ScatterSlice,
+    SearchAttrError, SearchAttributeValue, SearchAttributes, SearchFilter, evaluate_heartbeat,
+    evaluate_retry, matches_filters, plan_scatter,
+};

@@ -41,7 +41,7 @@ impl PropertyEditField {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct PropertyEditState {
     pub node_id: NodeId,
     pub field: PropertyEditField,

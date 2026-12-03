@@ -450,6 +450,25 @@ pub fn export_workflow_to_n8n_json(workflow: &Workflow) -> N8nExportResult {
     let mut nodes = Vec::new();
     let mut names_by_node_id = HashMap::new();
 
+    if !workflow.signals.is_empty() {
+        diagnostics.push(N8nDiagnostic {
+            code: N8nDiagnosticCode::UnsupportedExportNode,
+            source_id: None,
+            source_name: Some(workflow.meta.name.clone()),
+            message: "n8n JSON export cannot represent workflow `signals` declarations; refusing to drop policy"
+                .to_string(),
+        });
+    }
+    if workflow.continue_as_new.is_some() {
+        diagnostics.push(N8nDiagnostic {
+            code: N8nDiagnosticCode::UnsupportedExportNode,
+            source_id: None,
+            source_name: Some(workflow.meta.name.clone()),
+            message: "n8n JSON export cannot represent workflow `continue_as_new` policy; refusing to drop policy"
+                .to_string(),
+        });
+    }
+
     for node in workflow.graph.nodes() {
         let source_id = node.id.0.to_string();
         let Some(config) = workflow.node_config(node.id) else {

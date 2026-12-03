@@ -58,6 +58,9 @@ pub struct RunNodeDetail {
     /// The typed policy decision of a bound Condition node; never serialized when absent.
     #[serde(default = "no_policy_decision", skip_serializing_if = "Option::is_none")]
     pub policy_decision: Option<crate::workflow::decision::ledger::Record>,
+    /// Executor-produced canonical input hash (`StepResult.input_hash`); absent on legacy records.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_hash: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]

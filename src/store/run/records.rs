@@ -1,4 +1,22 @@
 impl Store {
+    /// Load one run record by identity without creating a database, tables, or write transactions.
+    pub fn load_run_read_only(
+        path: &std::path::Path,
+        run_id: crate::engine::RunId,
+    ) -> Result<Option<RunRecord>, StoreError> {
+        let db = redb::ReadOnlyDatabase::open(path).map_err(|error| StoreError::Db(error.to_string()))?;
+        let txn = db.begin_read().map_err(|error| StoreError::Db(error.to_string()))?;
+        let table = match txn.open_table(RUNS) {
+            Ok(table) => table,
+            Err(redb::TableError::TableDoesNotExist(_)) => return Ok(None),
+            Err(error) => return Err(StoreError::Table(error.to_string())),
+        };
+        match table.get(run_id.0).map_err(|error| StoreError::Db(error.to_string()))? {
+            Some(data) => deserialize(data.value()).map(Some),
+            None => Ok(None),
+        }
+    }
+
     /// Load one run record by identity.
     pub fn load_run(&self, run_id: crate::engine::RunId) -> Result<Option<RunRecord>, StoreError> {
         let txn = self.db.begin_read().map_err(|error| StoreError::Db(error.to_string()))?;

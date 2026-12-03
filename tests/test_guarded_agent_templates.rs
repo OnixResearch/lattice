@@ -736,6 +736,7 @@ fn merged_progress_input_rejects_duplicate_or_malformed_process_observations() {
                 }],
                 error: None,
                 policy_decision: None,
+                input_hash: None,
             },
             lattice::store::RunNodeDetail {
                 node_id: lattice::engine::workflow::NodeId(2),
@@ -749,6 +750,7 @@ fn merged_progress_input_rejects_duplicate_or_malformed_process_observations() {
                 }],
                 error: None,
                 policy_decision: None,
+                input_hash: None,
             },
         ],
         observed_completion_order: vec![

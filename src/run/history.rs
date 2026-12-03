@@ -40,6 +40,7 @@ fn node_detail_from_step(
         .node(step.node_id)
         .map(|node| node.label.clone())
         .unwrap_or_else(|| UNKNOWN_NODE_LABEL.to_string());
+    let input_hash = Some(step.input_hash.to_hex());
     let detail = match &step.status {
         crate::engine::executor::NodeStatus::Completed { outputs, cached } => crate::store::RunNodeDetail {
             node_id: step.node_id,
@@ -49,18 +50,19 @@ fn node_detail_from_step(
             outputs: completed_output_details(workflow, step.node_id, outputs),
             error: None,
             policy_decision: None,
+            input_hash,
         },
         crate::engine::executor::NodeStatus::Failed { error } => {
-            terminal_detail(step.node_id, node_label, crate::store::RunNodeDetailStatus::Failed, Some(error.clone()))
+            terminal_detail(step.node_id, node_label, crate::store::RunNodeDetailStatus::Failed, Some(error.clone()), input_hash)
         }
         crate::engine::executor::NodeStatus::Skipped => {
-            terminal_detail(step.node_id, node_label, crate::store::RunNodeDetailStatus::Skipped, None)
+            terminal_detail(step.node_id, node_label, crate::store::RunNodeDetailStatus::Skipped, None, input_hash)
         }
         crate::engine::executor::NodeStatus::Pending => {
-            terminal_detail(step.node_id, node_label, crate::store::RunNodeDetailStatus::Pending, None)
+            terminal_detail(step.node_id, node_label, crate::store::RunNodeDetailStatus::Pending, None, input_hash)
         }
         crate::engine::executor::NodeStatus::Running => {
-            terminal_detail(step.node_id, node_label, crate::store::RunNodeDetailStatus::Running, None)
+            terminal_detail(step.node_id, node_label, crate::store::RunNodeDetailStatus::Running, None, input_hash)
         }
     };
     debug_assert_eq!(detail.node_id, step.node_id);
@@ -73,6 +75,7 @@ fn terminal_detail(
     node_label: String,
     status: crate::store::RunNodeDetailStatus,
     error: Option<String>,
+    input_hash: Option<String>,
 ) -> crate::store::RunNodeDetail {
     debug_assert!(status != crate::store::RunNodeDetailStatus::Completed);
     debug_assert!(!node_label.is_empty());
@@ -84,6 +87,7 @@ fn terminal_detail(
         outputs: Vec::new(),
         error,
         policy_decision: None,
+        input_hash,
     }
 }
 

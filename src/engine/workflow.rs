@@ -269,6 +269,12 @@ pub struct Workflow {
     /// Durable catalog compare-and-swap token, not an execution identity.
     #[serde(default = "no_catalog_revision", skip_serializing_if = "Option::is_none")]
     pub catalog_revision: Option<crate::authoring::ContentIdentity>,
+    /// Pinned workflow signal declarations enforced at `runs signal` admission.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub signals: Vec<crate::temporal_control::SignalSpec>,
+    /// Pinned Continue-As-New generation policy enforced at `lineage admit`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub continue_as_new: Option<crate::temporal_control::ContinueAsNewPolicy>,
 }
 
 /// Absent control dependencies mean payload edges alone order the workflow.
@@ -339,6 +345,8 @@ impl Workflow {
             construction_runtime: None,
             authoring: None,
             catalog_revision: None,
+            signals: Vec::new(),
+            continue_as_new: None,
         }
     }
 

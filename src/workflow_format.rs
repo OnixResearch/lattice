@@ -69,7 +69,7 @@ struct PortableTriggerKindParts {
     schedule: Option<PortableScheduleParts>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PortableWorkflow {
     pub meta: PortableWorkflowMeta,
@@ -87,6 +87,12 @@ pub struct PortableWorkflow {
     pub construction_runtime: Option<crate::engine::workflow::ConstructionRuntimeBinding>,
     #[serde(default)]
     pub triggers: Vec<PortableTrigger>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hooks: Vec<crate::temporal_runtime::LifecycleHookSpec>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub signals: Vec<crate::temporal_control::SignalSpec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub continue_as_new: Option<crate::temporal_control::ContinueAsNewPolicy>,
 }
 
 fn empty_control_dependencies() -> Vec<PortableEdge> {
@@ -128,7 +134,7 @@ pub struct PortableEdge {
     pub target: u64,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PortableNodeConfig {
     pub node_id: u64,
@@ -215,6 +221,16 @@ pub struct PortableNodeConfig {
     pub timeout_secs: u64,
     #[serde(default = "default_pipe_stdin")]
     pub pipe_stdin: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry: Option<lattice_core::temporal::RetryPolicy>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub heartbeat_timeout_secs: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_queue: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compensate_command: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scatter: Option<lattice_core::temporal::ScatterPolicy>,
 }
 
 const DEFAULT_PORTABLE_TIMEOUT_SECS: u64 = 60;
@@ -408,6 +424,8 @@ pub enum WorkflowFormatError {
         trigger_id: String,
         message: String,
     },
+    InvalidTemporalConfig(String),
+    UnsupportedTemporalConfig(String),
     InvalidGraph(String),
 }
 
@@ -497,6 +515,10 @@ impl std::fmt::Display for WorkflowFormatError {
             Self::InvalidTriggerConfig { trigger_id, message } => {
                 write!(f, "trigger {trigger_id} has invalid config: {message}")
             }
+            Self::InvalidTemporalConfig(message) => write!(f, "invalid temporal config: {message}"),
+            Self::UnsupportedTemporalConfig(message) => {
+                write!(f, "unsupported temporal execution policy on import: {message}")
+            }
             Self::InvalidGraph(message) => write!(f, "invalid graph: {message}"),
         }
     }
@@ -561,6 +583,9 @@ pub fn workflow_to_portable(workflow: &Workflow) -> PortableWorkflow {
         construction_runtime: workflow.construction_runtime.clone(),
         configs,
         triggers,
+        hooks: Vec::new(),
+        signals: workflow.signals.clone(),
+        continue_as_new: workflow.continue_as_new.clone(),
     }
 }
 
@@ -643,6 +668,11 @@ fn empty_portable_node_config(
         operation_plan: Vec::new(),
         timeout_secs: 0,
         pipe_stdin: false,
+        retry: None,
+        heartbeat_timeout_secs: None,
+        task_queue: None,
+        compensate_command: None,
+        scatter: None,
     }
 }
 
@@ -717,6 +747,11 @@ fn node_config_to_portable(
                 operation_plan: Vec::new(),
                 timeout_secs: *timeout_secs,
                 pipe_stdin: *pipe_stdin,
+                retry: None,
+                heartbeat_timeout_secs: None,
+                task_queue: None,
+                compensate_command: None,
+                scatter: None,
             }
         }
         NodeConfig::Http {
@@ -779,6 +814,11 @@ fn node_config_to_portable(
                 operation_plan: Vec::new(),
                 timeout_secs: *timeout_secs,
                 pipe_stdin: false,
+                retry: None,
+                heartbeat_timeout_secs: None,
+                task_queue: None,
+                compensate_command: None,
+                scatter: None,
             }
         }
         NodeConfig::File {
@@ -831,6 +871,11 @@ fn node_config_to_portable(
             operation_plan: Vec::new(),
             timeout_secs: 0,
             pipe_stdin: false,
+            retry: None,
+            heartbeat_timeout_secs: None,
+            task_queue: None,
+            compensate_command: None,
+            scatter: None,
         },
         NodeConfig::ImageInput {
             path,
@@ -880,6 +925,11 @@ fn node_config_to_portable(
             operation_plan: Vec::new(),
             timeout_secs: 0,
             pipe_stdin: false,
+            retry: None,
+            heartbeat_timeout_secs: None,
+            task_queue: None,
+            compensate_command: None,
+            scatter: None,
         },
         NodeConfig::Agent(settings) => PortableNodeConfig {
             node_id,
@@ -925,6 +975,11 @@ fn node_config_to_portable(
             operation_plan: Vec::new(),
             timeout_secs: 0,
             pipe_stdin: false,
+            retry: None,
+            heartbeat_timeout_secs: None,
+            task_queue: None,
+            compensate_command: None,
+            scatter: None,
         },
         NodeConfig::Operation(plan) => {
             let mut portable = empty_portable_node_config(
@@ -980,6 +1035,11 @@ fn node_config_to_portable(
             operation_plan: Vec::new(),
             timeout_secs: 0,
             pipe_stdin: false,
+            retry: None,
+            heartbeat_timeout_secs: None,
+            task_queue: None,
+            compensate_command: None,
+            scatter: None,
         },
         NodeConfig::Merge(merge) => PortableNodeConfig {
             node_id,
@@ -1025,6 +1085,11 @@ fn node_config_to_portable(
             operation_plan: Vec::new(),
             timeout_secs: 0,
             pipe_stdin: false,
+            retry: None,
+            heartbeat_timeout_secs: None,
+            task_queue: None,
+            compensate_command: None,
+            scatter: None,
         },
         NodeConfig::Subworkflow(subworkflow) => PortableNodeConfig {
             node_id,
@@ -1078,6 +1143,11 @@ fn node_config_to_portable(
             operation_plan: Vec::new(),
             timeout_secs: 0,
             pipe_stdin: false,
+            retry: None,
+            heartbeat_timeout_secs: None,
+            task_queue: None,
+            compensate_command: None,
+            scatter: None,
         },
         NodeConfig::Approval(approval) => {
             let mut portable = empty_portable_node_config(
@@ -1432,6 +1502,10 @@ fn portable_to_runtime_with_agent_prompts(
     workflow.meta.created = created;
     workflow.meta.modified = modified;
     workflow.triggers = portable.triggers.iter().map(portable_trigger_to_trigger).collect::<Result<Vec<_>, _>>()?;
+    workflow.signals = portable.signals.clone();
+    workflow.continue_as_new = portable.continue_as_new.clone();
+
+    reject_unwired_temporal_policies(&portable)?;
 
     let mut node_id_map = HashMap::new();
     let mut port_id_map = HashMap::new();
@@ -1621,6 +1695,122 @@ fn validate_portable_identity(portable: &PortableWorkflow) -> Result<(), Workflo
         }
     }
 
+    validate_portable_temporal_config(portable)?;
+
+    Ok(())
+}
+
+fn reject_unwired_temporal_policies(portable: &PortableWorkflow) -> Result<(), WorkflowFormatError> {
+    if !portable.hooks.is_empty() {
+        return Err(WorkflowFormatError::UnsupportedTemporalConfig(
+            "workflow `hooks` are not yet wired into the DAG executor; refusing to silently discard them on import"
+                .to_string(),
+        ));
+    }
+    for config in &portable.configs {
+        if config.retry.is_some() {
+            return Err(WorkflowFormatError::UnsupportedTemporalConfig(format!(
+                "node {} `retry` is not yet wired into the DAG executor; refusing to silently discard it on import",
+                config.node_id
+            )));
+        }
+        if config.heartbeat_timeout_secs.is_some() {
+            return Err(WorkflowFormatError::UnsupportedTemporalConfig(format!(
+                "node {} `heartbeat_timeout_secs` is not yet wired into the DAG executor; refusing to silently discard it on import",
+                config.node_id
+            )));
+        }
+        if config.task_queue.is_some() {
+            return Err(WorkflowFormatError::UnsupportedTemporalConfig(format!(
+                "node {} `task_queue` is not yet wired into the DAG executor; refusing to silently discard it on import",
+                config.node_id
+            )));
+        }
+        if config.compensate_command.is_some() {
+            return Err(WorkflowFormatError::UnsupportedTemporalConfig(format!(
+                "node {} `compensate_command` is not yet wired into the DAG executor; refusing to silently discard it on import",
+                config.node_id
+            )));
+        }
+        if config.scatter.is_some() {
+            return Err(WorkflowFormatError::UnsupportedTemporalConfig(format!(
+                "node {} `scatter` is not yet wired into the DAG executor; refusing to silently discard it on import",
+                config.node_id
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn validate_portable_temporal_config(portable: &PortableWorkflow) -> Result<(), WorkflowFormatError> {
+    for hook in &portable.hooks {
+        hook.validate()
+            .map_err(|err| WorkflowFormatError::InvalidTemporalConfig(err.to_string()))?;
+    }
+    let mut seen_signals = std::collections::BTreeSet::new();
+    for signal in &portable.signals {
+        if signal.name.trim().is_empty() {
+            return Err(WorkflowFormatError::InvalidTemporalConfig(
+                "signal name must not be empty".to_string(),
+            ));
+        }
+        if signal.max_payload_bytes == 0
+            || signal.max_payload_bytes > crate::temporal_control::signals::MAX_SIGNAL_PAYLOAD_BYTES
+        {
+            return Err(WorkflowFormatError::InvalidTemporalConfig(format!(
+                "signal `{}` max_payload_bytes must be within 1..={}",
+                signal.name,
+                crate::temporal_control::signals::MAX_SIGNAL_PAYLOAD_BYTES
+            )));
+        }
+        if !seen_signals.insert(signal.name.clone()) {
+            return Err(WorkflowFormatError::InvalidTemporalConfig(format!(
+                "duplicate signal declaration `{}`",
+                signal.name
+            )));
+        }
+    }
+    if let Some(policy) = &portable.continue_as_new {
+        policy
+            .validate()
+            .map_err(|err| WorkflowFormatError::InvalidTemporalConfig(err.to_string()))?;
+    }
+    for config in &portable.configs {
+        if let Some(retry) = &config.retry {
+            retry.validate().map_err(|err| {
+                WorkflowFormatError::InvalidTemporalConfig(format!("node {} retry: {err}", config.node_id))
+            })?;
+        }
+        if let Some(timeout) = config.heartbeat_timeout_secs
+            && timeout == 0
+        {
+            return Err(WorkflowFormatError::InvalidTemporalConfig(format!(
+                "node {} heartbeat_timeout_secs must be > 0",
+                config.node_id
+            )));
+        }
+        if let Some(queue) = &config.task_queue
+            && queue.trim().is_empty()
+        {
+            return Err(WorkflowFormatError::InvalidTemporalConfig(format!(
+                "node {} task_queue must not be empty",
+                config.node_id
+            )));
+        }
+        if let Some(command) = &config.compensate_command
+            && command.trim().is_empty()
+        {
+            return Err(WorkflowFormatError::InvalidTemporalConfig(format!(
+                "node {} compensate_command must not be empty",
+                config.node_id
+            )));
+        }
+        if let Some(scatter) = &config.scatter {
+            scatter.validate().map_err(|err| {
+                WorkflowFormatError::InvalidTemporalConfig(format!("node {} scatter: {err}", config.node_id))
+            })?;
+        }
+    }
     Ok(())
 }
 
@@ -2075,12 +2265,18 @@ pub fn portable_to_nickel(portable: &PortableWorkflow) -> String {
     output.push_str(NICKEL_FILE_HEADER);
     output.push_str("\n\n");
     output.push_str(nickel_contract_prelude());
-    let contract = if has_construction_controls(portable) {
+    let mut contract = "Workflow";
+    if has_construction_controls(portable) {
         output.push_str("let WorkflowWithControls = Workflow & { control_dependencies | Array Edge | default = [], construction_profile | Bool | default = false, construction_runtime | optional | Dyn } in\n");
-        "WorkflowWithControls"
-    } else {
-        "Workflow"
-    };
+        contract = "WorkflowWithControls";
+    }
+    if has_temporal_declarations(portable) {
+        output.push_str("let SignalSpec = { name | String, required_keys | Array String | default = [], max_payload_bytes | Number } in\nlet ContinueAsNewPolicy = { max_generations | Number, require_operator_approval | Bool } in\n");
+        output.push_str(&format!(
+            "let WorkflowWithTemporal = {contract} & {{ signals | Array SignalSpec | default = [], continue_as_new | optional | ContinueAsNewPolicy }} in\n"
+        ));
+        contract = "WorkflowWithTemporal";
+    }
     output.push_str("(\n");
     render_portable_workflow(&mut output, portable);
     output.push_str(") | ");
@@ -2095,6 +2291,10 @@ fn has_construction_controls(portable: &PortableWorkflow) -> bool {
     portable.construction_profile
         || portable.construction_runtime.is_some()
         || !portable.control_dependencies.is_empty()
+}
+
+fn has_temporal_declarations(portable: &PortableWorkflow) -> bool {
+    !portable.signals.is_empty() || portable.continue_as_new.is_some()
 }
 
 fn nickel_contract_prelude() -> &'static str {
@@ -2147,6 +2347,36 @@ fn render_portable_workflow(output: &mut String, portable: &PortableWorkflow) {
         render_trigger(output, trigger);
     }
     output.push_str("  ],\n");
+    if !portable.signals.is_empty() {
+        output.push_str("  signals = [\n");
+        for signal in &portable.signals {
+            output.push_str("    {\n");
+            output.push_str(&format!("      name = {},\n", quoted(&signal.name)));
+            output.push_str("      required_keys = [");
+            for (idx, key) in signal.required_keys.iter().enumerate() {
+                if idx > 0 {
+                    output.push_str(", ");
+                }
+                output.push_str(&quoted(key));
+            }
+            output.push_str("],\n");
+            output.push_str(&format!(
+                "      max_payload_bytes = {},\n",
+                signal.max_payload_bytes
+            ));
+            output.push_str("    },\n");
+        }
+        output.push_str("  ],\n");
+    }
+    if let Some(policy) = &portable.continue_as_new {
+        output.push_str("  continue_as_new = {\n");
+        output.push_str(&format!("    max_generations = {},\n", policy.max_generations));
+        output.push_str(&format!(
+            "    require_operator_approval = {},\n",
+            policy.require_operator_approval
+        ));
+        output.push_str("  },\n");
+    }
     output.push_str("}\n");
 }
 

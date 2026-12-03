@@ -205,6 +205,10 @@ pub fn identity<T: serde::Serialize>(domain: &str, value: &T) -> Result<ContentI
 }
 
 pub fn expanded_identity(workflow: &crate::engine::Workflow) -> Result<ContentIdentity, &'static str> {
+    // Preserve exact legacy v1/v2 encodings for workflows without temporal declarations.
+    if !workflow.signals.is_empty() || workflow.continue_as_new.is_some() {
+        return temporal_identity(workflow);
+    }
     // The published v1 identity predates construction facts. Preserve its exact
     // six-field encoding for unchanged legacy workflows, not a nine-field v1.
     if !workflow.control_dependencies.is_empty()
@@ -239,6 +243,25 @@ fn construction_identity(workflow: &crate::engine::Workflow) -> Result<ContentId
             &workflow.control_dependencies,
             &workflow.construction_profile,
             &workflow.construction_runtime,
+        ),
+    )
+}
+
+fn temporal_identity(workflow: &crate::engine::Workflow) -> Result<ContentIdentity, &'static str> {
+    identity(
+        "lattice.materialized-workflow.v3",
+        &(
+            &workflow.meta,
+            &workflow.graph,
+            &workflow.configs,
+            &workflow.credentials,
+            &workflow.runner,
+            &workflow.triggers,
+            &workflow.control_dependencies,
+            &workflow.construction_profile,
+            &workflow.construction_runtime,
+            &workflow.signals,
+            &workflow.continue_as_new,
         ),
     )
 }

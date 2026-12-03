@@ -70,6 +70,7 @@ pub(in crate::tui::app) fn canceled_run_detail_record(
                 outputs: Vec::new(),
                 error: None,
                 policy_decision: None,
+                input_hash: None,
             }
         })
         .collect::<Vec<_>>();
