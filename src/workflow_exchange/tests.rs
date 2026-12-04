@@ -222,7 +222,7 @@ fn serving_rejects_a_profile_that_advertises_pause() {
     let (_directory, store, _workflow, _contract, _request, mut profile) = fixture(TEST_COMMAND);
     profile.controls.pause = true;
     let result = super::ApplicationHandler::new(store, profile, crate::agent_node::RuntimeOptions::default());
-    assert!(matches!(result, Err(super::ApplicationError::Profile)));
+    assert!(matches!(result, Err(super::ApplicationError::Profile(_))));
 }
 
 // r[verify lattice.workflow_interchange.source_binding]
@@ -837,7 +837,7 @@ fn handler_profile_v2_keeps_workflow_pause_and_resume_refused() {
     profile.controls.resume = true;
     assert_eq!(super::validate_handler_profile_v2(&profile), Err(super::ProfileError::Controls));
     let result = super::ApplicationHandler::new(store, profile, crate::agent_node::RuntimeOptions::default());
-    assert!(matches!(result, Err(super::ApplicationError::Profile)));
+    assert!(matches!(result, Err(super::ApplicationError::Profile(_))));
 }
 
 // r[verify lattice.workflow_interchange.handler_profile_v2]
@@ -933,9 +933,11 @@ fn typed_handler_profile_v2_loads_and_negative_profiles_fail() {
         "profile-v2-unsorted-cids.ncl",
         "profile-v2-wildcard-cid.ncl",
     ] {
-        assert_eq!(
-            super::load_profile(&root.join("negative").join(negative)),
-            Err(super::ApplicationError::Profile),
+        assert!(
+            matches!(
+                super::load_profile(&root.join("negative").join(negative)),
+                Err(super::ApplicationError::Profile(_))
+            ),
             "{negative} must be refused"
         );
     }
