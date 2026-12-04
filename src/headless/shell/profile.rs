@@ -41,7 +41,9 @@ pub(in crate::headless) fn configured_executor_for_workflow(
             )));
         }
     }
+    // r[impl lattice.workflow_interchange.shell_success]
     Ok(configured_executor(agent_runtime, frontier_policy)
+        .with_required_shell_success()
         .with_credential_provider(Box::new(registry))
         .with_cancellation(cancellation))
 }
@@ -98,8 +100,7 @@ pub async fn run_workflow_snapshot_with_app_config(
     app_config: &crate::config::AppConfig,
 ) -> Result<super::SnapshotRunOutcome, super::super::HeadlessRunError> {
     let workflow_name = request.workflow.meta.name.clone();
-    let executor = configured_executor_for_workflow(app_config, &request.workflow, request.cancellation)?
-        .with_required_shell_success();
+    let executor = configured_executor_for_workflow(app_config, &request.workflow, request.cancellation)?;
     let authority_provider = app_config.effect_authority_provider();
     super::run_workflow_snapshot_with_executor_factory(
         super::ProductRunRequest {
@@ -114,3 +115,6 @@ pub async fn run_workflow_snapshot_with_app_config(
     )
     .await
 }
+
+#[cfg(test)]
+mod tests;

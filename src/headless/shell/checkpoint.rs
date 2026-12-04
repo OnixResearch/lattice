@@ -58,8 +58,7 @@ impl super::AppConfigSnapshotRun {
             cancellation,
         } = self;
         validate_checkpoint_workflow(&workflow)?;
-        let executor = super::profile::configured_executor_for_workflow(app_config, &workflow, cancellation)?
-            .with_required_shell_success();
+        let executor = super::profile::configured_executor_for_workflow(app_config, &workflow, cancellation)?;
         run_executor_from_checkpoint(store, authority_provider, executor, CheckpointRunContext {
             workflow,
             run_id,
