@@ -2,12 +2,12 @@
 
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use crate::engine::effect::authority;
 use crate::engine::effect::dispatch;
 use crate::engine::effect::execution;
-use crate::engine::effect::runtime::ConfiguredRoots;
 use crate::engine::executor::RunId;
 use crate::engine::workflow::NodeConfig;
 use crate::engine::workflow::Workflow;
@@ -26,11 +26,23 @@ pub struct LocalExactWorkflowAuthorityProvider {
     run_id: RunId,
     run_reference: String,
     authority_reference: String,
-    allowed_roots: Vec<String>,
+    root_paths: BTreeMap<String, PathBuf>,
 }
 
 impl LocalExactWorkflowAuthorityProvider {
     pub fn for_workflow(workflow: &Workflow, run_id: RunId) -> Result<Self, String> {
+        Self::for_workflow_with_roots(workflow, run_id, BTreeMap::new())
+    }
+
+    /// Construct a local exact-revision authority provider with explicit
+    /// operator-supplied `root_id -> directory path` capability root bindings
+    /// (for example from `--root audit=/tmp/kiln-ui-full-audit`), merged with
+    /// any absolute path roots declared directly on workflow file/image nodes.
+    pub fn for_workflow_with_roots(
+        workflow: &Workflow,
+        run_id: RunId,
+        explicit_roots: BTreeMap<String, PathBuf>,
+    ) -> Result<Self, String> {
         let revision = crate::orchestration::workflow_revision(workflow).map_err(|error| error.to_string())?;
         let workflow_revision = format!("blake3:{}", revision.content_hash);
         let run_number = run_id.0.to_string();
@@ -39,14 +51,46 @@ impl LocalExactWorkflowAuthorityProvider {
             run_number.as_str(),
         ]);
         let authority_reference = authority::blake3_reference(LOCAL_AUTHORITY_DOMAIN, &[workflow_revision.as_str()]);
-        let allowed_roots = collect_workflow_roots(workflow);
+        let mut root_paths = explicit_roots;
+        for root in collect_workflow_roots(workflow) {
+            if !root_paths.contains_key(&root) {
+                let candidate = PathBuf::from(&root);
+                if candidate.is_absolute() {
+                    root_paths.insert(root, candidate);
+                }
+            }
+        }
         Ok(Self {
             workflow_revision,
             run_id,
             run_reference,
             authority_reference,
-            allowed_roots,
+            root_paths,
         })
+    }
+}
+
+/// Capability-confined root registry that opens admitted directories lazily on
+/// `with_root`, allowing upstream nodes in the same DAG to create an admitted
+/// output directory before a downstream `file` node reads from it.
+struct LazyLocalRoots {
+    roots: BTreeMap<String, PathBuf>,
+}
+
+impl dispatch::ConfiguredRootRegistry for LazyLocalRoots {
+    fn contains_root(&self, root_id: &str) -> bool {
+        self.roots.contains_key(root_id)
+    }
+
+    fn with_root(
+        &self,
+        root_id: &str,
+        operation: &mut dyn FnMut(&cap_std::fs::Dir) -> Result<(), dispatch::Error>,
+    ) -> Result<(), dispatch::Error> {
+        let path = self.roots.get(root_id).ok_or(dispatch::Error::UnknownRoot)?;
+        let dir = cap_std::fs::Dir::open_ambient_dir(path, cap_std::ambient_authority())
+            .map_err(|_| dispatch::Error::UnknownRoot)?;
+        operation(&dir)
     }
 }
 
@@ -59,12 +103,6 @@ impl execution::RunContextProvider for LocalExactWorkflowAuthorityProvider {
             Some(store) => Box::new(execution::StoreAttempts::new(store)),
             None => Box::new(execution::UnavailableAttempts),
         };
-        let mut opened_roots = BTreeMap::new();
-        for root in &self.allowed_roots {
-            if let Ok(dir) = cap_std::fs::Dir::open_ambient_dir(root, cap_std::ambient_authority()) {
-                opened_roots.insert(root.clone(), dir);
-            }
-        }
         let shell = dispatch::Shell::new(
             Box::new(LocalExactAuthorityFacts {
                 workflow_revision: self.workflow_revision.clone(),
@@ -73,7 +111,9 @@ impl execution::RunContextProvider for LocalExactWorkflowAuthorityProvider {
             }),
             Box::new(NoScopeSnapshot),
             attempts,
-            Box::new(ConfiguredRoots::new(opened_roots)),
+            Box::new(LazyLocalRoots {
+                roots: self.root_paths.clone(),
+            }),
         );
         Ok(execution::RunContext::new(
             authority::RunIdentity::new(self.run_reference.clone())?,
@@ -156,5 +196,43 @@ impl dispatch::ScopeSnapshotProvider for NoScopeSnapshot {
         _binding: &authority::IntentBinding,
     ) -> Result<Option<authority::ScopeSnapshotFacts>, dispatch::Error> {
         Ok(None)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+    use std::io::Read as _;
+
+    use super::*;
+    use crate::engine::effect::dispatch::ConfiguredRootRegistry as _;
+
+    #[test]
+    fn lazy_local_roots_opens_directory_created_after_registration_and_rejects_unknown() {
+        let base = tempfile::tempdir().expect("tempdir");
+        let delayed_dir = base.path().join("created-by-upstream-node");
+        let roots = LazyLocalRoots {
+            roots: BTreeMap::from([("audit".to_string(), delayed_dir.clone())]),
+        };
+
+        assert!(roots.contains_root("audit"));
+        assert!(!roots.contains_root("other"));
+        assert_eq!(roots.with_root("other", &mut |_| Ok(())), Err(dispatch::Error::UnknownRoot));
+        // Before directory exists, fails closed.
+        assert_eq!(roots.with_root("audit", &mut |_| Ok(())), Err(dispatch::Error::UnknownRoot));
+
+        // Upstream shell node creates the directory and writes PASS.ok.
+        std::fs::create_dir_all(&delayed_dir).expect("create delayed dir");
+        std::fs::write(delayed_dir.join("PASS.ok"), "AUDIT_VERDICT=PASS\n").expect("write pass file");
+
+        let mut content = String::new();
+        roots
+            .with_root("audit", &mut |dir| {
+                let mut f = dir.open("PASS.ok").map_err(|_| dispatch::Error::InvalidPath)?;
+                f.read_to_string(&mut content).map_err(|_| dispatch::Error::InvalidPath)?;
+                Ok(())
+            })
+            .expect("lazy root opens newly created directory");
+        assert_eq!(content, "AUDIT_VERDICT=PASS\n");
     }
 }

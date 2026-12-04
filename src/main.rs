@@ -151,6 +151,10 @@ struct RunCommandArgs {
     #[arg(long = "env", value_name = "KEY=VAL")]
     env: Vec<String>,
 
+    /// Explicit named filesystem capability root bindings (NAME=PATH), repeatable (requires --allow-local-effects)
+    #[arg(long = "root", value_name = "NAME=PATH")]
+    root: Vec<String>,
+
     /// Record completed node outputs into <DIR>/cassette.json after the run completes
     #[arg(long, value_name = "DIR")]
     record_cassette: Option<PathBuf>,
@@ -1710,6 +1714,35 @@ fn parse_env_overrides(entries: &[String]) -> Result<Vec<(String, String)>, Stri
     Ok(parsed)
 }
 
+fn parse_root_bindings(entries: &[String]) -> Result<std::collections::BTreeMap<String, PathBuf>, String> {
+    let mut bindings = std::collections::BTreeMap::new();
+    for entry in entries {
+        let Some((name, raw_path)) = entry.split_once('=') else {
+            return Err("invalid --root argument: expected NAME=PATH".to_string());
+        };
+        if name.is_empty() || name.contains('\0') || name.contains('/') || name.contains('\\') {
+            return Err(format!("invalid --root name `{name}`: must be a non-empty root identifier"));
+        }
+        if raw_path.is_empty() || raw_path.contains('\0') {
+            return Err(format!("invalid --root path for `{name}`: path must be non-empty"));
+        }
+        let path = PathBuf::from(raw_path);
+        if !path.is_absolute()
+            || path
+                .components()
+                .any(|component| matches!(component, std::path::Component::ParentDir))
+        {
+            return Err(format!(
+                "invalid --root path `{raw_path}` for `{name}`: must be an absolute path without `..`"
+            ));
+        }
+        if bindings.insert(name.to_string(), path).is_some() {
+            return Err(format!("duplicate --root binding for `{name}`"));
+        }
+    }
+    Ok(bindings)
+}
+
 fn apply_env_overrides(workflow: &mut lattice::engine::Workflow, overrides: &[(String, String)]) {
     if overrides.is_empty() {
         return;
@@ -1913,6 +1946,7 @@ async fn execute_headless_run(
     args: &RunCommandArgs,
     inputs: Option<ReadInputs<'_>>,
     env_overrides: &[(String, String)],
+    root_bindings: &std::collections::BTreeMap<String, PathBuf>,
 ) -> Option<Result<lattice::headless::HeadlessRunSummary, headless::HeadlessRunError>> {
     if let Some(read) = inputs {
         // Every input check runs before a run id is reserved or any record is written.
@@ -1937,8 +1971,11 @@ async fn execute_headless_run(
         };
         apply_env_overrides(&mut workflow, env_overrides);
         if args.allow_local_effects {
-            let provider =
-                match headless::local_authority::LocalExactWorkflowAuthorityProvider::for_workflow(&workflow, run_id) {
+            let provider = match headless::local_authority::LocalExactWorkflowAuthorityProvider::for_workflow_with_roots(
+                &workflow,
+                run_id,
+                root_bindings.clone(),
+            ) {
                 Ok(provider) => provider,
                 Err(error) => {
                     eprintln!("Run failed: local authority binding failed: {error}");
@@ -1965,6 +2002,17 @@ async fn run_headless_command(app_config: &config::AppConfig, catalog_root: &Pat
             return ExitCode::FAILURE;
         }
     };
+    let root_bindings = match parse_root_bindings(&args.root) {
+        Ok(bindings) => bindings,
+        Err(error) => {
+            eprintln!("Run failed: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    if !root_bindings.is_empty() && !args.allow_local_effects {
+        eprintln!("Run failed: --root requires --allow-local-effects");
+        return ExitCode::FAILURE;
+    }
     let search_attributes = match parse_search_attributes(&args.attr) {
         Ok(attrs) => attrs,
         Err(error) => {
@@ -1988,7 +2036,7 @@ async fn run_headless_command(app_config: &config::AppConfig, catalog_root: &Pat
             return ExitCode::FAILURE;
         }
     };
-    let Some(result) = execute_headless_run(&store, app_config, args, inputs, &env_overrides).await else {
+    let Some(result) = execute_headless_run(&store, app_config, args, inputs, &env_overrides, &root_bindings).await else {
         return ExitCode::FAILURE;
     };
 
@@ -4366,5 +4414,29 @@ mod tests {
 
         assert!(super::open_log_file(directory.path()).is_err());
         assert_eq!(std::fs::read(victim).expect("victim file reads"), b"keep");
+    }
+
+    #[test]
+    fn parse_root_bindings_accepts_valid_and_rejects_malformed_or_traversal() {
+        let ok = super::parse_root_bindings(&[
+            "audit=/tmp/kiln-ui-full-audit".to_string(),
+            "artifacts=/var/tmp/lattice-artifacts".to_string(),
+        ])
+        .expect("valid root bindings parse");
+        assert_eq!(ok.get("audit"), Some(&std::path::PathBuf::from("/tmp/kiln-ui-full-audit")));
+        assert_eq!(
+            ok.get("artifacts"),
+            Some(&std::path::PathBuf::from("/var/tmp/lattice-artifacts"))
+        );
+
+        assert!(super::parse_root_bindings(&["missing-eq".to_string()]).is_err());
+        assert!(super::parse_root_bindings(&["=empty-name".to_string()]).is_err());
+        assert!(super::parse_root_bindings(&["bad/name=/tmp".to_string()]).is_err());
+        assert!(super::parse_root_bindings(&["rel=relative/path".to_string()]).is_err());
+        assert!(super::parse_root_bindings(&["esc=/tmp/../etc".to_string()]).is_err());
+        assert!(
+            super::parse_root_bindings(&["dup=/tmp/a".to_string(), "dup=/tmp/b".to_string()])
+                .is_err()
+        );
     }
 }
