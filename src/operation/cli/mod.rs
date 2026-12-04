@@ -25,6 +25,8 @@ pub enum Command {
     Methods(MethodsArgs),
     /// Build one pure identity-bound invocation plan.
     Plan(Box<PlanArgs>),
+    /// Build one pure identity-bound invocation plan for `chaoscontrol.explore`.
+    PlanChaoscontrol(Box<PlanChaoscontrolArgs>),
     /// Preview or explicitly run one read-only invocation.
     Run(Box<RunArgs>),
     /// Preview or create one inert Nickel workflow source.
@@ -67,6 +69,16 @@ pub struct PlanArgs {
     pub arguments_json: String,
     #[arg(long)]
     pub executable: std::path::PathBuf,
+}
+
+#[derive(clap::Args, Debug)]
+pub struct PlanChaoscontrolArgs {
+    #[arg(long)]
+    pub executable: std::path::PathBuf,
+    #[arg(long)]
+    pub repository_root: std::path::PathBuf,
+    #[arg(long, default_value = "{}")]
+    pub arguments_json: String,
 }
 
 #[derive(clap::Args, Debug)]
@@ -129,15 +141,36 @@ pub fn admit_plan(input: PlanInput<'_>) -> Result<super::model::InvocationPlan, 
     Ok(admit_for_pack(input)?.plan)
 }
 
+/// Build one pure, effect-free `InvocationPlan` for the canonical `chaoscontrol.explore` profile.
+pub fn admit_chaoscontrol_plan(args: &PlanChaoscontrolArgs) -> Result<super::model::InvocationPlan, super::Error> {
+    let raw_catalog = crate::chaoscontrol::route::catalog(&args.executable)
+        .map_err(|error| super::Error::Invalid(error.to_string()))?;
+    let raw_instances = crate::chaoscontrol::route::instance(&raw_catalog, &args.repository_root)
+        .map_err(|error| super::Error::Invalid(error.to_string()))?;
+    let instance_id =
+        raw_instances.instances.first().map(|instance| instance.id.clone()).ok_or(super::Error::Encoding)?;
+    let catalog = super::catalog::validate(raw_catalog)?;
+    let mut instances = super::instance::validate(raw_instances, &catalog)?;
+    let instance = instances.remove(&instance_id).ok_or(super::Error::Encoding)?;
+    let admitted = admit_validated_with_runtime(
+        ValidatedPlanInput {
+            catalog,
+            instance,
+            method: crate::chaoscontrol::METHOD,
+            arguments_json: &args.arguments_json,
+            executable_path: &args.executable,
+        },
+        &crate::process::core::RuntimeConfig::default(),
+    )?;
+    crate::chaoscontrol::route::decode_arguments(&admitted.plan)
+        .map_err(|error| super::Error::Invalid(error.to_string()))?;
+    Ok(admitted.plan)
+}
+
 pub(crate) fn admit_for_pack(input: PlanInput<'_>) -> Result<AdmittedPlan, super::Error> {
     admit_for_pack_with_runtime(input, &crate::process::core::RuntimeConfig::default())
 }
 
-#[allow(
-    unknown_lints,
-    function_length,
-    reason = "one admission function keeps the exact catalog, instance, executable, policy, and preflight sequence visible"
-)]
 pub(crate) fn admit_for_pack_with_runtime(
     input: PlanInput<'_>,
     process_runtime: &crate::process::core::RuntimeConfig,
@@ -151,6 +184,37 @@ pub(crate) fn admit_for_pack_with_runtime(
             "operation instance is not present",
         )])
     })?;
+    admit_validated_with_runtime(
+        ValidatedPlanInput {
+            catalog,
+            instance,
+            method: input.method,
+            arguments_json: input.arguments_json,
+            executable_path: input.executable_path,
+        },
+        process_runtime,
+    )
+}
+
+struct ValidatedPlanInput<'a> {
+    catalog: super::model::ValidatedCatalog,
+    instance: super::model::ValidatedInstance,
+    method: &'a str,
+    arguments_json: &'a str,
+    executable_path: &'a std::path::Path,
+}
+
+#[allow(
+    unknown_lints,
+    function_length,
+    reason = "one admission function keeps the exact catalog, instance, executable, policy, and preflight sequence visible"
+)]
+fn admit_validated_with_runtime(
+    input: ValidatedPlanInput<'_>,
+    process_runtime: &crate::process::core::RuntimeConfig,
+) -> Result<AdmittedPlan, super::Error> {
+    let catalog = input.catalog;
+    let instance = input.instance;
     let operation_type = catalog.types.get(&instance.definition.type_id).ok_or(super::Error::Encoding)?;
     if !operation_type.definition.methods.iter().any(|method| method.name == input.method) {
         return Err(super::Error::Diagnostics(vec![super::diagnostic(

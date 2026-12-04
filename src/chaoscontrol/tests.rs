@@ -547,3 +547,82 @@ fn operation_plan_runtime_dispatch_and_workflow_dag_admission_succeed() {
     assert_eq!(plan_from_defaults.arguments["seed"], serde_json::json!(99));
     assert_eq!(plan_from_defaults.arguments["vms"], serde_json::json!(2));
 }
+
+#[test]
+fn plan_chaoscontrol_cli_matches_file_based_plan_and_fails_closed() {
+    #[derive(clap::Parser)]
+    struct TestCli {
+        #[command(flatten)]
+        args: crate::operation::cli::CommandArgs,
+    }
+
+    let fixture = make_fixture();
+    let arguments = valid_arguments_json(&fixture);
+    let expected_plan = admit_fixture_plan(&fixture, &arguments);
+
+    let parsed = <TestCli as clap::Parser>::try_parse_from([
+        "operation",
+        "plan-chaoscontrol",
+        "--executable",
+        fixture.executable.to_str().unwrap(),
+        "--repository-root",
+        fixture.repo_root.to_str().unwrap(),
+        "--arguments-json",
+        &arguments.to_string(),
+    ])
+    .expect("parse plan-chaoscontrol args");
+    let crate::operation::cli::Command::PlanChaoscontrol(plan_args) = parsed.args.command else {
+        panic!("expected PlanChaoscontrol command");
+    };
+
+    let one_shot_plan = crate::operation::cli::admit_chaoscontrol_plan(&plan_args).expect("admit_chaoscontrol_plan");
+    assert_eq!(one_shot_plan, expected_plan);
+
+    let (workflow, _) =
+        crate::operation::promotion::workflow_for_plan(&one_shot_plan, "chaoscontrol-one-shot").expect("promote");
+    assert!(crate::workflow_validation::validate_workflow(&workflow).is_empty());
+
+    let relative_root = crate::operation::cli::PlanChaoscontrolArgs {
+        executable: fixture.executable.clone(),
+        repository_root: PathBuf::from("relative/repo"),
+        arguments_json: arguments.to_string(),
+    };
+    assert!(crate::operation::cli::admit_chaoscontrol_plan(&relative_root).is_err());
+
+    let missing_args = crate::operation::cli::PlanChaoscontrolArgs {
+        executable: fixture.executable.clone(),
+        repository_root: fixture.repo_root.clone(),
+        arguments_json: "{}".to_string(),
+    };
+    assert!(crate::operation::cli::admit_chaoscontrol_plan(&missing_args).is_err());
+
+    let mut invalid_range = arguments.clone();
+    invalid_range["vms"] = serde_json::json!(9);
+    let bad_vms = crate::operation::cli::PlanChaoscontrolArgs {
+        executable: fixture.executable.clone(),
+        repository_root: fixture.repo_root.clone(),
+        arguments_json: invalid_range.to_string(),
+    };
+    assert!(crate::operation::cli::admit_chaoscontrol_plan(&bad_vms).is_err());
+
+    let non_exec = fixture._root.path().join("not-exec");
+    std::fs::write(&non_exec, b"not executable").expect("write non-exec");
+    let bad_exec = crate::operation::cli::PlanChaoscontrolArgs {
+        executable: non_exec,
+        repository_root: fixture.repo_root.clone(),
+        arguments_json: arguments.to_string(),
+    };
+    assert!(crate::operation::cli::admit_chaoscontrol_plan(&bad_exec).is_err());
+
+    #[cfg(unix)]
+    {
+        let repo_link = fixture._root.path().join("repo.link");
+        std::os::unix::fs::symlink(&fixture.repo_root, &repo_link).expect("symlink repo");
+        let symlink_root = crate::operation::cli::PlanChaoscontrolArgs {
+            executable: fixture.executable.clone(),
+            repository_root: repo_link,
+            arguments_json: arguments.to_string(),
+        };
+        assert!(crate::operation::cli::admit_chaoscontrol_plan(&symlink_root).is_err());
+    }
+}

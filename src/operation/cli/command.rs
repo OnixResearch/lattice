@@ -14,6 +14,7 @@ fn run_inner(app_config: &crate::config::AppConfig, args: &CommandArgs) -> Resul
         Command::Show(show) => render_show(show),
         Command::Methods(methods) => render_methods(methods),
         Command::Plan(plan_args) => print_json(&plan_from_args(plan_args)?.plan),
+        Command::PlanChaoscontrol(plan_args) => print_json(&admit_chaoscontrol_plan(plan_args)?),
         Command::Run(run_args) => run_invocation(app_config, run_args),
         Command::Promote(promote_args) => promote_invocation(promote_args),
     }
