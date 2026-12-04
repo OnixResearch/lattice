@@ -3,9 +3,10 @@
 //!
 //! Before dispatch it validates all arguments, checks that `kernel` and `initrd`
 //! are regular non-symlink files (verifying pinned BLAKE3 digests streamingly),
-//! prepares a non-symlink `output_dir` with `0700` permissions on Unix, and
+//! prepares a non-symlink output directory with `0700` permissions on Unix, and
 //! builds the exact CLI argv. After execution it parses and validates
-//! `chaoscontrol.run-summary.v1` fail-closed.
+//! `chaoscontrol.run-summary.v1` or `chaoscontrol.explorer-repeatability-gate.v1`
+//! fail-closed.
 
 const HASH_BUFFER_BYTES: usize = 65_536;
 const MAXIMUM_IMAGE_BYTES: u64 = 1_073_741_824;
@@ -14,7 +15,9 @@ const CLEAN_OUTCOME: &str = "clean";
 const ACCEPTED_CATALOG_STATUS: &str = "accepted";
 const SUCCESS_EXIT_CODE: i32 = 0;
 const BUGS_FOUND_EXIT_CODE: i32 = 1;
+const OPERATIONAL_EXIT_CODE: i32 = 2;
 const ASSERTION_FLOOR_EXIT_CODE: i32 = 3;
+const REPEATABILITY_RECEIPT_FILENAME: &str = "repeatability-receipt.json";
 #[cfg(unix)]
 const OUTPUT_DIR_MODE: u32 = 0o700;
 
@@ -48,11 +51,98 @@ pub struct RunSummary {
     pub total_edges: u64,
 }
 
+/// Operational exclusion reason mirrored from `chaoscontrol_explore::repeatability`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum RepeatabilityOperationalReason {
+    WatchdogFirings,
+    DiscardedBranches,
+    FailedBranches,
+}
+
+/// Mismatch reason mirrored from `chaoscontrol_explore::repeatability`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum RepeatabilityMismatchReason {
+    BranchCount,
+    BranchDigest,
+}
+
+/// Repeatability verdict mirrored from `chaoscontrol_explore::repeatability`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize)]
+#[serde(tag = "verdict", rename_all = "kebab-case", deny_unknown_fields)]
+pub enum RepeatabilityVerdict {
+    Match,
+    RoundCountMismatch {
+        first: usize,
+        second: usize,
+    },
+    Mismatch {
+        round: u64,
+        branch: Option<usize>,
+        reason: RepeatabilityMismatchReason,
+    },
+    Operational {
+        round: u64,
+        reason: RepeatabilityOperationalReason,
+    },
+    Unavailable {
+        round: u64,
+    },
+}
+
+/// Per-run facts mirrored from `chaoscontrol_explore::repeatability_gate::GateRunFacts`.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
+pub struct RepeatabilityRunFacts {
+    pub output: String,
+    pub checkpoint_digest: String,
+    pub rounds: usize,
+    pub branches: usize,
+    pub operational_rounds: usize,
+    pub unavailable_rounds: usize,
+}
+
+/// Recorded configuration mirrored from `chaoscontrol_explore::repeatability_gate::GateConfig`.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
+pub struct RepeatabilityGateConfig {
+    pub kernel: String,
+    pub initrd: String,
+    pub workload: String,
+    #[serde(default)]
+    pub extra_cmdline: Option<String>,
+    pub seed: u64,
+    pub rounds: u64,
+    pub branches: usize,
+    pub ticks: u64,
+    pub bootstrap_budget: u64,
+    pub vms: usize,
+}
+
+/// Typed projection of `chaoscontrol.explorer-repeatability-gate.v1` verified by [`observe`].
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
+pub struct RepeatabilityGateReceipt {
+    pub schema: String,
+    pub config: RepeatabilityGateConfig,
+    pub first: RepeatabilityRunFacts,
+    pub second: RepeatabilityRunFacts,
+    pub verdict: RepeatabilityVerdict,
+    pub non_claims: Vec<serde_json::Value>,
+}
+
 /// Validate artifacts and build the exact `chaoscontrol-explore` process request.
 pub fn process_request(
     plan: &crate::operation::InvocationPlan,
 ) -> Result<crate::agent_node::ProcessRequest, super::Error> {
-    let request = super::route::decode_arguments(plan)?;
+    match super::route::decode_plan(plan)? {
+        super::route::DecodedRequest::Run(request) => build_run_process_request(plan, request),
+        super::route::DecodedRequest::RepeatabilityGate(request) => build_repeatability_process_request(plan, request),
+    }
+}
+
+fn build_run_process_request(
+    plan: &crate::operation::InvocationPlan,
+    request: super::route::ExploreRequest,
+) -> Result<crate::agent_node::ProcessRequest, super::Error> {
     verify_regular_file(std::path::Path::new(&request.kernel), request.kernel_blake3.as_deref())?;
     verify_regular_file(std::path::Path::new(&request.initrd), request.initrd_blake3.as_deref())?;
     ensure_safe_output_dir(std::path::Path::new(&request.output_dir))?;
@@ -68,6 +158,79 @@ pub fn process_request(
         timeout_secs: plan.bounds.timeout_seconds,
         output_limit_bytes: plan.bounds.output_bytes,
     })
+}
+
+fn build_repeatability_process_request(
+    plan: &crate::operation::InvocationPlan,
+    request: super::route::RepeatabilityGateRequest,
+) -> Result<crate::agent_node::ProcessRequest, super::Error> {
+    verify_regular_file(std::path::Path::new(&request.kernel), request.kernel_blake3.as_deref())?;
+    verify_regular_file(std::path::Path::new(&request.initrd), request.initrd_blake3.as_deref())?;
+    ensure_safe_output_dir(std::path::Path::new(&request.output_root))?;
+    let trimmed_root = request.output_root.trim_end_matches('/');
+    let receipt_path = format!("{trimmed_root}/{REPEATABILITY_RECEIPT_FILENAME}");
+    ensure_absent_receipt_path(std::path::Path::new(&receipt_path))?;
+    let args = build_repeatability_argv(&request, receipt_path);
+    debug_assert_eq!(args.first().map(String::as_str), Some("repeatability-gate"));
+    debug_assert_eq!(args.last().map(String::as_str), Some("--json"));
+    Ok(crate::agent_node::ProcessRequest {
+        program: plan.runtime.executable_path.clone(),
+        args,
+        cwd: Some(request.repository_root),
+        env: std::collections::BTreeMap::new(),
+        stdin: Vec::new(),
+        timeout_secs: plan.bounds.timeout_seconds,
+        output_limit_bytes: plan.bounds.output_bytes,
+    })
+}
+
+fn build_repeatability_argv(request: &super::route::RepeatabilityGateRequest, receipt_path: String) -> Vec<String> {
+    let random_faults_flag = if request.random_faults { "true" } else { "false" };
+    let mut args = vec![
+        "repeatability-gate".to_string(),
+        "--kernel".to_string(),
+        request.kernel.clone(),
+        "--initrd".to_string(),
+        request.initrd.clone(),
+        "--workload".to_string(),
+        request.workload.clone(),
+        "--output-root".to_string(),
+        request.output_root.clone(),
+        "--receipt".to_string(),
+        receipt_path,
+        "--seed".to_string(),
+        request.seed.to_string(),
+        "--vms".to_string(),
+        request.vms.to_string(),
+        "--rounds".to_string(),
+        request.rounds.to_string(),
+        "--branches".to_string(),
+        request.branches.to_string(),
+        "--ticks".to_string(),
+        request.ticks.to_string(),
+        "--quantum".to_string(),
+        request.quantum.to_string(),
+        "--mode".to_string(),
+        request.mode.as_str().to_string(),
+        "--bootstrap-budget".to_string(),
+        request.bootstrap_budget.to_string(),
+        "--random-faults".to_string(),
+        random_faults_flag.to_string(),
+    ];
+    if let Some(ref cmdline) = request.extra_cmdline {
+        args.push("--extra-cmdline".to_string());
+        args.push(cmdline.clone());
+    }
+    args.push("--json".to_string());
+    args
+}
+
+fn ensure_absent_receipt_path(path: &std::path::Path) -> Result<(), super::Error> {
+    match std::fs::symlink_metadata(path) {
+        Ok(_) => Err(super::Error::UnsafeOutputDir),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(_) => Err(super::Error::UnsafeOutputDir),
+    }
 }
 
 fn build_argv(request: &super::route::ExploreRequest) -> Vec<String> {
@@ -202,17 +365,66 @@ pub fn observe(
     plan: &crate::operation::InvocationPlan,
     output: &crate::agent_node::ProcessOutput,
 ) -> crate::operation::runtime::Observation {
-    let Ok(request) = super::route::decode_arguments(plan) else {
-        return failed("chaoscontrol observation could not be bound to its invocation", output);
-    };
+    match super::route::decode_plan(plan) {
+        Ok(super::route::DecodedRequest::Run(request)) => observe_run(plan, &request, output),
+        Ok(super::route::DecodedRequest::RepeatabilityGate(request)) => {
+            observe_repeatability_gate(plan, &request, output)
+        }
+        Err(_) => failed("chaoscontrol observation could not be bound to its invocation", output),
+    }
+}
+
+fn observe_run(
+    plan: &crate::operation::InvocationPlan,
+    request: &super::route::ExploreRequest,
+    output: &crate::agent_node::ProcessOutput,
+) -> crate::operation::runtime::Observation {
     if let Some(failure) = check_exit_status(output) {
         return failure;
     }
+    let document = match parse_and_validate_json_document(plan, output) {
+        Ok(document) => document,
+        Err(failure) => return failure,
+    };
+    let Ok(summary) = serde_json::from_value::<RunSummary>(document.clone()) else {
+        return failed("chaoscontrol output does not match chaoscontrol.run-summary.v1", output);
+    };
+    if let Err(reason) = validate_summary(request, &summary) {
+        return failed(reason, output);
+    }
+    complete_observation(document, output, "chaoscontrol exploration observed as clean")
+}
+
+fn observe_repeatability_gate(
+    plan: &crate::operation::InvocationPlan,
+    request: &super::route::RepeatabilityGateRequest,
+    output: &crate::agent_node::ProcessOutput,
+) -> crate::operation::runtime::Observation {
+    if let Some(failure) = check_repeatability_exit_status(output) {
+        return failure;
+    }
+    let document = match parse_and_validate_json_document(plan, output) {
+        Ok(document) => document,
+        Err(failure) => return failure,
+    };
+    let Ok(receipt) = serde_json::from_value::<RepeatabilityGateReceipt>(document.clone()) else {
+        return failed("chaoscontrol output does not match chaoscontrol.explorer-repeatability-gate.v1", output);
+    };
+    if let Err(reason) = validate_repeatability_receipt(request, &receipt) {
+        return failed(reason, output);
+    }
+    complete_observation(document, output, "chaoscontrol repeatability gate observed as matching")
+}
+
+fn parse_and_validate_json_document(
+    plan: &crate::operation::InvocationPlan,
+    output: &crate::agent_node::ProcessOutput,
+) -> Result<serde_json::Value, crate::operation::runtime::Observation> {
     let Ok(document) = serde_json::from_slice::<serde_json::Value>(&output.stdout) else {
-        return failed("chaoscontrol output is malformed JSON", output);
+        return Err(failed("chaoscontrol output is malformed JSON", output));
     };
     if crate::operation::runtime::output_contains_prohibited_field(&document) {
-        return failed("chaoscontrol output contains prohibited secret or overclaim fields", output);
+        return Err(failed("chaoscontrol output contains prohibited secret or overclaim fields", output));
     }
     let contract_diagnostics = crate::operation::schema::validate_value(
         &plan.output_contract,
@@ -221,14 +433,16 @@ pub fn observe(
         crate::operation::model::DiagnosticCode::OutputRejected,
     );
     if !contract_diagnostics.is_empty() {
-        return failed("chaoscontrol output violates its declared contract", output);
+        return Err(failed("chaoscontrol output violates its declared contract", output));
     }
-    let Ok(summary) = serde_json::from_value::<RunSummary>(document.clone()) else {
-        return failed("chaoscontrol output does not match chaoscontrol.run-summary.v1", output);
-    };
-    if let Err(reason) = validate_summary(&request, &summary) {
-        return failed(reason, output);
-    }
+    Ok(document)
+}
+
+fn complete_observation(
+    document: serde_json::Value,
+    output: &crate::agent_node::ProcessOutput,
+    diagnostic: &str,
+) -> crate::operation::runtime::Observation {
     let Ok(identity) =
         crate::operation::identity::hash_value(crate::operation::runtime::OUTPUT_IDENTITY_DOMAIN, &document)
     else {
@@ -241,7 +455,7 @@ pub fn observe(
         output_identity: Some(identity),
         output_bytes: output.stdout.len(),
         stderr_bytes: output.stderr.len(),
-        diagnostic: "chaoscontrol exploration observed as clean".to_string(),
+        diagnostic: diagnostic.to_string(),
         redacted: true,
     }
 }
@@ -258,6 +472,58 @@ fn check_exit_status(output: &crate::agent_node::ProcessOutput) -> Option<crate:
         Some(code) => Some(failed(&format!("chaoscontrol exploration failed with exit code {code}"), output)),
         None => Some(failed("chaoscontrol exploration terminated without an exit status", output)),
     }
+}
+
+fn check_repeatability_exit_status(
+    output: &crate::agent_node::ProcessOutput,
+) -> Option<crate::operation::runtime::Observation> {
+    match output.status_code {
+        Some(SUCCESS_EXIT_CODE) => None,
+        Some(BUGS_FOUND_EXIT_CODE) => {
+            Some(failed("chaoscontrol repeatability gate failed with exit code 1 (mismatch)", output))
+        }
+        Some(OPERATIONAL_EXIT_CODE) => {
+            Some(failed("chaoscontrol repeatability gate failed with exit code 2 (operational exclusion)", output))
+        }
+        Some(ASSERTION_FLOOR_EXIT_CODE) => {
+            Some(failed("chaoscontrol repeatability gate failed with exit code 3 (unavailable digests)", output))
+        }
+        Some(code) => Some(failed(&format!("chaoscontrol repeatability gate failed with exit code {code}"), output)),
+        None => Some(failed("chaoscontrol repeatability gate terminated without an exit status", output)),
+    }
+}
+
+fn validate_repeatability_receipt(
+    request: &super::route::RepeatabilityGateRequest,
+    receipt: &RepeatabilityGateReceipt,
+) -> Result<(), &'static str> {
+    if receipt.schema != super::route::REPEATABILITY_GATE_SCHEMA {
+        return Err("chaoscontrol repeatability receipt schema is invalid");
+    }
+    if receipt.verdict != RepeatabilityVerdict::Match {
+        return Err("chaoscontrol repeatability receipt verdict is not match");
+    }
+    if receipt.first.rounds == 0 || receipt.first.rounds != receipt.second.rounds {
+        return Err("chaoscontrol repeatability receipt rounds are zero or mismatched");
+    }
+    if receipt.first.operational_rounds > 0 || receipt.second.operational_rounds > 0 {
+        return Err("chaoscontrol repeatability receipt reports operational rounds");
+    }
+    if receipt.first.unavailable_rounds > 0 || receipt.second.unavailable_rounds > 0 {
+        return Err("chaoscontrol repeatability receipt reports unavailable rounds");
+    }
+    if !crate::operation::identity::validate(&receipt.first.checkpoint_digest)
+        || !crate::operation::identity::validate(&receipt.second.checkpoint_digest)
+    {
+        return Err("chaoscontrol repeatability receipt checkpoint_digest is not a canonical BLAKE3 identity");
+    }
+    if receipt.config.workload != request.workload
+        || receipt.config.seed != request.seed
+        || receipt.config.rounds != request.rounds
+    {
+        return Err("chaoscontrol repeatability receipt config does not match admitted invocation");
+    }
+    Ok(())
 }
 
 fn validate_summary(request: &super::route::ExploreRequest, summary: &RunSummary) -> Result<(), &'static str> {

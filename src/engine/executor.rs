@@ -1457,7 +1457,7 @@ impl Executor {
     }
 
     // r[impl lattice.workflow_interchange.shell_success]
-    pub(crate) fn with_required_shell_success(mut self) -> Self {
+    pub fn with_required_shell_success(mut self) -> Self {
         self.require_successful_shells = true;
         self
     }

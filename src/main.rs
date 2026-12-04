@@ -1763,6 +1763,148 @@ fn collect_redacted_run_error_codes(store: &Store, run_id: lattice::engine::RunI
     codes.into_iter().collect()
 }
 
+fn collect_workflow_env_credential_keys(workflow: &lattice::engine::Workflow) -> Vec<String> {
+    let mut keys = std::collections::BTreeSet::new();
+    for refs in workflow.credentials.values() {
+        for reference in refs.env.values() {
+            if reference.provider == ENV_CREDENTIAL_PROVIDER_ID {
+                keys.insert(reference.key.clone());
+            }
+        }
+    }
+    for trigger in &workflow.triggers {
+        if let lattice::triggers::TriggerKind::Webhook(webhook) = &trigger.kind {
+            match &webhook.auth_policy {
+                lattice::triggers::WebhookAuthPolicy::NoAuthLocalOnly => {}
+                lattice::triggers::WebhookAuthPolicy::Bearer { secret_ref }
+                | lattice::triggers::WebhookAuthPolicy::Blake3Signature { secret_ref, .. } => {
+                    if secret_ref.provider == ENV_CREDENTIAL_PROVIDER_ID {
+                        keys.insert(secret_ref.key.clone());
+                    }
+                }
+            }
+        }
+    }
+    keys.into_iter().collect()
+}
+
+fn build_headless_snapshot_executor(
+    app_config: &config::AppConfig,
+    workflow: &lattice::engine::Workflow,
+    cancellation: std::sync::Arc<std::sync::atomic::AtomicBool>,
+) -> Result<lattice::engine::Executor, headless::HeadlessRunError> {
+    let agent_runtime = app_config.effective_agent_runtime();
+    let frontier_policy = app_config.frontier_capacity_policy().unwrap_or_else(|error| {
+        tracing::error!(?error, "invalid frontier policy, preserving serial execution");
+        lattice::engine::frontier::serial_capacity_policy()
+    });
+    let env_keys = collect_workflow_env_credential_keys(workflow);
+    let registry = app_config
+        .credential_registry(&env_keys, std::sync::Arc::clone(&cancellation))
+        .map_err(|error| {
+            headless::HeadlessRunError::Validation(vec![workflow_validation::WorkflowDiagnostic {
+                code: workflow_validation::WorkflowDiagnosticCode::RunnerRuntimeFailure,
+                severity: workflow_validation::DiagnosticSeverity::Fatal,
+                node_id: None,
+                port_id: None,
+                message: error.code().to_string(),
+            }])
+        })?;
+    if !app_config.credential_providers.is_empty() {
+        let diagnostics = workflow_validation::validate_workflow_with_credential_registry(workflow, &registry);
+        if workflow_validation::has_fatal_diagnostics(&diagnostics) {
+            return Err(headless::HeadlessRunError::Validation(workflow_validation::fatal_diagnostics(&diagnostics)));
+        }
+    }
+    let fallback_runtime = agent_runtime.clone();
+    let executor = match lattice::engine::Executor::new_with_agent_runtime_config(agent_runtime)
+        .with_frontier_policy(frontier_policy)
+    {
+        Ok(executor) => executor,
+        Err(error) => {
+            tracing::error!(?error, "validated frontier policy was rejected, preserving serial execution");
+            lattice::engine::Executor::new_with_agent_runtime_config(fallback_runtime)
+        }
+    };
+    Ok(executor
+        .with_credential_provider(Box::new(registry))
+        .with_required_shell_success()
+        .with_cancellation(cancellation))
+}
+
+async fn run_headless_snapshot_with_app_config(
+    store: &Store,
+    app_config: &config::AppConfig,
+    workflow: lattice::engine::Workflow,
+    run_id: lattice::engine::RunId,
+    authority_provider: &dyn lattice::engine::effect::execution::RunContextProvider,
+) -> Result<headless::HeadlessRunSummary, headless::HeadlessRunError> {
+    let diagnostics = workflow_validation::validate_workflow(&workflow);
+    if workflow_validation::has_fatal_diagnostics(&diagnostics) {
+        return Err(headless::HeadlessRunError::Validation(workflow_validation::fatal_diagnostics(&diagnostics)));
+    }
+    let cancellation = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let started_epoch_ms = chrono::Utc::now().timestamp_millis();
+    let workflow_catalog = std::sync::Arc::new(lattice::engine::WorkflowCatalogRepository::from_repository(store)?);
+    let subworkflow_shell = lattice::engine::RepositorySubworkflowRunnerShell::product(workflow_catalog);
+    let mut executor = build_headless_snapshot_executor(app_config, &workflow, cancellation)?
+        .with_subworkflow_runner_shell(Box::new(subworkflow_shell));
+    let authority = authority_provider.load(run_id, Some(store.clone())).map_err(|error| {
+        headless::HeadlessRunError::Validation(vec![workflow_validation::WorkflowDiagnostic {
+            code: workflow_validation::WorkflowDiagnosticCode::RunnerRuntimeFailure,
+            severity: workflow_validation::DiagnosticSeverity::Fatal,
+            node_id: None,
+            port_id: None,
+            message: error.to_string(),
+        }])
+    })?;
+    let cache = std::collections::HashMap::new();
+    let outcome = executor.run_authorized_until_approval(&workflow, &cache, &authority).await;
+    let observed_completion_order = executor.observed_completion_order().to_vec();
+    for step in &outcome.results {
+        if let lattice::engine::executor::NodeStatus::Completed { outputs, cached, .. } = &step.status
+            && !cached
+            && let Err(error) = store.put_cache(&step.input_hash, outputs)
+        {
+            tracing::warn!(error = %error, "failed to persist node result cache entry");
+        }
+    }
+    if let Some(suspension) = outcome.suspension {
+        let (summary, _request) = lattice::workflow::gate::shell::persist_suspension(
+            lattice::workflow::gate::shell::SuspensionCommitInput {
+                store,
+                workflow: &workflow,
+                run_id,
+                owner: lattice::store::RunOwner::Unscoped,
+                started_epoch_millis: started_epoch_ms,
+                observed_epoch_millis: chrono::Utc::now().timestamp_millis(),
+                results: &outcome.results,
+                suspension,
+                policy_decisions: executor.take_policy_decisions(),
+            },
+        )
+        .map_err(|error| headless::HeadlessRunError::Store(error.to_string()))?;
+        return Ok(summary);
+    }
+    let results = outcome.results;
+    let summary = headless::summarize_run(run_id, &workflow, &results);
+    let finished_epoch_ms = chrono::Utc::now().timestamp_millis();
+    let record = headless::run_record_from_summary(&summary, started_epoch_ms, Some(finished_epoch_ms));
+    let mut details = lattice::run::history::detail_record_from_results_with_completion_order(
+        run_id,
+        &workflow,
+        &results,
+        observed_completion_order,
+    );
+    lattice::workflow::decision::ledger::attach(&mut details, executor.take_policy_decisions());
+    store.save_run(&record)?;
+    store.save_run_details(&details)?;
+    let replay_events =
+        lattice::replay::replay_events_from_results(run_id, &workflow, &results, started_epoch_ms, Some(finished_epoch_ms));
+    store.save_run_replay_events(run_id, &replay_events)?;
+    Ok(summary)
+}
+
 /// Admit inputs when any were read, then reserve the run; without inputs, the run path and
 /// its records are unchanged. `None` means a failure was already reported.
 async fn execute_headless_run(
@@ -1794,13 +1936,6 @@ async fn execute_headless_run(
             }
         };
         apply_env_overrides(&mut workflow, env_overrides);
-        let request = headless::SnapshotRunRequest {
-            workflow: workflow.clone(),
-            run_id,
-            owner: lattice::store::RunOwner::Unscoped,
-            agent_runtime: app_config.effective_agent_runtime(),
-            cancellation: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
-        };
         if args.allow_local_effects {
             let provider =
                 match headless::local_authority::LocalExactWorkflowAuthorityProvider::for_workflow(&workflow, run_id) {
@@ -1810,18 +1945,10 @@ async fn execute_headless_run(
                     return None;
                 }
             };
-            return Some(
-                headless::run_workflow_snapshot_with_authority_provider_and_cancellation(store, request, &provider)
-                    .await
-                    .map(|outcome| outcome.summary),
-            );
+            return Some(run_headless_snapshot_with_app_config(store, app_config, workflow, run_id, &provider).await);
         }
         let provider = lattice::engine::effect::execution::UnavailableRunContextSource;
-        return Some(
-            headless::run_workflow_snapshot_with_authority_provider_and_cancellation(store, request, &provider)
-                .await
-                .map(|outcome| outcome.summary),
-        );
+        return Some(run_headless_snapshot_with_app_config(store, app_config, workflow, run_id, &provider).await);
     }
     Some(headless::run_saved_workflow_with_app_config(store, &args.workflow, run_id, app_config).await)
 }

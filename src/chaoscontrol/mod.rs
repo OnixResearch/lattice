@@ -3,10 +3,11 @@
 //!
 //! This module declares the closed operation contract, argument validation, and
 //! catalog/instance authoring (`route`), and implements the thin imperative
-//! process-request builder and fail-closed `chaoscontrol.run-summary.v1`
-//! observation classifier (`worker`). Admission, durable start, effect
-//! authority, process execution, and workflow scheduling remain with the
-//! existing operation and engine owners.
+//! process-request builder and fail-closed `chaoscontrol.run-summary.v1` /
+//! `chaoscontrol.explorer-repeatability-gate.v1` observation classifier
+//! (`worker`). Admission, durable start, effect authority, process execution,
+//! and workflow scheduling remain with the existing operation and engine
+//! owners.
 
 pub mod route;
 pub mod worker;
@@ -15,7 +16,10 @@ pub mod worker;
 mod tests;
 
 pub use route::BOUNDS;
+pub use route::ChaoscontrolMethod;
 pub use route::METHOD;
+pub use route::REPEATABILITY_GATE_METHOD;
+pub use route::REPEATABILITY_GATE_SCHEMA;
 pub use route::RUNTIME_KEY;
 pub use route::RUNTIME_KIND;
 pub use route::SUMMARY_SCHEMA;

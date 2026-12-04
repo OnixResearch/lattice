@@ -170,6 +170,12 @@ fn conflict(config: Option<&NodeConfig>) -> ConflictState {
 }
 
 fn operation_conflict(plan: &crate::operation::InvocationPlan) -> ConflictState {
+    if crate::chaoscontrol::route::uses_runtime(plan) {
+        return match crate::chaoscontrol::route::isolated_output_dir(plan) {
+            Some(dir) => ConflictState::Resolved(format!("chaoscontrol:output:{dir}")),
+            None => ConflictState::Unresolved,
+        };
+    }
     let Some(alias) = plan.target.get(OPERATION_RESOURCE_ALIAS).and_then(serde_json::Value::as_str) else {
         return ConflictState::Unresolved;
     };
@@ -234,5 +240,122 @@ mod tests {
         let reservation = reservation(Some(&config));
         assert_eq!(reservation.lane, PROCESS_LANE);
         assert_eq!(reservation.conflict, ConflictState::Unresolved);
+    }
+
+    fn chaoscontrol_plan(method: &str, args: serde_json::Value) -> crate::operation::InvocationPlan {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let repo = dir.path().join("repo");
+        std::fs::create_dir(&repo).expect("repo dir");
+        let exe = dir.path().join("chaoscontrol-explore");
+        std::fs::write(&exe, b"#!/bin/sh\nexit 0\n").expect("write exe");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).expect("chmod exe");
+        }
+        let mut plan = crate::operation::cli::admit_chaoscontrol_plan(&crate::operation::cli::PlanChaoscontrolArgs {
+            executable: exe,
+            repository_root: repo,
+            method: method.to_string(),
+            arguments_json: args.to_string(),
+        })
+        .expect("admit chaoscontrol plan");
+        // Keep plan self-contained after tempdir drops; frontier only inspects pure plan fields.
+        plan.runtime.executable_path = "/bin/true".to_string();
+        plan
+    }
+
+    fn run_args(output_dir: &str) -> serde_json::Value {
+        serde_json::json!({
+            "branches": 2,
+            "initrd": "/tmp/initrd.cpio",
+            "kernel": "/tmp/vmlinux",
+            "min_assertion_exercise": 0,
+            "mode": "hybrid",
+            "output_dir": output_dir,
+            "quantum": 100,
+            "random_faults": true,
+            "rounds": 2,
+            "seed": 42,
+            "ticks": 1000,
+            "vms": 2,
+        })
+    }
+
+    fn repeatability_args(output_root: &str) -> serde_json::Value {
+        serde_json::json!({
+            "bootstrap_budget": 1000,
+            "branches": 2,
+            "initrd": "/tmp/initrd.cpio",
+            "kernel": "/tmp/vmlinux",
+            "mode": "hybrid",
+            "output_root": output_root,
+            "quantum": 100,
+            "random_faults": true,
+            "rounds": 2,
+            "seed": 42,
+            "ticks": 1000,
+            "vms": 2,
+            "workload": "none",
+        })
+    }
+
+    #[test]
+    fn chaoscontrol_disjoint_and_colliding_output_dirs_resolve_conflicts_deterministically() {
+        let first = chaoscontrol_plan(crate::chaoscontrol::METHOD, run_args("/tmp/cc-out-a"));
+        let second = chaoscontrol_plan(crate::chaoscontrol::METHOD, run_args("/tmp/cc-out-b"));
+        let colliding = chaoscontrol_plan(crate::chaoscontrol::METHOD, run_args("/tmp/cc-out-a/"));
+
+        assert_eq!(operation_conflict(&first), ConflictState::Resolved("chaoscontrol:output:/tmp/cc-out-a".to_string()));
+        assert_eq!(operation_conflict(&second), ConflictState::Resolved("chaoscontrol:output:/tmp/cc-out-b".to_string()));
+        assert_eq!(operation_conflict(&first), operation_conflict(&colliding));
+        assert_ne!(operation_conflict(&first), operation_conflict(&second));
+
+        let rep_a = chaoscontrol_plan(crate::chaoscontrol::REPEATABILITY_GATE_METHOD, repeatability_args("/tmp/cc-rep-a"));
+        let rep_b = chaoscontrol_plan(crate::chaoscontrol::REPEATABILITY_GATE_METHOD, repeatability_args("/tmp/cc-rep-b"));
+        let rep_same = chaoscontrol_plan(crate::chaoscontrol::REPEATABILITY_GATE_METHOD, repeatability_args("/tmp/cc-rep-a"));
+        assert_eq!(
+            operation_conflict(&rep_a),
+            ConflictState::Resolved("chaoscontrol:output:/tmp/cc-rep-a".to_string())
+        );
+        assert_eq!(
+            operation_conflict(&rep_b),
+            ConflictState::Resolved("chaoscontrol:output:/tmp/cc-rep-b".to_string())
+        );
+        assert_eq!(operation_conflict(&rep_a), operation_conflict(&rep_same));
+        assert_ne!(operation_conflict(&rep_a), operation_conflict(&rep_b));
+
+        // Ready-frontier planner admits both disjoint chaoscontrol nodes simultaneously.
+        let policy = capacity_policy(2, &uniform_lane_limits(2)).expect("parallel policy");
+        let c1 = candidate(1, Some(&NodeConfig::Operation(Box::new(first.clone()))), ProductFacts {
+            is_suspended: false,
+            is_cancelled: false,
+        });
+        let c2 = candidate(2, Some(&NodeConfig::Operation(Box::new(second))), ProductFacts {
+            is_suspended: false,
+            is_cancelled: false,
+        });
+        let planned = lattice_core::scheduling::plan(&policy, &ActiveReservations::default(), &[c1.clone(), c2])
+            .expect("plan disjoint");
+        assert_eq!(planned.selected_nodes, vec![1, 2]);
+
+        // Colliding output_dir serializes fail-closed.
+        let c3 = candidate(3, Some(&NodeConfig::Operation(Box::new(colliding))), ProductFacts {
+            is_suspended: false,
+            is_cancelled: false,
+        });
+        let serialized = lattice_core::scheduling::plan(&policy, &ActiveReservations::default(), &[c1, c3])
+            .expect("plan colliding");
+        assert_eq!(serialized.selected_nodes, vec![1]);
+
+        // Malformed or relative/traversal output paths fail closed to Unresolved.
+        for bad in ["relative/path", "/tmp/a/../b", "/", ""] {
+            let mut tampered = first.clone();
+            tampered.arguments.insert("output_dir".to_string(), serde_json::json!(bad));
+            assert_eq!(operation_conflict(&tampered), ConflictState::Unresolved, "bad output_dir={bad:?}");
+        }
+        let mut missing = first;
+        missing.arguments.remove("output_dir");
+        assert_eq!(operation_conflict(&missing), ConflictState::Unresolved);
     }
 }

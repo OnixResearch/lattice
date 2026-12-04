@@ -4,6 +4,8 @@ use std::path::PathBuf;
 
 use super::Error;
 use super::METHOD;
+use super::REPEATABILITY_GATE_METHOD;
+use super::REPEATABILITY_GATE_SCHEMA;
 use super::RUNTIME_KEY;
 use super::RUNTIME_KIND;
 use super::SUMMARY_SCHEMA;
@@ -585,6 +587,7 @@ fn plan_chaoscontrol_cli_matches_file_based_plan_and_fails_closed() {
     let relative_root = crate::operation::cli::PlanChaoscontrolArgs {
         executable: fixture.executable.clone(),
         repository_root: PathBuf::from("relative/repo"),
+        method: METHOD.to_string(),
         arguments_json: arguments.to_string(),
     };
     assert!(crate::operation::cli::admit_chaoscontrol_plan(&relative_root).is_err());
@@ -592,6 +595,7 @@ fn plan_chaoscontrol_cli_matches_file_based_plan_and_fails_closed() {
     let missing_args = crate::operation::cli::PlanChaoscontrolArgs {
         executable: fixture.executable.clone(),
         repository_root: fixture.repo_root.clone(),
+        method: METHOD.to_string(),
         arguments_json: "{}".to_string(),
     };
     assert!(crate::operation::cli::admit_chaoscontrol_plan(&missing_args).is_err());
@@ -601,6 +605,7 @@ fn plan_chaoscontrol_cli_matches_file_based_plan_and_fails_closed() {
     let bad_vms = crate::operation::cli::PlanChaoscontrolArgs {
         executable: fixture.executable.clone(),
         repository_root: fixture.repo_root.clone(),
+        method: METHOD.to_string(),
         arguments_json: invalid_range.to_string(),
     };
     assert!(crate::operation::cli::admit_chaoscontrol_plan(&bad_vms).is_err());
@@ -610,6 +615,7 @@ fn plan_chaoscontrol_cli_matches_file_based_plan_and_fails_closed() {
     let bad_exec = crate::operation::cli::PlanChaoscontrolArgs {
         executable: non_exec,
         repository_root: fixture.repo_root.clone(),
+        method: METHOD.to_string(),
         arguments_json: arguments.to_string(),
     };
     assert!(crate::operation::cli::admit_chaoscontrol_plan(&bad_exec).is_err());
@@ -621,8 +627,360 @@ fn plan_chaoscontrol_cli_matches_file_based_plan_and_fails_closed() {
         let symlink_root = crate::operation::cli::PlanChaoscontrolArgs {
             executable: fixture.executable.clone(),
             repository_root: repo_link,
+            method: METHOD.to_string(),
             arguments_json: arguments.to_string(),
         };
         assert!(crate::operation::cli::admit_chaoscontrol_plan(&symlink_root).is_err());
     }
+}
+
+fn valid_repeatability_arguments_json(fixture: &Fixture) -> serde_json::Value {
+    serde_json::json!({
+        "bootstrap_budget": 5000,
+        "branches": 4,
+        "initrd": fixture.initrd.to_str().unwrap(),
+        "initrd_blake3": fixture.initrd_blake3,
+        "kernel": fixture.kernel.to_str().unwrap(),
+        "kernel_blake3": fixture.kernel_blake3,
+        "mode": "hybrid",
+        "output_root": fixture.output_dir.to_str().unwrap(),
+        "quantum": 1000,
+        "random_faults": true,
+        "rounds": 3,
+        "seed": 42,
+        "ticks": 2000,
+        "vms": 2,
+        "workload": "none",
+    })
+}
+
+fn admit_repeatability_fixture_plan(
+    fixture: &Fixture,
+    arguments: &serde_json::Value,
+) -> crate::operation::InvocationPlan {
+    crate::operation::cli::admit_plan(crate::operation::cli::PlanInput {
+        catalog_path: &fixture.catalog_path,
+        instances_path: &fixture.instances_path,
+        instance_id: "chaoscontrol-explore",
+        method: REPEATABILITY_GATE_METHOD,
+        arguments_json: &arguments.to_string(),
+        executable_path: &fixture.executable,
+    })
+    .expect("admit repeatability plan")
+}
+
+fn clean_repeatability_receipt(fixture: &Fixture) -> serde_json::Value {
+    serde_json::json!({
+        "schema": REPEATABILITY_GATE_SCHEMA,
+        "config": {
+            "kernel": fixture.kernel.to_str().unwrap(),
+            "initrd": fixture.initrd.to_str().unwrap(),
+            "workload": "none",
+            "extra_cmdline": "",
+            "seed": 42,
+            "rounds": 3,
+            "branches": 4,
+            "ticks": 2000,
+            "bootstrap_budget": 5000,
+            "vms": 2,
+            "quantum": 1000,
+            "mode": "hybrid",
+            "random_faults": true
+        },
+        "first": {
+            "output": format!("{}/none-first", fixture.output_dir.display()),
+            "checkpoint_digest": raw_blake3(b"checkpoint-first"),
+            "rounds": 3,
+            "branches": 12,
+            "operational_rounds": 0,
+            "unavailable_rounds": 0
+        },
+        "second": {
+            "output": format!("{}/none-second", fixture.output_dir.display()),
+            "checkpoint_digest": raw_blake3(b"checkpoint-second"),
+            "rounds": 3,
+            "branches": 12,
+            "operational_rounds": 0,
+            "unavailable_rounds": 0
+        },
+        "verdict": {
+            "verdict": "match"
+        },
+        "non_claims": [
+            "The receipt compares two bounded runs of one recorded configuration."
+        ]
+    })
+}
+
+#[test]
+fn catalog_declares_canonical_sorted_methods_and_rejects_dropping_one() {
+    let fixture = make_fixture();
+    let catalog = route::catalog(&fixture.executable).expect("catalog");
+    let method_names: Vec<&str> = catalog.types[0].methods.iter().map(|m| m.name.as_str()).collect();
+    assert_eq!(method_names, vec![REPEATABILITY_GATE_METHOD, METHOD]);
+
+    let mut dropped = catalog.clone();
+    dropped.types[0].methods.pop();
+    assert!(revalidate_mutated_catalog(dropped).is_err());
+
+    let mut swapped = catalog;
+    swapped.types[0].methods.swap(0, 1);
+    assert!(revalidate_mutated_catalog(swapped).is_err());
+}
+
+#[test]
+fn repeatability_gate_process_request_builds_exact_argv_and_refuses_existing_receipt() {
+    let fixture = make_fixture();
+    let mut args = valid_repeatability_arguments_json(&fixture);
+    args["extra_cmdline"] = serde_json::json!("raft_bug=none");
+
+    let plan = admit_repeatability_fixture_plan(&fixture, &args);
+    let request = worker::process_request(&plan).expect("repeatability process request");
+    let expected_receipt = format!("{}/repeatability-receipt.json", fixture.output_dir.display());
+
+    assert_eq!(request.program, fixture.executable.to_str().unwrap());
+    assert_eq!(request.cwd.as_deref(), fixture.repo_root.to_str());
+    assert!(request.env.is_empty());
+    assert!(request.stdin.is_empty());
+    assert_eq!(request.args, vec![
+        "repeatability-gate",
+        "--kernel",
+        fixture.kernel.to_str().unwrap(),
+        "--initrd",
+        fixture.initrd.to_str().unwrap(),
+        "--workload",
+        "none",
+        "--output-root",
+        fixture.output_dir.to_str().unwrap(),
+        "--receipt",
+        &expected_receipt,
+        "--seed",
+        "42",
+        "--vms",
+        "2",
+        "--rounds",
+        "3",
+        "--branches",
+        "4",
+        "--ticks",
+        "2000",
+        "--quantum",
+        "1000",
+        "--mode",
+        "hybrid",
+        "--bootstrap-budget",
+        "5000",
+        "--random-faults",
+        "true",
+        "--extra-cmdline",
+        "raft_bug=none",
+        "--json",
+    ]);
+
+    let metadata = std::fs::symlink_metadata(&fixture.output_dir).expect("output_root created");
+    assert!(metadata.is_dir());
+    assert!(!metadata.file_type().is_symlink());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        assert_eq!(metadata.permissions().mode() & 0o777, 0o700);
+    }
+
+    // Pre-existing receipt file must be refused fail-closed.
+    std::fs::write(&expected_receipt, b"{}").expect("write existing receipt");
+    assert_eq!(worker::process_request(&plan), Err(Error::UnsafeOutputDir));
+
+    // Symlink at receipt path (even dangling) must also be refused fail-closed.
+    #[cfg(unix)]
+    {
+        std::fs::remove_file(&expected_receipt).expect("remove receipt");
+        std::os::unix::fs::symlink("/nonexistent/target", &expected_receipt).expect("symlink receipt");
+        assert_eq!(worker::process_request(&plan), Err(Error::UnsafeOutputDir));
+    }
+}
+
+#[test]
+fn repeatability_gate_process_request_omits_optional_extra_cmdline_and_rejects_bad_args() {
+    let fixture = make_fixture();
+    let mut args = valid_repeatability_arguments_json(&fixture);
+    args["random_faults"] = serde_json::json!(false);
+    let plan = admit_repeatability_fixture_plan(&fixture, &args);
+    let request = worker::process_request(&plan).expect("repeatability process request");
+    assert!(!request.args.iter().any(|arg| arg == "--extra-cmdline"));
+    let rf_pos = request.args.iter().position(|arg| arg == "--random-faults").unwrap();
+    assert_eq!(request.args[rf_pos + 1], "false");
+    assert_eq!(request.args.last().map(String::as_str), Some("--json"));
+
+    let bad_cases = [
+        ("workload", serde_json::json!("")),
+        ("workload", serde_json::json!("..")),
+        ("workload", serde_json::json!("bad/slash")),
+        ("workload", serde_json::json!("bad space")),
+        ("workload", serde_json::json!("a".repeat(129))),
+        ("output_root", serde_json::json!("relative/root")),
+        ("output_root", serde_json::json!("/tmp/../escape")),
+        ("bootstrap_budget", serde_json::json!(99)),
+        ("mode", serde_json::json!("bogus")),
+    ];
+    for (key, bad_val) in bad_cases {
+        let mut mutated = valid_repeatability_arguments_json(&fixture);
+        mutated[key] = bad_val;
+        let plan = admit_repeatability_fixture_plan(&fixture, &mutated);
+        assert_eq!(worker::process_request(&plan), Err(Error::InvalidArguments), "key={key}");
+    }
+}
+
+#[test]
+fn repeatability_gate_observe_accepts_clean_match_and_fails_closed_on_divergence_or_operational_rounds() {
+    let fixture = make_fixture();
+    let plan = admit_repeatability_fixture_plan(&fixture, &valid_repeatability_arguments_json(&fixture));
+    let receipt = clean_repeatability_receipt(&fixture);
+    let stdout = serde_json::to_vec(&receipt).expect("encode receipt");
+
+    let obs = worker::observe(&plan, &process_output(Some(0), stdout.clone()));
+    assert_eq!(obs.class, crate::operation::runtime::ObservationClass::Completed);
+    assert_eq!(obs.output, Some(receipt.clone()));
+    let expected_identity =
+        crate::operation::identity::hash_value(crate::operation::runtime::OUTPUT_IDENTITY_DOMAIN, &receipt)
+            .expect("hash");
+    assert_eq!(obs.output_identity, Some(expected_identity));
+    assert!(obs.redacted);
+
+    // Non-zero or missing exit status fails closed even with clean JSON.
+    for exit_code in [Some(1), Some(2), Some(3), None] {
+        let failed = worker::observe(&plan, &process_output(exit_code, stdout.clone()));
+        assert_eq!(
+            failed.class,
+            crate::operation::runtime::ObservationClass::DeterministicFailure,
+            "exit_code={exit_code:?} must fail"
+        );
+        assert!(failed.output.is_none());
+        assert!(failed.output_identity.is_none());
+    }
+
+    // Malformed JSON fails closed.
+    let malformed = worker::observe(&plan, &process_output(Some(0), b"{bad".to_vec()));
+    assert_eq!(malformed.class, crate::operation::runtime::ObservationClass::DeterministicFailure);
+
+    type ReceiptMutation = fn(&mut serde_json::Value);
+    let mutations: [(&str, ReceiptMutation); 15] = [
+        ("wrong schema", |v| v["schema"] = serde_json::json!("chaoscontrol.explorer-repeatability-gate.v0")),
+        ("verdict mismatch", |v| {
+            v["verdict"] = serde_json::json!({"verdict": "mismatch", "round": 1, "branch": 0, "reason": "branch-digest"});
+        }),
+        ("verdict round-count-mismatch", |v| {
+            v["verdict"] = serde_json::json!({"verdict": "round-count-mismatch", "first": 3, "second": 2});
+        }),
+        ("verdict operational", |v| {
+            v["verdict"] = serde_json::json!({"verdict": "operational", "round": 1, "reason": "watchdog-firings"});
+        }),
+        ("verdict unavailable", |v| {
+            v["verdict"] = serde_json::json!({"verdict": "unavailable", "round": 1});
+        }),
+        ("verdict raw string instead of tagged object", |v| {
+            v["verdict"] = serde_json::json!("match");
+        }),
+        ("first.rounds == 0", |v| {
+            v["first"]["rounds"] = serde_json::json!(0);
+            v["second"]["rounds"] = serde_json::json!(0);
+        }),
+        ("first.rounds != second.rounds", |v| {
+            v["second"]["rounds"] = serde_json::json!(2);
+        }),
+        ("first.operational_rounds > 0", |v| {
+            v["first"]["operational_rounds"] = serde_json::json!(1);
+        }),
+        ("second.operational_rounds > 0", |v| {
+            v["second"]["operational_rounds"] = serde_json::json!(1);
+        }),
+        ("first.unavailable_rounds > 0", |v| {
+            v["first"]["unavailable_rounds"] = serde_json::json!(1);
+        }),
+        ("second.unavailable_rounds > 0", |v| {
+            v["second"]["unavailable_rounds"] = serde_json::json!(1);
+        }),
+        ("invalid checkpoint_digest", |v| {
+            v["first"]["checkpoint_digest"] = serde_json::json!("sha256:bad");
+        }),
+        ("mismatched config workload", |v| {
+            v["config"]["workload"] = serde_json::json!("other");
+        }),
+        ("prohibited overclaim field", |v| {
+            v["production_ready"] = serde_json::json!(true);
+        }),
+    ];
+
+    for (label, mutate) in mutations {
+        let mut doc = clean_repeatability_receipt(&fixture);
+        mutate(&mut doc);
+        let obs = worker::observe(&plan, &process_output(Some(0), serde_json::to_vec(&doc).unwrap()));
+        assert_eq!(
+            obs.class,
+            crate::operation::runtime::ObservationClass::DeterministicFailure,
+            "tampered repeatability receipt '{label}' must fail closed"
+        );
+        assert!(obs.output.is_none());
+        assert!(obs.output_identity.is_none());
+    }
+}
+
+#[test]
+fn plan_chaoscontrol_cli_supports_repeatability_gate_and_rejects_unknown_method() {
+    #[derive(clap::Parser)]
+    struct TestCli {
+        #[command(flatten)]
+        args: crate::operation::cli::CommandArgs,
+    }
+
+    let fixture = make_fixture();
+    let arguments = valid_repeatability_arguments_json(&fixture);
+    let expected_plan = admit_repeatability_fixture_plan(&fixture, &arguments);
+
+    let parsed = <TestCli as clap::Parser>::try_parse_from([
+        "operation",
+        "plan-chaoscontrol",
+        "--executable",
+        fixture.executable.to_str().unwrap(),
+        "--repository-root",
+        fixture.repo_root.to_str().unwrap(),
+        "--method",
+        REPEATABILITY_GATE_METHOD,
+        "--arguments-json",
+        &arguments.to_string(),
+    ])
+    .expect("parse plan-chaoscontrol --method repeatability_gate");
+    let crate::operation::cli::Command::PlanChaoscontrol(plan_args) = parsed.args.command else {
+        panic!("expected PlanChaoscontrol command");
+    };
+    assert_eq!(plan_args.method, REPEATABILITY_GATE_METHOD);
+
+    let one_shot_plan = crate::operation::cli::admit_chaoscontrol_plan(&plan_args).expect("admit repeatability plan");
+    assert_eq!(one_shot_plan, expected_plan);
+
+    let credentials = crate::credentials::EnvironmentCredentialProvider::from_current_env(&[]);
+    let prepared = crate::operation::runtime::prepare_process_request(&one_shot_plan, &credentials, None)
+        .expect("prepare repeatability request");
+    assert_eq!(prepared.process.args.first().map(String::as_str), Some("repeatability-gate"));
+
+    let stdout = serde_json::to_vec(&clean_repeatability_receipt(&fixture)).expect("encode receipt");
+    let observed = crate::operation::runtime::classify_process_output(
+        &one_shot_plan,
+        process_output(Some(0), stdout),
+        &prepared.secret_values,
+        None,
+    )
+    .expect("classify repeatability output");
+    assert_eq!(observed.class, crate::operation::runtime::ObservationClass::Completed);
+
+    let (workflow, _) = crate::operation::promotion::workflow_for_plan(&one_shot_plan, "chaoscontrol-repeatability")
+        .expect("promote repeatability");
+    assert!(crate::workflow_validation::validate_workflow(&workflow).is_empty());
+
+    let unknown_method = crate::operation::cli::PlanChaoscontrolArgs {
+        executable: fixture.executable.clone(),
+        repository_root: fixture.repo_root.clone(),
+        method: "unknown_method".to_string(),
+        arguments_json: arguments.to_string(),
+    };
+    assert!(crate::operation::cli::admit_chaoscontrol_plan(&unknown_method).is_err());
 }

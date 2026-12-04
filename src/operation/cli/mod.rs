@@ -77,6 +77,8 @@ pub struct PlanChaoscontrolArgs {
     pub executable: std::path::PathBuf,
     #[arg(long)]
     pub repository_root: std::path::PathBuf,
+    #[arg(long, default_value = crate::chaoscontrol::METHOD)]
+    pub method: String,
     #[arg(long, default_value = "{}")]
     pub arguments_json: String,
 }
@@ -143,6 +145,13 @@ pub fn admit_plan(input: PlanInput<'_>) -> Result<super::model::InvocationPlan, 
 
 /// Build one pure, effect-free `InvocationPlan` for the canonical `chaoscontrol.explore` profile.
 pub fn admit_chaoscontrol_plan(args: &PlanChaoscontrolArgs) -> Result<super::model::InvocationPlan, super::Error> {
+    let method = crate::chaoscontrol::ChaoscontrolMethod::parse(&args.method).ok_or_else(|| {
+        super::Error::Diagnostics(vec![super::diagnostic(
+            super::model::DiagnosticCode::MissingMethod,
+            "method",
+            "chaoscontrol method is not admitted by the closed profile",
+        )])
+    })?;
     let raw_catalog = crate::chaoscontrol::route::catalog(&args.executable)
         .map_err(|error| super::Error::Invalid(error.to_string()))?;
     let raw_instances = crate::chaoscontrol::route::instance(&raw_catalog, &args.repository_root)
@@ -156,13 +165,13 @@ pub fn admit_chaoscontrol_plan(args: &PlanChaoscontrolArgs) -> Result<super::mod
         ValidatedPlanInput {
             catalog,
             instance,
-            method: crate::chaoscontrol::METHOD,
+            method: method.as_str(),
             arguments_json: &args.arguments_json,
             executable_path: &args.executable,
         },
         &crate::process::core::RuntimeConfig::default(),
     )?;
-    crate::chaoscontrol::route::decode_arguments(&admitted.plan)
+    crate::chaoscontrol::route::decode_plan(&admitted.plan)
         .map_err(|error| super::Error::Invalid(error.to_string()))?;
     Ok(admitted.plan)
 }
