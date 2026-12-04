@@ -121,6 +121,7 @@ pub mod candidate;
 pub mod candidate_capture;
 pub mod candidate_worker;
 mod capability;
+pub mod chaoscontrol;
 pub mod checkpoint;
 pub mod config;
 pub mod content_identity;

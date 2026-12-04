@@ -1,0 +1,37 @@
+//! Opt-in deterministic simulation exploration profile (`chaoscontrol.explore`)
+//! on the existing guarded `process` operation route.
+//!
+//! This module declares the closed operation contract, argument validation, and
+//! catalog/instance authoring (`route`), and implements the thin imperative
+//! process-request builder and fail-closed `chaoscontrol.run-summary.v1`
+//! observation classifier (`worker`). Admission, durable start, effect
+//! authority, process execution, and workflow scheduling remain with the
+//! existing operation and engine owners.
+
+pub mod route;
+pub mod worker;
+
+#[cfg(test)]
+mod tests;
+
+pub use route::BOUNDS;
+pub use route::METHOD;
+pub use route::RUNTIME_KEY;
+pub use route::RUNTIME_KIND;
+pub use route::SUMMARY_SCHEMA;
+pub use route::TYPE_ID;
+
+/// Refusals of the `chaoscontrol.explore` operation profile.
+#[derive(Debug, thiserror::Error, Clone, PartialEq, Eq)]
+pub enum Error {
+    #[error("chaoscontrol invocation arguments are malformed or outside the closed contract")]
+    InvalidArguments,
+    #[error("chaoscontrol artifact is missing, linked, unbounded, or unreadable")]
+    ArtifactUnavailable,
+    #[error("chaoscontrol artifact content identity does not match the pinned BLAKE3 digest")]
+    IdentityMismatch,
+    #[error("chaoscontrol output directory is unsafe or could not be created")]
+    UnsafeOutputDir,
+    #[error("chaoscontrol catalog or instance could not be authored")]
+    CatalogAuthoring,
+}

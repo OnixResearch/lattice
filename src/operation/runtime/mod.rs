@@ -89,6 +89,9 @@ pub fn process_request_plan(
     if crate::inet::route::uses_runtime(plan) {
         return crate::inet::worker::process_request(plan).map_err(|_| deterministic("pure net artifacts changed"));
     }
+    if crate::chaoscontrol::route::uses_runtime(plan) {
+        return crate::chaoscontrol::worker::process_request(plan).map_err(|error| deterministic(&error.to_string()));
+    }
     if plan.runtime.kind != CAIRN_RUNTIME_KIND || plan.runtime.key != CAIRN_RUNTIME_KEY {
         return Err(deterministic("operation runtime binding is unsupported"));
     }
@@ -150,6 +153,9 @@ pub fn classify_process_output(
     }
     if crate::inet::route::uses_runtime(plan) {
         return Ok(crate::inet::worker::observe(plan, &output));
+    }
+    if crate::chaoscontrol::route::uses_runtime(plan) {
+        return Ok(crate::chaoscontrol::worker::observe(plan, &output));
     }
     if output.status_code != Some(SUCCESS_EXIT_CODE) {
         return Ok(deterministic_with_sizes("operation process returned a nonzero status", output_bytes, stderr_bytes));

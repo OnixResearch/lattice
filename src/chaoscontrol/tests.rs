@@ -1,0 +1,549 @@
+use std::collections::BTreeMap;
+use std::path::Path;
+use std::path::PathBuf;
+
+use super::Error;
+use super::METHOD;
+use super::RUNTIME_KEY;
+use super::RUNTIME_KIND;
+use super::SUMMARY_SCHEMA;
+use super::TYPE_ID;
+use super::route;
+use super::worker;
+
+struct Fixture {
+    _root: tempfile::TempDir,
+    repo_root: PathBuf,
+    executable: PathBuf,
+    kernel: PathBuf,
+    kernel_blake3: String,
+    initrd: PathBuf,
+    initrd_blake3: String,
+    output_dir: PathBuf,
+    catalog_path: PathBuf,
+    instances_path: PathBuf,
+}
+
+fn raw_blake3(bytes: &[u8]) -> String {
+    format!("b3:{}", blake3::hash(bytes).to_hex())
+}
+
+fn nickel_literal(value: &serde_json::Value) -> String {
+    match value {
+        serde_json::Value::Object(fields) => format!(
+            "{{{}}}",
+            fields
+                .iter()
+                .map(|(key, val)| format!("{} = {}", serde_json::to_string(key).unwrap(), nickel_literal(val)))
+                .collect::<Vec<_>>()
+                .join(",")
+        ),
+        serde_json::Value::Array(values) => {
+            format!("[{}]", values.iter().map(nickel_literal).collect::<Vec<_>>().join(","))
+        }
+        other => other.to_string(),
+    }
+}
+
+fn write_executable(path: &Path) {
+    std::fs::write(path, b"#!/bin/sh\nexit 0\n").expect("write executable");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).expect("chmod executable");
+    }
+}
+
+fn make_fixture() -> Fixture {
+    let root = tempfile::tempdir().expect("tempdir");
+    let repo_root = root.path().join("repo");
+    std::fs::create_dir(&repo_root).expect("repo dir");
+    let executable = root.path().join("chaoscontrol-explore");
+    write_executable(&executable);
+    let kernel = root.path().join("vmlinux");
+    let kernel_bytes = b"fake-deterministic-kernel-image";
+    std::fs::write(&kernel, kernel_bytes).expect("kernel");
+    let initrd = root.path().join("initrd.cpio");
+    let initrd_bytes = b"fake-deterministic-initrd-archive";
+    std::fs::write(&initrd, initrd_bytes).expect("initrd");
+    let output_dir = root.path().join("run-output");
+
+    let catalog = route::catalog(&executable).expect("catalog");
+    let instances = route::instance(&catalog, &repo_root).expect("instance");
+    let catalog_path = root.path().join("catalog.ncl");
+    let instances_path = root.path().join("instances.ncl");
+    std::fs::write(&catalog_path, nickel_literal(&serde_json::to_value(&catalog).expect("catalog json")))
+        .expect("write catalog");
+    std::fs::write(&instances_path, nickel_literal(&serde_json::to_value(&instances).expect("instances json")))
+        .expect("write instances");
+
+    Fixture {
+        _root: root,
+        repo_root,
+        executable,
+        kernel,
+        kernel_blake3: raw_blake3(kernel_bytes),
+        initrd,
+        initrd_blake3: raw_blake3(initrd_bytes),
+        output_dir,
+        catalog_path,
+        instances_path,
+    }
+}
+
+fn valid_arguments_json(fixture: &Fixture) -> serde_json::Value {
+    serde_json::json!({
+        "branches": 4,
+        "initrd": fixture.initrd.to_str().unwrap(),
+        "initrd_blake3": fixture.initrd_blake3,
+        "kernel": fixture.kernel.to_str().unwrap(),
+        "kernel_blake3": fixture.kernel_blake3,
+        "min_assertion_exercise": 2,
+        "mode": "hybrid",
+        "output_dir": fixture.output_dir.to_str().unwrap(),
+        "quantum": 1000,
+        "random_faults": true,
+        "rounds": 10,
+        "seed": 42,
+        "ticks": 5000,
+        "vms": 2,
+    })
+}
+
+fn admit_fixture_plan(fixture: &Fixture, arguments: &serde_json::Value) -> crate::operation::InvocationPlan {
+    crate::operation::cli::admit_plan(crate::operation::cli::PlanInput {
+        catalog_path: &fixture.catalog_path,
+        instances_path: &fixture.instances_path,
+        instance_id: "chaoscontrol-explore",
+        method: METHOD,
+        arguments_json: &arguments.to_string(),
+        executable_path: &fixture.executable,
+    })
+    .expect("admit plan")
+}
+
+fn clean_summary(fixture: &Fixture) -> serde_json::Value {
+    serde_json::json!({
+        "assertion_catalog_status": "accepted",
+        "assertion_floor_failures": 0,
+        "assertions_failed": 0,
+        "assertions_passed": 12,
+        "assertions_total": 12,
+        "assertions_unexercised": 0,
+        "bugs_found": 0,
+        "collision_safe_assertion_evidence": true,
+        "distinct_failing_assertions": 0,
+        "exit_code": 0,
+        "exploration_mode": "hybrid",
+        "frontier_policy": "coverage_guided",
+        "initrd_blake3": fixture.initrd_blake3,
+        "kernel_blake3": fixture.kernel_blake3,
+        "liveness_gaps_count": 0,
+        "min_assertion_exercise": 2,
+        "non_claims": [
+            "bounded exploration proves absence of bugs only within explored schedules"
+        ],
+        "num_vms": 2,
+        "outcome": "clean",
+        "random_faults": true,
+        "rounds_completed": 10,
+        "schema": SUMMARY_SCHEMA,
+        "seed": 42,
+        "total_branches": 40,
+        "total_edges": 1280
+    })
+}
+
+fn process_output(status_code: Option<i32>, stdout: Vec<u8>) -> crate::agent_node::ProcessOutput {
+    crate::agent_node::ProcessOutput {
+        status_code,
+        stdout,
+        stderr: Vec::new(),
+    }
+}
+
+fn revalidate_mutated_catalog(
+    mut catalog: crate::operation::Catalog,
+) -> Result<crate::operation::ValidatedCatalog, crate::operation::Error> {
+    let definition = &mut catalog.types[0];
+    definition.revision = crate::operation::identity::type_revision(definition).expect("revision");
+    crate::operation::catalog::validate(catalog)
+}
+
+#[test]
+fn canonical_catalog_passes_admission_and_requirements_validate() {
+    let fixture = make_fixture();
+    assert!(route::requirements().validate().is_ok());
+
+    let catalog = route::catalog(&fixture.executable).expect("catalog");
+    let validated = crate::operation::catalog::validate(catalog.clone()).expect("validate canonical catalog");
+    assert!(validated.types.contains_key(TYPE_ID));
+
+    let instances = route::instance(&catalog, &fixture.repo_root).expect("instance");
+    let validated_instances = crate::operation::instance::validate(instances, &validated).expect("validate instance");
+    assert!(validated_instances.contains_key("chaoscontrol-explore"));
+}
+
+#[test]
+fn catalog_admission_rejects_mutated_capabilities_methods_requirements_and_bounds() {
+    let fixture = make_fixture();
+    let base = route::catalog(&fixture.executable).expect("catalog");
+
+    let mut mutated_caps = base.clone();
+    mutated_caps.types[0].capabilities.push(crate::operation::model::CapabilityClass::FileRead);
+    assert!(revalidate_mutated_catalog(mutated_caps).is_err());
+
+    let mut mutated_method_name = base.clone();
+    mutated_method_name.types[0].methods[0].name = "explore".to_string();
+    assert!(revalidate_mutated_catalog(mutated_method_name).is_err());
+
+    let mut mutated_side_effect = base.clone();
+    mutated_side_effect.types[0].methods[0].side_effect = crate::operation::model::SideEffectClass::Mutation;
+    assert!(revalidate_mutated_catalog(mutated_side_effect).is_err());
+
+    let mut mutated_network = base.clone();
+    mutated_network.types[0].execution_requirements.network =
+        crate::operation::backend::NetworkPosture::NetworkAllowlisted;
+    assert!(revalidate_mutated_catalog(mutated_network).is_err());
+
+    let mut mutated_bounds = base.clone();
+    mutated_bounds.types[0].bounds.timeout_seconds = 120;
+    assert!(revalidate_mutated_catalog(mutated_bounds).is_err());
+
+    let mut mutated_creds = base;
+    mutated_creds.types[0].credential_bindings.push(crate::operation::model::CredentialBinding {
+        name: "extra".to_string(),
+        required: false,
+        allow_field: false,
+    });
+    assert!(revalidate_mutated_catalog(mutated_creds).is_err());
+}
+
+#[test]
+fn process_request_builds_exact_argv_and_creates_private_output_dir() {
+    let fixture = make_fixture();
+    let mut args = valid_arguments_json(&fixture);
+    args["bootstrap_budget"] = serde_json::json!(2048);
+    args["extra_cmdline"] = serde_json::json!("console=ttyS0 panic=1");
+
+    let plan = admit_fixture_plan(&fixture, &args);
+    let request = worker::process_request(&plan).expect("process request");
+
+    assert_eq!(request.program, fixture.executable.to_str().unwrap());
+    assert_eq!(request.cwd.as_deref(), fixture.repo_root.to_str());
+    assert!(request.env.is_empty());
+    assert!(request.stdin.is_empty());
+    assert_eq!(request.timeout_secs, route::BOUNDS.timeout_seconds);
+    assert_eq!(request.output_limit_bytes, route::BOUNDS.output_bytes);
+    assert_eq!(request.args, vec![
+        "run",
+        "--kernel",
+        fixture.kernel.to_str().unwrap(),
+        "--initrd",
+        fixture.initrd.to_str().unwrap(),
+        "--output",
+        fixture.output_dir.to_str().unwrap(),
+        "--seed",
+        "42",
+        "--vms",
+        "2",
+        "--rounds",
+        "10",
+        "--branches",
+        "4",
+        "--ticks",
+        "5000",
+        "--quantum",
+        "1000",
+        "--mode",
+        "hybrid",
+        "--min-assertion-exercise",
+        "2",
+        "--random-faults",
+        "true",
+        "--bootstrap-budget",
+        "2048",
+        "--extra-cmdline",
+        "console=ttyS0 panic=1",
+        "--json",
+    ]);
+
+    let metadata = std::fs::symlink_metadata(&fixture.output_dir).expect("output_dir created");
+    assert!(metadata.is_dir());
+    assert!(!metadata.file_type().is_symlink());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        assert_eq!(metadata.permissions().mode() & 0o777, 0o700);
+    }
+}
+
+#[test]
+fn process_request_omits_optional_flags_when_absent() {
+    let fixture = make_fixture();
+    let mut args = valid_arguments_json(&fixture);
+    args["random_faults"] = serde_json::json!(false);
+    args.as_object_mut().unwrap().remove("kernel_blake3");
+    args.as_object_mut().unwrap().remove("initrd_blake3");
+
+    let plan = admit_fixture_plan(&fixture, &args);
+    let request = worker::process_request(&plan).expect("process request");
+
+    assert!(!request.args.iter().any(|arg| arg == "--bootstrap-budget"));
+    assert!(!request.args.iter().any(|arg| arg == "--extra-cmdline"));
+    let rf_pos = request.args.iter().position(|arg| arg == "--random-faults").unwrap();
+    assert_eq!(request.args[rf_pos + 1], "false");
+    assert_eq!(request.args.last().map(String::as_str), Some("--json"));
+}
+
+#[cfg(unix)]
+#[test]
+fn process_request_refuses_symlinks_for_kernel_initrd_and_output_dir() {
+    let fixture = make_fixture();
+
+    let kernel_link = fixture._root.path().join("kernel.link");
+    std::os::unix::fs::symlink(&fixture.kernel, &kernel_link).expect("symlink kernel");
+    let mut args = valid_arguments_json(&fixture);
+    args["kernel"] = serde_json::json!(kernel_link.to_str().unwrap());
+    let plan = admit_fixture_plan(&fixture, &args);
+    assert_eq!(worker::process_request(&plan), Err(Error::ArtifactUnavailable));
+
+    let initrd_link = fixture._root.path().join("initrd.link");
+    std::os::unix::fs::symlink(&fixture.initrd, &initrd_link).expect("symlink initrd");
+    let mut args = valid_arguments_json(&fixture);
+    args["initrd"] = serde_json::json!(initrd_link.to_str().unwrap());
+    let plan = admit_fixture_plan(&fixture, &args);
+    assert_eq!(worker::process_request(&plan), Err(Error::ArtifactUnavailable));
+
+    let real_out = fixture._root.path().join("real-out");
+    std::fs::create_dir(&real_out).expect("real out");
+    let out_link = fixture._root.path().join("out.link");
+    std::os::unix::fs::symlink(&real_out, &out_link).expect("symlink out");
+    let mut args = valid_arguments_json(&fixture);
+    args["output_dir"] = serde_json::json!(out_link.to_str().unwrap());
+    let plan = admit_fixture_plan(&fixture, &args);
+    assert_eq!(worker::process_request(&plan), Err(Error::UnsafeOutputDir));
+}
+
+#[test]
+fn process_request_refuses_blake3_mismatch_and_traversal_and_invalid_ranges() {
+    let fixture = make_fixture();
+
+    let wrong_digest = raw_blake3(b"different-bytes");
+    let mut bad_kernel_hash = valid_arguments_json(&fixture);
+    bad_kernel_hash["kernel_blake3"] = serde_json::json!(wrong_digest);
+    let plan = admit_fixture_plan(&fixture, &bad_kernel_hash);
+    assert_eq!(worker::process_request(&plan), Err(Error::IdentityMismatch));
+
+    let mut bad_initrd_hash = valid_arguments_json(&fixture);
+    bad_initrd_hash["initrd_blake3"] = serde_json::json!(raw_blake3(b"other-initrd"));
+    let plan = admit_fixture_plan(&fixture, &bad_initrd_hash);
+    assert_eq!(worker::process_request(&plan), Err(Error::IdentityMismatch));
+
+    let traversal_cases = [
+        ("output_dir", serde_json::json!(format!("{}/../escape", fixture.repo_root.display()))),
+        ("output_dir", serde_json::json!("relative/output")),
+        ("kernel", serde_json::json!("relative/vmlinux")),
+        ("vms", serde_json::json!(0)),
+        ("vms", serde_json::json!(9)),
+        ("rounds", serde_json::json!(0)),
+        ("rounds", serde_json::json!(10_001)),
+        ("branches", serde_json::json!(0)),
+        ("branches", serde_json::json!(65)),
+        ("ticks", serde_json::json!(0)),
+        ("quantum", serde_json::json!(0)),
+        ("min_assertion_exercise", serde_json::json!(1_001)),
+        ("bootstrap_budget", serde_json::json!(99)),
+        ("bootstrap_budget", serde_json::json!(1_000_001)),
+        ("mode", serde_json::json!("unknown-mode")),
+        ("seed", serde_json::json!(-1)),
+        ("extra_cmdline", serde_json::json!("ok\ninjected")),
+        ("extra_cmdline", serde_json::json!("a".repeat(513))),
+        ("kernel_blake3", serde_json::json!("sha256:0000")),
+    ];
+
+    for (key, bad_value) in traversal_cases {
+        let mut args = valid_arguments_json(&fixture);
+        args[key] = bad_value;
+        let plan = admit_fixture_plan(&fixture, &args);
+        assert_eq!(
+            worker::process_request(&plan),
+            Err(Error::InvalidArguments),
+            "expected InvalidArguments for key {key}"
+        );
+    }
+}
+
+#[test]
+fn observe_accepts_clean_summary_and_computes_output_identity() {
+    let fixture = make_fixture();
+    let plan = admit_fixture_plan(&fixture, &valid_arguments_json(&fixture));
+    let mut summary = clean_summary(&fixture);
+    summary["extra_telemetry"] = serde_json::json!({"elapsed_ms": 1234});
+    let stdout = serde_json::to_vec(&summary).expect("encode summary");
+
+    let observation = worker::observe(&plan, &process_output(Some(0), stdout));
+    assert_eq!(observation.class, crate::operation::runtime::ObservationClass::Completed);
+    assert_eq!(observation.output, Some(summary.clone()));
+    let expected_identity =
+        crate::operation::identity::hash_value(crate::operation::runtime::OUTPUT_IDENTITY_DOMAIN, &summary)
+            .expect("hash");
+    assert_eq!(observation.output_identity, Some(expected_identity));
+    assert!(observation.redacted);
+}
+
+#[test]
+fn observe_fails_closed_on_nonzero_exit_tampered_summary_and_malformed_json() {
+    let fixture = make_fixture();
+    let plan = admit_fixture_plan(&fixture, &valid_arguments_json(&fixture));
+    let clean_bytes = serde_json::to_vec(&clean_summary(&fixture)).expect("encode");
+
+    for exit_code in [Some(1), Some(2), Some(3), None] {
+        let obs = worker::observe(&plan, &process_output(exit_code, clean_bytes.clone()));
+        assert_eq!(
+            obs.class,
+            crate::operation::runtime::ObservationClass::DeterministicFailure,
+            "exit_code={exit_code:?} must fail"
+        );
+        assert!(obs.output.is_none());
+        assert!(obs.output_identity.is_none());
+        assert!(obs.redacted);
+    }
+
+    let malformed = worker::observe(&plan, &process_output(Some(0), b"{not-json".to_vec()));
+    assert_eq!(malformed.class, crate::operation::runtime::ObservationClass::DeterministicFailure);
+
+    type SummaryMutation = fn(&mut serde_json::Value);
+    let mutations: [(&str, SummaryMutation); 16] = [
+        ("bugs_found=1", |v| v["bugs_found"] = serde_json::json!(1)),
+        ("distinct_failing_assertions=1", |v| {
+            v["distinct_failing_assertions"] = serde_json::json!(1);
+        }),
+        ("liveness_gaps_count=1", |v| {
+            v["liveness_gaps_count"] = serde_json::json!(1);
+        }),
+        ("assertion_floor_failures=1", |v| {
+            v["assertion_floor_failures"] = serde_json::json!(1);
+        }),
+        ("assertions_failed=1", |v| {
+            v["assertions_failed"] = serde_json::json!(1);
+        }),
+        ("assertions_total=0", |v| {
+            v["assertions_total"] = serde_json::json!(0);
+        }),
+        ("collision_safe=false", |v| {
+            v["collision_safe_assertion_evidence"] = serde_json::json!(false);
+        }),
+        ("catalog_status=rejected", |v| {
+            v["assertion_catalog_status"] = serde_json::json!("rejected");
+        }),
+        ("exit_code=1", |v| v["exit_code"] = serde_json::json!(1)),
+        ("outcome=failed", |v| v["outcome"] = serde_json::json!("failed")),
+        ("wrong schema", |v| {
+            v["schema"] = serde_json::json!("chaoscontrol.run-summary.v0");
+        }),
+        ("mismatched kernel_blake3", |v| {
+            v["kernel_blake3"] = serde_json::json!(raw_blake3(b"other-kernel"));
+        }),
+        ("mismatched initrd_blake3", |v| {
+            v["initrd_blake3"] = serde_json::json!(raw_blake3(b"other-initrd"));
+        }),
+        ("missing initrd_blake3 when pinned", |v| {
+            v.as_object_mut().unwrap().remove("initrd_blake3");
+        }),
+        ("prohibited overclaim field", |v| {
+            v["production_ready"] = serde_json::json!(true);
+        }),
+        ("missing required field", |v| {
+            v.as_object_mut().unwrap().remove("seed");
+        }),
+    ];
+
+    for (label, mutate) in mutations {
+        let mut doc = clean_summary(&fixture);
+        mutate(&mut doc);
+        let obs = worker::observe(&plan, &process_output(Some(0), serde_json::to_vec(&doc).unwrap()));
+        assert_eq!(
+            obs.class,
+            crate::operation::runtime::ObservationClass::DeterministicFailure,
+            "tampered case '{label}' must fail closed"
+        );
+        assert!(obs.output.is_none());
+        assert!(obs.output_identity.is_none());
+        assert!(obs.redacted);
+    }
+}
+
+#[test]
+fn operation_plan_runtime_dispatch_and_workflow_dag_admission_succeed() {
+    let fixture = make_fixture();
+    let plan = admit_fixture_plan(&fixture, &valid_arguments_json(&fixture));
+
+    assert_eq!(plan.type_id, TYPE_ID);
+    assert_eq!(plan.runtime.kind, RUNTIME_KIND);
+    assert_eq!(plan.runtime.key, RUNTIME_KEY);
+
+    let credentials = crate::credentials::EnvironmentCredentialProvider::from_current_env(&[]);
+    let prepared =
+        crate::operation::runtime::prepare_process_request(&plan, &credentials, None).expect("prepare_process_request");
+    assert_eq!(prepared.process.program, fixture.executable.to_str().unwrap());
+    assert_eq!(prepared.process.args.first().map(String::as_str), Some("run"));
+
+    let stdout = serde_json::to_vec(&clean_summary(&fixture)).expect("encode");
+    let observed = crate::operation::runtime::classify_process_output(
+        &plan,
+        process_output(Some(0), stdout),
+        &prepared.secret_values,
+        None,
+    )
+    .expect("classify_process_output");
+    assert_eq!(observed.class, crate::operation::runtime::ObservationClass::Completed);
+    assert!(observed.output_identity.is_some());
+
+    let (workflow, node_id) =
+        crate::operation::promotion::workflow_for_plan(&plan, "chaoscontrol-smoke").expect("workflow_for_plan");
+    let build = crate::engine::runner::build_runner_plan(&workflow);
+    assert!(build.diagnostics.is_empty(), "build diagnostics: {:?}", build.diagnostics);
+    let runner_plan = build.plan.expect("runner plan");
+    assert_eq!(runner_plan.nodes.len(), 1);
+    assert_eq!(runner_plan.nodes[0].id, node_id.0);
+    assert_eq!(runner_plan.nodes[0].kind, "Operation");
+    assert_eq!(runner_plan.nodes[0].runtime.kind, RUNTIME_KIND);
+    assert_eq!(runner_plan.nodes[0].runtime.key, RUNTIME_KEY);
+
+    assert!(matches!(
+        crate::engine::runner::admit_runner_plan(&runner_plan),
+        crate::engine::runner::RunnerAdmission::Accepted { .. }
+    ));
+    let binding_diags = crate::engine::runner::validate_runtime_bindings(
+        &runner_plan,
+        &crate::engine::runner::builtin_runtime_registry(),
+    );
+    assert!(binding_diags.is_empty(), "binding diagnostics: {binding_diags:?}");
+    let policy_diags = crate::engine::runner::validate_runtime_policies(&runner_plan);
+    assert!(policy_diags.is_empty(), "policy diagnostics: {policy_diags:?}");
+
+    let validation = crate::workflow_validation::validate_workflow(&workflow);
+    assert!(validation.is_empty(), "workflow validation diagnostics: {validation:?}");
+
+    let defaults_map: BTreeMap<String, serde_json::Value> =
+        serde_json::from_value(valid_arguments_json(&fixture)).expect("defaults map");
+    let mut instances_with_defaults =
+        route::instance(&route::catalog(&fixture.executable).unwrap(), &fixture.repo_root).unwrap();
+    instances_with_defaults.instances[0].method_defaults.insert(METHOD.to_string(), defaults_map);
+    let defaults_instances_path = fixture._root.path().join("instances-defaults.ncl");
+    std::fs::write(&defaults_instances_path, nickel_literal(&serde_json::to_value(&instances_with_defaults).unwrap()))
+        .expect("write instances with defaults");
+
+    let plan_from_defaults = crate::operation::cli::admit_plan(crate::operation::cli::PlanInput {
+        catalog_path: &fixture.catalog_path,
+        instances_path: &defaults_instances_path,
+        instance_id: "chaoscontrol-explore",
+        method: METHOD,
+        arguments_json: r#"{"seed": 99}"#,
+        executable_path: &fixture.executable,
+    })
+    .expect("admit plan merging method_defaults and --arguments-json");
+    assert_eq!(plan_from_defaults.arguments["seed"], serde_json::json!(99));
+    assert_eq!(plan_from_defaults.arguments["vms"], serde_json::json!(2));
+}
