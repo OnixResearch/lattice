@@ -3,9 +3,11 @@
 use super::{Host, HostObservation, HostRequest, Lineage, Edge};
 use crate::implementation_attempt::cli::{self, Command, CommandArgs, Ports};
 
+type EmitLineage = Box<dyn Fn(&HostRequest<'_>) -> Option<Lineage> + Send>;
+
 struct FixtureHost {
     identity: String,
-    emit: Box<dyn Fn(&HostRequest<'_>) -> Option<Lineage> + Send>,
+    emit: EmitLineage,
 }
 
 impl Host for FixtureHost {

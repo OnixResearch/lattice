@@ -2777,6 +2777,7 @@ impl Executor {
         }
         restore_branch_skipped_nodes(&topo, &checkpoint_nodes, &runner_plan, &runner_states, &mut branch_skipped_nodes);
 
+        let progress = self.progress_sender();
         for node_id in topo {
             if checkpoint_nodes.contains(&node_id) {
                 continue;
@@ -2827,33 +2828,53 @@ impl Executor {
                     );
                     branch_skipped_nodes.insert(node_id);
                     runner_states.insert(node_id.0, runner::RunnerStepState::Cancelled);
-                    if let Some(session) = product_session.as_ref()
-                        && let Err(error) = session.lock().cancel(node_id)
-                    {
-                        results.push(failed_product_step(node_id, base_input_hash, &choregraph_execution_error(error)));
-                        continue;
-                    }
-                    results.push(StepResult {
-                        node_id,
-                        status: NodeStatus::Skipped,
-                        input_hash: base_input_hash,
-                    });
+                    let step = match product_session.as_ref() {
+                        Some(session) => match session.lock().cancel(node_id) {
+                            Ok(()) => StepResult {
+                                node_id,
+                                status: NodeStatus::Skipped,
+                                input_hash: base_input_hash,
+                            },
+                            Err(error) => failed_product_step(
+                                node_id,
+                                base_input_hash,
+                                &choregraph_execution_error(error),
+                            ),
+                        },
+                        None => StepResult {
+                            node_id,
+                            status: NodeStatus::Skipped,
+                            input_hash: base_input_hash,
+                        },
+                    };
+                    emit_finished_progress(progress.as_ref(), &step, None);
+                    results.push(step);
                     continue;
                 }
                 BranchAdmission::SkipBlocked => {
                     debug!(node = ?node_id, ?decision, "shared graph lifecycle blocked node execution");
                     runner_states.insert(node_id.0, runner::RunnerStepState::Cancelled);
-                    if let Some(session) = product_session.as_ref()
-                        && let Err(error) = session.lock().cancel(node_id)
-                    {
-                        results.push(failed_product_step(node_id, base_input_hash, &choregraph_execution_error(error)));
-                        continue;
-                    }
-                    results.push(StepResult {
-                        node_id,
-                        status: NodeStatus::Skipped,
-                        input_hash: base_input_hash,
-                    });
+                    let step = match product_session.as_ref() {
+                        Some(session) => match session.lock().cancel(node_id) {
+                            Ok(()) => StepResult {
+                                node_id,
+                                status: NodeStatus::Skipped,
+                                input_hash: base_input_hash,
+                            },
+                            Err(error) => failed_product_step(
+                                node_id,
+                                base_input_hash,
+                                &choregraph_execution_error(error),
+                            ),
+                        },
+                        None => StepResult {
+                            node_id,
+                            status: NodeStatus::Skipped,
+                            input_hash: base_input_hash,
+                        },
+                    };
+                    emit_finished_progress(progress.as_ref(), &step, None);
+                    results.push(step);
                     continue;
                 }
             };
@@ -2863,6 +2884,7 @@ impl Executor {
                 Err(error) => {
                     let step = failed_product_step(node_id, base_input_hash, &error);
                     runner_states.insert(node_id.0, runner_step_state(&step.status));
+                    emit_finished_progress(progress.as_ref(), &step, None);
                     results.push(step);
                     continue;
                 }
@@ -2883,23 +2905,29 @@ impl Executor {
             if matches!(workflow.node_config(node_id), Some(NodeConfig::Approval(_))) && control.stop_at_approval {
                 if control.resumed_gate == Some(node_id) {
                     let Some(node) = workflow.graph.node(node_id) else {
-                        results.push(failed_product_step(
+                        let step = failed_product_step(
                             node_id,
                             input_hash,
                             "approval node is missing from workflow graph",
-                        ));
+                        );
+                        emit_finished_progress(progress.as_ref(), &step, None);
+                        results.push(step);
                         continue;
                     };
                     let Some(outputs) = control.resumed_gate_outputs else {
-                        results.push(failed_product_step(node_id, input_hash, "approved resume inputs are missing"));
+                        let step = failed_product_step(node_id, input_hash, "approved resume inputs are missing");
+                        emit_finished_progress(progress.as_ref(), &step, None);
+                        results.push(step);
                         continue;
                     };
                     if !approval_gate_outputs_valid(node, outputs) {
-                        results.push(failed_product_step(
+                        let step = failed_product_step(
                             node_id,
                             input_hash,
                             "approved resume outputs do not match the gate schema",
-                        ));
+                        );
+                        emit_finished_progress(progress.as_ref(), &step, None);
+                        results.push(step);
                         continue;
                     }
                     if let Some(session) = product_session.as_ref()
@@ -2910,6 +2938,7 @@ impl Executor {
                     {
                         let step = failed_product_step(node_id, input_hash, CHOREGRAPH_EXECUTION_FAILURE);
                         runner_states.insert(node_id.0, runner_step_state(&step.status));
+                        emit_finished_progress(progress.as_ref(), &step, None);
                         results.push(step);
                         continue;
                     }
@@ -2927,6 +2956,7 @@ impl Executor {
                         }
                     }
                     runner_states.insert(node_id.0, runner_step_state(&step.status));
+                    emit_finished_progress(progress.as_ref(), &step, None);
                     results.push(step);
                     continue;
                 }
@@ -2945,6 +2975,7 @@ impl Executor {
                 {
                     let step = failed_product_step(node_id, input_hash, &choregraph_execution_error(error));
                     runner_states.insert(node_id.0, runner_step_state(&step.status));
+                    emit_finished_progress(progress.as_ref(), &step, None);
                     results.push(step);
                     continue;
                 }
@@ -2960,6 +2991,7 @@ impl Executor {
                 {
                     let step = failed_product_step(node_id, input_hash, &choregraph_execution_error(error));
                     runner_states.insert(node_id.0, runner_step_state(&step.status));
+                    emit_finished_progress(progress.as_ref(), &step, None);
                     results.push(step);
                     continue;
                 }
@@ -2969,6 +3001,7 @@ impl Executor {
                 {
                     let step = failed_product_step(node_id, input_hash, &choregraph_execution_error(error));
                     runner_states.insert(node_id.0, runner_step_state(&step.status));
+                    emit_finished_progress(progress.as_ref(), &step, None);
                     results.push(step);
                     continue;
                 }
@@ -2977,7 +3010,8 @@ impl Executor {
                         port_values.insert(*port_id, value.clone());
                     }
                 }
-                runner_states.insert(node_id.0, runner::RunnerStepState::Completed);
+                runner_states.insert(node_id.0, runner_step_state(&step.status));
+                emit_finished_progress(progress.as_ref(), &step, None);
                 results.push(step);
                 continue;
             }
@@ -2989,6 +3023,7 @@ impl Executor {
             {
                 let step = failed_product_step(node_id, input_hash, &choregraph_execution_error(error));
                 runner_states.insert(node_id.0, runner_step_state(&step.status));
+                emit_finished_progress(progress.as_ref(), &step, None);
                 results.push(step);
                 continue;
             }
@@ -2996,7 +3031,6 @@ impl Executor {
                 Some(session) => EffectExecution::Product(session),
                 None => EffectExecution::Compatibility,
             };
-            let progress = self.progress_sender();
             if let Some(sender) = progress.as_ref()
                 && let Err(fault) = sender.send(NodeProgress::Started { node_id })
             {
@@ -3021,15 +3055,7 @@ impl Executor {
                 },
                 None => step,
             };
-            if let Some(sender) = progress.as_ref()
-                && let Err(fault) = sender.send(NodeProgress::Finished {
-                    node_id: step.node_id,
-                    duration_millis: u64::try_from(started.elapsed().as_millis()).ok(),
-                    result: step.clone(),
-                })
-            {
-                error!(node = ?step.node_id, ?fault, "executor finish observation incomplete");
-            }
+            emit_finished_progress(progress.as_ref(), &step, u64::try_from(started.elapsed().as_millis()).ok());
 
             // Store outputs for downstream nodes.
             if let NodeStatus::Completed { ref outputs, .. } = step.status {
@@ -3058,6 +3084,18 @@ impl Executor {
 impl Default for Executor {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+fn emit_finished_progress(progress: Option<&progress::Sender>, step: &StepResult, duration_millis: Option<u64>) {
+    if let Some(sender) = progress
+        && let Err(fault) = sender.send(NodeProgress::Finished {
+            node_id: step.node_id,
+            duration_millis,
+            result: step.clone(),
+        })
+    {
+        error!(node = ?step.node_id, ?fault, "executor finish observation incomplete");
     }
 }
 

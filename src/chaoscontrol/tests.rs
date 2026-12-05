@@ -226,6 +226,8 @@ fn process_request_builds_exact_argv_and_creates_private_output_dir() {
     let fixture = make_fixture();
     let mut args = valid_arguments_json(&fixture);
     args["bootstrap_budget"] = serde_json::json!(2048);
+    args["max_frontier"] = serde_json::json!(64);
+    args["memory_mb"] = serde_json::json!(512);
     args["extra_cmdline"] = serde_json::json!("console=ttyS0 panic=1");
 
     let plan = admit_fixture_plan(&fixture, &args);
@@ -265,6 +267,10 @@ fn process_request_builds_exact_argv_and_creates_private_output_dir() {
         "true",
         "--bootstrap-budget",
         "2048",
+        "--max-frontier",
+        "64",
+        "--memory-mb",
+        "512",
         "--extra-cmdline",
         "console=ttyS0 panic=1",
         "--json",
@@ -292,6 +298,8 @@ fn process_request_omits_optional_flags_when_absent() {
     let request = worker::process_request(&plan).expect("process request");
 
     assert!(!request.args.iter().any(|arg| arg == "--bootstrap-budget"));
+    assert!(!request.args.iter().any(|arg| arg == "--max-frontier"));
+    assert!(!request.args.iter().any(|arg| arg == "--memory-mb"));
     assert!(!request.args.iter().any(|arg| arg == "--extra-cmdline"));
     let rf_pos = request.args.iter().position(|arg| arg == "--random-faults").unwrap();
     assert_eq!(request.args[rf_pos + 1], "false");
@@ -357,6 +365,10 @@ fn process_request_refuses_blake3_mismatch_and_traversal_and_invalid_ranges() {
         ("min_assertion_exercise", serde_json::json!(1_001)),
         ("bootstrap_budget", serde_json::json!(99)),
         ("bootstrap_budget", serde_json::json!(1_000_001)),
+        ("max_frontier", serde_json::json!(0)),
+        ("max_frontier", serde_json::json!(513)),
+        ("memory_mb", serde_json::json!(63)),
+        ("memory_mb", serde_json::json!(1_025)),
         ("mode", serde_json::json!("unknown-mode")),
         ("seed", serde_json::json!(-1)),
         ("extra_cmdline", serde_json::json!("ok\ninjected")),
@@ -1091,4 +1103,39 @@ fn repeatability_gate_observe_fails_closed_on_config_and_branch_divergence() {
     config.remove("random_faults");
     let legacy_obs = worker::observe(&plan, &process_output(Some(0), serde_json::to_vec(&legacy).unwrap()));
     assert_eq!(legacy_obs.class, crate::operation::runtime::ObservationClass::Completed);
+}
+
+#[test]
+fn run_accepts_memory_mb_and_max_frontier_bounds_and_repeatability_gate_rejects_them() {
+    let fixture = make_fixture();
+
+    for (max_frontier, memory_mb) in [
+        (route::MIN_MAX_FRONTIER, route::MIN_MEMORY_MB),
+        (route::MAX_MAX_FRONTIER, route::MAX_MEMORY_MB),
+    ] {
+        let mut args = valid_arguments_json(&fixture);
+        args["max_frontier"] = serde_json::json!(max_frontier);
+        args["memory_mb"] = serde_json::json!(memory_mb);
+        let plan = admit_fixture_plan(&fixture, &args);
+        let request = worker::process_request(&plan).expect("admit boundary values");
+        let frontier_pos = request.args.iter().position(|arg| arg == "--max-frontier").unwrap();
+        assert_eq!(request.args[frontier_pos + 1], max_frontier.to_string());
+        let memory_pos = request.args.iter().position(|arg| arg == "--memory-mb").unwrap();
+        assert_eq!(request.args[memory_pos + 1], memory_mb.to_string());
+    }
+
+    for unsupported_key in ["max_frontier", "memory_mb"] {
+        let mut rep_args = valid_repeatability_arguments_json(&fixture);
+        rep_args[unsupported_key] = serde_json::json!(128);
+        let plan_args = crate::operation::cli::PlanChaoscontrolArgs {
+            executable: fixture.executable.clone(),
+            repository_root: fixture.repo_root.clone(),
+            method: REPEATABILITY_GATE_METHOD.to_string(),
+            arguments_json: rep_args.to_string(),
+        };
+        assert!(
+            crate::operation::cli::admit_chaoscontrol_plan(&plan_args).is_err(),
+            "repeatability_gate must reject unsupported flag {unsupported_key}"
+        );
+    }
 }

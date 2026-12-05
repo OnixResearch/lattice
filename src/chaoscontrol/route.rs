@@ -61,6 +61,10 @@ pub const MIN_BRANCHES: u64 = 1;
 pub const MAX_BRANCHES: u64 = 64;
 pub const MIN_ASSERTION_EXERCISE: u64 = 0;
 pub const MAX_ASSERTION_EXERCISE: u64 = 1_000;
+pub const MIN_MAX_FRONTIER: u64 = 1;
+pub const MAX_MAX_FRONTIER: u64 = 512;
+pub const MIN_MEMORY_MB: u64 = 64;
+pub const MAX_MEMORY_MB: u64 = 1_024;
 pub const MIN_QUANTUM: u64 = 1;
 pub const MAX_QUANTUM: u64 = 100_000;
 pub const MIN_ROUNDS: u64 = 1;
@@ -78,6 +82,8 @@ const ALLOWED_ARGUMENT_KEYS: &[&str] = &[
     "initrd_blake3",
     "kernel",
     "kernel_blake3",
+    "max_frontier",
+    "memory_mb",
     "min_assertion_exercise",
     "mode",
     "output_dir",
@@ -178,6 +184,8 @@ pub struct ExploreRequest {
     pub min_assertion_exercise: u64,
     pub random_faults: bool,
     pub bootstrap_budget: Option<u64>,
+    pub max_frontier: Option<u64>,
+    pub memory_mb: Option<u64>,
     pub extra_cmdline: Option<String>,
 }
 
@@ -294,6 +302,8 @@ pub fn arguments_contract() -> crate::operation::model::RecordContract {
             optional(field("initrd_blake3", string, IDENTITY_FIELD_MAX_BYTES)),
             field("kernel", string, PATH_FIELD_MAX_BYTES),
             optional(field("kernel_blake3", string, IDENTITY_FIELD_MAX_BYTES)),
+            optional(field("max_frontier", integer, INTEGER_FIELD_MAX_BYTES)),
+            optional(field("memory_mb", integer, INTEGER_FIELD_MAX_BYTES)),
             field("min_assertion_exercise", integer, INTEGER_FIELD_MAX_BYTES),
             field("mode", string, MODE_FIELD_MAX_BYTES),
             field("output_dir", string, PATH_FIELD_MAX_BYTES),
@@ -577,6 +587,12 @@ pub fn decode_arguments(plan: &crate::operation::InvocationPlan) -> Result<Explo
             "bootstrap_budget",
             MIN_BOOTSTRAP_BUDGET..=MAX_BOOTSTRAP_BUDGET,
         )?,
+        max_frontier: optional_bounded_u64(
+            &plan.arguments,
+            "max_frontier",
+            MIN_MAX_FRONTIER..=MAX_MAX_FRONTIER,
+        )?,
+        memory_mb: optional_bounded_u64(&plan.arguments, "memory_mb", MIN_MEMORY_MB..=MAX_MEMORY_MB)?,
         extra_cmdline: optional_extra_cmdline(&plan.arguments)?,
     })
 }

@@ -53,11 +53,9 @@ impl LocalExactWorkflowAuthorityProvider {
         let authority_reference = authority::blake3_reference(LOCAL_AUTHORITY_DOMAIN, &[workflow_revision.as_str()]);
         let mut root_paths = explicit_roots;
         for root in collect_workflow_roots(workflow) {
-            if !root_paths.contains_key(&root) {
-                let candidate = PathBuf::from(&root);
-                if candidate.is_absolute() {
-                    root_paths.insert(root, candidate);
-                }
+            let candidate = PathBuf::from(&root);
+            if candidate.is_absolute() {
+                root_paths.entry(root).or_insert(candidate);
             }
         }
         Ok(Self {

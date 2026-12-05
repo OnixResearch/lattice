@@ -272,6 +272,14 @@ fn build_argv(request: &super::route::ExploreRequest) -> Vec<String> {
         args.push("--bootstrap-budget".to_string());
         args.push(budget.to_string());
     }
+    if let Some(max_frontier) = request.max_frontier {
+        args.push("--max-frontier".to_string());
+        args.push(max_frontier.to_string());
+    }
+    if let Some(memory_mb) = request.memory_mb {
+        args.push("--memory-mb".to_string());
+        args.push(memory_mb.to_string());
+    }
     if let Some(ref cmdline) = request.extra_cmdline {
         args.push("--extra-cmdline".to_string());
         args.push(cmdline.clone());
