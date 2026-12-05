@@ -307,15 +307,25 @@ mod tests {
         let first = chaoscontrol_plan(crate::chaoscontrol::METHOD, run_args("/tmp/cc-out-a"));
         let second = chaoscontrol_plan(crate::chaoscontrol::METHOD, run_args("/tmp/cc-out-b"));
         let colliding = chaoscontrol_plan(crate::chaoscontrol::METHOD, run_args("/tmp/cc-out-a/"));
+        let colliding_double_slash = chaoscontrol_plan(crate::chaoscontrol::METHOD, run_args("/tmp//cc-out-a"));
+        let colliding_cur_dir = chaoscontrol_plan(crate::chaoscontrol::METHOD, run_args("/tmp/./cc-out-a"));
+        let colliding_mixed = chaoscontrol_plan(crate::chaoscontrol::METHOD, run_args("/./tmp//cc-out-a/."));
 
         assert_eq!(operation_conflict(&first), ConflictState::Resolved("chaoscontrol:output:/tmp/cc-out-a".to_string()));
         assert_eq!(operation_conflict(&second), ConflictState::Resolved("chaoscontrol:output:/tmp/cc-out-b".to_string()));
         assert_eq!(operation_conflict(&first), operation_conflict(&colliding));
+        assert_eq!(operation_conflict(&first), operation_conflict(&colliding_double_slash));
+        assert_eq!(operation_conflict(&first), operation_conflict(&colliding_cur_dir));
+        assert_eq!(operation_conflict(&first), operation_conflict(&colliding_mixed));
         assert_ne!(operation_conflict(&first), operation_conflict(&second));
 
         let rep_a = chaoscontrol_plan(crate::chaoscontrol::REPEATABILITY_GATE_METHOD, repeatability_args("/tmp/cc-rep-a"));
         let rep_b = chaoscontrol_plan(crate::chaoscontrol::REPEATABILITY_GATE_METHOD, repeatability_args("/tmp/cc-rep-b"));
         let rep_same = chaoscontrol_plan(crate::chaoscontrol::REPEATABILITY_GATE_METHOD, repeatability_args("/tmp/cc-rep-a"));
+        let rep_double_slash =
+            chaoscontrol_plan(crate::chaoscontrol::REPEATABILITY_GATE_METHOD, repeatability_args("/tmp//cc-rep-a"));
+        let rep_cur_dir =
+            chaoscontrol_plan(crate::chaoscontrol::REPEATABILITY_GATE_METHOD, repeatability_args("/tmp/./cc-rep-a"));
         assert_eq!(
             operation_conflict(&rep_a),
             ConflictState::Resolved("chaoscontrol:output:/tmp/cc-rep-a".to_string())
@@ -325,6 +335,8 @@ mod tests {
             ConflictState::Resolved("chaoscontrol:output:/tmp/cc-rep-b".to_string())
         );
         assert_eq!(operation_conflict(&rep_a), operation_conflict(&rep_same));
+        assert_eq!(operation_conflict(&rep_a), operation_conflict(&rep_double_slash));
+        assert_eq!(operation_conflict(&rep_a), operation_conflict(&rep_cur_dir));
         assert_ne!(operation_conflict(&rep_a), operation_conflict(&rep_b));
 
         // Ready-frontier planner admits both disjoint chaoscontrol nodes simultaneously.
@@ -341,17 +353,28 @@ mod tests {
             .expect("plan disjoint");
         assert_eq!(planned.selected_nodes, vec![1, 2]);
 
-        // Colliding output_dir serializes fail-closed.
-        let c3 = candidate(3, Some(&NodeConfig::Operation(Box::new(colliding))), ProductFacts {
-            is_suspended: false,
-            is_cancelled: false,
-        });
-        let serialized = lattice_core::scheduling::plan(&policy, &ActiveReservations::default(), &[c1, c3])
+        // Colliding output_dir variants (trailing slash, repeated slash, curdir) serialize fail-closed.
+        for (node_id, variant) in [
+            (3, colliding),
+            (4, colliding_double_slash),
+            (5, colliding_cur_dir),
+            (6, colliding_mixed),
+        ] {
+            let colliding_candidate =
+                candidate(node_id, Some(&NodeConfig::Operation(Box::new(variant))), ProductFacts {
+                    is_suspended: false,
+                    is_cancelled: false,
+                });
+            let serialized = lattice_core::scheduling::plan(&policy, &ActiveReservations::default(), &[
+                c1.clone(),
+                colliding_candidate,
+            ])
             .expect("plan colliding");
-        assert_eq!(serialized.selected_nodes, vec![1]);
+            assert_eq!(serialized.selected_nodes, vec![1], "variant node {node_id} must serialize against node 1");
+        }
 
-        // Malformed or relative/traversal output paths fail closed to Unresolved.
-        for bad in ["relative/path", "/tmp/a/../b", "/", ""] {
+        // Malformed or relative/traversal/root-only output paths fail closed to Unresolved.
+        for bad in ["relative/path", "/tmp/a/../b", "/", "//", "/.", "/./.", ""] {
             let mut tampered = first.clone();
             tampered.arguments.insert("output_dir".to_string(), serde_json::json!(bad));
             assert_eq!(operation_conflict(&tampered), ConflictState::Unresolved, "bad output_dir={bad:?}");

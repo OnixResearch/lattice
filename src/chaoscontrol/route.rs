@@ -234,7 +234,7 @@ pub fn uses_runtime(plan: &crate::operation::InvocationPlan) -> bool {
 /// for `run`, `output_root` for `repeatability_gate`) so ready-frontier
 /// scheduling can safely run disjoint invocations in parallel and serialize
 /// colliding targets fail-closed.
-pub fn isolated_output_dir(plan: &crate::operation::InvocationPlan) -> Option<&str> {
+pub fn isolated_output_dir(plan: &crate::operation::InvocationPlan) -> Option<String> {
     if !uses_runtime(plan) {
         return None;
     }
@@ -243,11 +243,28 @@ pub fn isolated_output_dir(plan: &crate::operation::InvocationPlan) -> Option<&s
         ChaoscontrolMethod::RepeatabilityGate => "output_root",
     };
     let raw = plan.arguments.get(key).and_then(serde_json::Value::as_str)?;
+    normalize_safe_absolute_entry_path(raw)
+}
+
+fn normalize_safe_absolute_entry_path(raw: &str) -> Option<String> {
     if !is_safe_absolute_entry_path(raw) {
         return None;
     }
-    let normalized = raw.trim_end_matches('/');
-    (!normalized.is_empty()).then_some(normalized)
+    let mut has_root = false;
+    let mut normalized = String::new();
+    for component in std::path::Path::new(raw).components() {
+        match component {
+            std::path::Component::RootDir => has_root = true,
+            std::path::Component::Normal(segment) => {
+                let text = segment.to_str()?;
+                normalized.push('/');
+                normalized.push_str(text);
+            }
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir | std::path::Component::Prefix(_) => return None,
+        }
+    }
+    (has_root && !normalized.is_empty()).then_some(normalized)
 }
 
 /// Execution requirements for the local guarded KVM exploration process tree.

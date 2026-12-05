@@ -579,15 +579,20 @@ fn validate_repeatability_config(
     {
         return Err("chaoscontrol repeatability receipt config random_faults does not match admitted invocation");
     }
-    if let (Some(expected), Some(actual)) = (request.max_frontier, config.max_frontier)
-        && actual != expected
+    if let Some(expected) = request.max_frontier
+        && config.max_frontier != Some(expected)
     {
-        return Err("chaoscontrol repeatability receipt config max_frontier does not match admitted invocation");
+        return Err("chaoscontrol repeatability receipt config max_frontier is missing or does not match invocation");
     }
-    if let (Some(expected), Some(actual)) = (request.memory_mb, config.memory_mb)
-        && actual != expected
+    if let Some(expected) = request.memory_mb
+        && config.memory_mb != Some(expected)
     {
-        return Err("chaoscontrol repeatability receipt config memory_mb does not match admitted invocation");
+        return Err("chaoscontrol repeatability receipt config memory_mb is missing or does not match invocation");
+    }
+    if let Some(ref expected) = request.extra_cmdline
+        && config.extra_cmdline.as_deref() != Some(expected.as_str())
+    {
+        return Err("chaoscontrol repeatability receipt config extra_cmdline is missing or does not match invocation");
     }
     Ok(())
 }
@@ -605,11 +610,7 @@ fn validate_summary(request: &super::route::ExploreRequest, summary: &RunSummary
     if summary.liveness_gaps_count != 0 {
         return Err("chaoscontrol summary reports liveness gaps");
     }
-    let is_assertion_clean =
-        summary.assertion_floor_failures == 0 && summary.assertions_failed == 0 && summary.assertions_total > 0;
-    if !is_assertion_clean {
-        return Err("chaoscontrol summary reports assertion failures or zero assertions");
-    }
+    validate_summary_assertions(summary)?;
     let is_evidence_accepted =
         summary.collision_safe_assertion_evidence && summary.assertion_catalog_status == ACCEPTED_CATALOG_STATUS;
     if !is_evidence_accepted {
@@ -617,6 +618,24 @@ fn validate_summary(request: &super::route::ExploreRequest, summary: &RunSummary
     }
     validate_summary_parameters(request, summary)?;
     validate_summary_digests(request, summary)
+}
+
+fn validate_summary_assertions(summary: &RunSummary) -> Result<(), &'static str> {
+    let is_assertion_clean = summary.assertion_floor_failures == 0
+        && summary.assertions_failed == 0
+        && summary.assertions_total > 0
+        && summary.assertions_passed > 0;
+    if !is_assertion_clean {
+        return Err("chaoscontrol summary reports assertion failures, zero total, or zero passed assertions");
+    }
+    let accounted_total = summary
+        .assertions_passed
+        .checked_add(summary.assertions_failed)
+        .and_then(|sum| sum.checked_add(summary.assertions_unexercised));
+    if accounted_total != Some(summary.assertions_total) {
+        return Err("chaoscontrol summary assertion counts do not sum to assertions_total");
+    }
+    Ok(())
 }
 
 fn validate_summary_parameters(

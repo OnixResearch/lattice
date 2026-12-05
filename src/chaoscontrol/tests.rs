@@ -1028,6 +1028,7 @@ fn observe_fails_closed_on_summary_parameter_divergence_and_allows_stricter_floo
             v["min_assertion_exercise"] = serde_json::json!(1);
         }),
         ("unexercised assertions under non-zero exercise floor", |v| {
+            v["assertions_passed"] = serde_json::json!(11);
             v["assertions_unexercised"] = serde_json::json!(1);
         }),
     ];
@@ -1052,16 +1053,79 @@ fn observe_fails_closed_on_summary_parameter_divergence_and_allows_stricter_floo
     let stricter_obs = worker::observe(&plan, &process_output(Some(0), serde_json::to_vec(&stricter).unwrap()));
     assert_eq!(stricter_obs.class, crate::operation::runtime::ObservationClass::Completed);
 
-    // When min_assertion_exercise == 0 is admitted, unexercised assertions are permitted.
+    // When min_assertion_exercise == 0 is admitted, unexercised assertions are permitted
+    // provided assertion accounting sums to assertions_total and at least one assertion passed.
     let mut zero_floor_args = valid_arguments_json(&fixture);
     zero_floor_args["min_assertion_exercise"] = serde_json::json!(0);
     let zero_floor_plan = admit_fixture_plan(&fixture, &zero_floor_args);
     let mut unexercised_ok = clean_summary(&fixture);
     unexercised_ok["min_assertion_exercise"] = serde_json::json!(0);
+    unexercised_ok["assertions_passed"] = serde_json::json!(10);
     unexercised_ok["assertions_unexercised"] = serde_json::json!(2);
     let zero_floor_obs =
         worker::observe(&zero_floor_plan, &process_output(Some(0), serde_json::to_vec(&unexercised_ok).unwrap()));
     assert_eq!(zero_floor_obs.class, crate::operation::runtime::ObservationClass::Completed);
+}
+
+#[test]
+fn observe_fails_closed_on_corrupted_assertion_accounting() {
+    let fixture = make_fixture();
+    let mut zero_floor_args = valid_arguments_json(&fixture);
+    zero_floor_args["min_assertion_exercise"] = serde_json::json!(0);
+    let plan = admit_fixture_plan(&fixture, &zero_floor_args);
+
+    type SummaryMutation = fn(&mut serde_json::Value);
+    let accounting_cases: [(&str, SummaryMutation); 5] = [
+        ("zero passed with nonzero total and zero unexercised", |v| {
+            v["min_assertion_exercise"] = serde_json::json!(0);
+            v["assertions_total"] = serde_json::json!(10);
+            v["assertions_passed"] = serde_json::json!(0);
+            v["assertions_failed"] = serde_json::json!(0);
+            v["assertions_unexercised"] = serde_json::json!(0);
+        }),
+        ("zero passed even when unexercised equals total", |v| {
+            v["min_assertion_exercise"] = serde_json::json!(0);
+            v["assertions_total"] = serde_json::json!(10);
+            v["assertions_passed"] = serde_json::json!(0);
+            v["assertions_failed"] = serde_json::json!(0);
+            v["assertions_unexercised"] = serde_json::json!(10);
+        }),
+        ("passed plus unexercised less than total", |v| {
+            v["min_assertion_exercise"] = serde_json::json!(0);
+            v["assertions_total"] = serde_json::json!(12);
+            v["assertions_passed"] = serde_json::json!(9);
+            v["assertions_failed"] = serde_json::json!(0);
+            v["assertions_unexercised"] = serde_json::json!(2);
+        }),
+        ("passed plus unexercised greater than total", |v| {
+            v["min_assertion_exercise"] = serde_json::json!(0);
+            v["assertions_total"] = serde_json::json!(12);
+            v["assertions_passed"] = serde_json::json!(12);
+            v["assertions_failed"] = serde_json::json!(0);
+            v["assertions_unexercised"] = serde_json::json!(2);
+        }),
+        ("overflowing assertion sum", |v| {
+            v["min_assertion_exercise"] = serde_json::json!(0);
+            v["assertions_total"] = serde_json::json!(u64::MAX);
+            v["assertions_passed"] = serde_json::json!(u64::MAX);
+            v["assertions_failed"] = serde_json::json!(0);
+            v["assertions_unexercised"] = serde_json::json!(1);
+        }),
+    ];
+
+    for (label, mutate) in accounting_cases {
+        let mut doc = clean_summary(&fixture);
+        mutate(&mut doc);
+        let obs = worker::observe(&plan, &process_output(Some(0), serde_json::to_vec(&doc).unwrap()));
+        assert_eq!(
+            obs.class,
+            crate::operation::runtime::ObservationClass::DeterministicFailure,
+            "corrupted assertion accounting case '{label}' must fail closed"
+        );
+        assert!(obs.output.is_none());
+        assert!(obs.output_identity.is_none());
+        assert!(obs.redacted);
+    }
 }
 
 #[test]
@@ -1161,43 +1225,80 @@ fn run_and_repeatability_gate_accept_memory_mb_and_max_frontier_bounds() {
 }
 
 #[test]
-fn repeatability_gate_config_deserializes_with_and_without_memory_mb_and_max_frontier() {
+fn repeatability_gate_config_validates_pinned_optional_fields_fail_closed() {
     let fixture = make_fixture();
-    let mut rep_args = valid_repeatability_arguments_json(&fixture);
-    rep_args["max_frontier"] = serde_json::json!(128);
-    rep_args["memory_mb"] = serde_json::json!(512);
-    let plan = admit_repeatability_fixture_plan(&fixture, &rep_args);
+    let unpinned_plan = admit_repeatability_fixture_plan(&fixture, &valid_repeatability_arguments_json(&fixture));
 
-    // Without max_frontier / memory_mb (backwards-compatible legacy receipt).
-    let without_fields = clean_repeatability_receipt(&fixture);
+    // When max_frontier / memory_mb / extra_cmdline are NOT pinned in the admitted request,
+    // a receipt omitting them deserializes and is accepted.
+    let mut without_fields = clean_repeatability_receipt(&fixture);
+    without_fields["config"].as_object_mut().expect("config object").remove("extra_cmdline");
     let parsed_without: worker::RepeatabilityGateConfig =
         serde_json::from_value(without_fields["config"].clone()).expect("deserialize config without optional fields");
     assert_eq!(parsed_without.max_frontier, None);
     assert_eq!(parsed_without.memory_mb, None);
-    let obs_without = worker::observe(&plan, &process_output(Some(0), serde_json::to_vec(&without_fields).unwrap()));
-    assert_eq!(obs_without.class, crate::operation::runtime::ObservationClass::Completed);
+    assert_eq!(parsed_without.extra_cmdline, None);
+    let obs_unpinned =
+        worker::observe(&unpinned_plan, &process_output(Some(0), serde_json::to_vec(&without_fields).unwrap()));
+    assert_eq!(obs_unpinned.class, crate::operation::runtime::ObservationClass::Completed);
 
-    // With matching max_frontier / memory_mb.
+    // When max_frontier, memory_mb, and extra_cmdline ARE pinned in the admitted request:
+    let mut pinned_args = valid_repeatability_arguments_json(&fixture);
+    pinned_args["max_frontier"] = serde_json::json!(128);
+    pinned_args["memory_mb"] = serde_json::json!(512);
+    pinned_args["extra_cmdline"] = serde_json::json!("raft_bug=none");
+    let pinned_plan = admit_repeatability_fixture_plan(&fixture, &pinned_args);
+
+    // Matching pinned fields are accepted.
     let mut with_fields = clean_repeatability_receipt(&fixture);
     with_fields["config"]["max_frontier"] = serde_json::json!(128);
     with_fields["config"]["memory_mb"] = serde_json::json!(512);
+    with_fields["config"]["extra_cmdline"] = serde_json::json!("raft_bug=none");
     let parsed_with: worker::RepeatabilityGateConfig =
         serde_json::from_value(with_fields["config"].clone()).expect("deserialize config with optional fields");
     assert_eq!(parsed_with.max_frontier, Some(128));
     assert_eq!(parsed_with.memory_mb, Some(512));
-    let obs_with = worker::observe(&plan, &process_output(Some(0), serde_json::to_vec(&with_fields).unwrap()));
+    assert_eq!(parsed_with.extra_cmdline.as_deref(), Some("raft_bug=none"));
+    let obs_with = worker::observe(&pinned_plan, &process_output(Some(0), serde_json::to_vec(&with_fields).unwrap()));
     assert_eq!(obs_with.class, crate::operation::runtime::ObservationClass::Completed);
 
-    // Mismatched max_frontier or memory_mb fails closed.
-    let mut mismatched_frontier = with_fields.clone();
-    mismatched_frontier["config"]["max_frontier"] = serde_json::json!(64);
-    let obs_bad_frontier =
-        worker::observe(&plan, &process_output(Some(0), serde_json::to_vec(&mismatched_frontier).unwrap()));
-    assert_eq!(obs_bad_frontier.class, crate::operation::runtime::ObservationClass::DeterministicFailure);
+    // Omitted or mismatched pinned fields must fail closed.
+    type ReceiptMutation = fn(&mut serde_json::Value);
+    let fail_closed_cases: [(&str, ReceiptMutation); 7] = [
+        ("omitted max_frontier when pinned", |v| {
+            v["config"].as_object_mut().expect("config object").remove("max_frontier");
+        }),
+        ("omitted memory_mb when pinned", |v| {
+            v["config"].as_object_mut().expect("config object").remove("memory_mb");
+        }),
+        ("omitted extra_cmdline when pinned", |v| {
+            v["config"].as_object_mut().expect("config object").remove("extra_cmdline");
+        }),
+        ("mismatched max_frontier", |v| {
+            v["config"]["max_frontier"] = serde_json::json!(64);
+        }),
+        ("mismatched memory_mb", |v| {
+            v["config"]["memory_mb"] = serde_json::json!(256);
+        }),
+        ("mismatched empty extra_cmdline", |v| {
+            v["config"]["extra_cmdline"] = serde_json::json!("");
+        }),
+        ("mismatched different extra_cmdline", |v| {
+            v["config"]["extra_cmdline"] = serde_json::json!("raft_bug=other");
+        }),
+    ];
 
-    let mut mismatched_memory = with_fields;
-    mismatched_memory["config"]["memory_mb"] = serde_json::json!(256);
-    let obs_bad_memory =
-        worker::observe(&plan, &process_output(Some(0), serde_json::to_vec(&mismatched_memory).unwrap()));
-    assert_eq!(obs_bad_memory.class, crate::operation::runtime::ObservationClass::DeterministicFailure);
+    for (label, mutate) in fail_closed_cases {
+        let mut doc = with_fields.clone();
+        mutate(&mut doc);
+        let obs = worker::observe(&pinned_plan, &process_output(Some(0), serde_json::to_vec(&doc).unwrap()));
+        assert_eq!(
+            obs.class,
+            crate::operation::runtime::ObservationClass::DeterministicFailure,
+            "pinned repeatability config case '{label}' must fail closed"
+        );
+        assert!(obs.output.is_none());
+        assert!(obs.output_identity.is_none());
+        assert!(obs.redacted);
+    }
 }
