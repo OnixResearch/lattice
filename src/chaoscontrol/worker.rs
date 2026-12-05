@@ -122,6 +122,10 @@ pub struct RepeatabilityGateConfig {
     pub mode: Option<String>,
     #[serde(default)]
     pub random_faults: Option<bool>,
+    #[serde(default)]
+    pub max_frontier: Option<u64>,
+    #[serde(default)]
+    pub memory_mb: Option<u64>,
 }
 
 /// Typed projection of `chaoscontrol.explorer-repeatability-gate.v1` verified by [`observe`].
@@ -223,6 +227,14 @@ fn build_repeatability_argv(request: &super::route::RepeatabilityGateRequest, re
         "--random-faults".to_string(),
         random_faults_flag.to_string(),
     ];
+    if let Some(max_frontier) = request.max_frontier {
+        args.push("--max-frontier".to_string());
+        args.push(max_frontier.to_string());
+    }
+    if let Some(memory_mb) = request.memory_mb {
+        args.push("--memory-mb".to_string());
+        args.push(memory_mb.to_string());
+    }
     if let Some(ref cmdline) = request.extra_cmdline {
         args.push("--extra-cmdline".to_string());
         args.push(cmdline.clone());
@@ -566,6 +578,16 @@ fn validate_repeatability_config(
         && random_faults != request.random_faults
     {
         return Err("chaoscontrol repeatability receipt config random_faults does not match admitted invocation");
+    }
+    if let (Some(expected), Some(actual)) = (request.max_frontier, config.max_frontier)
+        && actual != expected
+    {
+        return Err("chaoscontrol repeatability receipt config max_frontier does not match admitted invocation");
+    }
+    if let (Some(expected), Some(actual)) = (request.memory_mb, config.memory_mb)
+        && actual != expected
+    {
+        return Err("chaoscontrol repeatability receipt config memory_mb does not match admitted invocation");
     }
     Ok(())
 }

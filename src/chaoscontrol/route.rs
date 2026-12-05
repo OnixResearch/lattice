@@ -103,6 +103,8 @@ const ALLOWED_REPEATABILITY_ARGUMENT_KEYS: &[&str] = &[
     "initrd_blake3",
     "kernel",
     "kernel_blake3",
+    "max_frontier",
+    "memory_mb",
     "mode",
     "output_root",
     "quantum",
@@ -208,6 +210,8 @@ pub struct RepeatabilityGateRequest {
     pub mode: ExplorationMode,
     pub bootstrap_budget: u64,
     pub random_faults: bool,
+    pub max_frontier: Option<u64>,
+    pub memory_mb: Option<u64>,
     pub extra_cmdline: Option<String>,
 }
 
@@ -373,6 +377,8 @@ pub fn repeatability_arguments_contract() -> crate::operation::model::RecordCont
             optional(field("initrd_blake3", string, IDENTITY_FIELD_MAX_BYTES)),
             field("kernel", string, PATH_FIELD_MAX_BYTES),
             optional(field("kernel_blake3", string, IDENTITY_FIELD_MAX_BYTES)),
+            optional(field("max_frontier", integer, INTEGER_FIELD_MAX_BYTES)),
+            optional(field("memory_mb", integer, INTEGER_FIELD_MAX_BYTES)),
             field("mode", string, MODE_FIELD_MAX_BYTES),
             field("output_root", string, PATH_FIELD_MAX_BYTES),
             field("quantum", integer, INTEGER_FIELD_MAX_BYTES),
@@ -626,6 +632,12 @@ pub fn decode_repeatability_arguments(
             MIN_BOOTSTRAP_BUDGET..=MAX_BOOTSTRAP_BUDGET,
         )?,
         random_faults,
+        max_frontier: optional_bounded_u64(
+            &plan.arguments,
+            "max_frontier",
+            MIN_MAX_FRONTIER..=MAX_MAX_FRONTIER,
+        )?,
+        memory_mb: optional_bounded_u64(&plan.arguments, "memory_mb", MIN_MEMORY_MB..=MAX_MEMORY_MB)?,
         extra_cmdline: optional_extra_cmdline(&plan.arguments)?,
     })
 }
