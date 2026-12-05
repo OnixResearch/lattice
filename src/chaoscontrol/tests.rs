@@ -984,3 +984,111 @@ fn plan_chaoscontrol_cli_supports_repeatability_gate_and_rejects_unknown_method(
     };
     assert!(crate::operation::cli::admit_chaoscontrol_plan(&unknown_method).is_err());
 }
+
+#[test]
+fn observe_fails_closed_on_summary_parameter_divergence_and_allows_stricter_floor() {
+    let fixture = make_fixture();
+    let plan = admit_fixture_plan(&fixture, &valid_arguments_json(&fixture));
+
+    type SummaryMutation = fn(&mut serde_json::Value);
+    let divergent_cases: [(&str, SummaryMutation); 8] = [
+        ("mismatched seed", |v| v["seed"] = serde_json::json!(43)),
+        ("downgraded rounds_completed", |v| v["rounds_completed"] = serde_json::json!(9)),
+        ("overshot rounds_completed", |v| v["rounds_completed"] = serde_json::json!(11)),
+        ("mismatched num_vms", |v| v["num_vms"] = serde_json::json!(1)),
+        ("mismatched exploration_mode", |v| {
+            v["exploration_mode"] = serde_json::json!("fault-schedule");
+        }),
+        ("mismatched random_faults", |v| v["random_faults"] = serde_json::json!(false)),
+        ("downgraded min_assertion_exercise", |v| {
+            v["min_assertion_exercise"] = serde_json::json!(1);
+        }),
+        ("unexercised assertions under non-zero exercise floor", |v| {
+            v["assertions_unexercised"] = serde_json::json!(1);
+        }),
+    ];
+
+    for (label, mutate) in divergent_cases {
+        let mut doc = clean_summary(&fixture);
+        mutate(&mut doc);
+        let obs = worker::observe(&plan, &process_output(Some(0), serde_json::to_vec(&doc).unwrap()));
+        assert_eq!(
+            obs.class,
+            crate::operation::runtime::ObservationClass::DeterministicFailure,
+            "divergent summary case '{label}' must fail closed"
+        );
+        assert!(obs.output.is_none());
+        assert!(obs.output_identity.is_none());
+        assert!(obs.redacted);
+    }
+
+    // A summary reporting a stricter min_assertion_exercise floor than requested is accepted.
+    let mut stricter = clean_summary(&fixture);
+    stricter["min_assertion_exercise"] = serde_json::json!(3);
+    let stricter_obs = worker::observe(&plan, &process_output(Some(0), serde_json::to_vec(&stricter).unwrap()));
+    assert_eq!(stricter_obs.class, crate::operation::runtime::ObservationClass::Completed);
+
+    // When min_assertion_exercise == 0 is admitted, unexercised assertions are permitted.
+    let mut zero_floor_args = valid_arguments_json(&fixture);
+    zero_floor_args["min_assertion_exercise"] = serde_json::json!(0);
+    let zero_floor_plan = admit_fixture_plan(&fixture, &zero_floor_args);
+    let mut unexercised_ok = clean_summary(&fixture);
+    unexercised_ok["min_assertion_exercise"] = serde_json::json!(0);
+    unexercised_ok["assertions_unexercised"] = serde_json::json!(2);
+    let zero_floor_obs =
+        worker::observe(&zero_floor_plan, &process_output(Some(0), serde_json::to_vec(&unexercised_ok).unwrap()));
+    assert_eq!(zero_floor_obs.class, crate::operation::runtime::ObservationClass::Completed);
+}
+
+#[test]
+fn repeatability_gate_observe_fails_closed_on_config_and_branch_divergence() {
+    let fixture = make_fixture();
+    let plan = admit_repeatability_fixture_plan(&fixture, &valid_repeatability_arguments_json(&fixture));
+
+    type ReceiptMutation = fn(&mut serde_json::Value);
+    let divergent_cases: [(&str, ReceiptMutation); 11] = [
+        ("first.branches == 0", |v| {
+            v["first"]["branches"] = serde_json::json!(0);
+            v["second"]["branches"] = serde_json::json!(0);
+        }),
+        ("first.branches != second.branches", |v| {
+            v["second"]["branches"] = serde_json::json!(11);
+        }),
+        ("mismatched config.seed", |v| v["config"]["seed"] = serde_json::json!(43)),
+        ("mismatched config.rounds", |v| v["config"]["rounds"] = serde_json::json!(2)),
+        ("mismatched config.branches", |v| v["config"]["branches"] = serde_json::json!(2)),
+        ("mismatched config.ticks", |v| v["config"]["ticks"] = serde_json::json!(1000)),
+        ("mismatched config.bootstrap_budget", |v| {
+            v["config"]["bootstrap_budget"] = serde_json::json!(4000);
+        }),
+        ("mismatched config.vms", |v| v["config"]["vms"] = serde_json::json!(1)),
+        ("mismatched config.quantum", |v| v["config"]["quantum"] = serde_json::json!(500)),
+        ("mismatched config.mode", |v| v["config"]["mode"] = serde_json::json!("input-tree")),
+        ("mismatched config.random_faults", |v| {
+            v["config"]["random_faults"] = serde_json::json!(false);
+        }),
+    ];
+
+    for (label, mutate) in divergent_cases {
+        let mut doc = clean_repeatability_receipt(&fixture);
+        mutate(&mut doc);
+        let obs = worker::observe(&plan, &process_output(Some(0), serde_json::to_vec(&doc).unwrap()));
+        assert_eq!(
+            obs.class,
+            crate::operation::runtime::ObservationClass::DeterministicFailure,
+            "divergent repeatability receipt '{label}' must fail closed"
+        );
+        assert!(obs.output.is_none());
+        assert!(obs.output_identity.is_none());
+        assert!(obs.redacted);
+    }
+
+    // Legacy receipts omitting optional quantum/mode/random_faults fields remain accepted.
+    let mut legacy = clean_repeatability_receipt(&fixture);
+    let config = legacy["config"].as_object_mut().expect("config object");
+    config.remove("quantum");
+    config.remove("mode");
+    config.remove("random_faults");
+    let legacy_obs = worker::observe(&plan, &process_output(Some(0), serde_json::to_vec(&legacy).unwrap()));
+    assert_eq!(legacy_obs.class, crate::operation::runtime::ObservationClass::Completed);
+}

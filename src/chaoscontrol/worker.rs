@@ -116,6 +116,12 @@ pub struct RepeatabilityGateConfig {
     pub ticks: u64,
     pub bootstrap_budget: u64,
     pub vms: usize,
+    #[serde(default)]
+    pub quantum: Option<u64>,
+    #[serde(default)]
+    pub mode: Option<String>,
+    #[serde(default)]
+    pub random_faults: Option<bool>,
 }
 
 /// Typed projection of `chaoscontrol.explorer-repeatability-gate.v1` verified by [`observe`].
@@ -506,6 +512,9 @@ fn validate_repeatability_receipt(
     if receipt.first.rounds == 0 || receipt.first.rounds != receipt.second.rounds {
         return Err("chaoscontrol repeatability receipt rounds are zero or mismatched");
     }
+    if receipt.first.branches == 0 || receipt.first.branches != receipt.second.branches {
+        return Err("chaoscontrol repeatability receipt branches are zero or mismatched");
+    }
     if receipt.first.operational_rounds > 0 || receipt.second.operational_rounds > 0 {
         return Err("chaoscontrol repeatability receipt reports operational rounds");
     }
@@ -517,11 +526,38 @@ fn validate_repeatability_receipt(
     {
         return Err("chaoscontrol repeatability receipt checkpoint_digest is not a canonical BLAKE3 identity");
     }
-    if receipt.config.workload != request.workload
-        || receipt.config.seed != request.seed
-        || receipt.config.rounds != request.rounds
-    {
+    validate_repeatability_config(request, &receipt.config)
+}
+
+fn validate_repeatability_config(
+    request: &super::route::RepeatabilityGateRequest,
+    config: &RepeatabilityGateConfig,
+) -> Result<(), &'static str> {
+    if config.workload != request.workload || config.seed != request.seed || config.rounds != request.rounds {
         return Err("chaoscontrol repeatability receipt config does not match admitted invocation");
+    }
+    let is_capacity_match = u64::try_from(config.branches).ok() == Some(request.branches)
+        && u64::try_from(config.vms).ok() == Some(request.vms);
+    if !is_capacity_match {
+        return Err("chaoscontrol repeatability receipt config branches or vms do not match admitted invocation");
+    }
+    if config.ticks != request.ticks || config.bootstrap_budget != request.bootstrap_budget {
+        return Err("chaoscontrol repeatability receipt config ticks or bootstrap_budget do not match invocation");
+    }
+    if let Some(quantum) = config.quantum
+        && quantum != request.quantum
+    {
+        return Err("chaoscontrol repeatability receipt config quantum does not match admitted invocation");
+    }
+    if let Some(mode) = config.mode.as_deref()
+        && mode != request.mode.as_str()
+    {
+        return Err("chaoscontrol repeatability receipt config mode does not match admitted invocation");
+    }
+    if let Some(random_faults) = config.random_faults
+        && random_faults != request.random_faults
+    {
+        return Err("chaoscontrol repeatability receipt config random_faults does not match admitted invocation");
     }
     Ok(())
 }
@@ -549,7 +585,27 @@ fn validate_summary(request: &super::route::ExploreRequest, summary: &RunSummary
     if !is_evidence_accepted {
         return Err("chaoscontrol summary lacks collision-safe accepted assertion evidence");
     }
+    validate_summary_parameters(request, summary)?;
     validate_summary_digests(request, summary)
+}
+
+fn validate_summary_parameters(
+    request: &super::route::ExploreRequest,
+    summary: &RunSummary,
+) -> Result<(), &'static str> {
+    if summary.seed != request.seed || summary.rounds_completed != request.rounds || summary.num_vms != request.vms {
+        return Err("chaoscontrol summary seed, rounds_completed, or num_vms does not match admitted invocation");
+    }
+    if summary.exploration_mode != request.mode.as_str() || summary.random_faults != request.random_faults {
+        return Err("chaoscontrol summary exploration_mode or random_faults does not match admitted invocation");
+    }
+    if summary.min_assertion_exercise < request.min_assertion_exercise {
+        return Err("chaoscontrol summary min_assertion_exercise is below admitted invocation");
+    }
+    if request.min_assertion_exercise > 0 && summary.assertions_unexercised != 0 {
+        return Err("chaoscontrol summary reports unexercised assertions under a non-zero exercise floor");
+    }
+    Ok(())
 }
 
 fn validate_summary_digests(request: &super::route::ExploreRequest, summary: &RunSummary) -> Result<(), &'static str> {
