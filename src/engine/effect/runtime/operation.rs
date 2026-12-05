@@ -21,22 +21,34 @@ impl super::Adapters<'_> {
         Result<crate::agent_node::ProcessOutput, crate::agent_node::ProcessError>,
         crate::engine::effect::dispatch::Error,
     > {
-        let is_ability_match = authorized.attempt.binding.ability.as_str() == super::PROCESS_ABILITY;
-        let is_payload_match =
-            super::plan_identity(super::PROCESS_PLAN_DOMAIN, &super::process_plan_fields(&request.process))
-                == authorized.attempt.binding.payload.as_str();
-        if !is_ability_match || !is_payload_match {
-            return Err(crate::engine::effect::dispatch::Error::AdapterRejected);
-        }
-        if process_exceeds_limits(&request.process, self.process) {
-            return Ok(Err(crate::agent_node::ProcessError::InvalidRequest(RUNTIME_LIMIT_DIAGNOSTIC)));
-        }
-        Ok(crate::process::shell::run_bounded_clear_environment_with_cancellation(
-            &request.process,
-            self.process,
-            self.cancellation,
-        ))
+        execute_authorized_process(authorized, request, self.process, self.cancellation)
     }
+}
+
+pub(crate) fn execute_authorized_process(
+    authorized: &crate::engine::effect::dispatch::AuthorizedAttempt,
+    request: &crate::operation::runtime::AuthorizedProcessRequest,
+    runtime: &crate::process::core::RuntimeConfig,
+    cancellation: Option<&std::sync::atomic::AtomicBool>,
+) -> Result<
+    Result<crate::agent_node::ProcessOutput, crate::agent_node::ProcessError>,
+    crate::engine::effect::dispatch::Error,
+> {
+    let is_ability_match = authorized.attempt.binding.ability.as_str() == super::PROCESS_ABILITY;
+    let is_payload_match =
+        super::plan_identity(super::PROCESS_PLAN_DOMAIN, &super::process_plan_fields(&request.process))
+            == authorized.attempt.binding.payload.as_str();
+    if !is_ability_match || !is_payload_match {
+        return Err(crate::engine::effect::dispatch::Error::AdapterRejected);
+    }
+    if process_exceeds_limits(&request.process, runtime) {
+        return Ok(Err(crate::agent_node::ProcessError::InvalidRequest(RUNTIME_LIMIT_DIAGNOSTIC)));
+    }
+    Ok(crate::process::shell::run_bounded_clear_environment_with_cancellation(
+        &request.process,
+        runtime,
+        cancellation,
+    ))
 }
 
 fn process_exceeds_limits(

@@ -1,7 +1,7 @@
 //! Bounded product adapters selected after exact authorization.
 
 pub(crate) mod credential;
-mod operation;
+pub(crate) mod operation;
 
 use std::io::Write as _;
 

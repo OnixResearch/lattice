@@ -82,6 +82,7 @@ const CHOREGRAPH_EXECUTION_FAILURE: &str = "Choregraph product execution failed"
 const APPROVAL_REQUIRES_DURABLE_SHELL: &str = "approval nodes require the durable workflow approval shell";
 
 mod choice;
+mod operation;
 pub mod progress;
 
 type LocalProcessConfig = crate::process::core::RuntimeConfig;
@@ -2434,44 +2435,28 @@ impl Executor {
                         if !authorized_request_matches_payload(binding, &payload) {
                             Err(AUTHORIZED_EFFECT_REQUEST_MISMATCH.to_string())
                         } else {
-                            let runtime = crate::engine::effect::runtime::Adapters::new_with_cancellation(
-                                dispatch,
-                                self.http_client.as_ref(),
-                                &self.local_process,
-                                self.cancellation.as_ref(),
-                            );
-                            dispatch.dispatch(&runtime, binding.clone(), &request).map_err(dispatch_error)
+                            self.dispatch_exact_operation(dispatch, binding.clone(), request).await
                         }
                     }
                     EffectExecution::Product(session) => {
-                        let prepared = {
-                            let mut session = session.lock();
-                            session
-                                .bind_effect(node_id, &payload)
-                                .map(|binding| (binding, session.dispatch_handle()))
-                                .map_err(choregraph_execution_error)
-                        };
-                        prepared.and_then(|(binding, dispatch)| {
-                            let runtime = crate::engine::effect::runtime::Adapters::new_with_cancellation(
-                                dispatch.as_ref(),
-                                self.http_client.as_ref(),
-                                &self.local_process,
-                                self.cancellation.as_ref(),
-                            );
-                            dispatch.dispatch(&runtime, binding, &request).map_err(dispatch_error)
-                        })
+                        self.dispatch_product_operation(session, node_id, &payload, request).await
                     }
                     EffectExecution::Compatibility => Err("operation execution requires product authority".to_string()),
                 };
                 let observation = match dispatched {
-                    Ok(Ok(output)) => crate::operation::runtime::classify_process_output(
+                    Ok((Ok(output), secret_values)) => crate::operation::runtime::classify_process_output(
                         plan,
                         output,
-                        &request.secret_values,
+                        &secret_values,
                         operation_context.as_ref(),
                     )
                     .unwrap_or_else(std::convert::identity),
-                    Ok(Err(error)) => crate::operation::runtime::process_failure(error),
+                    Ok((Err(error), _)) => {
+                        if matches!(error, crate::agent_node::ProcessError::Cancelled) {
+                            self.cancellation_observed.store(true, std::sync::atomic::Ordering::Release);
+                        }
+                        crate::operation::runtime::process_failure(error)
+                    }
                     Err(_) => {
                         crate::operation::runtime::unknown("operation authority or process outcome is unavailable")
                     }

@@ -5,6 +5,8 @@
     reason = "the scheduling policy module keeps its small domain vocabulary visible at the composition boundary"
 )]
 
+#[cfg(test)]
+mod concurrency;
 pub(super) mod runtime;
 
 use std::collections::BTreeMap;

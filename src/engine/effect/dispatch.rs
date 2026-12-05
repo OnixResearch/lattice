@@ -213,7 +213,7 @@ impl Shell {
         }
     }
 
-    fn persist_observed_or_unknown(
+    pub(crate) fn persist_observed_or_unknown(
         &self,
         authorized: &AuthorizedAttempt,
         adapter_succeeded: bool,
