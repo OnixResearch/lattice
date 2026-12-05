@@ -111,13 +111,14 @@ fn workflow_request(profile: &CapabilityProfile, attempt: char) -> WorkflowReque
         idempotency_key: identity('2'),
         profile_identity: profile_identity(profile),
         platform: label("linux-x86_64"),
-        kiln: KilnLinkage {
+        kiln: Some(KilnLinkage {
             effect_identity: identity('3'),
             attempt_identity: identity(attempt),
             candidate_identity: identity('5'),
             pipeline_revision_identity: identity('6'),
             workflow_policy_identity: identity('7'),
-        },
+        }),
+        consumer_ref: None,
         source: None,
         graph,
         controls: RequestedControls {
@@ -578,7 +579,11 @@ fn duplicate_identical_request_is_accepted_once_and_changed_bodies_are_rejected(
     assert_eq!(accepted(decode_captured(&replay)), first, "identical replayed bytes return the same acceptance");
 
     let mut changed = fixture.request.clone();
-    changed.kiln.attempt_identity = identity('a');
+    changed
+        .kiln
+        .as_mut()
+        .expect("fixture request carries Kiln linkage")
+        .attempt_identity = identity('a');
     changed.identity = lattice_workflow_contract::request_identity(&changed);
     let changed = new_request(ExchangeCommand::Dispatch {
         profile: fixture.contract.clone(),
@@ -590,7 +595,11 @@ fn duplicate_identical_request_is_accepted_once_and_changed_bodies_are_rejected(
 
     let mut tampered = request.clone();
     if let ExchangeCommand::Dispatch { request, .. } = &mut tampered.command {
-        request.kiln.attempt_identity = identity('b');
+        request
+            .kiln
+            .as_mut()
+            .expect("dispatched request carries Kiln linkage")
+            .attempt_identity = identity('b');
     }
     let tampered = encode_frame(&tampered, FRAME_BYTES).expect("tampered frame is bounded");
     let response = decode_captured(&raw_exchange(&mut guest, &tampered));

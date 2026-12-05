@@ -98,13 +98,14 @@ fn keyed_request(key: char) -> WorkflowRequest {
         idempotency_key: identity(key),
         profile_identity: profile_identity(&contract_profile()),
         platform: label("linux-x86_64"),
-        kiln: KilnLinkage {
+        kiln: Some(KilnLinkage {
             effect_identity: identity('3'),
             attempt_identity: identity('4'),
             candidate_identity: identity('5'),
             pipeline_revision_identity: identity('6'),
             workflow_policy_identity: identity('7'),
-        },
+        }),
+        consumer_ref: None,
         source: None,
         graph,
         controls: RequestedControls {

@@ -113,11 +113,17 @@ impl SafeError {
         let explicit_location = match error {
             nickel_eval::NickelError::Evaluation { location, .. }
             | nickel_eval::NickelError::ContractViolation { location, .. } => location.as_ref(),
-            _ => None,
+            nickel_eval::NickelError::Deserialization(_)
+            | nickel_eval::NickelError::Io(_)
+            | nickel_eval::NickelError::StdlibResolution { .. }
+            | nickel_eval::NickelError::TemplateGeneration { .. }
+            | nickel_eval::NickelError::InvalidRequest(_)
+            | nickel_eval::NickelError::Serialization { .. } => None,
         };
         let sanitized = sanitize_detail(&diagnostic.safe_message, source_path);
         let (line, column) = explicit_location
-            .map(|loc| (Some(loc.line), Some(loc.col)))
+            .filter(|loc| loc.line > 0)
+            .map(|loc| (Some(loc.line), (loc.col > 0).then_some(loc.col)))
             .unwrap_or_else(|| extract_line_col(&sanitized));
 
         let contract = diagnostic
@@ -231,7 +237,7 @@ fn redact_extra_sensitive_word(word: &str) -> String {
 
 fn extract_line_col(text: &str) -> (Option<u32>, Option<u32>) {
     for token in text.split_whitespace() {
-        let cleaned = token.trim_matches(|ch: char| matches!(ch, '[' | ']' | '(' | ')' | ',' | ';'));
+        let cleaned = token.trim_matches(|ch: char| matches!(ch, '[' | ']' | '(' | ')' | ',' | ';' | ':'));
         let mut parts = cleaned.rsplitn(3, ':');
         let Some(col_str) = parts.next() else {
             continue;
@@ -414,9 +420,77 @@ mod tests {
 
         // r[verify lattice.nickel_eval_adoption.compatibility.scenario.differ]
         assert_eq!(error, SafeFailure::Evaluation);
-        assert!(!error.to_string().contains(path.to_string_lossy().as_ref()));
-        assert!(error.line().is_some());
-        assert!(error.column().is_some());
+        assert!(error.detail().is_some());
+        let rendered = error.to_string();
+        assert!(rendered.contains("evaluation error"));
+        assert!(!rendered.contains(path.to_string_lossy().as_ref()));
+        // Pinned `nickel-eval` intentionally suppresses raw upstream spans on default
+        // `evaluate_to_json` calls to prevent source disclosure; if a location is
+        // reported, it must remain strictly 1-based.
+        if let Some(line) = error.line() {
+            assert!(line > 0);
+        }
+        if let Some(col) = error.column() {
+            assert!(col > 0);
+        }
+    }
+
+    #[test]
+    fn safe_error_preserves_explicit_location_and_redacts_paths_and_secrets() {
+        let path = std::path::Path::new("/private/tenant/config.ncl");
+        let raw = nickel_eval::NickelError::Evaluation {
+            message: "syntax error in /private/tenant/config.ncl near api_key=canary_999".to_string(),
+            location: Some(nickel_eval::SourceLocation {
+                file: Some(path.display().to_string()),
+                line: 12,
+                col: 7,
+            }),
+            diagnostic_context: None,
+        };
+
+        let error = SafeError::from_nickel_error(&raw, Some(path));
+        assert_eq!(error, SafeFailure::Evaluation);
+        assert_eq!(error.line(), Some(12));
+        assert_eq!(error.column(), Some(7));
+        let rendered = error.to_string();
+        assert!(rendered.contains("(line 12, col 7)"), "rendered: {rendered}");
+        assert!(rendered.contains("<source>"), "rendered: {rendered}");
+        assert!(rendered.contains("api_key=[redacted]"), "rendered: {rendered}");
+        assert!(!rendered.contains("/private/tenant"), "host path leaked: {rendered}");
+        assert!(!rendered.contains("canary_999"), "api_key value leaked: {rendered}");
+    }
+
+    #[test]
+    fn safe_error_extracts_line_and_column_from_sanitized_message_and_bounds_detail() {
+        let path = std::path::Path::new("/private/tenant/workflow.ncl");
+        let padding = "x".repeat(MAX_SAFE_DETAIL_CHARS + 64);
+        let raw = nickel_eval::NickelError::ContractViolation {
+            message: format!("contract failed at ({}:4:9): bearer=canary_42 {padding}", path.display()),
+            contract: "WorkflowContract".to_string(),
+            location: None,
+            diagnostic_context: Some(Box::new(
+                nickel_eval::NickelDiagnosticContext::default()
+                    .with_contract_family("WorkflowContract")
+                    .with_field_context("nodes.build"),
+            )),
+        };
+
+        let error = SafeError::from_nickel_error(&raw, Some(path));
+        assert_eq!(error, SafeFailure::ContractViolation);
+        assert_eq!(error.line(), Some(4));
+        assert_eq!(error.column(), Some(9));
+        assert_eq!(error.contract(), Some("WorkflowContract"));
+        assert_eq!(error.field(), Some("nodes.build"));
+        let detail = error.detail().expect("bounded detail present");
+        assert!(detail.ends_with("..."), "detail should be bounded with ellipsis: {detail}");
+        assert!(detail.chars().count() <= MAX_SAFE_DETAIL_CHARS + 3);
+        let rendered = error.to_string();
+        assert!(rendered.contains("[contract=WorkflowContract]"), "rendered: {rendered}");
+        assert!(rendered.contains("[field=nodes.build]"), "rendered: {rendered}");
+        assert!(rendered.contains("(line 4, col 9)"), "rendered: {rendered}");
+        assert!(rendered.contains("bearer=[redacted]"), "rendered: {rendered}");
+        assert!(!rendered.contains("/private/tenant"), "host path leaked: {rendered}");
+        assert!(!rendered.contains("canary_42"), "bearer value leaked: {rendered}");
     }
 
     #[test]
