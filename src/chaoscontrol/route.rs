@@ -2,11 +2,14 @@
 //! `chaoscontrol.explore` deterministic exploration profile on the existing
 //! `process` route.
 
+pub use super::types::Blake3Hex;
 pub use super::types::BoundedMaxFrontier;
 pub use super::types::BoundedMemoryMb;
 pub use super::types::BoundedVmCount;
+pub use super::types::ExplorationMode;
 pub use super::types::NormalizedAbsPath;
 pub use super::types::PinnedBlake3Identity;
+pub use super::types::ValidatedExtraCmdline;
 pub use super::types::WorkloadName;
 
 /// The sole operation type id of this profile.
@@ -147,33 +150,6 @@ impl ChaoscontrolMethod {
     }
 }
 
-/// Closed exploration strategy accepted by `chaoscontrol-explore run --mode`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ExplorationMode {
-    FaultSchedule,
-    InputTree,
-    Hybrid,
-}
-
-impl ExplorationMode {
-    pub fn parse(value: &str) -> Option<Self> {
-        match value {
-            "fault-schedule" => Some(Self::FaultSchedule),
-            "input-tree" => Some(Self::InputTree),
-            "hybrid" => Some(Self::Hybrid),
-            _ => None,
-        }
-    }
-
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::FaultSchedule => "fault-schedule",
-            Self::InputTree => "input-tree",
-            Self::Hybrid => "hybrid",
-        }
-    }
-}
-
 /// Validated invocation request decoded from an admitted `InvocationPlan` for `run`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExploreRequest {
@@ -195,7 +171,7 @@ pub struct ExploreRequest {
     pub bootstrap_budget: Option<u64>,
     pub max_frontier: Option<BoundedMaxFrontier>,
     pub memory_mb: Option<BoundedMemoryMb>,
-    pub extra_cmdline: Option<String>,
+    pub extra_cmdline: Option<ValidatedExtraCmdline>,
 }
 
 /// Validated invocation request decoded from an admitted `InvocationPlan` for `repeatability_gate`.
@@ -219,7 +195,7 @@ pub struct RepeatabilityGateRequest {
     pub random_faults: bool,
     pub max_frontier: Option<BoundedMaxFrontier>,
     pub memory_mb: Option<BoundedMemoryMb>,
-    pub extra_cmdline: Option<String>,
+    pub extra_cmdline: Option<ValidatedExtraCmdline>,
 }
 
 /// Exhaustive decoded request for an admitted `chaoscontrol.explore` invocation plan.
@@ -764,13 +740,10 @@ fn optional_blake3_identity(
 
 fn optional_extra_cmdline(
     arguments: &std::collections::BTreeMap<String, serde_json::Value>,
-) -> Result<Option<String>, super::Error> {
+) -> Result<Option<ValidatedExtraCmdline>, super::Error> {
     let Some(raw) = arguments.get("extra_cmdline") else {
         return Ok(None);
     };
     let value = raw.as_str().ok_or(super::Error::InvalidArguments)?;
-    if value.len() > MAX_EXTRA_CMDLINE_BYTES || value.chars().any(char::is_control) {
-        return Err(super::Error::InvalidArguments);
-    }
-    Ok(Some(value.to_string()))
+    ValidatedExtraCmdline::parse(value).map(Some)
 }

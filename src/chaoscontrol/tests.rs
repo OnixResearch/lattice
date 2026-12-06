@@ -392,8 +392,7 @@ fn process_request_refuses_blake3_mismatch_and_traversal_and_invalid_ranges() {
 fn observe_accepts_clean_summary_and_computes_output_identity() {
     let fixture = make_fixture();
     let plan = admit_fixture_plan(&fixture, &valid_arguments_json(&fixture));
-    let mut summary = clean_summary(&fixture);
-    summary["extra_telemetry"] = serde_json::json!({"elapsed_ms": 1234});
+    let summary = clean_summary(&fixture);
     let stdout = serde_json::to_vec(&summary).expect("encode summary");
 
     let observation = worker::observe(&plan, &process_output(Some(0), stdout));
@@ -1259,7 +1258,10 @@ fn repeatability_gate_config_validates_pinned_optional_fields_fail_closed() {
         serde_json::from_value(with_fields["config"].clone()).expect("deserialize config with optional fields");
     assert_eq!(parsed_with.max_frontier, Some(128));
     assert_eq!(parsed_with.memory_mb, Some(512));
-    assert_eq!(parsed_with.extra_cmdline.as_deref(), Some("raft_bug=none"));
+    assert_eq!(
+        parsed_with.extra_cmdline.as_ref().map(route::ValidatedExtraCmdline::as_str),
+        Some("raft_bug=none")
+    );
     let obs_with = worker::observe(&pinned_plan, &process_output(Some(0), serde_json::to_vec(&with_fields).unwrap()));
     assert_eq!(obs_with.class, crate::operation::runtime::ObservationClass::Completed);
 
@@ -1403,4 +1405,267 @@ fn validated_domain_newtypes_enforce_bounds_normalization_and_blake3_invariants(
     assert_eq!(decoded.output_dir.as_str(), expected_out);
     assert_eq!(route::isolated_output_dir(&plan).as_ref(), Some(&decoded.output_dir));
     assert_eq!(decoded.vms.get(), 2);
+}
+
+#[test]
+fn validated_extra_cmdline_rejects_empty_whitespace_control_and_overlong_values() {
+    let max_valid = "a".repeat(route::MAX_EXTRA_CMDLINE_BYTES);
+    for good in [
+        "quiet console=ttyS0 workday.seed=1",
+        "console=ttyS0 panic=1",
+        "raft_bug=none",
+        max_valid.as_str(),
+    ] {
+        let parsed = route::ValidatedExtraCmdline::parse(good).expect("valid extra_cmdline");
+        assert_eq!(parsed.as_str(), good);
+        assert_eq!(parsed.to_string(), good);
+        let roundtrip: route::ValidatedExtraCmdline =
+            serde_json::from_value(serde_json::json!(good)).expect("deserialize valid extra_cmdline");
+        assert_eq!(roundtrip, parsed);
+    }
+
+    let overlong = "a".repeat(route::MAX_EXTRA_CMDLINE_BYTES + 1);
+    for bad in [
+        "",
+        " ",
+        "   ",
+        "\t",
+        "quiet\0nul",
+        "quiet\rcr",
+        "quiet\nlf",
+        "quiet\x1besc",
+        "quiet\x7fdel",
+        overlong.as_str(),
+    ] {
+        assert_eq!(
+            route::ValidatedExtraCmdline::parse(bad),
+            Err(Error::InvalidArguments),
+            "bad extra_cmdline {bad:?} must fail closed"
+        );
+        assert!(
+            serde_json::from_value::<route::ValidatedExtraCmdline>(serde_json::json!(bad)).is_err(),
+            "bad extra_cmdline {bad:?} must fail Deserialize"
+        );
+    }
+
+    // Both `run` and `repeatability_gate` route decoders reject malformed extra_cmdline.
+    let fixture = make_fixture();
+    for bad in ["", "   ", "quiet\0nul", "quiet\rcr", "quiet\nlf", overlong.as_str()] {
+        let mut run_args = valid_arguments_json(&fixture);
+        run_args["extra_cmdline"] = serde_json::json!(bad);
+        let run_plan = admit_fixture_plan(&fixture, &run_args);
+        assert_eq!(route::decode_arguments(&run_plan), Err(Error::InvalidArguments));
+
+        let mut rep_args = valid_repeatability_arguments_json(&fixture);
+        rep_args["extra_cmdline"] = serde_json::json!(bad);
+        let rep_plan = admit_repeatability_fixture_plan(&fixture, &rep_args);
+        assert_eq!(route::decode_repeatability_arguments(&rep_plan), Err(Error::InvalidArguments));
+    }
+
+    let mut run_args = valid_arguments_json(&fixture);
+    run_args["extra_cmdline"] = serde_json::json!("quiet console=ttyS0 workday.seed=1");
+    let run_plan = admit_fixture_plan(&fixture, &run_args);
+    let decoded_run = route::decode_arguments(&run_plan).expect("decode run extra_cmdline");
+    assert_eq!(
+        decoded_run.extra_cmdline.as_ref().map(route::ValidatedExtraCmdline::as_str),
+        Some("quiet console=ttyS0 workday.seed=1")
+    );
+}
+
+#[test]
+fn receipt_types_enforce_schema_enums_digests_and_deny_unknown_fields() {
+    // Blake3Hex and PinnedBlake3Identity compose cleanly and validate on Deserialize.
+    let valid_hex = blake3::hash(b"typed-receipt-digest").to_hex().to_string();
+    let parsed_hex: route::Blake3Hex = serde_json::from_value(serde_json::json!(valid_hex)).expect("valid Blake3Hex");
+    assert_eq!(parsed_hex.as_str(), valid_hex);
+    let composed = route::PinnedBlake3Identity::from_digest(parsed_hex.clone());
+    assert_eq!(composed.digest(), &parsed_hex);
+    assert_eq!(composed.as_str(), format!("b3:{valid_hex}"));
+    let roundtrip_pinned: route::PinnedBlake3Identity =
+        serde_json::from_value(serde_json::json!(composed.as_str())).expect("deserialize PinnedBlake3Identity");
+    assert_eq!(roundtrip_pinned, composed);
+
+    let upper_hex = valid_hex.to_uppercase();
+    let overlong_hex = format!("{valid_hex}0");
+    let prefixed_hex = format!("b3:{valid_hex}");
+    for bad_hex in ["", "deadbeef", upper_hex.as_str(), overlong_hex.as_str(), prefixed_hex.as_str()] {
+        assert!(serde_json::from_value::<route::Blake3Hex>(serde_json::json!(bad_hex)).is_err());
+    }
+    let upper_pinned = format!("b3:{upper_hex}");
+    for bad_pinned in ["", valid_hex.as_str(), "sha256:0000", "b3:deadbeef", upper_pinned.as_str()] {
+        assert!(serde_json::from_value::<route::PinnedBlake3Identity>(serde_json::json!(bad_pinned)).is_err());
+    }
+
+    // Schema witnesses accept only exact canonical schema identifiers.
+    let run_schema: worker::RunSummarySchemaV1 =
+        serde_json::from_value(serde_json::json!(SUMMARY_SCHEMA)).expect("valid run summary schema");
+    assert_eq!(run_schema.as_str(), SUMMARY_SCHEMA);
+    for bad_run_schema in ["", "chaoscontrol.run-summary.v0", "chaoscontrol.run-summary.v2", REPEATABILITY_GATE_SCHEMA] {
+        assert!(serde_json::from_value::<worker::RunSummarySchemaV1>(serde_json::json!(bad_run_schema)).is_err());
+    }
+
+    let rep_schema: worker::RepeatabilityGateSchemaV1 =
+        serde_json::from_value(serde_json::json!(REPEATABILITY_GATE_SCHEMA)).expect("valid repeatability schema");
+    assert_eq!(rep_schema.as_str(), REPEATABILITY_GATE_SCHEMA);
+    for bad_rep_schema in ["", "chaoscontrol.explorer-repeatability-gate.v0", SUMMARY_SCHEMA] {
+        assert!(
+            serde_json::from_value::<worker::RepeatabilityGateSchemaV1>(serde_json::json!(bad_rep_schema)).is_err()
+        );
+    }
+
+    // Closed enums match exact JSON wire encodings and reject forged strings.
+    for (wire, expected) in [
+        ("clean", worker::ExplorationOutcome::Clean),
+        ("bugs_found", worker::ExplorationOutcome::BugsFound),
+        ("assertion_floor_failed", worker::ExplorationOutcome::AssertionFloorFailed),
+    ] {
+        let decoded: worker::ExplorationOutcome = serde_json::from_value(serde_json::json!(wire)).expect("outcome");
+        assert_eq!(decoded, expected);
+        assert_eq!(decoded.as_str(), wire);
+    }
+    for bad in ["", "CLEAN", "failed", "bugs-found"] {
+        assert!(serde_json::from_value::<worker::ExplorationOutcome>(serde_json::json!(bad)).is_err());
+    }
+
+    for (wire, expected) in [
+        ("pending", worker::AssertionCatalogStatus::Pending),
+        ("accepted", worker::AssertionCatalogStatus::Accepted),
+        ("legacy_ambiguous", worker::AssertionCatalogStatus::LegacyAmbiguous),
+        ("fatal_conflict", worker::AssertionCatalogStatus::FatalConflict),
+    ] {
+        let decoded: worker::AssertionCatalogStatus =
+            serde_json::from_value(serde_json::json!(wire)).expect("catalog status");
+        assert_eq!(decoded, expected);
+        assert_eq!(decoded.as_str(), wire);
+    }
+    for bad in ["", "Accepted", "rejected", "fatal-conflict"] {
+        assert!(serde_json::from_value::<worker::AssertionCatalogStatus>(serde_json::json!(bad)).is_err());
+    }
+
+    for (wire, expected) in [
+        ("fault-schedule", worker::ExplorationMode::FaultSchedule),
+        ("input-tree", worker::ExplorationMode::InputTree),
+        ("hybrid", worker::ExplorationMode::Hybrid),
+    ] {
+        let decoded: worker::ExplorationMode = serde_json::from_value(serde_json::json!(wire)).expect("mode");
+        assert_eq!(decoded, expected);
+        assert_eq!(decoded.as_str(), wire);
+    }
+    for bad in ["", "fault_schedule", "Hybrid", "unknown"] {
+        assert!(serde_json::from_value::<worker::ExplorationMode>(serde_json::json!(bad)).is_err());
+    }
+
+    // Unknown fields and forged typed values fail closed at Deserialize and observe on all 4 structs.
+    let fixture = make_fixture();
+    let run_plan = admit_fixture_plan(&fixture, &valid_arguments_json(&fixture));
+    let rep_plan = admit_repeatability_fixture_plan(&fixture, &valid_repeatability_arguments_json(&fixture));
+
+    type JsonMutation = fn(&mut serde_json::Value);
+    let summary_rejections: [(&str, JsonMutation); 8] = [
+        ("unknown top-level field on RunSummary", |v| {
+            v["extra_telemetry"] = serde_json::json!({"elapsed_ms": 1234});
+        }),
+        ("forged schema", |v| v["schema"] = serde_json::json!("chaoscontrol.run-summary.v9")),
+        ("forged outcome", |v| v["outcome"] = serde_json::json!("probably_clean")),
+        ("forged assertion_catalog_status", |v| {
+            v["assertion_catalog_status"] = serde_json::json!("force_accepted");
+        }),
+        ("forged exploration_mode", |v| v["exploration_mode"] = serde_json::json!("fault_schedule")),
+        ("forged kernel_blake3 bare hex", |v| {
+            v["kernel_blake3"] = serde_json::json!("a".repeat(64));
+        }),
+        ("forged initrd_blake3 uppercase", |v| {
+            v["initrd_blake3"] = serde_json::json!(format!("b3:{}", "A".repeat(64)));
+        }),
+        ("forged initrd_blake3 short", |v| {
+            v["initrd_blake3"] = serde_json::json!("b3:deadbeef");
+        }),
+    ];
+    for (label, mutate) in summary_rejections {
+        let mut doc = clean_summary(&fixture);
+        mutate(&mut doc);
+        assert!(
+            serde_json::from_value::<worker::RunSummary>(doc.clone()).is_err(),
+            "RunSummary deserialize must reject '{label}'"
+        );
+        let obs = worker::observe(&run_plan, &process_output(Some(0), serde_json::to_vec(&doc).unwrap()));
+        assert_eq!(
+            obs.class,
+            crate::operation::runtime::ObservationClass::DeterministicFailure,
+            "observe(run) must reject '{label}'"
+        );
+    }
+
+    // Non-clean valid enum variants still deserialize cleanly as RunSummary and fail closed in observe.
+    for (label, mutate) in [
+        ("valid bugs_found outcome", (|v: &mut serde_json::Value| v["outcome"] = serde_json::json!("bugs_found")) as JsonMutation),
+        ("valid assertion_floor_failed outcome", |v| v["outcome"] = serde_json::json!("assertion_floor_failed")),
+        ("valid pending catalog status", |v| v["assertion_catalog_status"] = serde_json::json!("pending")),
+        ("valid legacy_ambiguous catalog status", |v| {
+            v["assertion_catalog_status"] = serde_json::json!("legacy_ambiguous");
+        }),
+        ("valid fatal_conflict catalog status", |v| {
+            v["assertion_catalog_status"] = serde_json::json!("fatal_conflict");
+        }),
+    ] {
+        let mut doc = clean_summary(&fixture);
+        mutate(&mut doc);
+        assert!(
+            serde_json::from_value::<worker::RunSummary>(doc.clone()).is_ok(),
+            "RunSummary deserialize must accept typed wire variant '{label}'"
+        );
+        let obs = worker::observe(&run_plan, &process_output(Some(0), serde_json::to_vec(&doc).unwrap()));
+        assert_eq!(
+            obs.class,
+            crate::operation::runtime::ObservationClass::DeterministicFailure,
+            "observe(run) must fail closed on '{label}'"
+        );
+    }
+
+    let repeatability_rejections: [(&str, JsonMutation); 10] = [
+        ("unknown top-level field on RepeatabilityGateReceipt", |v| {
+            v["forged_top_level"] = serde_json::json!(true);
+        }),
+        ("unknown field on RepeatabilityGateConfig", |v| {
+            v["config"]["forged_config"] = serde_json::json!("injected");
+        }),
+        ("unknown field on first RepeatabilityRunFacts", |v| {
+            v["first"]["forged_fact"] = serde_json::json!(1);
+        }),
+        ("unknown field on second RepeatabilityRunFacts", |v| {
+            v["second"]["forged_fact"] = serde_json::json!(2);
+        }),
+        ("forged schema", |v| {
+            v["schema"] = serde_json::json!("chaoscontrol.explorer-repeatability-gate.v9");
+        }),
+        ("forged first.checkpoint_digest", |v| {
+            v["first"]["checkpoint_digest"] = serde_json::json!("a".repeat(64));
+        }),
+        ("forged second.checkpoint_digest", |v| {
+            v["second"]["checkpoint_digest"] = serde_json::json!(format!("b3:{}", "A".repeat(64)));
+        }),
+        ("forged config.mode", |v| {
+            v["config"]["mode"] = serde_json::json!("hybrid_forged");
+        }),
+        ("forged config.workload", |v| {
+            v["config"]["workload"] = serde_json::json!("../escape");
+        }),
+        ("forged config.extra_cmdline control char", |v| {
+            v["config"]["extra_cmdline"] = serde_json::json!("quiet\ninjected");
+        }),
+    ];
+    for (label, mutate) in repeatability_rejections {
+        let mut doc = clean_repeatability_receipt(&fixture);
+        mutate(&mut doc);
+        assert!(
+            serde_json::from_value::<worker::RepeatabilityGateReceipt>(doc.clone()).is_err(),
+            "RepeatabilityGateReceipt deserialize must reject '{label}'"
+        );
+        let obs = worker::observe(&rep_plan, &process_output(Some(0), serde_json::to_vec(&doc).unwrap()));
+        assert_eq!(
+            obs.class,
+            crate::operation::runtime::ObservationClass::DeterministicFailure,
+            "observe(repeatability_gate) must reject '{label}'"
+        );
+    }
 }

@@ -8,11 +8,16 @@
 //! `chaoscontrol.run-summary.v1` or `chaoscontrol.explorer-repeatability-gate.v1`
 //! fail-closed.
 
+pub use super::types::AssertionCatalogStatus;
+pub use super::types::Blake3Hex;
+pub use super::types::ExplorationMode;
+pub use super::types::ExplorationOutcome;
+pub use super::types::RepeatabilityGateSchemaV1;
+pub use super::types::RunSummarySchemaV1;
+
 const HASH_BUFFER_BYTES: usize = 65_536;
 const MAXIMUM_IMAGE_BYTES: u64 = 1_073_741_824;
 const MAXIMUM_HASH_CHUNKS: usize = 16_385;
-const CLEAN_OUTCOME: &str = "clean";
-const ACCEPTED_CATALOG_STATUS: &str = "accepted";
 const SUCCESS_EXIT_CODE: i32 = 0;
 const BUGS_FOUND_EXIT_CODE: i32 = 1;
 const OPERATIONAL_EXIT_CODE: i32 = 2;
@@ -23,9 +28,10 @@ const OUTPUT_DIR_MODE: u32 = 0o700;
 
 /// Typed projection of `chaoscontrol.run-summary.v1` verified by [`observe`].
 #[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct RunSummary {
-    pub schema: String,
-    pub outcome: String,
+    pub schema: RunSummarySchemaV1,
+    pub outcome: ExplorationOutcome,
     pub exit_code: i64,
     pub bugs_found: u64,
     pub distinct_failing_assertions: u64,
@@ -36,11 +42,11 @@ pub struct RunSummary {
     pub assertions_total: u64,
     pub assertions_unexercised: u64,
     pub collision_safe_assertion_evidence: bool,
-    pub assertion_catalog_status: String,
-    pub exploration_mode: String,
+    pub assertion_catalog_status: AssertionCatalogStatus,
+    pub exploration_mode: ExplorationMode,
     pub frontier_policy: String,
-    pub kernel_blake3: String,
-    pub initrd_blake3: Option<String>,
+    pub kernel_blake3: super::route::PinnedBlake3Identity,
+    pub initrd_blake3: Option<super::route::PinnedBlake3Identity>,
     pub min_assertion_exercise: u64,
     pub non_claims: Vec<serde_json::Value>,
     pub num_vms: u64,
@@ -93,9 +99,10 @@ pub enum RepeatabilityVerdict {
 
 /// Per-run facts mirrored from `chaoscontrol_explore::repeatability_gate::GateRunFacts`.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct RepeatabilityRunFacts {
     pub output: String,
-    pub checkpoint_digest: String,
+    pub checkpoint_digest: super::route::PinnedBlake3Identity,
     pub rounds: usize,
     pub branches: usize,
     pub operational_rounds: usize,
@@ -104,12 +111,13 @@ pub struct RepeatabilityRunFacts {
 
 /// Recorded configuration mirrored from `chaoscontrol_explore::repeatability_gate::GateConfig`.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct RepeatabilityGateConfig {
     pub kernel: String,
     pub initrd: String,
-    pub workload: String,
-    #[serde(default)]
-    pub extra_cmdline: Option<String>,
+    pub workload: super::route::WorkloadName,
+    #[serde(default, deserialize_with = "deserialize_optional_extra_cmdline")]
+    pub extra_cmdline: Option<super::route::ValidatedExtraCmdline>,
     pub seed: u64,
     pub rounds: u64,
     pub branches: usize,
@@ -119,7 +127,7 @@ pub struct RepeatabilityGateConfig {
     #[serde(default)]
     pub quantum: Option<u64>,
     #[serde(default)]
-    pub mode: Option<String>,
+    pub mode: Option<ExplorationMode>,
     #[serde(default)]
     pub random_faults: Option<bool>,
     #[serde(default)]
@@ -130,13 +138,30 @@ pub struct RepeatabilityGateConfig {
 
 /// Typed projection of `chaoscontrol.explorer-repeatability-gate.v1` verified by [`observe`].
 #[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct RepeatabilityGateReceipt {
-    pub schema: String,
+    pub schema: RepeatabilityGateSchemaV1,
     pub config: RepeatabilityGateConfig,
     pub first: RepeatabilityRunFacts,
     pub second: RepeatabilityRunFacts,
     pub verdict: RepeatabilityVerdict,
     pub non_claims: Vec<serde_json::Value>,
+}
+
+fn deserialize_optional_extra_cmdline<'de, D>(
+    deserializer: D,
+) -> Result<Option<super::route::ValidatedExtraCmdline>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw = <Option<String> as serde::Deserialize>::deserialize(deserializer)?;
+    match raw {
+        None => Ok(None),
+        Some(text) if text.is_empty() => Ok(None),
+        Some(text) => super::route::ValidatedExtraCmdline::parse(&text)
+            .map(Some)
+            .map_err(serde::de::Error::custom),
+    }
 }
 
 /// Validate artifacts and build the exact `chaoscontrol-explore` process request.
@@ -236,7 +261,7 @@ fn build_repeatability_argv(request: &super::route::RepeatabilityGateRequest, re
     }
     if let Some(ref cmdline) = request.extra_cmdline {
         args.push("--extra-cmdline".to_string());
-        args.push(cmdline.clone());
+        args.push(cmdline.as_str().to_string());
     }
     args.push("--json".to_string());
     args
@@ -293,7 +318,7 @@ fn build_argv(request: &super::route::ExploreRequest) -> Vec<String> {
     }
     if let Some(ref cmdline) = request.extra_cmdline {
         args.push("--extra-cmdline".to_string());
-        args.push(cmdline.clone());
+        args.push(cmdline.as_str().to_string());
     }
     args.push("--json".to_string());
     args
@@ -339,8 +364,9 @@ fn hash_regular_file(
     for _ in 0..MAXIMUM_HASH_CHUNKS {
         let count = file.read(&mut buffer).map_err(|_| super::Error::ArtifactUnavailable)?;
         if count == 0 {
-            let digest = format!("{}{}", crate::operation::model::BLAKE3_PREFIX, hasher.finalize().to_hex());
-            return super::route::PinnedBlake3Identity::parse(&digest).map_err(|_| super::Error::ArtifactUnavailable);
+            let hex = hasher.finalize().to_hex();
+            let digest = Blake3Hex::parse(hex.as_str()).map_err(|_| super::Error::ArtifactUnavailable)?;
+            return Ok(super::route::PinnedBlake3Identity::from_digest(digest));
         }
         let chunk_bytes = u64::try_from(count).map_err(|_| super::Error::ArtifactUnavailable)?;
         observed_bytes = observed_bytes.checked_add(chunk_bytes).ok_or(super::Error::ArtifactUnavailable)?;
@@ -528,9 +554,7 @@ fn validate_repeatability_receipt(
     request: &super::route::RepeatabilityGateRequest,
     receipt: &RepeatabilityGateReceipt,
 ) -> Result<(), &'static str> {
-    if receipt.schema != super::route::REPEATABILITY_GATE_SCHEMA {
-        return Err("chaoscontrol repeatability receipt schema is invalid");
-    }
+    debug_assert_eq!(receipt.schema.as_str(), super::route::REPEATABILITY_GATE_SCHEMA);
     if receipt.verdict != RepeatabilityVerdict::Match {
         return Err("chaoscontrol repeatability receipt verdict is not match");
     }
@@ -546,11 +570,6 @@ fn validate_repeatability_receipt(
     if receipt.first.unavailable_rounds > 0 || receipt.second.unavailable_rounds > 0 {
         return Err("chaoscontrol repeatability receipt reports unavailable rounds");
     }
-    if super::route::PinnedBlake3Identity::parse(&receipt.first.checkpoint_digest).is_err()
-        || super::route::PinnedBlake3Identity::parse(&receipt.second.checkpoint_digest).is_err()
-    {
-        return Err("chaoscontrol repeatability receipt checkpoint_digest is not a canonical BLAKE3 identity");
-    }
     validate_repeatability_config(request, &receipt.config)
 }
 
@@ -558,7 +577,7 @@ fn validate_repeatability_config(
     request: &super::route::RepeatabilityGateRequest,
     config: &RepeatabilityGateConfig,
 ) -> Result<(), &'static str> {
-    if config.workload != request.workload.as_str() || config.seed != request.seed || config.rounds != request.rounds {
+    if config.workload != request.workload || config.seed != request.seed || config.rounds != request.rounds {
         return Err("chaoscontrol repeatability receipt config does not match admitted invocation");
     }
     let is_capacity_match = u64::try_from(config.branches).ok() == Some(request.branches)
@@ -574,8 +593,8 @@ fn validate_repeatability_config(
     {
         return Err("chaoscontrol repeatability receipt config quantum does not match admitted invocation");
     }
-    if let Some(mode) = config.mode.as_deref()
-        && mode != request.mode.as_str()
+    if let Some(mode) = config.mode
+        && mode != request.mode
     {
         return Err("chaoscontrol repeatability receipt config mode does not match admitted invocation");
     }
@@ -595,7 +614,7 @@ fn validate_repeatability_config(
         return Err("chaoscontrol repeatability receipt config memory_mb is missing or does not match invocation");
     }
     if let Some(ref expected) = request.extra_cmdline
-        && config.extra_cmdline.as_deref() != Some(expected.as_str())
+        && config.extra_cmdline.as_ref() != Some(expected)
     {
         return Err("chaoscontrol repeatability receipt config extra_cmdline is missing or does not match invocation");
     }
@@ -603,11 +622,11 @@ fn validate_repeatability_config(
 }
 
 fn validate_summary(request: &super::route::ExploreRequest, summary: &RunSummary) -> Result<(), &'static str> {
-    let is_clean_header = summary.schema == super::route::SUMMARY_SCHEMA
-        && summary.outcome == CLEAN_OUTCOME
-        && summary.exit_code == i64::from(SUCCESS_EXIT_CODE);
+    debug_assert_eq!(summary.schema.as_str(), super::route::SUMMARY_SCHEMA);
+    let is_clean_header =
+        summary.outcome == ExplorationOutcome::Clean && summary.exit_code == i64::from(SUCCESS_EXIT_CODE);
     if !is_clean_header {
-        return Err("chaoscontrol summary schema, outcome, or exit_code is not clean");
+        return Err("chaoscontrol summary outcome or exit_code is not clean");
     }
     if summary.bugs_found != 0 || summary.distinct_failing_assertions != 0 {
         return Err("chaoscontrol summary reports bugs or failing assertions");
@@ -616,8 +635,8 @@ fn validate_summary(request: &super::route::ExploreRequest, summary: &RunSummary
         return Err("chaoscontrol summary reports liveness gaps");
     }
     validate_summary_assertions(summary)?;
-    let is_evidence_accepted =
-        summary.collision_safe_assertion_evidence && summary.assertion_catalog_status == ACCEPTED_CATALOG_STATUS;
+    let is_evidence_accepted = summary.collision_safe_assertion_evidence
+        && summary.assertion_catalog_status == AssertionCatalogStatus::Accepted;
     if !is_evidence_accepted {
         return Err("chaoscontrol summary lacks collision-safe accepted assertion evidence");
     }
@@ -653,7 +672,7 @@ fn validate_summary_parameters(
     {
         return Err("chaoscontrol summary seed, rounds_completed, or num_vms does not match admitted invocation");
     }
-    if summary.exploration_mode != request.mode.as_str() || summary.random_faults != request.random_faults {
+    if summary.exploration_mode != request.mode || summary.random_faults != request.random_faults {
         return Err("chaoscontrol summary exploration_mode or random_faults does not match admitted invocation");
     }
     if summary.min_assertion_exercise < request.min_assertion_exercise {
@@ -666,23 +685,13 @@ fn validate_summary_parameters(
 }
 
 fn validate_summary_digests(request: &super::route::ExploreRequest, summary: &RunSummary) -> Result<(), &'static str> {
-    let Ok(summary_kernel) = super::route::PinnedBlake3Identity::parse(&summary.kernel_blake3) else {
-        return Err("chaoscontrol summary kernel_blake3 is not a canonical BLAKE3 identity");
-    };
-    let summary_initrd = match summary.initrd_blake3.as_deref() {
-        Some(raw) => match super::route::PinnedBlake3Identity::parse(raw) {
-            Ok(parsed) => Some(parsed),
-            Err(_) => return Err("chaoscontrol summary initrd_blake3 is not a canonical BLAKE3 identity"),
-        },
-        None => None,
-    };
     if let Some(ref pinned_kernel) = request.kernel_blake3
-        && &summary_kernel != pinned_kernel
+        && &summary.kernel_blake3 != pinned_kernel
     {
         return Err("chaoscontrol summary kernel_blake3 does not match pinned argument");
     }
     if let Some(ref pinned_initrd) = request.initrd_blake3
-        && summary_initrd.as_ref() != Some(pinned_initrd)
+        && summary.initrd_blake3.as_ref() != Some(pinned_initrd)
     {
         return Err("chaoscontrol summary initrd_blake3 does not match pinned argument");
     }

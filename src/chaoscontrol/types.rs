@@ -1,10 +1,14 @@
-//! Compile-time validated domain newtypes for `chaoscontrol.explore` route
-//! arguments and isolated output paths.
+//! Compile-time validated domain newtypes and receipt enums for
+//! `chaoscontrol.explore` route arguments, isolated output paths, and
+//! `chaoscontrol.run-summary.v1` / `chaoscontrol.explorer-repeatability-gate.v1`
+//! observations.
 //!
-//! Each type owns a private inner representation that can only be constructed
-//! through its fallible validator, making unnormalized paths, out-of-range
-//! resource bounds, invalid workload names, and malformed BLAKE3 digests
-//! unrepresentable inside decoded requests and worker helpers.
+//! Each newtype owns a private inner representation that can only be
+//! constructed through its fallible validator (including validating
+//! `serde::Deserialize`), making unnormalized paths, malformed kernel cmdlines,
+//! out-of-range resource bounds, invalid workload names, forged schema tags,
+//! and malformed BLAKE3 digests unrepresentable inside decoded requests and
+//! observed receipts.
 
 /// Lexically normalized, non-root absolute path bounded by [`super::route::MAX_PATH_BYTES`]
 /// with no control characters, `.` segments, `..` traversal, trailing slashes, or
@@ -121,6 +125,25 @@ impl TryFrom<String> for NormalizedAbsPath {
     }
 }
 
+impl serde::Serialize for NormalizedAbsPath {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        serializer.serialize_str(&self.0)
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for NormalizedAbsPath {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let raw = <String as serde::Deserialize>::deserialize(deserializer)?;
+        Self::parse(&raw).map_err(serde::de::Error::custom)
+    }
+}
+
 /// Validated `repeatability_gate` workload identifier (`1..=MAX_WORKLOAD_BYTES`,
 /// not `.` or `..`, ASCII alphanumeric plus `.`, `_`, `-`).
 ///
@@ -202,6 +225,123 @@ impl TryFrom<String> for WorkloadName {
     }
 }
 
+impl serde::Serialize for WorkloadName {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        serializer.serialize_str(&self.0)
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for WorkloadName {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let raw = <String as serde::Deserialize>::deserialize(deserializer)?;
+        Self::parse(&raw).map_err(serde::de::Error::custom)
+    }
+}
+
+/// Validated non-empty extra kernel command line bounded by
+/// [`super::route::MAX_EXTRA_CMDLINE_BYTES`] with no NUL, CR, LF, or other
+/// control characters.
+///
+/// Direct construction from an unvalidated string does not compile:
+///
+/// ```compile_fail
+/// use lattice::chaoscontrol::route::ValidatedExtraCmdline;
+///
+/// let _ = ValidatedExtraCmdline("quiet\ninjected".to_string());
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ValidatedExtraCmdline(String);
+
+impl ValidatedExtraCmdline {
+    /// Parse and validate an extra guest kernel command line.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`super::Error::InvalidArguments`] if `raw` is empty or
+    /// whitespace-only, exceeds [`super::route::MAX_EXTRA_CMDLINE_BYTES`], or
+    /// contains NUL, CR, LF, or any other control character.
+    pub fn parse(raw: &str) -> Result<Self, super::Error> {
+        let is_within_bounds = !raw.trim().is_empty() && raw.len() <= super::route::MAX_EXTRA_CMDLINE_BYTES;
+        if !is_within_bounds || raw.chars().any(char::is_control) {
+            return Err(super::Error::InvalidArguments);
+        }
+        Ok(Self(raw.to_string()))
+    }
+
+    /// Borrow the validated extra kernel command line.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    /// Consume the wrapper and return the owned extra kernel command line.
+    #[must_use]
+    pub fn into_inner(self) -> String {
+        self.0
+    }
+}
+
+impl std::fmt::Display for ValidatedExtraCmdline {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+
+impl AsRef<str> for ValidatedExtraCmdline {
+    fn as_ref(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::str::FromStr for ValidatedExtraCmdline {
+    type Err = super::Error;
+
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        Self::parse(raw)
+    }
+}
+
+impl TryFrom<&str> for ValidatedExtraCmdline {
+    type Error = super::Error;
+
+    fn try_from(raw: &str) -> Result<Self, Self::Error> {
+        Self::parse(raw)
+    }
+}
+
+impl TryFrom<String> for ValidatedExtraCmdline {
+    type Error = super::Error;
+
+    fn try_from(raw: String) -> Result<Self, Self::Error> {
+        Self::parse(&raw)
+    }
+}
+
+impl serde::Serialize for ValidatedExtraCmdline {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        serializer.serialize_str(&self.0)
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for ValidatedExtraCmdline {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let raw = <String as serde::Deserialize>::deserialize(deserializer)?;
+        Self::parse(&raw).map_err(serde::de::Error::custom)
+    }
+}
+
 /// Validated guest VM memory budget in MiB (`MIN_MEMORY_MB..=MAX_MEMORY_MB`).
 ///
 /// Direct construction with an unchecked integer does not compile:
@@ -269,6 +409,25 @@ impl From<BoundedMemoryMb> for u64 {
     }
 }
 
+impl serde::Serialize for BoundedMemoryMb {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        serializer.serialize_u64(self.0)
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for BoundedMemoryMb {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let value = <u64 as serde::Deserialize>::deserialize(deserializer)?;
+        Self::new(value).map_err(serde::de::Error::custom)
+    }
+}
+
 /// Validated explorer frontier size cap (`MIN_MAX_FRONTIER..=MAX_MAX_FRONTIER`).
 ///
 /// Direct construction with an unchecked integer does not compile:
@@ -321,6 +480,25 @@ impl TryFrom<u64> for BoundedMaxFrontier {
 impl From<BoundedMaxFrontier> for u64 {
     fn from(value: BoundedMaxFrontier) -> Self {
         value.0
+    }
+}
+
+impl serde::Serialize for BoundedMaxFrontier {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        serializer.serialize_u64(self.0)
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for BoundedMaxFrontier {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let value = <u64 as serde::Deserialize>::deserialize(deserializer)?;
+        Self::new(value).map_err(serde::de::Error::custom)
     }
 }
 
@@ -378,8 +556,136 @@ impl From<BoundedVmCount> for u64 {
     }
 }
 
-/// Canonical pinned BLAKE3 content identity validated via
-/// [`crate::operation::identity::validate`] (`b3:<64 lowercase hex chars>`).
+impl serde::Serialize for BoundedVmCount {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        serializer.serialize_u64(self.0)
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for BoundedVmCount {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let value = <u64 as serde::Deserialize>::deserialize(deserializer)?;
+        Self::new(value).map_err(serde::de::Error::custom)
+    }
+}
+
+/// Validated 64-character lowercase hexadecimal BLAKE3 digest (`[0-9a-f]{64}`).
+///
+/// Direct construction from an unvalidated string does not compile:
+///
+/// ```compile_fail
+/// use lattice::chaoscontrol::route::Blake3Hex;
+///
+/// let _ = Blake3Hex("not-a-64-char-hex-digest".to_string());
+/// ```
+///
+/// Bare hex digests and prefixed `b3:` content identities are distinct nominal
+/// types and cannot be substituted for one another at compile time:
+///
+/// ```compile_fail
+/// use lattice::chaoscontrol::route::Blake3Hex;
+/// use lattice::chaoscontrol::route::PinnedBlake3Identity;
+///
+/// fn takes_pinned(_: PinnedBlake3Identity) {}
+///
+/// let hex = Blake3Hex::parse(&"a".repeat(64)).unwrap();
+/// takes_pinned(hex);
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Blake3Hex(String);
+
+impl Blake3Hex {
+    /// Parse and validate a 64-character lowercase hexadecimal BLAKE3 digest.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`super::Error::InvalidArguments`] if `raw` is not exactly
+    /// [`crate::operation::model::BLAKE3_HEX_LENGTH`] lowercase hex characters.
+    pub fn parse(raw: &str) -> Result<Self, super::Error> {
+        let is_valid_hex = raw.len() == crate::operation::model::BLAKE3_HEX_LENGTH
+            && raw.bytes().all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte));
+        if !is_valid_hex {
+            return Err(super::Error::InvalidArguments);
+        }
+        Ok(Self(raw.to_string()))
+    }
+
+    /// Borrow the lowercase hexadecimal BLAKE3 digest string.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    /// Consume the wrapper and return the owned lowercase hexadecimal digest.
+    #[must_use]
+    pub fn into_inner(self) -> String {
+        self.0
+    }
+}
+
+impl std::fmt::Display for Blake3Hex {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+
+impl AsRef<str> for Blake3Hex {
+    fn as_ref(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::str::FromStr for Blake3Hex {
+    type Err = super::Error;
+
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        Self::parse(raw)
+    }
+}
+
+impl TryFrom<&str> for Blake3Hex {
+    type Error = super::Error;
+
+    fn try_from(raw: &str) -> Result<Self, Self::Error> {
+        Self::parse(raw)
+    }
+}
+
+impl TryFrom<String> for Blake3Hex {
+    type Error = super::Error;
+
+    fn try_from(raw: String) -> Result<Self, Self::Error> {
+        Self::parse(&raw)
+    }
+}
+
+impl serde::Serialize for Blake3Hex {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        serializer.serialize_str(&self.0)
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for Blake3Hex {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let raw = <String as serde::Deserialize>::deserialize(deserializer)?;
+        Self::parse(&raw).map_err(serde::de::Error::custom)
+    }
+}
+
+/// Canonical pinned BLAKE3 content identity (`b3:<64 lowercase hex chars>`)
+/// composed over a validated [`Blake3Hex`] digest.
 ///
 /// Direct construction from an unvalidated digest string does not compile:
 ///
@@ -389,44 +695,64 @@ impl From<BoundedVmCount> for u64 {
 /// let _ = PinnedBlake3Identity("sha256:not-blake3".to_string());
 /// ```
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct PinnedBlake3Identity(String);
+pub struct PinnedBlake3Identity {
+    canonical: String,
+    digest: Blake3Hex,
+}
 
 impl PinnedBlake3Identity {
     /// Parse and validate a canonical `b3:<64 lowercase hex>` identity string.
     ///
     /// # Errors
     ///
-    /// Returns [`super::Error::InvalidArguments`] if `raw` does not satisfy
-    /// [`crate::operation::identity::validate`].
+    /// Returns [`super::Error::InvalidArguments`] if `raw` lacks the `b3:`
+    /// prefix or its suffix is not a valid [`Blake3Hex`].
     pub fn parse(raw: &str) -> Result<Self, super::Error> {
-        if !crate::operation::identity::validate(raw) {
-            return Err(super::Error::InvalidArguments);
-        }
-        Ok(Self(raw.to_string()))
+        let hex = raw.strip_prefix(crate::operation::model::BLAKE3_PREFIX).ok_or(super::Error::InvalidArguments)?;
+        let digest = Blake3Hex::parse(hex)?;
+        debug_assert!(crate::operation::identity::validate(raw));
+        Ok(Self {
+            canonical: raw.to_string(),
+            digest,
+        })
     }
 
-    /// Borrow the canonical BLAKE3 identity string.
+    /// Construct a canonical `b3:` content identity from a validated [`Blake3Hex`].
+    #[must_use]
+    pub fn from_digest(digest: Blake3Hex) -> Self {
+        let canonical = format!("{}{}", crate::operation::model::BLAKE3_PREFIX, digest.as_str());
+        debug_assert!(crate::operation::identity::validate(&canonical));
+        Self { canonical, digest }
+    }
+
+    /// Borrow the underlying validated 64-character lowercase hex digest.
+    #[must_use]
+    pub fn digest(&self) -> &Blake3Hex {
+        &self.digest
+    }
+
+    /// Borrow the canonical `b3:<hex>` BLAKE3 identity string.
     #[must_use]
     pub fn as_str(&self) -> &str {
-        &self.0
+        &self.canonical
     }
 
-    /// Consume the wrapper and return the owned canonical BLAKE3 identity string.
+    /// Consume the wrapper and return the owned canonical `b3:<hex>` string.
     #[must_use]
     pub fn into_inner(self) -> String {
-        self.0
+        self.canonical
     }
 }
 
 impl std::fmt::Display for PinnedBlake3Identity {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str(&self.0)
+        formatter.write_str(&self.canonical)
     }
 }
 
 impl AsRef<str> for PinnedBlake3Identity {
     fn as_ref(&self) -> &str {
-        &self.0
+        &self.canonical
     }
 }
 
@@ -451,5 +777,326 @@ impl TryFrom<String> for PinnedBlake3Identity {
 
     fn try_from(raw: String) -> Result<Self, Self::Error> {
         Self::parse(&raw)
+    }
+}
+
+impl serde::Serialize for PinnedBlake3Identity {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        serializer.serialize_str(&self.canonical)
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for PinnedBlake3Identity {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let raw = <String as serde::Deserialize>::deserialize(deserializer)?;
+        Self::parse(&raw).map_err(serde::de::Error::custom)
+    }
+}
+
+/// Validated witness for the exact `chaoscontrol.run-summary.v1` receipt schema.
+///
+/// Direct construction without parsing does not compile:
+///
+/// ```compile_fail
+/// use lattice::chaoscontrol::worker::RunSummarySchemaV1;
+///
+/// let _ = RunSummarySchemaV1(());
+/// ```
+///
+/// Distinct receipt schema witnesses are not interchangeable at compile time:
+///
+/// ```compile_fail
+/// use lattice::chaoscontrol::worker::RepeatabilityGateSchemaV1;
+/// use lattice::chaoscontrol::worker::RunSummarySchemaV1;
+///
+/// fn takes_run_schema(_: RunSummarySchemaV1) {}
+///
+/// let gate = RepeatabilityGateSchemaV1::parse("chaoscontrol.explorer-repeatability-gate.v1").unwrap();
+/// takes_run_schema(gate);
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct RunSummarySchemaV1(());
+
+impl RunSummarySchemaV1 {
+    /// Parse and validate the exact `chaoscontrol.run-summary.v1` schema string.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`super::Error::InvalidArguments`] if `raw` does not equal
+    /// [`super::route::SUMMARY_SCHEMA`].
+    pub fn parse(raw: &str) -> Result<Self, super::Error> {
+        if raw != super::route::SUMMARY_SCHEMA {
+            return Err(super::Error::InvalidArguments);
+        }
+        Ok(Self(()))
+    }
+
+    /// Borrow the canonical `chaoscontrol.run-summary.v1` schema string.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        super::route::SUMMARY_SCHEMA
+    }
+}
+
+impl std::fmt::Display for RunSummarySchemaV1 {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(self.as_str())
+    }
+}
+
+impl AsRef<str> for RunSummarySchemaV1 {
+    fn as_ref(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl std::str::FromStr for RunSummarySchemaV1 {
+    type Err = super::Error;
+
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        Self::parse(raw)
+    }
+}
+
+impl TryFrom<&str> for RunSummarySchemaV1 {
+    type Error = super::Error;
+
+    fn try_from(raw: &str) -> Result<Self, Self::Error> {
+        Self::parse(raw)
+    }
+}
+
+impl TryFrom<String> for RunSummarySchemaV1 {
+    type Error = super::Error;
+
+    fn try_from(raw: String) -> Result<Self, Self::Error> {
+        Self::parse(&raw)
+    }
+}
+
+impl serde::Serialize for RunSummarySchemaV1 {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        serializer.serialize_str(self.as_str())
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for RunSummarySchemaV1 {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let raw = <String as serde::Deserialize>::deserialize(deserializer)?;
+        Self::parse(&raw).map_err(serde::de::Error::custom)
+    }
+}
+
+/// Validated witness for the exact `chaoscontrol.explorer-repeatability-gate.v1`
+/// receipt schema.
+///
+/// Direct construction without parsing does not compile:
+///
+/// ```compile_fail
+/// use lattice::chaoscontrol::worker::RepeatabilityGateSchemaV1;
+///
+/// let _ = RepeatabilityGateSchemaV1(());
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct RepeatabilityGateSchemaV1(());
+
+impl RepeatabilityGateSchemaV1 {
+    /// Parse and validate the exact `chaoscontrol.explorer-repeatability-gate.v1`
+    /// schema string.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`super::Error::InvalidArguments`] if `raw` does not equal
+    /// [`super::route::REPEATABILITY_GATE_SCHEMA`].
+    pub fn parse(raw: &str) -> Result<Self, super::Error> {
+        if raw != super::route::REPEATABILITY_GATE_SCHEMA {
+            return Err(super::Error::InvalidArguments);
+        }
+        Ok(Self(()))
+    }
+
+    /// Borrow the canonical `chaoscontrol.explorer-repeatability-gate.v1` schema string.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        super::route::REPEATABILITY_GATE_SCHEMA
+    }
+}
+
+impl std::fmt::Display for RepeatabilityGateSchemaV1 {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(self.as_str())
+    }
+}
+
+impl AsRef<str> for RepeatabilityGateSchemaV1 {
+    fn as_ref(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl std::str::FromStr for RepeatabilityGateSchemaV1 {
+    type Err = super::Error;
+
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        Self::parse(raw)
+    }
+}
+
+impl TryFrom<&str> for RepeatabilityGateSchemaV1 {
+    type Error = super::Error;
+
+    fn try_from(raw: &str) -> Result<Self, Self::Error> {
+        Self::parse(raw)
+    }
+}
+
+impl TryFrom<String> for RepeatabilityGateSchemaV1 {
+    type Error = super::Error;
+
+    fn try_from(raw: String) -> Result<Self, Self::Error> {
+        Self::parse(&raw)
+    }
+}
+
+impl serde::Serialize for RepeatabilityGateSchemaV1 {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        serializer.serialize_str(self.as_str())
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for RepeatabilityGateSchemaV1 {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let raw = <String as serde::Deserialize>::deserialize(deserializer)?;
+        Self::parse(&raw).map_err(serde::de::Error::custom)
+    }
+}
+
+/// Closed exploration strategy accepted by `chaoscontrol-explore run --mode`
+/// and emitted in `chaoscontrol.run-summary.v1` and repeatability receipts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ExplorationMode {
+    FaultSchedule,
+    InputTree,
+    Hybrid,
+}
+
+impl ExplorationMode {
+    #[must_use]
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "fault-schedule" => Some(Self::FaultSchedule),
+            "input-tree" => Some(Self::InputTree),
+            "hybrid" => Some(Self::Hybrid),
+            _ => None,
+        }
+    }
+
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::FaultSchedule => "fault-schedule",
+            Self::InputTree => "input-tree",
+            Self::Hybrid => "hybrid",
+        }
+    }
+}
+
+impl std::fmt::Display for ExplorationMode {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(self.as_str())
+    }
+}
+
+/// Closed outcome classification emitted in `chaoscontrol.run-summary.v1`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExplorationOutcome {
+    Clean,
+    BugsFound,
+    AssertionFloorFailed,
+}
+
+impl ExplorationOutcome {
+    #[must_use]
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "clean" => Some(Self::Clean),
+            "bugs_found" => Some(Self::BugsFound),
+            "assertion_floor_failed" => Some(Self::AssertionFloorFailed),
+            _ => None,
+        }
+    }
+
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Clean => "clean",
+            Self::BugsFound => "bugs_found",
+            Self::AssertionFloorFailed => "assertion_floor_failed",
+        }
+    }
+}
+
+impl std::fmt::Display for ExplorationOutcome {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(self.as_str())
+    }
+}
+
+/// Closed assertion catalog validation status emitted in `chaoscontrol.run-summary.v1`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AssertionCatalogStatus {
+    Pending,
+    Accepted,
+    LegacyAmbiguous,
+    FatalConflict,
+}
+
+impl AssertionCatalogStatus {
+    #[must_use]
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "pending" => Some(Self::Pending),
+            "accepted" => Some(Self::Accepted),
+            "legacy_ambiguous" => Some(Self::LegacyAmbiguous),
+            "fatal_conflict" => Some(Self::FatalConflict),
+            _ => None,
+        }
+    }
+
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Accepted => "accepted",
+            Self::LegacyAmbiguous => "legacy_ambiguous",
+            Self::FatalConflict => "fatal_conflict",
+        }
+    }
+}
+
+impl std::fmt::Display for AssertionCatalogStatus {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(self.as_str())
     }
 }
