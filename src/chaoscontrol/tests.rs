@@ -2,6 +2,8 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::path::PathBuf;
 
+use super::CAMPAIGN_METHOD;
+use super::CAMPAIGN_SUMMARY_SCHEMA;
 use super::Error;
 use super::METHOD;
 use super::REPEATABILITY_GATE_METHOD;
@@ -21,6 +23,8 @@ struct Fixture {
     kernel_blake3: String,
     initrd: PathBuf,
     initrd_blake3: String,
+    disk_image: PathBuf,
+    disk_image_blake3: String,
     output_dir: PathBuf,
     catalog_path: PathBuf,
     instances_path: PathBuf,
@@ -68,6 +72,9 @@ fn make_fixture() -> Fixture {
     let initrd = root.path().join("initrd.cpio");
     let initrd_bytes = b"fake-deterministic-initrd-archive";
     std::fs::write(&initrd, initrd_bytes).expect("initrd");
+    let disk_image = root.path().join("disk.img");
+    let disk_bytes = b"fake-deterministic-virtio-blk-disk-image";
+    std::fs::write(&disk_image, disk_bytes).expect("disk_image");
     let output_dir = root.path().join("run-output");
 
     let catalog = route::catalog(&executable).expect("catalog");
@@ -87,6 +94,8 @@ fn make_fixture() -> Fixture {
         kernel_blake3: raw_blake3(kernel_bytes),
         initrd,
         initrd_blake3: raw_blake3(initrd_bytes),
+        disk_image,
+        disk_image_blake3: raw_blake3(disk_bytes),
         output_dir,
         catalog_path,
         instances_path,
@@ -728,7 +737,7 @@ fn catalog_declares_canonical_sorted_methods_and_rejects_dropping_one() {
     let fixture = make_fixture();
     let catalog = route::catalog(&fixture.executable).expect("catalog");
     let method_names: Vec<&str> = catalog.types[0].methods.iter().map(|m| m.name.as_str()).collect();
-    assert_eq!(method_names, vec![REPEATABILITY_GATE_METHOD, METHOD]);
+    assert_eq!(method_names, vec![CAMPAIGN_METHOD, REPEATABILITY_GATE_METHOD, METHOD]);
 
     let mut dropped = catalog.clone();
     dropped.types[0].methods.pop();
@@ -1668,4 +1677,581 @@ fn receipt_types_enforce_schema_enums_digests_and_deny_unknown_fields() {
             "observe(repeatability_gate) must reject '{label}'"
         );
     }
+}
+
+fn valid_campaign_arguments_json(fixture: &Fixture) -> serde_json::Value {
+    serde_json::json!({
+        "branches": 4,
+        "campaign_seeds": 3,
+        "initrd": fixture.initrd.to_str().unwrap(),
+        "initrd_blake3": fixture.initrd_blake3,
+        "kernel": fixture.kernel.to_str().unwrap(),
+        "kernel_blake3": fixture.kernel_blake3,
+        "memory_mb": 256,
+        "min_assertion_exercise": 2,
+        "mode": "hybrid",
+        "output_dir": fixture.output_dir.to_str().unwrap(),
+        "quantum": 1000,
+        "random_faults": true,
+        "rounds": 10,
+        "seed": 42,
+        "ticks": 5000,
+        "vms": 2,
+    })
+}
+
+fn admit_campaign_fixture_plan(fixture: &Fixture, arguments: &serde_json::Value) -> crate::operation::InvocationPlan {
+    crate::operation::cli::admit_plan(crate::operation::cli::PlanInput {
+        catalog_path: &fixture.catalog_path,
+        instances_path: &fixture.instances_path,
+        instance_id: "chaoscontrol-explore",
+        method: CAMPAIGN_METHOD,
+        arguments_json: &arguments.to_string(),
+        executable_path: &fixture.executable,
+    })
+    .expect("admit campaign plan")
+}
+
+fn clean_campaign_summary(fixture: &Fixture) -> serde_json::Value {
+    serde_json::json!({
+        "schema": CAMPAIGN_SUMMARY_SCHEMA,
+        "outcome": "clean",
+        "exit_code": 0,
+        "seeds": [42, 43, 44],
+        "seeds_completed": 3,
+        "num_vms": 2,
+        "total_rounds": 30,
+        "total_branches": 120,
+        "total_edges": 4096,
+        "bugs_found": 0,
+        "distinct_failing_assertions": 0,
+        "liveness_gaps_count": 0,
+        "assertions_total": 12,
+        "assertions_passed": 12,
+        "assertions_failed": 0,
+        "assertions_unexercised": 0,
+        "min_assertion_exercise": 2,
+        "assertion_floor_failures": 0,
+        "collision_safe_assertion_evidence": true,
+        "frontier_policy": "campaign",
+        "random_faults": true,
+        "exploration_mode": "hybrid",
+        "scenario": null,
+        "kernel_blake3": fixture.kernel_blake3,
+        "initrd_blake3": fixture.initrd_blake3,
+        "disk_image_blake3": null,
+        "non_claims": [
+            "Bounded exploration does not prove the absence of bugs outside the explored schedules and fault budgets."
+        ]
+    })
+}
+
+#[test]
+fn new_validated_types_enforce_scenario_seed_set_campaign_schema_and_bounds() {
+    // ScenarioFamily: exact kebab-case wire strings only.
+    for (wire, expected) in [
+        ("network-ring", route::ScenarioFamily::NetworkRing),
+        ("volatile-write-ring", route::ScenarioFamily::VolatileWriteRing),
+        ("degraded-io-ring", route::ScenarioFamily::DegradedIoRing),
+    ] {
+        assert_eq!(route::ScenarioFamily::parse(wire), Some(expected));
+        assert_eq!(expected.as_str(), wire);
+        assert_eq!(expected.to_string(), wire);
+        let roundtrip: route::ScenarioFamily =
+            serde_json::from_value(serde_json::json!(wire)).expect("deserialize scenario");
+        assert_eq!(roundtrip, expected);
+    }
+    for bad in ["", "network_ring", "NetworkRing", "volatile_write_ring", "unknown"] {
+        assert_eq!(route::ScenarioFamily::parse(bad), None);
+        assert!(serde_json::from_value::<route::ScenarioFamily>(serde_json::json!(bad)).is_err());
+    }
+
+    // ValidatedSeedSet: non-empty, unique, <= 1024, CSV + JSON array round-trip.
+    let parsed_csv = route::ValidatedSeedSet::parse_csv("42,100,7").expect("parse csv");
+    assert_eq!(parsed_csv.as_slice(), &[42, 100, 7]);
+    assert_eq!(parsed_csv.len(), 3);
+    assert!(!parsed_csv.is_empty());
+    assert_eq!(parsed_csv.to_csv(), "42,100,7");
+    let from_json_arr: route::ValidatedSeedSet =
+        serde_json::from_value(serde_json::json!([42, 100, 7])).expect("deserialize seed array");
+    assert_eq!(from_json_arr, parsed_csv);
+    let from_json_str: route::ValidatedSeedSet =
+        serde_json::from_value(serde_json::json!("42,100,7")).expect("deserialize seed csv");
+    assert_eq!(from_json_str, parsed_csv);
+
+    let max_seeds: Vec<u64> = (0..route::MAX_CAMPAIGN_SEEDS).collect();
+    assert_eq!(route::ValidatedSeedSet::new(max_seeds.clone()).expect("max seeds").len(), 1024);
+    let mut too_many = max_seeds;
+    too_many.push(1024);
+    assert_eq!(route::ValidatedSeedSet::new(too_many), Err(Error::InvalidArguments));
+    assert_eq!(route::ValidatedSeedSet::new(vec![]), Err(Error::InvalidArguments));
+    assert_eq!(route::ValidatedSeedSet::new(vec![1, 2, 1]), Err(Error::InvalidArguments));
+
+    for bad_csv in ["", ",", "1,", ",1", "1,,2", "1, 2", "+1", "-1", "1,abc", "1,1", "18446744073709551616"] {
+        assert_eq!(
+            route::ValidatedSeedSet::parse_csv(bad_csv),
+            Err(Error::InvalidArguments),
+            "bad csv {bad_csv:?} must fail"
+        );
+        assert!(serde_json::from_value::<route::ValidatedSeedSet>(serde_json::json!(bad_csv)).is_err());
+    }
+    assert!(serde_json::from_value::<route::ValidatedSeedSet>(serde_json::json!([])).is_err());
+    assert!(serde_json::from_value::<route::ValidatedSeedSet>(serde_json::json!([5, 5])).is_err());
+    assert!(serde_json::from_value::<route::ValidatedSeedSet>(serde_json::json!([-1])).is_err());
+
+    // BoundedCampaignSeeds: 1..=1024.
+    assert_eq!(route::BoundedCampaignSeeds::new(1).expect("min").get(), 1);
+    assert_eq!(route::BoundedCampaignSeeds::new(1024).expect("max").get(), 1024);
+    assert_eq!(route::BoundedCampaignSeeds::new(0), Err(Error::InvalidArguments));
+    assert_eq!(route::BoundedCampaignSeeds::new(1025), Err(Error::InvalidArguments));
+    assert!(serde_json::from_value::<route::BoundedCampaignSeeds>(serde_json::json!(0)).is_err());
+    assert!(serde_json::from_value::<route::BoundedCampaignSeeds>(serde_json::json!(1025)).is_err());
+
+    // CampaignSummarySchemaV1: exact schema string only.
+    let schema: worker::CampaignSummarySchemaV1 =
+        serde_json::from_value(serde_json::json!(CAMPAIGN_SUMMARY_SCHEMA)).expect("valid campaign schema");
+    assert_eq!(schema.as_str(), CAMPAIGN_SUMMARY_SCHEMA);
+    for bad_schema in [
+        "",
+        "chaoscontrol.campaign-summary.v0",
+        "chaoscontrol.campaign-summary.v2",
+        SUMMARY_SCHEMA,
+        REPEATABILITY_GATE_SCHEMA,
+    ] {
+        assert!(serde_json::from_value::<worker::CampaignSummarySchemaV1>(serde_json::json!(bad_schema)).is_err());
+    }
+}
+
+#[test]
+fn run_disk_image_pinning_and_helical_scenario_arguments_and_fail_closed() {
+    let fixture = make_fixture();
+    let mut args = valid_arguments_json(&fixture);
+    args["disk_image"] = serde_json::json!(fixture.disk_image.to_str().unwrap());
+    args["disk_image_blake3"] = serde_json::json!(fixture.disk_image_blake3);
+    args["scenario"] = serde_json::json!("volatile-write-ring");
+    args["scenario_phase_ticks"] = serde_json::json!(2500);
+    args["scenario_turns"] = serde_json::json!(8);
+
+    let plan = admit_fixture_plan(&fixture, &args);
+    let request = worker::process_request(&plan).expect("run with disk_image and scenario");
+
+    let disk_pos = request.args.iter().position(|arg| arg == "--disk-image").expect("--disk-image");
+    assert_eq!(request.args[disk_pos + 1], fixture.disk_image.to_str().unwrap());
+    let sc_pos = request.args.iter().position(|arg| arg == "--scenario").expect("--scenario");
+    assert_eq!(request.args[sc_pos + 1], "volatile-write-ring");
+    let ticks_pos = request
+        .args
+        .iter()
+        .position(|arg| arg == "--scenario-phase-ticks")
+        .expect("--scenario-phase-ticks");
+    assert_eq!(request.args[ticks_pos + 1], "2500");
+    let turns_pos = request.args.iter().position(|arg| arg == "--scenario-turns").expect("--scenario-turns");
+    assert_eq!(request.args[turns_pos + 1], "8");
+    assert_eq!(request.args.last().map(String::as_str), Some("--json"));
+
+    // Omitting disk_image and scenario omits all 4 flags (backwards compatible).
+    let base_plan = admit_fixture_plan(&fixture, &valid_arguments_json(&fixture));
+    let base_req = worker::process_request(&base_plan).expect("base run");
+    for absent in ["--disk-image", "--scenario", "--scenario-phase-ticks", "--scenario-turns"] {
+        assert!(!base_req.args.iter().any(|arg| arg == absent), "unexpected flag {absent}");
+    }
+
+    // Half-paired disk_image / disk_image_blake3 must fail closed.
+    let mut only_disk = valid_arguments_json(&fixture);
+    only_disk["disk_image"] = serde_json::json!(fixture.disk_image.to_str().unwrap());
+    assert_eq!(worker::process_request(&admit_fixture_plan(&fixture, &only_disk)), Err(Error::InvalidArguments));
+
+    let mut only_digest = valid_arguments_json(&fixture);
+    only_digest["disk_image_blake3"] = serde_json::json!(fixture.disk_image_blake3);
+    assert_eq!(worker::process_request(&admit_fixture_plan(&fixture, &only_digest)), Err(Error::InvalidArguments));
+
+    // BLAKE3 mismatch on disk_image fails closed with IdentityMismatch.
+    let mut wrong_disk_hash = args.clone();
+    wrong_disk_hash["disk_image_blake3"] = serde_json::json!(raw_blake3(b"tampered-disk"));
+    assert_eq!(worker::process_request(&admit_fixture_plan(&fixture, &wrong_disk_hash)), Err(Error::IdentityMismatch));
+
+    // Symlink disk_image fails closed with ArtifactUnavailable.
+    #[cfg(unix)]
+    {
+        let disk_link = fixture._root.path().join("disk.link");
+        std::os::unix::fs::symlink(&fixture.disk_image, &disk_link).expect("symlink disk");
+        let mut symlink_disk = args.clone();
+        symlink_disk["disk_image"] = serde_json::json!(disk_link.to_str().unwrap());
+        assert_eq!(
+            worker::process_request(&admit_fixture_plan(&fixture, &symlink_disk)),
+            Err(Error::ArtifactUnavailable)
+        );
+    }
+
+    // Invalid scenario / zero phase ticks / zero turns / scenario params without scenario fail closed.
+    for (label, mutate) in [
+        ("unknown scenario", (|v: &mut serde_json::Value| v["scenario"] = serde_json::json!("unknown-ring")) as fn(&mut serde_json::Value)),
+        ("scenario_phase_ticks == 0", |v| {
+            v["scenario"] = serde_json::json!("network-ring");
+            v["scenario_phase_ticks"] = serde_json::json!(0);
+        }),
+        ("scenario_turns == 0", |v| {
+            v["scenario"] = serde_json::json!("network-ring");
+            v["scenario_turns"] = serde_json::json!(0);
+        }),
+        ("scenario_phase_ticks without scenario", |v| {
+            v["scenario_phase_ticks"] = serde_json::json!(1000);
+        }),
+        ("scenario_turns without scenario", |v| {
+            v["scenario_turns"] = serde_json::json!(4);
+        }),
+    ] {
+        let mut bad = valid_arguments_json(&fixture);
+        mutate(&mut bad);
+        assert_eq!(
+            worker::process_request(&admit_fixture_plan(&fixture, &bad)),
+            Err(Error::InvalidArguments),
+            "scenario case '{label}' must fail closed"
+        );
+    }
+}
+
+#[test]
+fn campaign_process_request_range_and_explicit_seeds_and_validation() {
+    let fixture = make_fixture();
+
+    // Range mode with disk_image, scenario, auto_minimize, bootstrap_budget, max_frontier, extra_cmdline.
+    let mut range_args = valid_campaign_arguments_json(&fixture);
+    range_args["disk_image"] = serde_json::json!(fixture.disk_image.to_str().unwrap());
+    range_args["disk_image_blake3"] = serde_json::json!(fixture.disk_image_blake3);
+    range_args["scenario"] = serde_json::json!("network-ring");
+    range_args["scenario_phase_ticks"] = serde_json::json!(1500);
+    range_args["scenario_turns"] = serde_json::json!(4);
+    range_args["auto_minimize"] = serde_json::json!(true);
+    range_args["bootstrap_budget"] = serde_json::json!(2048);
+    range_args["max_frontier"] = serde_json::json!(64);
+    range_args["extra_cmdline"] = serde_json::json!("console=ttyS0");
+
+    let range_plan = admit_campaign_fixture_plan(&fixture, &range_args);
+    let range_req = worker::process_request(&range_plan).expect("campaign range request");
+    assert_eq!(range_req.args, vec![
+        "campaign",
+        "--kernel",
+        fixture.kernel.to_str().unwrap(),
+        "--initrd",
+        fixture.initrd.to_str().unwrap(),
+        "--output",
+        fixture.output_dir.to_str().unwrap(),
+        "--seed",
+        "42",
+        "--campaign-seeds",
+        "3",
+        "--vms",
+        "2",
+        "--rounds",
+        "10",
+        "--branches",
+        "4",
+        "--ticks",
+        "5000",
+        "--quantum",
+        "1000",
+        "--mode",
+        "hybrid",
+        "--min-assertion-exercise",
+        "2",
+        "--random-faults",
+        "true",
+        "--bootstrap-budget",
+        "2048",
+        "--max-frontier",
+        "64",
+        "--memory-mb",
+        "256",
+        "--extra-cmdline",
+        "console=ttyS0",
+        "--disk-image",
+        fixture.disk_image.to_str().unwrap(),
+        "--scenario",
+        "network-ring",
+        "--scenario-phase-ticks",
+        "1500",
+        "--scenario-turns",
+        "4",
+        "--auto-minimize",
+        "--json",
+    ]);
+
+    // Explicit seed list mode (`seeds` array -> `--seeds 100,200,300`).
+    let mut explicit_args = valid_campaign_arguments_json(&fixture);
+    explicit_args.as_object_mut().unwrap().remove("seed");
+    explicit_args.as_object_mut().unwrap().remove("campaign_seeds");
+    explicit_args["seeds"] = serde_json::json!([100, 200, 300]);
+    let explicit_plan = admit_campaign_fixture_plan(&fixture, &explicit_args);
+    let explicit_req = worker::process_request(&explicit_plan).expect("campaign explicit seeds request");
+    let seeds_pos = explicit_req.args.iter().position(|arg| arg == "--seeds").expect("--seeds");
+    assert_eq!(explicit_req.args[seeds_pos + 1], "100,200,300");
+    assert!(!explicit_req.args.iter().any(|arg| arg == "--seed" || arg == "--campaign-seeds"));
+    assert!(!explicit_req.args.iter().any(|arg| arg == "--auto-minimize"));
+
+    // Invalid seed combinations and bounds fail closed.
+    type ArgsMutation = fn(&mut serde_json::Value);
+    let invalid_cases: [(&str, ArgsMutation); 10] = [
+        ("missing all seed args", |v| {
+            v.as_object_mut().unwrap().remove("seed");
+            v.as_object_mut().unwrap().remove("campaign_seeds");
+        }),
+        ("seed without campaign_seeds", |v| {
+            v.as_object_mut().unwrap().remove("campaign_seeds");
+        }),
+        ("campaign_seeds without seed", |v| {
+            v.as_object_mut().unwrap().remove("seed");
+        }),
+        ("both seeds and seed+campaign_seeds", |v| {
+            v["seeds"] = serde_json::json!([1, 2]);
+        }),
+        ("empty seeds array", |v| {
+            v.as_object_mut().unwrap().remove("seed");
+            v.as_object_mut().unwrap().remove("campaign_seeds");
+            v["seeds"] = serde_json::json!([]);
+        }),
+        ("duplicate seeds array", |v| {
+            v.as_object_mut().unwrap().remove("seed");
+            v.as_object_mut().unwrap().remove("campaign_seeds");
+            v["seeds"] = serde_json::json!([7, 8, 7]);
+        }),
+        ("campaign_seeds == 0", |v| {
+            v["campaign_seeds"] = serde_json::json!(0);
+        }),
+        ("campaign_seeds == 1025", |v| {
+            v["campaign_seeds"] = serde_json::json!(1025);
+        }),
+        ("seed range u64 overflow", |v| {
+            v["seed"] = serde_json::json!(u64::MAX);
+            v["campaign_seeds"] = serde_json::json!(2);
+        }),
+        ("half-paired disk_image", |v| {
+            v["disk_image"] = serde_json::json!("/tmp/unpaired-disk.img");
+        }),
+    ];
+    for (label, mutate) in invalid_cases {
+        let mut bad = valid_campaign_arguments_json(&fixture);
+        mutate(&mut bad);
+        let plan = admit_campaign_fixture_plan(&fixture, &bad);
+        assert_eq!(
+            worker::process_request(&plan),
+            Err(Error::InvalidArguments),
+            "campaign invalid case '{label}' must fail closed"
+        );
+    }
+
+    // Disk image digest mismatch and symlink fail closed for campaign too.
+    let mut bad_disk_digest = range_args.clone();
+    bad_disk_digest["disk_image_blake3"] = serde_json::json!(raw_blake3(b"wrong-campaign-disk"));
+    assert_eq!(
+        worker::process_request(&admit_campaign_fixture_plan(&fixture, &bad_disk_digest)),
+        Err(Error::IdentityMismatch)
+    );
+    #[cfg(unix)]
+    {
+        let disk_link = fixture._root.path().join("campaign-disk.link");
+        std::os::unix::fs::symlink(&fixture.disk_image, &disk_link).expect("symlink campaign disk");
+        let mut link_args = range_args;
+        link_args["disk_image"] = serde_json::json!(disk_link.to_str().unwrap());
+        assert_eq!(
+            worker::process_request(&admit_campaign_fixture_plan(&fixture, &link_args)),
+            Err(Error::ArtifactUnavailable)
+        );
+    }
+}
+
+#[test]
+fn campaign_observe_accepts_clean_and_fails_closed_on_bugs_forgeries_and_mismatches() {
+    let fixture = make_fixture();
+    let plan = admit_campaign_fixture_plan(&fixture, &valid_campaign_arguments_json(&fixture));
+    let summary = clean_campaign_summary(&fixture);
+    let stdout = serde_json::to_vec(&summary).expect("encode campaign summary");
+
+    // Clean summary with explicit JSON `null` for optional scenario & disk_image_blake3 is accepted.
+    let obs = worker::observe(&plan, &process_output(Some(0), stdout.clone()));
+    assert_eq!(obs.class, crate::operation::runtime::ObservationClass::Completed);
+    assert_eq!(obs.output, Some(summary.clone()));
+    let expected_identity =
+        crate::operation::identity::hash_value(crate::operation::runtime::OUTPUT_IDENTITY_DOMAIN, &summary)
+            .expect("hash");
+    assert_eq!(obs.output_identity, Some(expected_identity));
+    assert!(obs.redacted);
+
+    // Omitting optional scenario & disk_image_blake3 keys is also accepted.
+    let mut omitted = summary.clone();
+    omitted.as_object_mut().unwrap().remove("scenario");
+    omitted.as_object_mut().unwrap().remove("disk_image_blake3");
+    let obs_omitted = worker::observe(&plan, &process_output(Some(0), serde_json::to_vec(&omitted).unwrap()));
+    assert_eq!(obs_omitted.class, crate::operation::runtime::ObservationClass::Completed);
+
+    // Pinned disk_image_blake3 + scenario + explicit permuted seed order is accepted.
+    let mut pinned_args = valid_campaign_arguments_json(&fixture);
+    pinned_args.as_object_mut().unwrap().remove("seed");
+    pinned_args.as_object_mut().unwrap().remove("campaign_seeds");
+    pinned_args["seeds"] = serde_json::json!([100, 200, 300]);
+    pinned_args["disk_image"] = serde_json::json!(fixture.disk_image.to_str().unwrap());
+    pinned_args["disk_image_blake3"] = serde_json::json!(fixture.disk_image_blake3);
+    pinned_args["scenario"] = serde_json::json!("degraded-io-ring");
+    let pinned_plan = admit_campaign_fixture_plan(&fixture, &pinned_args);
+    let mut pinned_summary = clean_campaign_summary(&fixture);
+    pinned_summary["seeds"] = serde_json::json!([300, 100, 200]);
+    pinned_summary["disk_image_blake3"] = serde_json::json!(fixture.disk_image_blake3);
+    pinned_summary["scenario"] = serde_json::json!("degraded-io-ring");
+    let obs_pinned =
+        worker::observe(&pinned_plan, &process_output(Some(0), serde_json::to_vec(&pinned_summary).unwrap()));
+    assert_eq!(obs_pinned.class, crate::operation::runtime::ObservationClass::Completed);
+
+    // Non-zero or missing exit status fails closed.
+    for exit_code in [Some(1), Some(2), Some(3), None] {
+        let failed_obs = worker::observe(&plan, &process_output(exit_code, stdout.clone()));
+        assert_eq!(failed_obs.class, crate::operation::runtime::ObservationClass::DeterministicFailure);
+        assert!(failed_obs.output.is_none());
+    }
+
+    // Malformed JSON fails closed.
+    let malformed = worker::observe(&plan, &process_output(Some(0), b"{bad-json".to_vec()));
+    assert_eq!(malformed.class, crate::operation::runtime::ObservationClass::DeterministicFailure);
+
+    type CampaignMutation = fn(&mut serde_json::Value);
+    let mutations: [(&str, CampaignMutation); 25] = [
+        ("bugs_found=1", |v| v["bugs_found"] = serde_json::json!(1)),
+        ("distinct_failing_assertions=1", |v| v["distinct_failing_assertions"] = serde_json::json!(1)),
+        ("liveness_gaps_count=1", |v| v["liveness_gaps_count"] = serde_json::json!(1)),
+        ("assertion_floor_failures=1", |v| v["assertion_floor_failures"] = serde_json::json!(1)),
+        ("assertions_failed=1", |v| v["assertions_failed"] = serde_json::json!(1)),
+        ("assertions_total=0", |v| v["assertions_total"] = serde_json::json!(0)),
+        ("assertions_passed=0", |v| v["assertions_passed"] = serde_json::json!(0)),
+        ("corrupted assertion sum", |v| v["assertions_passed"] = serde_json::json!(10)),
+        ("unexercised under nonzero floor", |v| {
+            v["assertions_passed"] = serde_json::json!(11);
+            v["assertions_unexercised"] = serde_json::json!(1);
+        }),
+        ("collision_safe=false", |v| v["collision_safe_assertion_evidence"] = serde_json::json!(false)),
+        ("outcome=bugs_found", |v| v["outcome"] = serde_json::json!("bugs_found")),
+        ("exit_code=1", |v| v["exit_code"] = serde_json::json!(1)),
+        ("wrong schema", |v| v["schema"] = serde_json::json!(SUMMARY_SCHEMA)),
+        ("seeds_completed mismatch", |v| v["seeds_completed"] = serde_json::json!(2)),
+        ("wrong seed value", |v| v["seeds"] = serde_json::json!([42, 43, 99])),
+        ("duplicate seed in summary", |v| v["seeds"] = serde_json::json!([42, 42, 43])),
+        ("total_rounds=0", |v| v["total_rounds"] = serde_json::json!(0)),
+        ("num_vms mismatch", |v| v["num_vms"] = serde_json::json!(4)),
+        ("exploration_mode mismatch", |v| v["exploration_mode"] = serde_json::json!("input-tree")),
+        ("random_faults mismatch", |v| v["random_faults"] = serde_json::json!(false)),
+        ("forged scenario when none admitted", |v| v["scenario"] = serde_json::json!("network-ring")),
+        ("mismatched kernel_blake3", |v| v["kernel_blake3"] = serde_json::json!(raw_blake3(b"other-k"))),
+        ("mismatched initrd_blake3", |v| v["initrd_blake3"] = serde_json::json!(raw_blake3(b"other-i"))),
+        ("forged disk_image_blake3 when none admitted", |v| {
+            v["disk_image_blake3"] = serde_json::json!(raw_blake3(b"unsolicited-disk"));
+        }),
+        ("unknown extra field", |v| v["forged_extra"] = serde_json::json!(true)),
+    ];
+    for (label, mutate) in mutations {
+        let mut doc = clean_campaign_summary(&fixture);
+        mutate(&mut doc);
+        let obs = worker::observe(&plan, &process_output(Some(0), serde_json::to_vec(&doc).unwrap()));
+        assert_eq!(
+            obs.class,
+            crate::operation::runtime::ObservationClass::DeterministicFailure,
+            "campaign tampered case '{label}' must fail closed"
+        );
+        assert!(obs.output.is_none());
+        assert!(obs.output_identity.is_none());
+    }
+
+    // Mismatched scenario / mismatched or missing disk_image_blake3 on pinned campaign fail closed.
+    for (label, mutate) in [
+        ("scenario mismatch", (|v: &mut serde_json::Value| v["scenario"] = serde_json::json!("network-ring")) as CampaignMutation),
+        ("scenario null when pinned", |v| v["scenario"] = serde_json::Value::Null),
+        ("disk_image_blake3 mismatch", |v| {
+            v["disk_image_blake3"] = serde_json::json!(raw_blake3(b"wrong-disk"));
+        }),
+        ("disk_image_blake3 null when pinned", |v| v["disk_image_blake3"] = serde_json::Value::Null),
+    ] {
+        let mut doc = pinned_summary.clone();
+        mutate(&mut doc);
+        let obs = worker::observe(&pinned_plan, &process_output(Some(0), serde_json::to_vec(&doc).unwrap()));
+        assert_eq!(
+            obs.class,
+            crate::operation::runtime::ObservationClass::DeterministicFailure,
+            "pinned campaign case '{label}' must fail closed"
+        );
+    }
+}
+
+#[test]
+fn campaign_cli_plan_workflow_promotion_and_isolated_output_dir_conflict_detection() {
+    #[derive(clap::Parser)]
+    struct TestCli {
+        #[command(flatten)]
+        args: crate::operation::cli::CommandArgs,
+    }
+
+    let fixture = make_fixture();
+    let arguments = valid_campaign_arguments_json(&fixture);
+    let expected_plan = admit_campaign_fixture_plan(&fixture, &arguments);
+
+    let parsed = <TestCli as clap::Parser>::try_parse_from([
+        "operation",
+        "plan-chaoscontrol",
+        "--executable",
+        fixture.executable.to_str().unwrap(),
+        "--repository-root",
+        fixture.repo_root.to_str().unwrap(),
+        "--method",
+        CAMPAIGN_METHOD,
+        "--arguments-json",
+        &arguments.to_string(),
+    ])
+    .expect("parse plan-chaoscontrol --method campaign");
+    let crate::operation::cli::Command::PlanChaoscontrol(plan_args) = parsed.args.command else {
+        panic!("expected PlanChaoscontrol command");
+    };
+    assert_eq!(plan_args.method, CAMPAIGN_METHOD);
+
+    let one_shot_plan = crate::operation::cli::admit_chaoscontrol_plan(&plan_args).expect("admit campaign plan");
+    assert_eq!(one_shot_plan, expected_plan);
+
+    let credentials = crate::credentials::EnvironmentCredentialProvider::from_current_env(&[]);
+    let prepared = crate::operation::runtime::prepare_process_request(&one_shot_plan, &credentials, None)
+        .expect("prepare campaign request");
+    assert_eq!(prepared.process.args.first().map(String::as_str), Some("campaign"));
+
+    let stdout = serde_json::to_vec(&clean_campaign_summary(&fixture)).expect("encode");
+    let observed = crate::operation::runtime::classify_process_output(
+        &one_shot_plan,
+        process_output(Some(0), stdout),
+        &prepared.secret_values,
+        None,
+    )
+    .expect("classify campaign output");
+    assert_eq!(observed.class, crate::operation::runtime::ObservationClass::Completed);
+
+    let (workflow, _) =
+        crate::operation::promotion::workflow_for_plan(&one_shot_plan, "chaoscontrol-campaign").expect("promote");
+    assert!(crate::workflow_validation::validate_workflow(&workflow).is_empty());
+
+    // isolated_output_dir normalizes campaign output_dir and detects collisions with run/campaign plans.
+    let mut camp_a_args = valid_campaign_arguments_json(&fixture);
+    camp_a_args["output_dir"] = serde_json::json!("/tmp/cc-camp-a");
+    let mut camp_a_alias_args = valid_campaign_arguments_json(&fixture);
+    camp_a_alias_args["output_dir"] = serde_json::json!("/tmp//./cc-camp-a/");
+    let mut camp_b_args = valid_campaign_arguments_json(&fixture);
+    camp_b_args["output_dir"] = serde_json::json!("/tmp/cc-camp-b");
+    let mut run_a_args = valid_arguments_json(&fixture);
+    run_a_args["output_dir"] = serde_json::json!("/tmp/cc-camp-a/");
+
+    let camp_a = admit_campaign_fixture_plan(&fixture, &camp_a_args);
+    let camp_a_alias = admit_campaign_fixture_plan(&fixture, &camp_a_alias_args);
+    let camp_b = admit_campaign_fixture_plan(&fixture, &camp_b_args);
+    let run_a = admit_fixture_plan(&fixture, &run_a_args);
+
+    let expected_a = route::NormalizedAbsPath::parse("/tmp/cc-camp-a").expect("path a");
+    let expected_b = route::NormalizedAbsPath::parse("/tmp/cc-camp-b").expect("path b");
+    assert_eq!(route::isolated_output_dir(&camp_a), Some(expected_a.clone()));
+    assert_eq!(route::isolated_output_dir(&camp_a_alias), Some(expected_a.clone()));
+    assert_eq!(route::isolated_output_dir(&run_a), Some(expected_a));
+    assert_eq!(route::isolated_output_dir(&camp_b), Some(expected_b));
+    assert_eq!(route::isolated_output_dir(&camp_a), route::isolated_output_dir(&camp_a_alias));
+    assert_eq!(route::isolated_output_dir(&camp_a), route::isolated_output_dir(&run_a));
+    assert_ne!(route::isolated_output_dir(&camp_a), route::isolated_output_dir(&camp_b));
 }

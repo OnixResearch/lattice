@@ -1,7 +1,7 @@
 //! Compile-time validated domain newtypes and receipt enums for
 //! `chaoscontrol.explore` route arguments, isolated output paths, and
-//! `chaoscontrol.run-summary.v1` / `chaoscontrol.explorer-repeatability-gate.v1`
-//! observations.
+//! `chaoscontrol.run-summary.v1` / `chaoscontrol.campaign-summary.v1` /
+//! `chaoscontrol.explorer-repeatability-gate.v1` observations.
 //!
 //! Each newtype owns a private inner representation that can only be
 //! constructed through its fallible validator (including validating
@@ -1098,5 +1098,425 @@ impl AssertionCatalogStatus {
 impl std::fmt::Display for AssertionCatalogStatus {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter.write_str(self.as_str())
+    }
+}
+
+/// Validated campaign seed count (`MIN_CAMPAIGN_SEEDS..=MAX_CAMPAIGN_SEEDS`, i.e. `1..=1024`).
+///
+/// Direct construction with an unchecked integer does not compile:
+///
+/// ```compile_fail
+/// use lattice::chaoscontrol::route::BoundedCampaignSeeds;
+///
+/// let _ = BoundedCampaignSeeds(0);
+/// ```
+///
+/// Distinct bounded numeric roles are not interchangeable at compile time:
+///
+/// ```compile_fail
+/// use lattice::chaoscontrol::route::BoundedCampaignSeeds;
+/// use lattice::chaoscontrol::route::BoundedVmCount;
+///
+/// fn takes_vms(_: BoundedVmCount) {}
+///
+/// let seeds = BoundedCampaignSeeds::new(4).unwrap();
+/// takes_vms(seeds);
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct BoundedCampaignSeeds(u64);
+
+impl BoundedCampaignSeeds {
+    /// Validate that `value` lies within
+    /// [`super::route::MIN_CAMPAIGN_SEEDS`]..=[`super::route::MAX_CAMPAIGN_SEEDS`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`super::Error::InvalidArguments`] if `value` is outside `1..=1024`.
+    pub const fn new(value: u64) -> Result<Self, super::Error> {
+        const { assert!(super::route::MIN_CAMPAIGN_SEEDS <= super::route::MAX_CAMPAIGN_SEEDS) };
+        let is_in_range =
+            value >= super::route::MIN_CAMPAIGN_SEEDS && value <= super::route::MAX_CAMPAIGN_SEEDS;
+        if !is_in_range {
+            return Err(super::Error::InvalidArguments);
+        }
+        Ok(Self(value))
+    }
+
+    /// Return the validated campaign seed count.
+    #[must_use]
+    pub const fn get(self) -> u64 {
+        self.0
+    }
+}
+
+impl std::fmt::Display for BoundedCampaignSeeds {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "{}", self.0)
+    }
+}
+
+impl TryFrom<u64> for BoundedCampaignSeeds {
+    type Error = super::Error;
+
+    fn try_from(value: u64) -> Result<Self, Self::Error> {
+        Self::new(value)
+    }
+}
+
+impl From<BoundedCampaignSeeds> for u64 {
+    fn from(value: BoundedCampaignSeeds) -> Self {
+        value.0
+    }
+}
+
+impl serde::Serialize for BoundedCampaignSeeds {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        serializer.serialize_u64(self.0)
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for BoundedCampaignSeeds {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let value = <u64 as serde::Deserialize>::deserialize(deserializer)?;
+        Self::new(value).map_err(serde::de::Error::custom)
+    }
+}
+
+/// Closed helical scenario family accepted by `chaoscontrol-explore --scenario`
+/// and emitted in `chaoscontrol.campaign-summary.v1`.
+///
+/// Raw strings cannot be passed where [`ScenarioFamily`] is expected:
+///
+/// ```compile_fail
+/// use lattice::chaoscontrol::route::ScenarioFamily;
+///
+/// fn takes_scenario(_: ScenarioFamily) {}
+/// takes_scenario("network-ring");
+/// ```
+///
+/// Pattern matches over [`ScenarioFamily`] must be exhaustive:
+///
+/// ```compile_fail
+/// use lattice::chaoscontrol::route::ScenarioFamily;
+///
+/// fn incomplete(family: ScenarioFamily) -> &'static str {
+///     match family {
+///         ScenarioFamily::NetworkRing => "network-ring",
+///         ScenarioFamily::VolatileWriteRing => "volatile-write-ring",
+///     }
+/// }
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ScenarioFamily {
+    NetworkRing,
+    VolatileWriteRing,
+    DegradedIoRing,
+}
+
+impl ScenarioFamily {
+    /// Parse a canonical kebab-case helical scenario family name.
+    #[must_use]
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "network-ring" => Some(Self::NetworkRing),
+            "volatile-write-ring" => Some(Self::VolatileWriteRing),
+            "degraded-io-ring" => Some(Self::DegradedIoRing),
+            _ => None,
+        }
+    }
+
+    /// Borrow the canonical kebab-case helical scenario family name.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::NetworkRing => "network-ring",
+            Self::VolatileWriteRing => "volatile-write-ring",
+            Self::DegradedIoRing => "degraded-io-ring",
+        }
+    }
+}
+
+impl std::fmt::Display for ScenarioFamily {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(self.as_str())
+    }
+}
+
+/// Validated non-empty, duplicate-free campaign seed list bounded to
+/// `1..=MAX_CAMPAIGN_SEEDS` (`1..=1024`).
+///
+/// Direct construction from an unchecked `Vec<u64>` does not compile:
+///
+/// ```compile_fail
+/// use lattice::chaoscontrol::route::ValidatedSeedSet;
+///
+/// let _ = ValidatedSeedSet(vec![]);
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ValidatedSeedSet(Vec<u64>);
+
+impl ValidatedSeedSet {
+    /// Validate a non-empty, duplicate-free seed list bounded by
+    /// [`super::route::MAX_CAMPAIGN_SEEDS`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`super::Error::InvalidArguments`] if `seeds` is empty, exceeds
+    /// [`super::route::MAX_CAMPAIGN_SEEDS`], or contains duplicate seeds.
+    pub fn new(seeds: Vec<u64>) -> Result<Self, super::Error> {
+        let max_len = usize::try_from(super::route::MAX_CAMPAIGN_SEEDS)
+            .map_err(|_| super::Error::InvalidArguments)?;
+        if seeds.is_empty() || seeds.len() > max_len {
+            return Err(super::Error::InvalidArguments);
+        }
+        let mut seen = std::collections::BTreeSet::new();
+        for &seed in &seeds {
+            if !seen.insert(seed) {
+                return Err(super::Error::InvalidArguments);
+            }
+        }
+        Ok(Self(seeds))
+    }
+
+    /// Parse a comma-separated list of unique unsigned 64-bit seeds (e.g. `"42,43,44"`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`super::Error::InvalidArguments`] if `raw` is empty, contains
+    /// empty segments, whitespace, signs, non-digit bytes, overflowing `u64`
+    /// values, duplicate seeds, or more than [`super::route::MAX_CAMPAIGN_SEEDS`] entries.
+    pub fn parse_csv(raw: &str) -> Result<Self, super::Error> {
+        if raw.is_empty() || raw.len() > super::route::MAX_SEEDS_CSV_BYTES {
+            return Err(super::Error::InvalidArguments);
+        }
+        let max_len = usize::try_from(super::route::MAX_CAMPAIGN_SEEDS)
+            .map_err(|_| super::Error::InvalidArguments)?;
+        let mut seeds = Vec::new();
+        let mut seen = std::collections::BTreeSet::new();
+        for segment in raw.split(',') {
+            let is_canonical_digits = !segment.is_empty() && segment.bytes().all(|byte| byte.is_ascii_digit());
+            if !is_canonical_digits || seeds.len() >= max_len {
+                return Err(super::Error::InvalidArguments);
+            }
+            let value = segment.parse::<u64>().map_err(|_| super::Error::InvalidArguments)?;
+            if !seen.insert(value) {
+                return Err(super::Error::InvalidArguments);
+            }
+            seeds.push(value);
+        }
+        if seeds.is_empty() {
+            return Err(super::Error::InvalidArguments);
+        }
+        Ok(Self(seeds))
+    }
+
+    /// Render the seed set as a canonical comma-separated list for `--seeds`.
+    #[must_use]
+    pub fn to_csv(&self) -> String {
+        self.0.iter().map(u64::to_string).collect::<Vec<_>>().join(",")
+    }
+
+    /// Borrow the validated seeds in their canonical order.
+    #[must_use]
+    pub fn as_slice(&self) -> &[u64] {
+        &self.0
+    }
+
+    /// Return the number of seeds in this validated set (`1..=1024`).
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    /// Always `false` because [`ValidatedSeedSet`] is non-empty by construction.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// Consume the wrapper and return the owned seed vector.
+    #[must_use]
+    pub fn into_inner(self) -> Vec<u64> {
+        self.0
+    }
+}
+
+impl std::fmt::Display for ValidatedSeedSet {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.to_csv())
+    }
+}
+
+impl std::str::FromStr for ValidatedSeedSet {
+    type Err = super::Error;
+
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        Self::parse_csv(raw)
+    }
+}
+
+impl TryFrom<Vec<u64>> for ValidatedSeedSet {
+    type Error = super::Error;
+
+    fn try_from(seeds: Vec<u64>) -> Result<Self, Self::Error> {
+        Self::new(seeds)
+    }
+}
+
+impl serde::Serialize for ValidatedSeedSet {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        <Vec<u64> as serde::Serialize>::serialize(&self.0, serializer)
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for ValidatedSeedSet {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct SeedSetVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for SeedSetVisitor {
+            type Value = ValidatedSeedSet;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a non-empty unique array of u64 seeds or comma-separated seed string")
+            }
+
+            fn visit_str<E>(self, raw: &str) -> Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                ValidatedSeedSet::parse_csv(raw).map_err(serde::de::Error::custom)
+            }
+
+            fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::SeqAccess<'de>,
+            {
+                let max_len = usize::try_from(super::route::MAX_CAMPAIGN_SEEDS)
+                    .map_err(serde::de::Error::custom)?;
+                let mut seeds = Vec::new();
+                while let Some(seed) = seq.next_element::<u64>()? {
+                    if seeds.len() >= max_len {
+                        return Err(serde::de::Error::custom(super::Error::InvalidArguments));
+                    }
+                    seeds.push(seed);
+                }
+                ValidatedSeedSet::new(seeds).map_err(serde::de::Error::custom)
+            }
+        }
+
+        deserializer.deserialize_any(SeedSetVisitor)
+    }
+}
+
+/// Validated witness for the exact `chaoscontrol.campaign-summary.v1` receipt schema.
+///
+/// Direct construction without parsing does not compile:
+///
+/// ```compile_fail
+/// use lattice::chaoscontrol::worker::CampaignSummarySchemaV1;
+///
+/// let _ = CampaignSummarySchemaV1(());
+/// ```
+///
+/// Distinct receipt schema witnesses are not interchangeable at compile time:
+///
+/// ```compile_fail
+/// use lattice::chaoscontrol::worker::CampaignSummarySchemaV1;
+/// use lattice::chaoscontrol::worker::RunSummarySchemaV1;
+///
+/// fn takes_run_schema(_: RunSummarySchemaV1) {}
+///
+/// let campaign = CampaignSummarySchemaV1::parse("chaoscontrol.campaign-summary.v1").unwrap();
+/// takes_run_schema(campaign);
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct CampaignSummarySchemaV1(());
+
+impl CampaignSummarySchemaV1 {
+    /// Parse and validate the exact `chaoscontrol.campaign-summary.v1` schema string.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`super::Error::InvalidArguments`] if `raw` does not equal
+    /// [`super::route::CAMPAIGN_SUMMARY_SCHEMA`].
+    pub fn parse(raw: &str) -> Result<Self, super::Error> {
+        if raw != super::route::CAMPAIGN_SUMMARY_SCHEMA {
+            return Err(super::Error::InvalidArguments);
+        }
+        Ok(Self(()))
+    }
+
+    /// Borrow the canonical `chaoscontrol.campaign-summary.v1` schema string.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        super::route::CAMPAIGN_SUMMARY_SCHEMA
+    }
+}
+
+impl std::fmt::Display for CampaignSummarySchemaV1 {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(self.as_str())
+    }
+}
+
+impl AsRef<str> for CampaignSummarySchemaV1 {
+    fn as_ref(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl std::str::FromStr for CampaignSummarySchemaV1 {
+    type Err = super::Error;
+
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        Self::parse(raw)
+    }
+}
+
+impl TryFrom<&str> for CampaignSummarySchemaV1 {
+    type Error = super::Error;
+
+    fn try_from(raw: &str) -> Result<Self, Self::Error> {
+        Self::parse(raw)
+    }
+}
+
+impl TryFrom<String> for CampaignSummarySchemaV1 {
+    type Error = super::Error;
+
+    fn try_from(raw: String) -> Result<Self, Self::Error> {
+        Self::parse(&raw)
+    }
+}
+
+impl serde::Serialize for CampaignSummarySchemaV1 {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        serializer.serialize_str(self.as_str())
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for CampaignSummarySchemaV1 {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let raw = <String as serde::Deserialize>::deserialize(deserializer)?;
+        Self::parse(&raw).map_err(serde::de::Error::custom)
     }
 }

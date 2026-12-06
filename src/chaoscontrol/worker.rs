@@ -1,19 +1,22 @@
 //! Imperative adapter between the guarded operation process runtime and
 //! `chaoscontrol-explore`.
 //!
-//! Before dispatch it validates all arguments, checks that `kernel` and `initrd`
-//! are regular non-symlink files (verifying pinned BLAKE3 digests streamingly),
-//! prepares a non-symlink output directory with `0700` permissions on Unix, and
-//! builds the exact CLI argv. After execution it parses and validates
-//! `chaoscontrol.run-summary.v1` or `chaoscontrol.explorer-repeatability-gate.v1`
-//! fail-closed.
+//! Before dispatch it validates all arguments, checks that `kernel`, `initrd`,
+//! and any optional `disk_image` are regular non-symlink files (verifying pinned
+//! BLAKE3 digests streamingly), prepares a non-symlink output directory with
+//! `0700` permissions on Unix, and builds the exact CLI argv. After execution
+//! it parses and validates `chaoscontrol.run-summary.v1`,
+//! `chaoscontrol.campaign-summary.v1`, or
+//! `chaoscontrol.explorer-repeatability-gate.v1` fail-closed.
 
 pub use super::types::AssertionCatalogStatus;
 pub use super::types::Blake3Hex;
+pub use super::types::CampaignSummarySchemaV1;
 pub use super::types::ExplorationMode;
 pub use super::types::ExplorationOutcome;
 pub use super::types::RepeatabilityGateSchemaV1;
 pub use super::types::RunSummarySchemaV1;
+pub use super::types::ScenarioFamily;
 
 const HASH_BUFFER_BYTES: usize = 65_536;
 const MAXIMUM_IMAGE_BYTES: u64 = 1_073_741_824;
@@ -55,6 +58,39 @@ pub struct RunSummary {
     pub seed: u64,
     pub total_branches: u64,
     pub total_edges: u64,
+}
+
+/// Typed projection of `chaoscontrol.campaign-summary.v1` verified by [`observe`].
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CampaignSummary {
+    pub schema: CampaignSummarySchemaV1,
+    pub outcome: ExplorationOutcome,
+    pub exit_code: i64,
+    pub seeds: Vec<u64>,
+    pub seeds_completed: u64,
+    pub num_vms: u64,
+    pub total_rounds: u64,
+    pub total_branches: u64,
+    pub total_edges: u64,
+    pub bugs_found: u64,
+    pub distinct_failing_assertions: u64,
+    pub liveness_gaps_count: u64,
+    pub assertions_total: u64,
+    pub assertions_passed: u64,
+    pub assertions_failed: u64,
+    pub assertions_unexercised: u64,
+    pub min_assertion_exercise: u64,
+    pub assertion_floor_failures: u64,
+    pub collision_safe_assertion_evidence: bool,
+    pub frontier_policy: String,
+    pub random_faults: bool,
+    pub exploration_mode: ExplorationMode,
+    pub scenario: Option<ScenarioFamily>,
+    pub kernel_blake3: super::route::PinnedBlake3Identity,
+    pub initrd_blake3: Option<super::route::PinnedBlake3Identity>,
+    pub disk_image_blake3: Option<super::route::PinnedBlake3Identity>,
+    pub non_claims: Vec<serde_json::Value>,
 }
 
 /// Operational exclusion reason mirrored from `chaoscontrol_explore::repeatability`.
@@ -169,8 +205,20 @@ pub fn process_request(
     plan: &crate::operation::InvocationPlan,
 ) -> Result<crate::agent_node::ProcessRequest, super::Error> {
     match super::route::decode_plan(plan)? {
-        super::route::DecodedRequest::Run(request) => build_run_process_request(plan, request),
+        super::route::DecodedRequest::Campaign(request) => build_campaign_process_request(plan, request),
         super::route::DecodedRequest::RepeatabilityGate(request) => build_repeatability_process_request(plan, request),
+        super::route::DecodedRequest::Run(request) => build_run_process_request(plan, request),
+    }
+}
+
+fn verify_optional_pinned_disk_image(
+    disk_image: &Option<super::route::NormalizedAbsPath>,
+    disk_image_blake3: &Option<super::route::PinnedBlake3Identity>,
+) -> Result<(), super::Error> {
+    match (disk_image.as_ref(), disk_image_blake3.as_ref()) {
+        (Some(path), Some(digest)) => verify_regular_file(path, Some(digest)),
+        (None, None) => Ok(()),
+        (Some(_), None) | (None, Some(_)) => Err(super::Error::InvalidArguments),
     }
 }
 
@@ -180,9 +228,32 @@ fn build_run_process_request(
 ) -> Result<crate::agent_node::ProcessRequest, super::Error> {
     verify_regular_file(&request.kernel, request.kernel_blake3.as_ref())?;
     verify_regular_file(&request.initrd, request.initrd_blake3.as_ref())?;
+    verify_optional_pinned_disk_image(&request.disk_image, &request.disk_image_blake3)?;
     ensure_safe_output_dir(&request.output_dir)?;
     let args = build_argv(&request);
     debug_assert_eq!(args.first().map(String::as_str), Some("run"));
+    debug_assert_eq!(args.last().map(String::as_str), Some("--json"));
+    Ok(crate::agent_node::ProcessRequest {
+        program: plan.runtime.executable_path.clone(),
+        args,
+        cwd: Some(request.repository_root.into_inner()),
+        env: std::collections::BTreeMap::new(),
+        stdin: Vec::new(),
+        timeout_secs: plan.bounds.timeout_seconds,
+        output_limit_bytes: plan.bounds.output_bytes,
+    })
+}
+
+fn build_campaign_process_request(
+    plan: &crate::operation::InvocationPlan,
+    request: super::route::CampaignRequest,
+) -> Result<crate::agent_node::ProcessRequest, super::Error> {
+    verify_regular_file(&request.kernel, request.kernel_blake3.as_ref())?;
+    verify_regular_file(&request.initrd, request.initrd_blake3.as_ref())?;
+    verify_optional_pinned_disk_image(&request.disk_image, &request.disk_image_blake3)?;
+    ensure_safe_output_dir(&request.output_dir)?;
+    let args = build_campaign_argv(&request);
+    debug_assert_eq!(args.first().map(String::as_str), Some("campaign"));
     debug_assert_eq!(args.last().map(String::as_str), Some("--json"));
     Ok(crate::agent_node::ProcessRequest {
         program: plan.runtime.executable_path.clone(),
@@ -275,6 +346,31 @@ fn ensure_absent_receipt_path(path: &std::path::Path) -> Result<(), super::Error
     }
 }
 
+fn append_optional_disk_and_scenario_args(
+    args: &mut Vec<String>,
+    disk_image: Option<&super::route::NormalizedAbsPath>,
+    scenario: Option<ScenarioFamily>,
+    scenario_phase_ticks: Option<u64>,
+    scenario_turns: Option<usize>,
+) {
+    if let Some(disk_path) = disk_image {
+        args.push("--disk-image".to_string());
+        args.push(disk_path.as_str().to_string());
+    }
+    if let Some(family) = scenario {
+        args.push("--scenario".to_string());
+        args.push(family.as_str().to_string());
+    }
+    if let Some(phase_ticks) = scenario_phase_ticks {
+        args.push("--scenario-phase-ticks".to_string());
+        args.push(phase_ticks.to_string());
+    }
+    if let Some(turns) = scenario_turns {
+        args.push("--scenario-turns".to_string());
+        args.push(turns.to_string());
+    }
+}
+
 fn build_argv(request: &super::route::ExploreRequest) -> Vec<String> {
     let random_faults_flag = if request.random_faults { "true" } else { "false" };
     let mut args = vec![
@@ -319,6 +415,84 @@ fn build_argv(request: &super::route::ExploreRequest) -> Vec<String> {
     if let Some(ref cmdline) = request.extra_cmdline {
         args.push("--extra-cmdline".to_string());
         args.push(cmdline.as_str().to_string());
+    }
+    append_optional_disk_and_scenario_args(
+        &mut args,
+        request.disk_image.as_ref(),
+        request.scenario,
+        request.scenario_phase_ticks,
+        request.scenario_turns,
+    );
+    args.push("--json".to_string());
+    args
+}
+
+fn build_campaign_argv(request: &super::route::CampaignRequest) -> Vec<String> {
+    let random_faults_flag = if request.random_faults { "true" } else { "false" };
+    let mut args = vec![
+        "campaign".to_string(),
+        "--kernel".to_string(),
+        request.kernel.as_str().to_string(),
+        "--initrd".to_string(),
+        request.initrd.as_str().to_string(),
+        "--output".to_string(),
+        request.output_dir.as_str().to_string(),
+    ];
+    match &request.seed_spec {
+        super::route::CampaignSeedSpec::Range { seed, campaign_seeds } => {
+            args.push("--seed".to_string());
+            args.push(seed.to_string());
+            args.push("--campaign-seeds".to_string());
+            args.push(campaign_seeds.to_string());
+        }
+        super::route::CampaignSeedSpec::Explicit(seeds) => {
+            args.push("--seeds".to_string());
+            args.push(seeds.to_csv());
+        }
+    }
+    args.extend([
+        "--vms".to_string(),
+        request.vms.to_string(),
+        "--rounds".to_string(),
+        request.rounds.to_string(),
+        "--branches".to_string(),
+        request.branches.to_string(),
+        "--ticks".to_string(),
+        request.ticks.to_string(),
+        "--quantum".to_string(),
+        request.quantum.to_string(),
+        "--mode".to_string(),
+        request.mode.as_str().to_string(),
+        "--min-assertion-exercise".to_string(),
+        request.min_assertion_exercise.to_string(),
+        "--random-faults".to_string(),
+        random_faults_flag.to_string(),
+    ]);
+    if let Some(budget) = request.bootstrap_budget {
+        args.push("--bootstrap-budget".to_string());
+        args.push(budget.to_string());
+    }
+    if let Some(max_frontier) = request.max_frontier {
+        args.push("--max-frontier".to_string());
+        args.push(max_frontier.to_string());
+    }
+    if let Some(memory_mb) = request.memory_mb {
+        args.push("--memory-mb".to_string());
+        args.push(memory_mb.to_string());
+    }
+    if let Some(ref cmdline) = request.extra_cmdline {
+        args.push("--extra-cmdline".to_string());
+        args.push(cmdline.as_str().to_string());
+    }
+    append_optional_disk_and_scenario_args(
+        &mut args,
+        request.disk_image.as_ref(),
+        request.scenario,
+        request.scenario_phase_ticks,
+        request.scenario_turns,
+    );
+    if request.auto_minimize {
+        args.push("--auto-minimize".to_string());
     }
     args.push("--json".to_string());
     args
@@ -423,10 +597,11 @@ pub fn observe(
     output: &crate::agent_node::ProcessOutput,
 ) -> crate::operation::runtime::Observation {
     match super::route::decode_plan(plan) {
-        Ok(super::route::DecodedRequest::Run(request)) => observe_run(plan, &request, output),
+        Ok(super::route::DecodedRequest::Campaign(request)) => observe_campaign(plan, &request, output),
         Ok(super::route::DecodedRequest::RepeatabilityGate(request)) => {
             observe_repeatability_gate(plan, &request, output)
         }
+        Ok(super::route::DecodedRequest::Run(request)) => observe_run(plan, &request, output),
         Err(_) => failed("chaoscontrol observation could not be bound to its invocation", output),
     }
 }
@@ -452,6 +627,27 @@ fn observe_run(
     complete_observation(document, output, "chaoscontrol exploration observed as clean")
 }
 
+fn observe_campaign(
+    plan: &crate::operation::InvocationPlan,
+    request: &super::route::CampaignRequest,
+    output: &crate::agent_node::ProcessOutput,
+) -> crate::operation::runtime::Observation {
+    if let Some(failure) = check_exit_status(output) {
+        return failure;
+    }
+    let document = match parse_and_validate_json_document(plan, output) {
+        Ok(document) => document,
+        Err(failure) => return failure,
+    };
+    let Ok(summary) = serde_json::from_value::<CampaignSummary>(document.clone()) else {
+        return failed("chaoscontrol output does not match chaoscontrol.campaign-summary.v1", output);
+    };
+    if let Err(reason) = validate_campaign_summary(request, &summary) {
+        return failed(reason, output);
+    }
+    complete_observation(document, output, "chaoscontrol campaign observed as clean")
+}
+
 fn observe_repeatability_gate(
     plan: &crate::operation::InvocationPlan,
     request: &super::route::RepeatabilityGateRequest,
@@ -473,6 +669,25 @@ fn observe_repeatability_gate(
     complete_observation(document, output, "chaoscontrol repeatability gate observed as matching")
 }
 
+fn is_optional_contract_field(contract: &crate::operation::model::RecordContract, key: &str) -> bool {
+    contract.fields.iter().any(|field| !field.required && field.name == key)
+}
+
+fn contract_validation_view(
+    contract: &crate::operation::model::RecordContract,
+    document: &serde_json::Value,
+) -> serde_json::Value {
+    let Some(object) = document.as_object() else {
+        return document.clone();
+    };
+    let filtered: serde_json::Map<String, serde_json::Value> = object
+        .iter()
+        .filter(|(key, value)| !(value.is_null() && is_optional_contract_field(contract, key)))
+        .map(|(key, value)| (key.clone(), value.clone()))
+        .collect();
+    serde_json::Value::Object(filtered)
+}
+
 fn parse_and_validate_json_document(
     plan: &crate::operation::InvocationPlan,
     output: &crate::agent_node::ProcessOutput,
@@ -483,9 +698,10 @@ fn parse_and_validate_json_document(
     if crate::operation::runtime::output_contains_prohibited_field(&document) {
         return Err(failed("chaoscontrol output contains prohibited secret or overclaim fields", output));
     }
+    let contract_view = contract_validation_view(&plan.output_contract, &document);
     let contract_diagnostics = crate::operation::schema::validate_value(
         &plan.output_contract,
-        &document,
+        &contract_view,
         "output",
         crate::operation::model::DiagnosticCode::OutputRejected,
     );
@@ -694,6 +910,113 @@ fn validate_summary_digests(request: &super::route::ExploreRequest, summary: &Ru
         && summary.initrd_blake3.as_ref() != Some(pinned_initrd)
     {
         return Err("chaoscontrol summary initrd_blake3 does not match pinned argument");
+    }
+    Ok(())
+}
+
+fn validate_campaign_summary(
+    request: &super::route::CampaignRequest,
+    summary: &CampaignSummary,
+) -> Result<(), &'static str> {
+    debug_assert_eq!(summary.schema.as_str(), super::route::CAMPAIGN_SUMMARY_SCHEMA);
+    let is_clean_header =
+        summary.outcome == ExplorationOutcome::Clean && summary.exit_code == i64::from(SUCCESS_EXIT_CODE);
+    if !is_clean_header {
+        return Err("chaoscontrol campaign summary outcome or exit_code is not clean");
+    }
+    if summary.bugs_found != 0 || summary.distinct_failing_assertions != 0 {
+        return Err("chaoscontrol campaign summary reports bugs or failing assertions");
+    }
+    if summary.liveness_gaps_count != 0 {
+        return Err("chaoscontrol campaign summary reports liveness gaps");
+    }
+    if !summary.collision_safe_assertion_evidence {
+        return Err("chaoscontrol campaign summary lacks collision-safe assertion evidence");
+    }
+    validate_campaign_assertions(request, summary)?;
+    validate_campaign_seeds(request, summary)?;
+    validate_campaign_parameters(request, summary)?;
+    validate_campaign_digests(request, summary)
+}
+
+fn validate_campaign_assertions(
+    request: &super::route::CampaignRequest,
+    summary: &CampaignSummary,
+) -> Result<(), &'static str> {
+    let is_assertion_clean = summary.assertion_floor_failures == 0
+        && summary.assertions_failed == 0
+        && summary.assertions_total > 0
+        && summary.assertions_passed > 0;
+    if !is_assertion_clean {
+        return Err("chaoscontrol campaign summary reports assertion failures, zero total, or zero passed assertions");
+    }
+    let accounted_total = summary
+        .assertions_passed
+        .checked_add(summary.assertions_failed)
+        .and_then(|sum| sum.checked_add(summary.assertions_unexercised));
+    if accounted_total != Some(summary.assertions_total) {
+        return Err("chaoscontrol campaign summary assertion counts do not sum to assertions_total");
+    }
+    if summary.min_assertion_exercise < request.min_assertion_exercise {
+        return Err("chaoscontrol campaign summary min_assertion_exercise is below admitted invocation");
+    }
+    if request.min_assertion_exercise > 0 && summary.assertions_unexercised != 0 {
+        return Err("chaoscontrol campaign summary reports unexercised assertions under a non-zero exercise floor");
+    }
+    Ok(())
+}
+
+fn validate_campaign_seeds(
+    request: &super::route::CampaignRequest,
+    summary: &CampaignSummary,
+) -> Result<(), &'static str> {
+    let Ok(expected_seeds) = request.seed_spec.expected_seeds() else {
+        return Err("chaoscontrol campaign expected seed set is invalid");
+    };
+    let expected_count = request.seed_spec.expected_seed_count();
+    if summary.seeds_completed != expected_count || summary.seeds.len() != expected_seeds.len() {
+        return Err("chaoscontrol campaign summary seeds_completed or seeds length does not match invocation");
+    }
+    let expected_set: std::collections::BTreeSet<u64> = expected_seeds.into_iter().collect();
+    let observed_set: std::collections::BTreeSet<u64> = summary.seeds.iter().copied().collect();
+    if observed_set.len() != summary.seeds.len() || observed_set != expected_set {
+        return Err("chaoscontrol campaign summary seeds contain duplicates or diverge from admitted invocation");
+    }
+    Ok(())
+}
+
+fn validate_campaign_parameters(
+    request: &super::route::CampaignRequest,
+    summary: &CampaignSummary,
+) -> Result<(), &'static str> {
+    if summary.total_rounds == 0 || summary.num_vms != request.vms.get() {
+        return Err("chaoscontrol campaign summary total_rounds is zero or num_vms does not match invocation");
+    }
+    if summary.exploration_mode != request.mode || summary.random_faults != request.random_faults {
+        return Err("chaoscontrol campaign summary exploration_mode or random_faults does not match invocation");
+    }
+    if summary.scenario != request.scenario {
+        return Err("chaoscontrol campaign summary scenario does not match admitted invocation");
+    }
+    Ok(())
+}
+
+fn validate_campaign_digests(
+    request: &super::route::CampaignRequest,
+    summary: &CampaignSummary,
+) -> Result<(), &'static str> {
+    if let Some(ref pinned_kernel) = request.kernel_blake3
+        && &summary.kernel_blake3 != pinned_kernel
+    {
+        return Err("chaoscontrol campaign summary kernel_blake3 does not match pinned argument");
+    }
+    if let Some(ref pinned_initrd) = request.initrd_blake3
+        && summary.initrd_blake3.as_ref() != Some(pinned_initrd)
+    {
+        return Err("chaoscontrol campaign summary initrd_blake3 does not match pinned argument");
+    }
+    if summary.disk_image_blake3 != request.disk_image_blake3 {
+        return Err("chaoscontrol campaign summary disk_image_blake3 does not match admitted invocation");
     }
     Ok(())
 }
