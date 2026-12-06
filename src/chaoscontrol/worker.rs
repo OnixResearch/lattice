@@ -14,6 +14,7 @@ pub use super::types::Blake3Hex;
 pub use super::types::CampaignSummarySchemaV1;
 pub use super::types::ExplorationMode;
 pub use super::types::ExplorationOutcome;
+pub use super::types::FrontierPolicy;
 pub use super::types::RepeatabilityGateSchemaV1;
 pub use super::types::RunSummarySchemaV1;
 pub use super::types::ScenarioFamily;
@@ -47,7 +48,7 @@ pub struct RunSummary {
     pub collision_safe_assertion_evidence: bool,
     pub assertion_catalog_status: AssertionCatalogStatus,
     pub exploration_mode: ExplorationMode,
-    pub frontier_policy: String,
+    pub frontier_policy: FrontierPolicy,
     pub kernel_blake3: super::route::PinnedBlake3Identity,
     pub initrd_blake3: Option<super::route::PinnedBlake3Identity>,
     pub min_assertion_exercise: u64,
@@ -83,7 +84,7 @@ pub struct CampaignSummary {
     pub min_assertion_exercise: u64,
     pub assertion_floor_failures: u64,
     pub collision_safe_assertion_evidence: bool,
-    pub frontier_policy: String,
+    pub frontier_policy: FrontierPolicy,
     pub random_faults: bool,
     pub exploration_mode: ExplorationMode,
     pub scenario: Option<ScenarioFamily>,
@@ -915,6 +916,9 @@ fn validate_summary(request: &super::route::ExploreRequest, summary: &RunSummary
     if !is_evidence_accepted {
         return Err("chaoscontrol summary lacks collision-safe accepted assertion evidence");
     }
+    if !summary.frontier_policy.is_release_eligible() {
+        return Err("chaoscontrol summary frontier_policy is not release-eligible");
+    }
     validate_summary_parameters(request, summary)?;
     validate_summary_digests(request, summary)
 }
@@ -992,6 +996,9 @@ fn validate_campaign_summary(
     if !summary.collision_safe_assertion_evidence {
         return Err("chaoscontrol campaign summary lacks collision-safe assertion evidence");
     }
+    if !summary.frontier_policy.is_release_eligible() {
+        return Err("chaoscontrol campaign summary frontier_policy is not release-eligible");
+    }
     validate_campaign_assertions(request, summary)?;
     validate_campaign_seeds(request, summary)?;
     validate_campaign_parameters(request, summary)?;
@@ -1016,8 +1023,8 @@ fn validate_campaign_assertions(
     if accounted_total != Some(summary.assertions_total) {
         return Err("chaoscontrol campaign summary assertion counts do not sum to assertions_total");
     }
-    if summary.min_assertion_exercise < request.min_assertion_exercise {
-        return Err("chaoscontrol campaign summary min_assertion_exercise is below admitted invocation");
+    if summary.min_assertion_exercise != request.min_assertion_exercise {
+        return Err("chaoscontrol campaign summary min_assertion_exercise does not match admitted invocation");
     }
     if request.min_assertion_exercise > 0 && summary.assertions_unexercised != 0 {
         return Err("chaoscontrol campaign summary reports unexercised assertions under a non-zero exercise floor");
@@ -1033,13 +1040,12 @@ fn validate_campaign_seeds(
         return Err("chaoscontrol campaign expected seed set is invalid");
     };
     let expected_count = request.seed_spec.expected_seed_count();
-    if summary.seeds_completed != expected_count || summary.seeds.len() != expected_seeds.len() {
-        return Err("chaoscontrol campaign summary seeds_completed or seeds length does not match invocation");
-    }
-    let expected_set: std::collections::BTreeSet<u64> = expected_seeds.into_iter().collect();
-    let observed_set: std::collections::BTreeSet<u64> = summary.seeds.iter().copied().collect();
-    if observed_set.len() != summary.seeds.len() || observed_set != expected_set {
-        return Err("chaoscontrol campaign summary seeds contain duplicates or diverge from admitted invocation");
+    debug_assert_eq!(
+        expected_seeds.len(),
+        usize::try_from(expected_count).unwrap_or(usize::MAX)
+    );
+    if summary.seeds_completed != expected_count || summary.seeds != expected_seeds {
+        return Err("chaoscontrol campaign summary seeds_completed or seeds does not match admitted invocation");
     }
     Ok(())
 }

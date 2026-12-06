@@ -39,6 +39,7 @@ pub use route::ScenarioFamily;
 pub use route::TYPE_ID;
 pub use route::ValidatedSeedSet;
 pub use route::WorkloadName;
+pub use worker::FrontierPolicy;
 
 /// Refusals of the `chaoscontrol.explore` operation profile.
 #[derive(Debug, thiserror::Error, Clone, PartialEq, Eq)]

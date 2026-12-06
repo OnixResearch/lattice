@@ -146,7 +146,7 @@ fn clean_summary(fixture: &Fixture) -> serde_json::Value {
         "distinct_failing_assertions": 0,
         "exit_code": 0,
         "exploration_mode": "hybrid",
-        "frontier_policy": "coverage_guided",
+        "frontier_policy": "campaign",
         "initrd_blake3": fixture.initrd_blake3,
         "kernel_blake3": fixture.kernel_blake3,
         "liveness_gaps_count": 0,
@@ -2084,7 +2084,7 @@ fn campaign_observe_accepts_clean_and_fails_closed_on_bugs_forgeries_and_mismatc
     let obs_omitted = worker::observe(&plan, &process_output(Some(0), serde_json::to_vec(&omitted).unwrap()));
     assert_eq!(obs_omitted.class, crate::operation::runtime::ObservationClass::Completed);
 
-    // Pinned disk_image_blake3 + scenario + explicit permuted seed order is accepted.
+    // Pinned disk_image_blake3 + scenario + exact explicit seed list order is accepted.
     let mut pinned_args = valid_campaign_arguments_json(&fixture);
     pinned_args.as_object_mut().unwrap().remove("seed");
     pinned_args.as_object_mut().unwrap().remove("campaign_seeds");
@@ -2094,7 +2094,7 @@ fn campaign_observe_accepts_clean_and_fails_closed_on_bugs_forgeries_and_mismatc
     pinned_args["scenario"] = serde_json::json!("degraded-io-ring");
     let pinned_plan = admit_campaign_fixture_plan(&fixture, &pinned_args);
     let mut pinned_summary = clean_campaign_summary(&fixture);
-    pinned_summary["seeds"] = serde_json::json!([300, 100, 200]);
+    pinned_summary["seeds"] = serde_json::json!([100, 200, 300]);
     pinned_summary["disk_image_blake3"] = serde_json::json!(fixture.disk_image_blake3);
     pinned_summary["scenario"] = serde_json::json!("degraded-io-ring");
     let obs_pinned =
@@ -2620,6 +2620,188 @@ fn repeatability_gate_supports_pinned_disk_image_and_helical_scenario_and_fails_
     receipt_zero_turns["config"]["scenario_turns"] = serde_json::json!(0);
     assert_eq!(
         worker::observe(&scenario_only_plan, &process_output(Some(0), serde_json::to_vec(&receipt_zero_turns).unwrap()))
+            .class,
+        crate::operation::runtime::ObservationClass::DeterministicFailure
+    );
+}
+
+#[test]
+fn frontier_policy_enum_and_campaign_receipt_gates_fail_closed() {
+    // FrontierPolicy wire encoding, Display, Deserialize, and release eligibility.
+    for (wire, expected, eligible) in [
+        ("campaign", worker::FrontierPolicy::Campaign, true),
+        ("legacy-diagnostic", worker::FrontierPolicy::LegacyDiagnostic, false),
+        ("reward-ucb", worker::FrontierPolicy::RewardUcb, false),
+    ] {
+        assert_eq!(worker::FrontierPolicy::parse(wire), Some(expected));
+        assert_eq!(expected.as_str(), wire);
+        assert_eq!(expected.to_string(), wire);
+        assert_eq!(expected.is_release_eligible(), eligible);
+        let decoded: worker::FrontierPolicy =
+            serde_json::from_value(serde_json::json!(wire)).expect("deserialize FrontierPolicy");
+        assert_eq!(decoded, expected);
+    }
+
+    for bad in [
+        "",
+        "bogus",
+        "coverage_guided",
+        "legacy",
+        "campaign-candidate",
+        "Campaign",
+        "legacy_diagnostic",
+        "reward_ucb",
+    ] {
+        assert_eq!(worker::FrontierPolicy::parse(bad), None, "parse must reject {bad:?}");
+        assert!(
+            serde_json::from_value::<worker::FrontierPolicy>(serde_json::json!(bad)).is_err(),
+            "Deserialize must reject {bad:?}"
+        );
+    }
+
+    let fixture = make_fixture();
+    let run_plan = admit_fixture_plan(&fixture, &valid_arguments_json(&fixture));
+    let campaign_plan = admit_campaign_fixture_plan(&fixture, &valid_campaign_arguments_json(&fixture));
+
+    // Diagnostic policies deserialize cleanly as typed summaries but fail closed in both run and campaign observe.
+    for policy in ["legacy-diagnostic", "reward-ucb"] {
+        let mut run_doc = clean_summary(&fixture);
+        run_doc["frontier_policy"] = serde_json::json!(policy);
+        let parsed_run: worker::RunSummary =
+            serde_json::from_value(run_doc.clone()).expect("diagnostic RunSummary deserializes");
+        assert!(!parsed_run.frontier_policy.is_release_eligible());
+        let run_obs = worker::observe(&run_plan, &process_output(Some(0), serde_json::to_vec(&run_doc).unwrap()));
+        assert_eq!(
+            run_obs.class,
+            crate::operation::runtime::ObservationClass::DeterministicFailure,
+            "observe(run) must fail closed for frontier_policy={policy}"
+        );
+        assert!(run_obs.output.is_none());
+        assert!(run_obs.output_identity.is_none());
+
+        let mut camp_doc = clean_campaign_summary(&fixture);
+        camp_doc["frontier_policy"] = serde_json::json!(policy);
+        let parsed_camp: worker::CampaignSummary =
+            serde_json::from_value(camp_doc.clone()).expect("diagnostic CampaignSummary deserializes");
+        assert!(!parsed_camp.frontier_policy.is_release_eligible());
+        let camp_obs =
+            worker::observe(&campaign_plan, &process_output(Some(0), serde_json::to_vec(&camp_doc).unwrap()));
+        assert_eq!(
+            camp_obs.class,
+            crate::operation::runtime::ObservationClass::DeterministicFailure,
+            "observe(campaign) must fail closed for frontier_policy={policy}"
+        );
+        assert!(camp_obs.output.is_none());
+        assert!(camp_obs.output_identity.is_none());
+    }
+
+    // Unknown frontier_policy strings fail at Deserialize AND fail closed in observe for both run and campaign.
+    for bad_policy in ["bogus", "coverage_guided", "legacy"] {
+        let mut run_doc = clean_summary(&fixture);
+        run_doc["frontier_policy"] = serde_json::json!(bad_policy);
+        assert!(
+            serde_json::from_value::<worker::RunSummary>(run_doc.clone()).is_err(),
+            "RunSummary Deserialize must reject frontier_policy={bad_policy}"
+        );
+        let run_obs = worker::observe(&run_plan, &process_output(Some(0), serde_json::to_vec(&run_doc).unwrap()));
+        assert_eq!(run_obs.class, crate::operation::runtime::ObservationClass::DeterministicFailure);
+
+        let mut camp_doc = clean_campaign_summary(&fixture);
+        camp_doc["frontier_policy"] = serde_json::json!(bad_policy);
+        assert!(
+            serde_json::from_value::<worker::CampaignSummary>(camp_doc.clone()).is_err(),
+            "CampaignSummary Deserialize must reject frontier_policy={bad_policy}"
+        );
+        let camp_obs =
+            worker::observe(&campaign_plan, &process_output(Some(0), serde_json::to_vec(&camp_doc).unwrap()));
+        assert_eq!(camp_obs.class, crate::operation::runtime::ObservationClass::DeterministicFailure);
+    }
+
+    // Swapped, duplicated, truncated, or mismatched seeds and mismatched min_assertion_exercise fail closed.
+    type CampaignMutation = fn(&mut serde_json::Value);
+    let strict_range_rejections: [(&str, CampaignMutation); 6] = [
+        ("swapped range seeds", |v| v["seeds"] = serde_json::json!([42, 44, 43])),
+        ("duplicated range seeds", |v| v["seeds"] = serde_json::json!([42, 42, 43])),
+        ("truncated range seeds", |v| v["seeds"] = serde_json::json!([42, 43])),
+        ("lower min_assertion_exercise", |v| v["min_assertion_exercise"] = serde_json::json!(1)),
+        ("higher min_assertion_exercise", |v| v["min_assertion_exercise"] = serde_json::json!(3)),
+        ("unexpected disk_image_blake3 when unpinned", |v| {
+            v["disk_image_blake3"] = serde_json::json!(raw_blake3(b"unsolicited"));
+        }),
+    ];
+    for (label, mutate) in strict_range_rejections {
+        let mut doc = clean_campaign_summary(&fixture);
+        mutate(&mut doc);
+        let obs = worker::observe(&campaign_plan, &process_output(Some(0), serde_json::to_vec(&doc).unwrap()));
+        assert_eq!(
+            obs.class,
+            crate::operation::runtime::ObservationClass::DeterministicFailure,
+            "campaign strict check '{label}' must fail closed"
+        );
+        assert!(obs.output.is_none());
+    }
+
+    // Explicit seed list with pinned disk_image: swapped seeds or missing/omitted/mismatched disk_image_blake3 fail closed.
+    let mut explicit_pinned_args = valid_campaign_arguments_json(&fixture);
+    explicit_pinned_args.as_object_mut().unwrap().remove("seed");
+    explicit_pinned_args.as_object_mut().unwrap().remove("campaign_seeds");
+    explicit_pinned_args["seeds"] = serde_json::json!([100, 200, 300]);
+    explicit_pinned_args["disk_image"] = serde_json::json!(fixture.disk_image.to_str().unwrap());
+    explicit_pinned_args["disk_image_blake3"] = serde_json::json!(fixture.disk_image_blake3);
+    let explicit_pinned_plan = admit_campaign_fixture_plan(&fixture, &explicit_pinned_args);
+
+    let mut explicit_clean = clean_campaign_summary(&fixture);
+    explicit_clean["seeds"] = serde_json::json!([100, 200, 300]);
+    explicit_clean["disk_image_blake3"] = serde_json::json!(fixture.disk_image_blake3);
+    assert_eq!(
+        worker::observe(&explicit_pinned_plan, &process_output(Some(0), serde_json::to_vec(&explicit_clean).unwrap()))
+            .class,
+        crate::operation::runtime::ObservationClass::Completed
+    );
+
+    let explicit_rejections: [(&str, CampaignMutation); 5] = [
+        ("swapped explicit seeds", |v| v["seeds"] = serde_json::json!([300, 100, 200])),
+        ("duplicated explicit seeds", |v| v["seeds"] = serde_json::json!([100, 100, 200])),
+        ("mismatched disk_image_blake3", |v| {
+            v["disk_image_blake3"] = serde_json::json!(raw_blake3(b"tampered-disk"));
+        }),
+        ("null disk_image_blake3 when pinned", |v| {
+            v["disk_image_blake3"] = serde_json::Value::Null;
+        }),
+        ("omitted disk_image_blake3 when pinned", |v| {
+            v.as_object_mut().unwrap().remove("disk_image_blake3");
+        }),
+    ];
+    for (label, mutate) in explicit_rejections {
+        let mut doc = explicit_clean.clone();
+        mutate(&mut doc);
+        let obs = worker::observe(&explicit_pinned_plan, &process_output(Some(0), serde_json::to_vec(&doc).unwrap()));
+        assert_eq!(
+            obs.class,
+            crate::operation::runtime::ObservationClass::DeterministicFailure,
+            "explicit pinned campaign case '{label}' must fail closed"
+        );
+    }
+
+    // Valid min_assertion_exercise == 0 permits unexercised assertions when assertion counts sum cleanly,
+    // while still requiring exact min_assertion_exercise equality.
+    let mut zero_floor_args = valid_campaign_arguments_json(&fixture);
+    zero_floor_args["min_assertion_exercise"] = serde_json::json!(0);
+    let zero_floor_plan = admit_campaign_fixture_plan(&fixture, &zero_floor_args);
+
+    let mut zero_floor_ok = clean_campaign_summary(&fixture);
+    zero_floor_ok["min_assertion_exercise"] = serde_json::json!(0);
+    zero_floor_ok["assertions_passed"] = serde_json::json!(10);
+    zero_floor_ok["assertions_unexercised"] = serde_json::json!(2);
+    assert_eq!(
+        worker::observe(&zero_floor_plan, &process_output(Some(0), serde_json::to_vec(&zero_floor_ok).unwrap())).class,
+        crate::operation::runtime::ObservationClass::Completed
+    );
+
+    let mut zero_floor_mismatch = zero_floor_ok;
+    zero_floor_mismatch["min_assertion_exercise"] = serde_json::json!(1);
+    assert_eq!(
+        worker::observe(&zero_floor_plan, &process_output(Some(0), serde_json::to_vec(&zero_floor_mismatch).unwrap()))
             .class,
         crate::operation::runtime::ObservationClass::DeterministicFailure
     );

@@ -1101,6 +1101,84 @@ impl std::fmt::Display for AssertionCatalogStatus {
     }
 }
 
+/// Closed frontier policy emitted in `chaoscontrol.run-summary.v1` and
+/// `chaoscontrol.campaign-summary.v1`.
+///
+/// Only [`Self::Campaign`] is release-eligible; [`Self::LegacyDiagnostic`] and
+/// [`Self::RewardUcb`] are diagnostic-only policies whose outputs fail closed
+/// during observation.
+///
+/// Raw strings cannot be passed where [`FrontierPolicy`] is expected:
+///
+/// ```compile_fail
+/// use lattice::chaoscontrol::worker::FrontierPolicy;
+///
+/// fn takes_policy(_: FrontierPolicy) {}
+/// takes_policy("campaign");
+/// ```
+///
+/// Pattern matches over [`FrontierPolicy`] must be exhaustive:
+///
+/// ```compile_fail
+/// use lattice::chaoscontrol::worker::FrontierPolicy;
+///
+/// fn incomplete(policy: FrontierPolicy) -> bool {
+///     match policy {
+///         FrontierPolicy::Campaign => true,
+///         FrontierPolicy::LegacyDiagnostic => false,
+///     }
+/// }
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum FrontierPolicy {
+    /// Campaign-backed frontier with a durable selection journal (sole release-eligible policy).
+    Campaign,
+    /// Retired legacy in-process frontier retained only as explicit diagnostic rollback; never release-eligible.
+    LegacyDiagnostic,
+    /// Diagnostic integer reward-UCB pilot; never release-eligible.
+    RewardUcb,
+}
+
+impl FrontierPolicy {
+    /// Parse a canonical kebab-case frontier policy name.
+    #[must_use]
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "campaign" => Some(Self::Campaign),
+            "legacy-diagnostic" => Some(Self::LegacyDiagnostic),
+            "reward-ucb" => Some(Self::RewardUcb),
+            _ => None,
+        }
+    }
+
+    /// Borrow the canonical kebab-case frontier policy name.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Campaign => "campaign",
+            Self::LegacyDiagnostic => "legacy-diagnostic",
+            Self::RewardUcb => "reward-ucb",
+        }
+    }
+
+    /// Whether exploration outputs produced under this policy are eligible to
+    /// pass fail-closed observation and release gates.
+    #[must_use]
+    pub const fn is_release_eligible(self) -> bool {
+        match self {
+            Self::Campaign => true,
+            Self::LegacyDiagnostic | Self::RewardUcb => false,
+        }
+    }
+}
+
+impl std::fmt::Display for FrontierPolicy {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(self.as_str())
+    }
+}
+
 /// Validated campaign seed count (`MIN_CAMPAIGN_SEEDS..=MAX_CAMPAIGN_SEEDS`, i.e. `1..=1024`).
 ///
 /// Direct construction with an unchecked integer does not compile:
