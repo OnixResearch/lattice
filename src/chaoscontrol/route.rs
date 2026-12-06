@@ -2,6 +2,13 @@
 //! `chaoscontrol.explore` deterministic exploration profile on the existing
 //! `process` route.
 
+pub use super::types::BoundedMaxFrontier;
+pub use super::types::BoundedMemoryMb;
+pub use super::types::BoundedVmCount;
+pub use super::types::NormalizedAbsPath;
+pub use super::types::PinnedBlake3Identity;
+pub use super::types::WorkloadName;
+
 /// The sole operation type id of this profile.
 pub const TYPE_ID: &str = "chaoscontrol.explore";
 /// The existing process runtime class.
@@ -170,14 +177,14 @@ impl ExplorationMode {
 /// Validated invocation request decoded from an admitted `InvocationPlan` for `run`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExploreRequest {
-    pub repository_root: String,
-    pub kernel: String,
-    pub kernel_blake3: Option<String>,
-    pub initrd: String,
-    pub initrd_blake3: Option<String>,
-    pub output_dir: String,
+    pub repository_root: NormalizedAbsPath,
+    pub kernel: NormalizedAbsPath,
+    pub kernel_blake3: Option<PinnedBlake3Identity>,
+    pub initrd: NormalizedAbsPath,
+    pub initrd_blake3: Option<PinnedBlake3Identity>,
+    pub output_dir: NormalizedAbsPath,
     pub seed: u64,
-    pub vms: u64,
+    pub vms: BoundedVmCount,
     pub rounds: u64,
     pub branches: u64,
     pub ticks: u64,
@@ -186,23 +193,23 @@ pub struct ExploreRequest {
     pub min_assertion_exercise: u64,
     pub random_faults: bool,
     pub bootstrap_budget: Option<u64>,
-    pub max_frontier: Option<u64>,
-    pub memory_mb: Option<u64>,
+    pub max_frontier: Option<BoundedMaxFrontier>,
+    pub memory_mb: Option<BoundedMemoryMb>,
     pub extra_cmdline: Option<String>,
 }
 
 /// Validated invocation request decoded from an admitted `InvocationPlan` for `repeatability_gate`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RepeatabilityGateRequest {
-    pub repository_root: String,
-    pub kernel: String,
-    pub kernel_blake3: Option<String>,
-    pub initrd: String,
-    pub initrd_blake3: Option<String>,
-    pub workload: String,
-    pub output_root: String,
+    pub repository_root: NormalizedAbsPath,
+    pub kernel: NormalizedAbsPath,
+    pub kernel_blake3: Option<PinnedBlake3Identity>,
+    pub initrd: NormalizedAbsPath,
+    pub initrd_blake3: Option<PinnedBlake3Identity>,
+    pub workload: WorkloadName,
+    pub output_root: NormalizedAbsPath,
     pub seed: u64,
-    pub vms: u64,
+    pub vms: BoundedVmCount,
     pub rounds: u64,
     pub branches: u64,
     pub ticks: u64,
@@ -210,8 +217,8 @@ pub struct RepeatabilityGateRequest {
     pub mode: ExplorationMode,
     pub bootstrap_budget: u64,
     pub random_faults: bool,
-    pub max_frontier: Option<u64>,
-    pub memory_mb: Option<u64>,
+    pub max_frontier: Option<BoundedMaxFrontier>,
+    pub memory_mb: Option<BoundedMemoryMb>,
     pub extra_cmdline: Option<String>,
 }
 
@@ -230,11 +237,11 @@ pub fn uses_runtime(plan: &crate::operation::InvocationPlan) -> bool {
     plan.runtime.kind == RUNTIME_KIND && plan.runtime.key == RUNTIME_KEY
 }
 
-/// Return the validated, normalized isolated output directory key (`output_dir`
-/// for `run`, `output_root` for `repeatability_gate`) so ready-frontier
-/// scheduling can safely run disjoint invocations in parallel and serialize
-/// colliding targets fail-closed.
-pub fn isolated_output_dir(plan: &crate::operation::InvocationPlan) -> Option<String> {
+/// Return the validated, lexically normalized isolated output directory key
+/// (`output_dir` for `run`, `output_root` for `repeatability_gate`) so
+/// ready-frontier scheduling can safely run disjoint invocations in parallel
+/// and serialize colliding targets fail-closed.
+pub fn isolated_output_dir(plan: &crate::operation::InvocationPlan) -> Option<NormalizedAbsPath> {
     if !uses_runtime(plan) {
         return None;
     }
@@ -243,28 +250,7 @@ pub fn isolated_output_dir(plan: &crate::operation::InvocationPlan) -> Option<St
         ChaoscontrolMethod::RepeatabilityGate => "output_root",
     };
     let raw = plan.arguments.get(key).and_then(serde_json::Value::as_str)?;
-    normalize_safe_absolute_entry_path(raw)
-}
-
-fn normalize_safe_absolute_entry_path(raw: &str) -> Option<String> {
-    if !is_safe_absolute_entry_path(raw) {
-        return None;
-    }
-    let mut has_root = false;
-    let mut normalized = String::new();
-    for component in std::path::Path::new(raw).components() {
-        match component {
-            std::path::Component::RootDir => has_root = true,
-            std::path::Component::Normal(segment) => {
-                let text = segment.to_str()?;
-                normalized.push('/');
-                normalized.push_str(text);
-            }
-            std::path::Component::CurDir => {}
-            std::path::Component::ParentDir | std::path::Component::Prefix(_) => return None,
-        }
-    }
-    (has_root && !normalized.is_empty()).then_some(normalized)
+    NormalizedAbsPath::parse(raw).ok()
 }
 
 /// Execution requirements for the local guarded KVM exploration process tree.
@@ -506,7 +492,7 @@ pub fn target_is_supported(target: &std::collections::BTreeMap<String, serde_jso
         && target
             .get(REPOSITORY_ROOT_TARGET)
             .and_then(serde_json::Value::as_str)
-            .is_some_and(is_safe_absolute_root)
+            .is_some_and(|value| NormalizedAbsPath::parse(value).is_ok())
 }
 
 /// Author the single-type `chaoscontrol.explore` catalog for a pinned executable.
@@ -551,7 +537,7 @@ pub fn instance(
     let definition = catalog.types.first().ok_or(super::Error::CatalogAuthoring)?;
     let root = repository_root
         .to_str()
-        .filter(|value| is_safe_absolute_root(value))
+        .and_then(|value| NormalizedAbsPath::parse(value).ok())
         .ok_or(super::Error::ArtifactUnavailable)?;
     Ok(crate::operation::InstanceFile {
         schema: crate::operation::model::INSTANCE_SCHEMA.to_string(),
@@ -560,7 +546,10 @@ pub fn instance(
             display_alias: "Deterministic ChaosControl exploration target".to_string(),
             type_id: TYPE_ID.to_string(),
             type_revision: definition.revision.clone(),
-            target: std::collections::BTreeMap::from([(REPOSITORY_ROOT_TARGET.to_string(), serde_json::json!(root))]),
+            target: std::collections::BTreeMap::from([(
+                REPOSITORY_ROOT_TARGET.to_string(),
+                serde_json::json!(root.as_str()),
+            )]),
             tags: std::collections::BTreeMap::new(),
             method_defaults: std::collections::BTreeMap::new(),
             credentials: std::collections::BTreeMap::new(),
@@ -587,13 +576,13 @@ pub fn decode_arguments(plan: &crate::operation::InvocationPlan) -> Result<Explo
     let random_faults = required_bool(&plan.arguments, "random_faults")?;
     Ok(ExploreRequest {
         repository_root,
-        kernel: required_safe_path(&plan.arguments, "kernel")?,
+        kernel: required_normalized_path(&plan.arguments, "kernel")?,
         kernel_blake3: optional_blake3_identity(&plan.arguments, "kernel_blake3")?,
-        initrd: required_safe_path(&plan.arguments, "initrd")?,
+        initrd: required_normalized_path(&plan.arguments, "initrd")?,
         initrd_blake3: optional_blake3_identity(&plan.arguments, "initrd_blake3")?,
-        output_dir: required_safe_path(&plan.arguments, "output_dir")?,
+        output_dir: required_normalized_path(&plan.arguments, "output_dir")?,
         seed,
-        vms: required_bounded_u64(&plan.arguments, "vms", MIN_VMS..=MAX_VMS)?,
+        vms: required_vms(&plan.arguments)?,
         rounds: required_bounded_u64(&plan.arguments, "rounds", MIN_ROUNDS..=MAX_ROUNDS)?,
         branches: required_bounded_u64(&plan.arguments, "branches", MIN_BRANCHES..=MAX_BRANCHES)?,
         ticks: required_bounded_u64(&plan.arguments, "ticks", MIN_TICKS..=MAX_TICKS)?,
@@ -610,12 +599,8 @@ pub fn decode_arguments(plan: &crate::operation::InvocationPlan) -> Result<Explo
             "bootstrap_budget",
             MIN_BOOTSTRAP_BUDGET..=MAX_BOOTSTRAP_BUDGET,
         )?,
-        max_frontier: optional_bounded_u64(
-            &plan.arguments,
-            "max_frontier",
-            MIN_MAX_FRONTIER..=MAX_MAX_FRONTIER,
-        )?,
-        memory_mb: optional_bounded_u64(&plan.arguments, "memory_mb", MIN_MEMORY_MB..=MAX_MEMORY_MB)?,
+        max_frontier: optional_max_frontier(&plan.arguments)?,
+        memory_mb: optional_memory_mb(&plan.arguments)?,
         extra_cmdline: optional_extra_cmdline(&plan.arguments)?,
     })
 }
@@ -630,14 +615,14 @@ pub fn decode_repeatability_arguments(
     let random_faults = required_bool(&plan.arguments, "random_faults")?;
     Ok(RepeatabilityGateRequest {
         repository_root,
-        kernel: required_safe_path(&plan.arguments, "kernel")?,
+        kernel: required_normalized_path(&plan.arguments, "kernel")?,
         kernel_blake3: optional_blake3_identity(&plan.arguments, "kernel_blake3")?,
-        initrd: required_safe_path(&plan.arguments, "initrd")?,
+        initrd: required_normalized_path(&plan.arguments, "initrd")?,
         initrd_blake3: optional_blake3_identity(&plan.arguments, "initrd_blake3")?,
         workload: required_workload(&plan.arguments)?,
-        output_root: required_safe_path(&plan.arguments, "output_root")?,
+        output_root: required_normalized_path(&plan.arguments, "output_root")?,
         seed,
-        vms: required_bounded_u64(&plan.arguments, "vms", MIN_VMS..=MAX_VMS)?,
+        vms: required_vms(&plan.arguments)?,
         rounds: required_bounded_u64(&plan.arguments, "rounds", MIN_ROUNDS..=MAX_ROUNDS)?,
         branches: required_bounded_u64(&plan.arguments, "branches", MIN_BRANCHES..=MAX_BRANCHES)?,
         ticks: required_bounded_u64(&plan.arguments, "ticks", MIN_TICKS..=MAX_TICKS)?,
@@ -649,12 +634,8 @@ pub fn decode_repeatability_arguments(
             MIN_BOOTSTRAP_BUDGET..=MAX_BOOTSTRAP_BUDGET,
         )?,
         random_faults,
-        max_frontier: optional_bounded_u64(
-            &plan.arguments,
-            "max_frontier",
-            MIN_MAX_FRONTIER..=MAX_MAX_FRONTIER,
-        )?,
-        memory_mb: optional_bounded_u64(&plan.arguments, "memory_mb", MIN_MEMORY_MB..=MAX_MEMORY_MB)?,
+        max_frontier: optional_max_frontier(&plan.arguments)?,
+        memory_mb: optional_memory_mb(&plan.arguments)?,
         extra_cmdline: optional_extra_cmdline(&plan.arguments)?,
     })
 }
@@ -663,7 +644,7 @@ fn decode_plan_header(
     plan: &crate::operation::InvocationPlan,
     expected_method: &str,
     allowed_keys: &[&str],
-) -> Result<String, super::Error> {
+) -> Result<NormalizedAbsPath, super::Error> {
     let is_plan_exact = plan.type_id == TYPE_ID && uses_runtime(plan) && plan.method == expected_method;
     if !is_plan_exact || !target_is_supported(&plan.target) {
         return Err(super::Error::InvalidArguments);
@@ -674,9 +655,8 @@ fn decode_plan_header(
     plan.target
         .get(REPOSITORY_ROOT_TARGET)
         .and_then(serde_json::Value::as_str)
-        .filter(|value| is_safe_absolute_root(value))
-        .map(str::to_string)
         .ok_or(super::Error::InvalidArguments)
+        .and_then(NormalizedAbsPath::parse)
 }
 
 fn required_mode(
@@ -702,40 +682,46 @@ fn required_bool(
 
 fn required_workload(
     arguments: &std::collections::BTreeMap<String, serde_json::Value>,
-) -> Result<String, super::Error> {
-    let value = arguments.get("workload").and_then(serde_json::Value::as_str).ok_or(super::Error::InvalidArguments)?;
-    let is_safe = !value.is_empty()
-        && value.len() <= MAX_WORKLOAD_BYTES
-        && value != "."
-        && value != ".."
-        && value.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'));
-    if !is_safe {
-        return Err(super::Error::InvalidArguments);
-    }
-    Ok(value.to_string())
+) -> Result<WorkloadName, super::Error> {
+    let raw = arguments
+        .get("workload")
+        .and_then(serde_json::Value::as_str)
+        .ok_or(super::Error::InvalidArguments)?;
+    WorkloadName::parse(raw)
 }
 
-fn is_safe_absolute_root(value: &str) -> bool {
-    let is_bounded = !value.is_empty() && value.len() <= MAX_PATH_BYTES && !value.chars().any(char::is_control);
-    let path = std::path::Path::new(value);
-    let is_clean =
-        path.is_absolute() && !path.components().any(|component| matches!(component, std::path::Component::ParentDir));
-    is_bounded && is_clean
-}
-
-fn is_safe_absolute_entry_path(value: &str) -> bool {
-    is_safe_absolute_root(value) && std::path::Path::new(value).parent().is_some()
-}
-
-fn required_safe_path(
+fn required_normalized_path(
     arguments: &std::collections::BTreeMap<String, serde_json::Value>,
     key: &str,
-) -> Result<String, super::Error> {
+) -> Result<NormalizedAbsPath, super::Error> {
     let raw = arguments.get(key).and_then(serde_json::Value::as_str).ok_or(super::Error::InvalidArguments)?;
-    if !is_safe_absolute_entry_path(raw) {
-        return Err(super::Error::InvalidArguments);
-    }
-    Ok(raw.to_string())
+    NormalizedAbsPath::parse(raw)
+}
+
+fn required_vms(
+    arguments: &std::collections::BTreeMap<String, serde_json::Value>,
+) -> Result<BoundedVmCount, super::Error> {
+    BoundedVmCount::new(required_u64(arguments, "vms")?)
+}
+
+fn optional_max_frontier(
+    arguments: &std::collections::BTreeMap<String, serde_json::Value>,
+) -> Result<Option<BoundedMaxFrontier>, super::Error> {
+    let Some(raw) = arguments.get("max_frontier") else {
+        return Ok(None);
+    };
+    let value = raw.as_u64().ok_or(super::Error::InvalidArguments)?;
+    BoundedMaxFrontier::new(value).map(Some)
+}
+
+fn optional_memory_mb(
+    arguments: &std::collections::BTreeMap<String, serde_json::Value>,
+) -> Result<Option<BoundedMemoryMb>, super::Error> {
+    let Some(raw) = arguments.get("memory_mb") else {
+        return Ok(None);
+    };
+    let value = raw.as_u64().ok_or(super::Error::InvalidArguments)?;
+    BoundedMemoryMb::new(value).map(Some)
 }
 
 fn required_bounded_u64(
@@ -768,15 +754,12 @@ fn optional_bounded_u64(
 fn optional_blake3_identity(
     arguments: &std::collections::BTreeMap<String, serde_json::Value>,
     key: &str,
-) -> Result<Option<String>, super::Error> {
+) -> Result<Option<PinnedBlake3Identity>, super::Error> {
     let Some(raw) = arguments.get(key) else {
         return Ok(None);
     };
     let value = raw.as_str().ok_or(super::Error::InvalidArguments)?;
-    if !crate::operation::identity::validate(value) {
-        return Err(super::Error::InvalidArguments);
-    }
-    Ok(Some(value.to_string()))
+    PinnedBlake3Identity::parse(value).map(Some)
 }
 
 fn optional_extra_cmdline(

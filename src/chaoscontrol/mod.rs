@@ -10,20 +10,27 @@
 //! owners.
 
 pub mod route;
+mod types;
 pub mod worker;
 
 #[cfg(test)]
 mod tests;
 
 pub use route::BOUNDS;
+pub use route::BoundedMaxFrontier;
+pub use route::BoundedMemoryMb;
+pub use route::BoundedVmCount;
 pub use route::ChaoscontrolMethod;
 pub use route::METHOD;
+pub use route::NormalizedAbsPath;
+pub use route::PinnedBlake3Identity;
 pub use route::REPEATABILITY_GATE_METHOD;
 pub use route::REPEATABILITY_GATE_SCHEMA;
 pub use route::RUNTIME_KEY;
 pub use route::RUNTIME_KIND;
 pub use route::SUMMARY_SCHEMA;
 pub use route::TYPE_ID;
+pub use route::WorkloadName;
 
 /// Refusals of the `chaoscontrol.explore` operation profile.
 #[derive(Debug, thiserror::Error, Clone, PartialEq, Eq)]

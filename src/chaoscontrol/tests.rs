@@ -890,7 +890,8 @@ fn repeatability_gate_observe_accepts_clean_match_and_fails_closed_on_divergence
     let mutations: [(&str, ReceiptMutation); 15] = [
         ("wrong schema", |v| v["schema"] = serde_json::json!("chaoscontrol.explorer-repeatability-gate.v0")),
         ("verdict mismatch", |v| {
-            v["verdict"] = serde_json::json!({"verdict": "mismatch", "round": 1, "branch": 0, "reason": "branch-digest"});
+            v["verdict"] =
+                serde_json::json!({"verdict": "mismatch", "round": 1, "branch": 0, "reason": "branch-digest"});
         }),
         ("verdict round-count-mismatch", |v| {
             v["verdict"] = serde_json::json!({"verdict": "round-count-mismatch", "first": 3, "second": 2});
@@ -1301,4 +1302,105 @@ fn repeatability_gate_config_validates_pinned_optional_fields_fail_closed() {
         assert!(obs.output_identity.is_none());
         assert!(obs.redacted);
     }
+}
+
+#[test]
+fn validated_domain_newtypes_enforce_bounds_normalization_and_blake3_invariants() {
+    // NormalizedAbsPath canonicalizes redundant slashes, trailing slashes, and `.` segments.
+    let canonical = route::NormalizedAbsPath::parse("/tmp/cc-out-a").expect("canonical path");
+    for variant in [
+        "/tmp/cc-out-a/",
+        "/tmp//cc-out-a",
+        "/tmp/./cc-out-a",
+        "/./tmp//cc-out-a/.",
+        "//tmp/cc-out-a///",
+    ] {
+        let parsed = route::NormalizedAbsPath::parse(variant).expect("normalize valid variant");
+        assert_eq!(parsed, canonical, "variant={variant:?}");
+        assert_eq!(parsed.as_str(), "/tmp/cc-out-a");
+        assert_eq!(parsed.to_string(), "/tmp/cc-out-a");
+    }
+    let max_path = format!("/{}", "a".repeat(route::MAX_PATH_BYTES - 1));
+    assert_eq!(route::NormalizedAbsPath::parse(&max_path).expect("max path").as_str(), max_path);
+    let overlong_path = format!("/{}", "a".repeat(route::MAX_PATH_BYTES));
+    for bad_path in [
+        "",
+        "/",
+        "//",
+        "/.",
+        "/./.",
+        "relative/path",
+        "/tmp/../escape",
+        "/tmp/bad\nline",
+        "/tmp/bad\0nul",
+        overlong_path.as_str(),
+    ] {
+        assert_eq!(
+            route::NormalizedAbsPath::parse(bad_path),
+            Err(Error::InvalidArguments),
+            "bad path {bad_path:?} must fail closed"
+        );
+    }
+
+    // WorkloadName enforces 1..=MAX_WORKLOAD_BYTES, ASCII alnum + `._-`, and forbids `.`/`..`.
+    for good_workload in ["none", "raft_v1.2-test", &"w".repeat(route::MAX_WORKLOAD_BYTES)] {
+        let parsed = route::WorkloadName::parse(good_workload).expect("valid workload");
+        assert_eq!(parsed.as_str(), good_workload);
+    }
+    let overlong_workload = "w".repeat(route::MAX_WORKLOAD_BYTES + 1);
+    for bad_workload in ["", ".", "..", "a/b", "a b", "bad\n", overlong_workload.as_str()] {
+        assert_eq!(
+            route::WorkloadName::parse(bad_workload),
+            Err(Error::InvalidArguments),
+            "bad workload {bad_workload:?} must fail closed"
+        );
+    }
+
+    // BoundedMemoryMb enforces MIN_MEMORY_MB..=MAX_MEMORY_MB.
+    assert_eq!(route::BoundedMemoryMb::new(route::MIN_MEMORY_MB).expect("min mem").get(), route::MIN_MEMORY_MB);
+    assert_eq!(route::BoundedMemoryMb::new(route::MAX_MEMORY_MB).expect("max mem").get(), route::MAX_MEMORY_MB);
+    assert_eq!(route::BoundedMemoryMb::new(route::MIN_MEMORY_MB - 1), Err(Error::InvalidArguments));
+    assert_eq!(route::BoundedMemoryMb::new(route::MAX_MEMORY_MB + 1), Err(Error::InvalidArguments));
+
+    // BoundedMaxFrontier enforces MIN_MAX_FRONTIER..=MAX_MAX_FRONTIER.
+    assert_eq!(
+        route::BoundedMaxFrontier::new(route::MIN_MAX_FRONTIER).expect("min frontier").get(),
+        route::MIN_MAX_FRONTIER
+    );
+    assert_eq!(
+        route::BoundedMaxFrontier::new(route::MAX_MAX_FRONTIER).expect("max frontier").get(),
+        route::MAX_MAX_FRONTIER
+    );
+    assert_eq!(route::BoundedMaxFrontier::new(route::MIN_MAX_FRONTIER - 1), Err(Error::InvalidArguments));
+    assert_eq!(route::BoundedMaxFrontier::new(route::MAX_MAX_FRONTIER + 1), Err(Error::InvalidArguments));
+
+    // BoundedVmCount enforces MIN_VMS..=MAX_VMS.
+    assert_eq!(route::BoundedVmCount::new(route::MIN_VMS).expect("min vms").get(), route::MIN_VMS);
+    assert_eq!(route::BoundedVmCount::new(route::MAX_VMS).expect("max vms").get(), route::MAX_VMS);
+    assert_eq!(route::BoundedVmCount::new(route::MIN_VMS - 1), Err(Error::InvalidArguments));
+    assert_eq!(route::BoundedVmCount::new(route::MAX_VMS + 1), Err(Error::InvalidArguments));
+
+    // PinnedBlake3Identity enforces canonical `b3:<64 lowercase hex>`.
+    let valid_digest = raw_blake3(b"deterministic-image");
+    let parsed_digest = route::PinnedBlake3Identity::parse(&valid_digest).expect("valid blake3");
+    assert_eq!(parsed_digest.as_str(), valid_digest);
+    let upper_digest = valid_digest.to_uppercase();
+    for bad_digest in ["", "sha256:0000", "b3:deadbeef", upper_digest.as_str()] {
+        assert_eq!(
+            route::PinnedBlake3Identity::parse(bad_digest),
+            Err(Error::InvalidArguments),
+            "bad digest {bad_digest:?} must fail closed"
+        );
+    }
+
+    // Decoded requests and isolated_output_dir expose canonical normalized paths directly.
+    let fixture = make_fixture();
+    let mut args = valid_arguments_json(&fixture);
+    args["output_dir"] = serde_json::json!(format!("{}/./nested//out/", fixture.output_dir.display()));
+    let plan = admit_fixture_plan(&fixture, &args);
+    let decoded = route::decode_arguments(&plan).expect("decode normalized run request");
+    let expected_out = format!("{}/nested/out", fixture.output_dir.display());
+    assert_eq!(decoded.output_dir.as_str(), expected_out);
+    assert_eq!(route::isolated_output_dir(&plan).as_ref(), Some(&decoded.output_dir));
+    assert_eq!(decoded.vms.get(), 2);
 }

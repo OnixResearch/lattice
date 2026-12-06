@@ -153,16 +153,16 @@ fn build_run_process_request(
     plan: &crate::operation::InvocationPlan,
     request: super::route::ExploreRequest,
 ) -> Result<crate::agent_node::ProcessRequest, super::Error> {
-    verify_regular_file(std::path::Path::new(&request.kernel), request.kernel_blake3.as_deref())?;
-    verify_regular_file(std::path::Path::new(&request.initrd), request.initrd_blake3.as_deref())?;
-    ensure_safe_output_dir(std::path::Path::new(&request.output_dir))?;
+    verify_regular_file(&request.kernel, request.kernel_blake3.as_ref())?;
+    verify_regular_file(&request.initrd, request.initrd_blake3.as_ref())?;
+    ensure_safe_output_dir(&request.output_dir)?;
     let args = build_argv(&request);
     debug_assert_eq!(args.first().map(String::as_str), Some("run"));
     debug_assert_eq!(args.last().map(String::as_str), Some("--json"));
     Ok(crate::agent_node::ProcessRequest {
         program: plan.runtime.executable_path.clone(),
         args,
-        cwd: Some(request.repository_root),
+        cwd: Some(request.repository_root.into_inner()),
         env: std::collections::BTreeMap::new(),
         stdin: Vec::new(),
         timeout_secs: plan.bounds.timeout_seconds,
@@ -174,11 +174,10 @@ fn build_repeatability_process_request(
     plan: &crate::operation::InvocationPlan,
     request: super::route::RepeatabilityGateRequest,
 ) -> Result<crate::agent_node::ProcessRequest, super::Error> {
-    verify_regular_file(std::path::Path::new(&request.kernel), request.kernel_blake3.as_deref())?;
-    verify_regular_file(std::path::Path::new(&request.initrd), request.initrd_blake3.as_deref())?;
-    ensure_safe_output_dir(std::path::Path::new(&request.output_root))?;
-    let trimmed_root = request.output_root.trim_end_matches('/');
-    let receipt_path = format!("{trimmed_root}/{REPEATABILITY_RECEIPT_FILENAME}");
+    verify_regular_file(&request.kernel, request.kernel_blake3.as_ref())?;
+    verify_regular_file(&request.initrd, request.initrd_blake3.as_ref())?;
+    ensure_safe_output_dir(&request.output_root)?;
+    let receipt_path = format!("{}/{REPEATABILITY_RECEIPT_FILENAME}", request.output_root.as_str());
     ensure_absent_receipt_path(std::path::Path::new(&receipt_path))?;
     let args = build_repeatability_argv(&request, receipt_path);
     debug_assert_eq!(args.first().map(String::as_str), Some("repeatability-gate"));
@@ -186,7 +185,7 @@ fn build_repeatability_process_request(
     Ok(crate::agent_node::ProcessRequest {
         program: plan.runtime.executable_path.clone(),
         args,
-        cwd: Some(request.repository_root),
+        cwd: Some(request.repository_root.into_inner()),
         env: std::collections::BTreeMap::new(),
         stdin: Vec::new(),
         timeout_secs: plan.bounds.timeout_seconds,
@@ -199,13 +198,13 @@ fn build_repeatability_argv(request: &super::route::RepeatabilityGateRequest, re
     let mut args = vec![
         "repeatability-gate".to_string(),
         "--kernel".to_string(),
-        request.kernel.clone(),
+        request.kernel.as_str().to_string(),
         "--initrd".to_string(),
-        request.initrd.clone(),
+        request.initrd.as_str().to_string(),
         "--workload".to_string(),
-        request.workload.clone(),
+        request.workload.as_str().to_string(),
         "--output-root".to_string(),
-        request.output_root.clone(),
+        request.output_root.as_str().to_string(),
         "--receipt".to_string(),
         receipt_path,
         "--seed".to_string(),
@@ -256,11 +255,11 @@ fn build_argv(request: &super::route::ExploreRequest) -> Vec<String> {
     let mut args = vec![
         "run".to_string(),
         "--kernel".to_string(),
-        request.kernel.clone(),
+        request.kernel.as_str().to_string(),
         "--initrd".to_string(),
-        request.initrd.clone(),
+        request.initrd.as_str().to_string(),
         "--output".to_string(),
-        request.output_dir.clone(),
+        request.output_dir.as_str().to_string(),
         "--seed".to_string(),
         request.seed.to_string(),
         "--vms".to_string(),
@@ -300,8 +299,11 @@ fn build_argv(request: &super::route::ExploreRequest) -> Vec<String> {
     args
 }
 
-fn verify_regular_file(path: &std::path::Path, expected_blake3: Option<&str>) -> Result<(), super::Error> {
-    let metadata = std::fs::symlink_metadata(path).map_err(|_| super::Error::ArtifactUnavailable)?;
+fn verify_regular_file(
+    path: &super::route::NormalizedAbsPath,
+    expected_blake3: Option<&super::route::PinnedBlake3Identity>,
+) -> Result<(), super::Error> {
+    let metadata = std::fs::symlink_metadata(path.as_path()).map_err(|_| super::Error::ArtifactUnavailable)?;
     if metadata.file_type().is_symlink() || !metadata.is_file() || metadata.len() > MAXIMUM_IMAGE_BYTES {
         return Err(super::Error::ArtifactUnavailable);
     }
@@ -309,13 +311,15 @@ fn verify_regular_file(path: &std::path::Path, expected_blake3: Option<&str>) ->
         return Ok(());
     };
     let actual = hash_regular_file(path)?;
-    if actual != expected {
+    if actual != *expected {
         return Err(super::Error::IdentityMismatch);
     }
     Ok(())
 }
 
-fn hash_regular_file(path: &std::path::Path) -> Result<String, super::Error> {
+fn hash_regular_file(
+    path: &super::route::NormalizedAbsPath,
+) -> Result<super::route::PinnedBlake3Identity, super::Error> {
     use std::io::Read as _;
     let mut options = std::fs::OpenOptions::new();
     options.read(true);
@@ -324,7 +328,7 @@ fn hash_regular_file(path: &std::path::Path) -> Result<String, super::Error> {
         use std::os::unix::fs::OpenOptionsExt as _;
         options.custom_flags(libc::O_NOFOLLOW);
     }
-    let mut file = options.open(path).map_err(|_| super::Error::ArtifactUnavailable)?;
+    let mut file = options.open(path.as_path()).map_err(|_| super::Error::ArtifactUnavailable)?;
     let metadata = file.metadata().map_err(|_| super::Error::ArtifactUnavailable)?;
     if !metadata.is_file() || metadata.len() > MAXIMUM_IMAGE_BYTES {
         return Err(super::Error::ArtifactUnavailable);
@@ -335,7 +339,8 @@ fn hash_regular_file(path: &std::path::Path) -> Result<String, super::Error> {
     for _ in 0..MAXIMUM_HASH_CHUNKS {
         let count = file.read(&mut buffer).map_err(|_| super::Error::ArtifactUnavailable)?;
         if count == 0 {
-            return Ok(format!("{}{}", crate::operation::model::BLAKE3_PREFIX, hasher.finalize().to_hex()));
+            let digest = format!("{}{}", crate::operation::model::BLAKE3_PREFIX, hasher.finalize().to_hex());
+            return super::route::PinnedBlake3Identity::parse(&digest).map_err(|_| super::Error::ArtifactUnavailable);
         }
         let chunk_bytes = u64::try_from(count).map_err(|_| super::Error::ArtifactUnavailable)?;
         observed_bytes = observed_bytes.checked_add(chunk_bytes).ok_or(super::Error::ArtifactUnavailable)?;
@@ -347,15 +352,15 @@ fn hash_regular_file(path: &std::path::Path) -> Result<String, super::Error> {
     Err(super::Error::ArtifactUnavailable)
 }
 
-fn ensure_safe_output_dir(path: &std::path::Path) -> Result<(), super::Error> {
-    match std::fs::symlink_metadata(path) {
+fn ensure_safe_output_dir(path: &super::route::NormalizedAbsPath) -> Result<(), super::Error> {
+    match std::fs::symlink_metadata(path.as_path()) {
         Ok(metadata) => {
             if metadata.file_type().is_symlink() || !metadata.is_dir() {
                 return Err(super::Error::UnsafeOutputDir);
             }
             Ok(())
         }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => create_private_output_dir(path),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => create_private_output_dir(path.as_path()),
         Err(_) => Err(super::Error::UnsafeOutputDir),
     }
 }
@@ -541,8 +546,8 @@ fn validate_repeatability_receipt(
     if receipt.first.unavailable_rounds > 0 || receipt.second.unavailable_rounds > 0 {
         return Err("chaoscontrol repeatability receipt reports unavailable rounds");
     }
-    if !crate::operation::identity::validate(&receipt.first.checkpoint_digest)
-        || !crate::operation::identity::validate(&receipt.second.checkpoint_digest)
+    if super::route::PinnedBlake3Identity::parse(&receipt.first.checkpoint_digest).is_err()
+        || super::route::PinnedBlake3Identity::parse(&receipt.second.checkpoint_digest).is_err()
     {
         return Err("chaoscontrol repeatability receipt checkpoint_digest is not a canonical BLAKE3 identity");
     }
@@ -553,11 +558,11 @@ fn validate_repeatability_config(
     request: &super::route::RepeatabilityGateRequest,
     config: &RepeatabilityGateConfig,
 ) -> Result<(), &'static str> {
-    if config.workload != request.workload || config.seed != request.seed || config.rounds != request.rounds {
+    if config.workload != request.workload.as_str() || config.seed != request.seed || config.rounds != request.rounds {
         return Err("chaoscontrol repeatability receipt config does not match admitted invocation");
     }
     let is_capacity_match = u64::try_from(config.branches).ok() == Some(request.branches)
-        && u64::try_from(config.vms).ok() == Some(request.vms);
+        && u64::try_from(config.vms).ok() == Some(request.vms.get());
     if !is_capacity_match {
         return Err("chaoscontrol repeatability receipt config branches or vms do not match admitted invocation");
     }
@@ -580,12 +585,12 @@ fn validate_repeatability_config(
         return Err("chaoscontrol repeatability receipt config random_faults does not match admitted invocation");
     }
     if let Some(expected) = request.max_frontier
-        && config.max_frontier != Some(expected)
+        && config.max_frontier != Some(expected.get())
     {
         return Err("chaoscontrol repeatability receipt config max_frontier is missing or does not match invocation");
     }
     if let Some(expected) = request.memory_mb
-        && config.memory_mb != Some(expected)
+        && config.memory_mb != Some(expected.get())
     {
         return Err("chaoscontrol repeatability receipt config memory_mb is missing or does not match invocation");
     }
@@ -642,7 +647,10 @@ fn validate_summary_parameters(
     request: &super::route::ExploreRequest,
     summary: &RunSummary,
 ) -> Result<(), &'static str> {
-    if summary.seed != request.seed || summary.rounds_completed != request.rounds || summary.num_vms != request.vms {
+    if summary.seed != request.seed
+        || summary.rounds_completed != request.rounds
+        || summary.num_vms != request.vms.get()
+    {
         return Err("chaoscontrol summary seed, rounds_completed, or num_vms does not match admitted invocation");
     }
     if summary.exploration_mode != request.mode.as_str() || summary.random_faults != request.random_faults {
@@ -658,19 +666,23 @@ fn validate_summary_parameters(
 }
 
 fn validate_summary_digests(request: &super::route::ExploreRequest, summary: &RunSummary) -> Result<(), &'static str> {
-    if !crate::operation::identity::validate(&summary.kernel_blake3) {
+    let Ok(summary_kernel) = super::route::PinnedBlake3Identity::parse(&summary.kernel_blake3) else {
         return Err("chaoscontrol summary kernel_blake3 is not a canonical BLAKE3 identity");
-    }
-    if summary.initrd_blake3.as_deref().is_some_and(|digest| !crate::operation::identity::validate(digest)) {
-        return Err("chaoscontrol summary initrd_blake3 is not a canonical BLAKE3 identity");
-    }
-    if let Some(pinned_kernel) = request.kernel_blake3.as_deref()
-        && summary.kernel_blake3 != pinned_kernel
+    };
+    let summary_initrd = match summary.initrd_blake3.as_deref() {
+        Some(raw) => match super::route::PinnedBlake3Identity::parse(raw) {
+            Ok(parsed) => Some(parsed),
+            Err(_) => return Err("chaoscontrol summary initrd_blake3 is not a canonical BLAKE3 identity"),
+        },
+        None => None,
+    };
+    if let Some(ref pinned_kernel) = request.kernel_blake3
+        && &summary_kernel != pinned_kernel
     {
         return Err("chaoscontrol summary kernel_blake3 does not match pinned argument");
     }
-    if let Some(pinned_initrd) = request.initrd_blake3.as_deref()
-        && summary.initrd_blake3.as_deref() != Some(pinned_initrd)
+    if let Some(ref pinned_initrd) = request.initrd_blake3
+        && summary_initrd.as_ref() != Some(pinned_initrd)
     {
         return Err("chaoscontrol summary initrd_blake3 does not match pinned argument");
     }
