@@ -1180,14 +1180,28 @@ fn repeatability_gate_observe_fails_closed_on_config_and_branch_divergence() {
         assert!(obs.redacted);
     }
 
-    // Legacy receipts omitting optional quantum/mode/random_faults fields remain accepted.
-    let mut legacy = clean_repeatability_receipt(&fixture);
-    let config = legacy["config"].as_object_mut().expect("config object");
-    config.remove("quantum");
-    config.remove("mode");
-    config.remove("random_faults");
-    let legacy_obs = worker::observe(&plan, &process_output(Some(0), serde_json::to_vec(&legacy).unwrap()));
-    assert_eq!(legacy_obs.class, crate::operation::runtime::ObservationClass::Completed);
+    // Omitting quantum, mode, or random_faults (individually or together) must fail closed
+    // because Lattice always passes explicit flags and chaoscontrol-explore always serializes them.
+    for omitted_keys in [
+        &["quantum"][..],
+        &["mode"][..],
+        &["random_faults"][..],
+        &["quantum", "mode", "random_faults"][..],
+    ] {
+        let mut omitted = clean_repeatability_receipt(&fixture);
+        let config = omitted["config"].as_object_mut().expect("config object");
+        for key in omitted_keys {
+            config.remove(*key);
+        }
+        let omitted_obs = worker::observe(&plan, &process_output(Some(0), serde_json::to_vec(&omitted).unwrap()));
+        assert_eq!(
+            omitted_obs.class,
+            crate::operation::runtime::ObservationClass::DeterministicFailure,
+            "omitting {omitted_keys:?} must fail closed"
+        );
+        assert!(omitted_obs.output.is_none());
+        assert!(omitted_obs.output_identity.is_none());
+    }
 }
 
 #[test]
@@ -1265,8 +1279,8 @@ fn repeatability_gate_config_validates_pinned_optional_fields_fail_closed() {
     with_fields["config"]["extra_cmdline"] = serde_json::json!("raft_bug=none");
     let parsed_with: worker::RepeatabilityGateConfig =
         serde_json::from_value(with_fields["config"].clone()).expect("deserialize config with optional fields");
-    assert_eq!(parsed_with.max_frontier, Some(128));
-    assert_eq!(parsed_with.memory_mb, Some(512));
+    assert_eq!(parsed_with.max_frontier.map(route::BoundedMaxFrontier::get), Some(128));
+    assert_eq!(parsed_with.memory_mb.map(route::BoundedMemoryMb::get), Some(512));
     assert_eq!(
         parsed_with.extra_cmdline.as_ref().map(route::ValidatedExtraCmdline::as_str),
         Some("raft_bug=none")
@@ -2582,8 +2596,8 @@ fn repeatability_gate_supports_pinned_disk_image_and_helical_scenario_and_fails_
         );
     }
 
-    // When scenario is pinned without scenario_phase_ticks/scenario_turns, receipts with either
-    // omitted or positive defaults are accepted, while zero values fail closed.
+    // When scenario is pinned without scenario_phase_ticks/scenario_turns, receipts omitting them
+    // are accepted, while unsolicited scenario_phase_ticks/scenario_turns (positive or zero) fail closed.
     let mut scenario_only_args = valid_repeatability_arguments_json(&fixture);
     scenario_only_args["scenario"] = serde_json::json!("degraded-io-ring");
     let scenario_only_plan = admit_repeatability_fixture_plan(&fixture, &scenario_only_args);
@@ -2596,16 +2610,16 @@ fn repeatability_gate_supports_pinned_disk_image_and_helical_scenario_and_fails_
         crate::operation::runtime::ObservationClass::Completed
     );
 
-    let mut receipt_default_params = receipt_no_params.clone();
-    receipt_default_params["config"]["scenario_phase_ticks"] = serde_json::json!(1000);
-    receipt_default_params["config"]["scenario_turns"] = serde_json::json!(6);
+    let mut receipt_unsolicited_params = receipt_no_params.clone();
+    receipt_unsolicited_params["config"]["scenario_phase_ticks"] = serde_json::json!(1000);
+    receipt_unsolicited_params["config"]["scenario_turns"] = serde_json::json!(6);
     assert_eq!(
         worker::observe(
             &scenario_only_plan,
-            &process_output(Some(0), serde_json::to_vec(&receipt_default_params).unwrap())
+            &process_output(Some(0), serde_json::to_vec(&receipt_unsolicited_params).unwrap())
         )
         .class,
-        crate::operation::runtime::ObservationClass::Completed
+        crate::operation::runtime::ObservationClass::DeterministicFailure
     );
 
     let mut receipt_zero_ticks = receipt_no_params.clone();
@@ -2805,4 +2819,273 @@ fn frontier_policy_enum_and_campaign_receipt_gates_fail_closed() {
             .class,
         crate::operation::runtime::ObservationClass::DeterministicFailure
     );
+}
+
+#[test]
+fn non_empty_non_claims_validates_entries_and_rejects_empty_blank_and_untyped_values() {
+    let valid_entries = vec![
+        "The receipt compares two bounded runs of one recorded configuration.".to_string(),
+        "A match does not prove determinism for other seeds, hosts, kernels, or workloads.".to_string(),
+    ];
+    let claims = worker::NonEmptyNonClaims::new(valid_entries.clone()).expect("valid non_claims");
+    assert_eq!(claims.as_slice(), valid_entries.as_slice());
+    assert_eq!(claims.len(), 2);
+    assert!(!claims.is_empty());
+    assert_eq!(worker::NonEmptyNonClaims::try_from(valid_entries.clone()), Ok(claims.clone()));
+    let encoded = serde_json::to_value(&claims).expect("serialize non_claims");
+    let decoded: worker::NonEmptyNonClaims = serde_json::from_value(encoded).expect("deserialize non_claims");
+    assert_eq!(decoded, claims);
+    assert_eq!(decoded.into_inner(), valid_entries);
+
+    let max_entry = "c".repeat(worker::NonEmptyNonClaims::MAX_ENTRY_BYTES);
+    assert!(worker::NonEmptyNonClaims::new(vec![max_entry]).is_ok());
+    let overlong_entry = "c".repeat(worker::NonEmptyNonClaims::MAX_ENTRY_BYTES + 1);
+    let too_many_entries = vec!["valid claim".to_string(); worker::NonEmptyNonClaims::MAX_ENTRIES + 1];
+
+    for bad_vec in [
+        vec![],
+        vec![String::new()],
+        vec!["   ".to_string()],
+        vec!["\t".to_string()],
+        vec![" leading".to_string()],
+        vec!["trailing ".to_string()],
+        vec!["valid".to_string(), String::new()],
+        vec!["bad\nnewline".to_string()],
+        vec!["bad\0nul".to_string()],
+        vec![overlong_entry.clone()],
+        too_many_entries.clone(),
+    ] {
+        assert_eq!(worker::NonEmptyNonClaims::new(bad_vec), Err(Error::InvalidArguments));
+    }
+
+    let invalid_json_values = [
+        serde_json::json!([]),
+        serde_json::json!([""]),
+        serde_json::json!(["   "]),
+        serde_json::json!([" leading"]),
+        serde_json::json!(["trailing "]),
+        serde_json::json!(["bad\nclaim"]),
+        serde_json::json!([null]),
+        serde_json::json!([42]),
+        serde_json::json!([true]),
+        serde_json::json!([{"claim": "object"}]),
+        serde_json::json!([["nested"]]),
+        serde_json::json!(["valid", 99]),
+        serde_json::json!(["valid", null]),
+        serde_json::json!("not-an-array"),
+        serde_json::json!(null),
+        serde_json::json!({}),
+        serde_json::json!([overlong_entry]),
+        serde_json::json!(too_many_entries),
+    ];
+    for bad_json in &invalid_json_values {
+        assert!(
+            serde_json::from_value::<worker::NonEmptyNonClaims>(bad_json.clone()).is_err(),
+            "NonEmptyNonClaims must reject {bad_json}"
+        );
+    }
+
+    // All three receipt types reject empty, blank, untrimmed, or non-string non_claims
+    // both at Deserialize and through fail-closed observe.
+    let fixture = make_fixture();
+    let run_plan = admit_fixture_plan(&fixture, &valid_arguments_json(&fixture));
+    let camp_plan = admit_campaign_fixture_plan(&fixture, &valid_campaign_arguments_json(&fixture));
+    let rep_plan = admit_repeatability_fixture_plan(&fixture, &valid_repeatability_arguments_json(&fixture));
+
+    for bad_claims in [
+        serde_json::json!([]),
+        serde_json::json!([""]),
+        serde_json::json!(["   "]),
+        serde_json::json!([null]),
+        serde_json::json!([123]),
+        serde_json::json!([{"forged": true}]),
+    ] {
+        let mut run_doc = clean_summary(&fixture);
+        run_doc["non_claims"] = bad_claims.clone();
+        assert!(serde_json::from_value::<worker::RunSummary>(run_doc.clone()).is_err());
+        assert_eq!(
+            worker::observe(&run_plan, &process_output(Some(0), serde_json::to_vec(&run_doc).unwrap())).class,
+            crate::operation::runtime::ObservationClass::DeterministicFailure
+        );
+
+        let mut camp_doc = clean_campaign_summary(&fixture);
+        camp_doc["non_claims"] = bad_claims.clone();
+        assert!(serde_json::from_value::<worker::CampaignSummary>(camp_doc.clone()).is_err());
+        assert_eq!(
+            worker::observe(&camp_plan, &process_output(Some(0), serde_json::to_vec(&camp_doc).unwrap())).class,
+            crate::operation::runtime::ObservationClass::DeterministicFailure
+        );
+
+        let mut rep_doc = clean_repeatability_receipt(&fixture);
+        rep_doc["non_claims"] = bad_claims;
+        assert!(serde_json::from_value::<worker::RepeatabilityGateReceipt>(rep_doc.clone()).is_err());
+        assert_eq!(
+            worker::observe(&rep_plan, &process_output(Some(0), serde_json::to_vec(&rep_doc).unwrap())).class,
+            crate::operation::runtime::ObservationClass::DeterministicFailure
+        );
+    }
+}
+
+#[test]
+fn repeatability_gate_rejects_forged_paths_outputs_rounds_and_unsolicited_optional_config() {
+    // NormalizedAbsPath::is_strictly_within enforces path-component containment, not string prefix.
+    let root = route::NormalizedAbsPath::parse("/tmp/out").expect("root");
+    assert!(route::NormalizedAbsPath::parse("/tmp/out/none-first").unwrap().is_strictly_within(&root));
+    assert!(route::NormalizedAbsPath::parse("/tmp/out/sub/none-first").unwrap().is_strictly_within(&root));
+    assert!(!root.is_strictly_within(&root));
+    assert!(!route::NormalizedAbsPath::parse("/tmp/out2/none-first").unwrap().is_strictly_within(&root));
+    assert!(!route::NormalizedAbsPath::parse("/tmp/out-evil/none-first").unwrap().is_strictly_within(&root));
+    assert!(!route::NormalizedAbsPath::parse("/tmp").unwrap().is_strictly_within(&root));
+
+    let fixture = make_fixture();
+    let plan = admit_repeatability_fixture_plan(&fixture, &valid_repeatability_arguments_json(&fixture));
+    let out_root_str = fixture.output_dir.to_str().unwrap().to_string();
+
+    // Canonical receipt matching chaoscontrol-explore's 4 NON_CLAIMS and exact flags passes cleanly.
+    let mut realistic = clean_repeatability_receipt(&fixture);
+    realistic["non_claims"] = serde_json::json!([
+        "The receipt compares two bounded runs of one recorded configuration.",
+        "A match does not prove determinism for other seeds, hosts, kernels, or workloads.",
+        "Rounds with watchdog firings, discarded branches, or failed branches are excluded.",
+        "No coverage-completeness, correctness, replay, or release-eligibility claim follows.",
+    ]);
+    let parsed_realistic: worker::RepeatabilityGateReceipt =
+        serde_json::from_value(realistic.clone()).expect("deserialize realistic receipt");
+    assert_eq!(parsed_realistic.config.kernel.as_str(), fixture.kernel.to_str().unwrap());
+    assert_eq!(parsed_realistic.config.initrd.as_str(), fixture.initrd.to_str().unwrap());
+    assert_eq!(parsed_realistic.first.output.as_str(), format!("{out_root_str}/none-first"));
+    assert_eq!(parsed_realistic.second.output.as_str(), format!("{out_root_str}/none-second"));
+    assert_eq!(parsed_realistic.non_claims.len(), 4);
+    assert_eq!(
+        worker::observe(&plan, &process_output(Some(0), serde_json::to_vec(&realistic).unwrap())).class,
+        crate::operation::runtime::ObservationClass::Completed
+    );
+
+    // Invalid path / numeric bounds fail at RepeatabilityGateReceipt Deserialize AND observe.
+    type ReceiptMutation = fn(&mut serde_json::Value);
+    let deserialize_rejections: [(&str, ReceiptMutation); 12] = [
+        ("relative config.kernel", |v| v["config"]["kernel"] = serde_json::json!("relative/vmlinux")),
+        ("traversal config.kernel", |v| v["config"]["kernel"] = serde_json::json!("/tmp/../etc/vmlinux")),
+        ("relative config.initrd", |v| v["config"]["initrd"] = serde_json::json!("relative/initrd.cpio")),
+        ("traversal config.initrd", |v| v["config"]["initrd"] = serde_json::json!("/tmp/../etc/initrd")),
+        ("relative first.output", |v| v["first"]["output"] = serde_json::json!("relative/first")),
+        ("traversal second.output", |v| v["second"]["output"] = serde_json::json!("/tmp/out/../escape")),
+        ("zero config.vms", |v| v["config"]["vms"] = serde_json::json!(0)),
+        ("over-limit config.vms", |v| v["config"]["vms"] = serde_json::json!(9)),
+        ("zero config.max_frontier", |v| v["config"]["max_frontier"] = serde_json::json!(0)),
+        ("over-limit config.max_frontier", |v| v["config"]["max_frontier"] = serde_json::json!(513)),
+        ("under-limit config.memory_mb", |v| v["config"]["memory_mb"] = serde_json::json!(63)),
+        ("over-limit config.memory_mb", |v| v["config"]["memory_mb"] = serde_json::json!(1_025)),
+    ];
+    for (label, mutate) in deserialize_rejections {
+        let mut doc = clean_repeatability_receipt(&fixture);
+        mutate(&mut doc);
+        assert!(
+            serde_json::from_value::<worker::RepeatabilityGateReceipt>(doc.clone()).is_err(),
+            "RepeatabilityGateReceipt Deserialize must reject '{label}'"
+        );
+        let obs = worker::observe(&plan, &process_output(Some(0), serde_json::to_vec(&doc).unwrap()));
+        assert_eq!(
+            obs.class,
+            crate::operation::runtime::ObservationClass::DeterministicFailure,
+            "observe must reject '{label}'"
+        );
+    }
+
+    // Forged receipts that deserialize cleanly as typed structs MUST fail closed in observe.
+    let forged_cases: Vec<(&str, serde_json::Value)> = vec![
+        ("wrong config.kernel", {
+            let mut d = clean_repeatability_receipt(&fixture);
+            d["config"]["kernel"] = serde_json::json!("/tmp/forged-vmlinux");
+            d
+        }),
+        ("wrong config.initrd", {
+            let mut d = clean_repeatability_receipt(&fixture);
+            d["config"]["initrd"] = serde_json::json!("/tmp/forged-initrd.cpio");
+            d
+        }),
+        ("duplicate first and second output", {
+            let mut d = clean_repeatability_receipt(&fixture);
+            d["second"]["output"] = d["first"]["output"].clone();
+            d
+        }),
+        ("lexically aliased duplicate output", {
+            let mut d = clean_repeatability_receipt(&fixture);
+            d["second"]["output"] = serde_json::json!(format!("{out_root_str}//./none-first/"));
+            d
+        }),
+        ("first.output equals output_root", {
+            let mut d = clean_repeatability_receipt(&fixture);
+            d["first"]["output"] = serde_json::json!(out_root_str);
+            d
+        }),
+        ("second.output equals output_root", {
+            let mut d = clean_repeatability_receipt(&fixture);
+            d["second"]["output"] = serde_json::json!(out_root_str);
+            d
+        }),
+        ("first.output sibling string-prefix escape", {
+            let mut d = clean_repeatability_receipt(&fixture);
+            d["first"]["output"] = serde_json::json!(format!("{out_root_str}2/none-first"));
+            d
+        }),
+        ("second.output sibling string-prefix escape", {
+            let mut d = clean_repeatability_receipt(&fixture);
+            d["second"]["output"] = serde_json::json!(format!("{out_root_str}-evil/none-second"));
+            d
+        }),
+        ("first.output outside output_root", {
+            let mut d = clean_repeatability_receipt(&fixture);
+            d["first"]["output"] = serde_json::json!("/tmp/other-root/none-first");
+            d
+        }),
+        ("second.output outside output_root", {
+            let mut d = clean_repeatability_receipt(&fixture);
+            d["second"]["output"] = serde_json::json!("/tmp/other-root/none-second");
+            d
+        }),
+        ("both runs under-report rounds (2 vs admitted 3)", {
+            let mut d = clean_repeatability_receipt(&fixture);
+            d["first"]["rounds"] = serde_json::json!(2);
+            d["second"]["rounds"] = serde_json::json!(2);
+            d
+        }),
+        ("both runs over-report rounds (4 vs admitted 3)", {
+            let mut d = clean_repeatability_receipt(&fixture);
+            d["first"]["rounds"] = serde_json::json!(4);
+            d["second"]["rounds"] = serde_json::json!(4);
+            d
+        }),
+        ("unsolicited max_frontier when unpinned", {
+            let mut d = clean_repeatability_receipt(&fixture);
+            d["config"]["max_frontier"] = serde_json::json!(64);
+            d
+        }),
+        ("unsolicited memory_mb when unpinned", {
+            let mut d = clean_repeatability_receipt(&fixture);
+            d["config"]["memory_mb"] = serde_json::json!(256);
+            d
+        }),
+        ("unsolicited extra_cmdline when unpinned", {
+            let mut d = clean_repeatability_receipt(&fixture);
+            d["config"]["extra_cmdline"] = serde_json::json!("forged_flag=1");
+            d
+        }),
+    ];
+
+    for (label, doc) in forged_cases {
+        assert!(
+            serde_json::from_value::<worker::RepeatabilityGateReceipt>(doc.clone()).is_ok(),
+            "forged case '{label}' should deserialize as typed receipt before semantic validation"
+        );
+        let obs = worker::observe(&plan, &process_output(Some(0), serde_json::to_vec(&doc).unwrap()));
+        assert_eq!(
+            obs.class,
+            crate::operation::runtime::ObservationClass::DeterministicFailure,
+            "forged repeatability receipt '{label}' must fail closed"
+        );
+        assert!(obs.output.is_none());
+        assert!(obs.output_identity.is_none());
+        assert!(obs.redacted);
+    }
 }

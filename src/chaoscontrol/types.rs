@@ -76,6 +76,14 @@ impl NormalizedAbsPath {
         std::path::Path::new(&self.0)
     }
 
+    /// Return `true` when `self` is strictly nested inside `parent` by path
+    /// component boundary (rejecting equal paths and naive string-prefix matches
+    /// such as `/tmp/out2` against `/tmp/out`).
+    #[must_use]
+    pub fn is_strictly_within(&self, parent: &Self) -> bool {
+        self != parent && self.as_path().starts_with(parent.as_path())
+    }
+
     /// Consume the wrapper and return the owned canonical normalized path string.
     #[must_use]
     pub fn into_inner(self) -> String {
@@ -1790,5 +1798,137 @@ impl<'de> serde::Deserialize<'de> for BoundedWorkersPerSeed {
     {
         let value = <u64 as serde::Deserialize>::deserialize(deserializer)?;
         Self::new(value).map_err(serde::de::Error::custom)
+    }
+}
+
+/// Validated non-empty list of non-empty, trimmed, printable non-claim
+/// statements carried by `chaoscontrol.run-summary.v1`,
+/// `chaoscontrol.campaign-summary.v1`, and
+/// `chaoscontrol.explorer-repeatability-gate.v1` receipts.
+///
+/// Direct construction from an unchecked `Vec<String>` does not compile:
+///
+/// ```compile_fail
+/// use lattice::chaoscontrol::worker::NonEmptyNonClaims;
+///
+/// let _ = NonEmptyNonClaims(vec![]);
+/// ```
+///
+/// Raw `Vec<String>` values cannot be passed where [`NonEmptyNonClaims`] is expected:
+///
+/// ```compile_fail
+/// use lattice::chaoscontrol::worker::NonEmptyNonClaims;
+///
+/// fn takes_non_claims(_: NonEmptyNonClaims) {}
+///
+/// takes_non_claims(vec!["raw non-claim".to_string()]);
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct NonEmptyNonClaims(Vec<String>);
+
+impl NonEmptyNonClaims {
+    /// Maximum admitted non-claim entries in one receipt.
+    pub const MAX_ENTRIES: usize = 64;
+    /// Maximum byte length of a single non-claim entry.
+    pub const MAX_ENTRY_BYTES: usize = 1_024;
+
+    fn is_valid_entry(entry: &str) -> bool {
+        let is_within_bounds = !entry.is_empty() && entry.len() <= Self::MAX_ENTRY_BYTES;
+        let is_clean_trimmed = entry.trim() == entry && !entry.chars().any(char::is_control);
+        is_within_bounds && is_clean_trimmed
+    }
+
+    /// Validate a non-empty list of non-empty, trimmed, printable non-claim strings.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`super::Error::InvalidArguments`] if `claims` is empty, exceeds
+    /// [`Self::MAX_ENTRIES`], or contains any empty, blank, untrimmed, overlong,
+    /// or control-character string.
+    pub fn new(claims: Vec<String>) -> Result<Self, super::Error> {
+        if claims.is_empty() || claims.len() > Self::MAX_ENTRIES {
+            return Err(super::Error::InvalidArguments);
+        }
+        if !claims.iter().all(|entry| Self::is_valid_entry(entry)) {
+            return Err(super::Error::InvalidArguments);
+        }
+        Ok(Self(claims))
+    }
+
+    /// Borrow the validated non-claim statements.
+    #[must_use]
+    pub fn as_slice(&self) -> &[String] {
+        &self.0
+    }
+
+    /// Return the number of non-claim statements (`1..=MAX_ENTRIES`).
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    /// Always `false` because [`NonEmptyNonClaims`] is non-empty by construction.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// Consume the wrapper and return the owned non-claim statements.
+    #[must_use]
+    pub fn into_inner(self) -> Vec<String> {
+        self.0
+    }
+}
+
+impl TryFrom<Vec<String>> for NonEmptyNonClaims {
+    type Error = super::Error;
+
+    fn try_from(claims: Vec<String>) -> Result<Self, Self::Error> {
+        Self::new(claims)
+    }
+}
+
+impl serde::Serialize for NonEmptyNonClaims {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        <Vec<String> as serde::Serialize>::serialize(&self.0, serializer)
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for NonEmptyNonClaims {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct NonClaimsVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for NonClaimsVisitor {
+            type Value = NonEmptyNonClaims;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a non-empty JSON array of non-empty trimmed non-claim strings")
+            }
+
+            fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::SeqAccess<'de>,
+            {
+                let mut claims = Vec::new();
+                while let Some(entry) = seq.next_element::<String>()? {
+                    if claims.len() >= NonEmptyNonClaims::MAX_ENTRIES {
+                        return Err(serde::de::Error::custom(super::Error::InvalidArguments));
+                    }
+                    if !NonEmptyNonClaims::is_valid_entry(&entry) {
+                        return Err(serde::de::Error::custom(super::Error::InvalidArguments));
+                    }
+                    claims.push(entry);
+                }
+                NonEmptyNonClaims::new(claims).map_err(serde::de::Error::custom)
+            }
+        }
+
+        deserializer.deserialize_seq(NonClaimsVisitor)
     }
 }

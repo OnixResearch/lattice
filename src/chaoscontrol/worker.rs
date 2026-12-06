@@ -15,6 +15,7 @@ pub use super::types::CampaignSummarySchemaV1;
 pub use super::types::ExplorationMode;
 pub use super::types::ExplorationOutcome;
 pub use super::types::FrontierPolicy;
+pub use super::types::NonEmptyNonClaims;
 pub use super::types::RepeatabilityGateSchemaV1;
 pub use super::types::RunSummarySchemaV1;
 pub use super::types::ScenarioFamily;
@@ -52,7 +53,7 @@ pub struct RunSummary {
     pub kernel_blake3: super::route::PinnedBlake3Identity,
     pub initrd_blake3: Option<super::route::PinnedBlake3Identity>,
     pub min_assertion_exercise: u64,
-    pub non_claims: Vec<serde_json::Value>,
+    pub non_claims: NonEmptyNonClaims,
     pub num_vms: u64,
     pub random_faults: bool,
     pub rounds_completed: u64,
@@ -91,7 +92,7 @@ pub struct CampaignSummary {
     pub kernel_blake3: super::route::PinnedBlake3Identity,
     pub initrd_blake3: Option<super::route::PinnedBlake3Identity>,
     pub disk_image_blake3: Option<super::route::PinnedBlake3Identity>,
-    pub non_claims: Vec<serde_json::Value>,
+    pub non_claims: NonEmptyNonClaims,
 }
 
 /// Operational exclusion reason mirrored from `chaoscontrol_explore::repeatability`.
@@ -135,10 +136,27 @@ pub enum RepeatabilityVerdict {
 }
 
 /// Per-run facts mirrored from `chaoscontrol_explore::repeatability_gate::GateRunFacts`.
+///
+/// Raw unvalidated strings cannot be assigned to `output`:
+///
+/// ```compile_fail
+/// use lattice::chaoscontrol::route::PinnedBlake3Identity;
+/// use lattice::chaoscontrol::worker::RepeatabilityRunFacts;
+///
+/// let digest = PinnedBlake3Identity::parse(&format!("b3:{}", "a".repeat(64))).unwrap();
+/// let _ = RepeatabilityRunFacts {
+///     output: "../escape".to_string(),
+///     checkpoint_digest: digest,
+///     rounds: 1,
+///     branches: 1,
+///     operational_rounds: 0,
+///     unavailable_rounds: 0,
+/// };
+/// ```
 #[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RepeatabilityRunFacts {
-    pub output: String,
+    pub output: super::route::NormalizedAbsPath,
     pub checkpoint_digest: super::route::PinnedBlake3Identity,
     pub rounds: usize,
     pub branches: usize,
@@ -150,8 +168,8 @@ pub struct RepeatabilityRunFacts {
 #[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RepeatabilityGateConfig {
-    pub kernel: String,
-    pub initrd: String,
+    pub kernel: super::route::NormalizedAbsPath,
+    pub initrd: super::route::NormalizedAbsPath,
     pub workload: super::route::WorkloadName,
     #[serde(default, deserialize_with = "deserialize_optional_extra_cmdline")]
     pub extra_cmdline: Option<super::route::ValidatedExtraCmdline>,
@@ -160,7 +178,7 @@ pub struct RepeatabilityGateConfig {
     pub branches: usize,
     pub ticks: u64,
     pub bootstrap_budget: u64,
-    pub vms: usize,
+    pub vms: super::route::BoundedVmCount,
     #[serde(default)]
     pub quantum: Option<u64>,
     #[serde(default)]
@@ -168,9 +186,9 @@ pub struct RepeatabilityGateConfig {
     #[serde(default)]
     pub random_faults: Option<bool>,
     #[serde(default)]
-    pub max_frontier: Option<u64>,
+    pub max_frontier: Option<super::route::BoundedMaxFrontier>,
     #[serde(default)]
-    pub memory_mb: Option<u64>,
+    pub memory_mb: Option<super::route::BoundedMemoryMb>,
     #[serde(default)]
     pub disk_image: Option<super::route::NormalizedAbsPath>,
     #[serde(default)]
@@ -182,6 +200,16 @@ pub struct RepeatabilityGateConfig {
 }
 
 /// Typed projection of `chaoscontrol.explorer-repeatability-gate.v1` verified by [`observe`].
+///
+/// Untyped JSON values cannot be extracted from `non_claims`:
+///
+/// ```compile_fail
+/// use lattice::chaoscontrol::worker::RepeatabilityGateReceipt;
+///
+/// fn raw_non_claims(receipt: &RepeatabilityGateReceipt) -> &Vec<serde_json::Value> {
+///     &receipt.non_claims
+/// }
+/// ```
 #[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RepeatabilityGateReceipt {
@@ -190,7 +218,7 @@ pub struct RepeatabilityGateReceipt {
     pub first: RepeatabilityRunFacts,
     pub second: RepeatabilityRunFacts,
     pub verdict: RepeatabilityVerdict,
-    pub non_claims: Vec<serde_json::Value>,
+    pub non_claims: NonEmptyNonClaims,
 }
 
 fn deserialize_optional_extra_cmdline<'de, D>(
@@ -801,8 +829,15 @@ fn validate_repeatability_receipt(
     if receipt.verdict != RepeatabilityVerdict::Match {
         return Err("chaoscontrol repeatability receipt verdict is not match");
     }
-    if receipt.first.rounds == 0 || receipt.first.rounds != receipt.second.rounds {
-        return Err("chaoscontrol repeatability receipt rounds are zero or mismatched");
+    validate_repeatability_run_outputs(request, &receipt.first, &receipt.second)?;
+    let Ok(expected_rounds) = usize::try_from(request.rounds) else {
+        return Err("chaoscontrol repeatability admitted rounds exceed platform range");
+    };
+    let is_rounds_exact = expected_rounds > 0
+        && receipt.first.rounds == expected_rounds
+        && receipt.second.rounds == expected_rounds;
+    if !is_rounds_exact {
+        return Err("chaoscontrol repeatability receipt rounds do not match admitted invocation");
     }
     if receipt.first.branches == 0 || receipt.first.branches != receipt.second.branches {
         return Err("chaoscontrol repeatability receipt branches are zero or mismatched");
@@ -816,50 +851,58 @@ fn validate_repeatability_receipt(
     validate_repeatability_config(request, &receipt.config)
 }
 
+fn validate_repeatability_run_outputs(
+    request: &super::route::RepeatabilityGateRequest,
+    first: &RepeatabilityRunFacts,
+    second: &RepeatabilityRunFacts,
+) -> Result<(), &'static str> {
+    if first.output == second.output {
+        return Err("chaoscontrol repeatability receipt first and second outputs are identical");
+    }
+    let are_outputs_contained =
+        first.output.is_strictly_within(&request.output_root) && second.output.is_strictly_within(&request.output_root);
+    if !are_outputs_contained {
+        return Err("chaoscontrol repeatability receipt run outputs escape admitted output_root");
+    }
+    Ok(())
+}
+
 fn validate_repeatability_config(
     request: &super::route::RepeatabilityGateRequest,
     config: &RepeatabilityGateConfig,
 ) -> Result<(), &'static str> {
+    if config.kernel != request.kernel || config.initrd != request.initrd {
+        return Err("chaoscontrol repeatability receipt config kernel or initrd does not match admitted invocation");
+    }
     if config.workload != request.workload || config.seed != request.seed || config.rounds != request.rounds {
         return Err("chaoscontrol repeatability receipt config does not match admitted invocation");
     }
-    let is_capacity_match = u64::try_from(config.branches).ok() == Some(request.branches)
-        && u64::try_from(config.vms).ok() == Some(request.vms.get());
+    let is_capacity_match = u64::try_from(config.branches).ok() == Some(request.branches) && config.vms == request.vms;
     if !is_capacity_match {
         return Err("chaoscontrol repeatability receipt config branches or vms do not match admitted invocation");
     }
     if config.ticks != request.ticks || config.bootstrap_budget != request.bootstrap_budget {
         return Err("chaoscontrol repeatability receipt config ticks or bootstrap_budget do not match invocation");
     }
-    if let Some(quantum) = config.quantum
-        && quantum != request.quantum
-    {
-        return Err("chaoscontrol repeatability receipt config quantum does not match admitted invocation");
+    if config.quantum != Some(request.quantum) {
+        return Err("chaoscontrol repeatability receipt config quantum is missing or does not match admitted invocation");
     }
-    if let Some(mode) = config.mode
-        && mode != request.mode
-    {
-        return Err("chaoscontrol repeatability receipt config mode does not match admitted invocation");
+    if config.mode != Some(request.mode) {
+        return Err("chaoscontrol repeatability receipt config mode is missing or does not match admitted invocation");
     }
-    if let Some(random_faults) = config.random_faults
-        && random_faults != request.random_faults
-    {
-        return Err("chaoscontrol repeatability receipt config random_faults does not match admitted invocation");
+    if config.random_faults != Some(request.random_faults) {
+        return Err(
+            "chaoscontrol repeatability receipt config random_faults is missing or does not match admitted invocation",
+        );
     }
-    if let Some(expected) = request.max_frontier
-        && config.max_frontier != Some(expected.get())
-    {
-        return Err("chaoscontrol repeatability receipt config max_frontier is missing or does not match invocation");
+    if config.max_frontier != request.max_frontier {
+        return Err("chaoscontrol repeatability receipt config max_frontier does not match admitted invocation");
     }
-    if let Some(expected) = request.memory_mb
-        && config.memory_mb != Some(expected.get())
-    {
-        return Err("chaoscontrol repeatability receipt config memory_mb is missing or does not match invocation");
+    if config.memory_mb != request.memory_mb {
+        return Err("chaoscontrol repeatability receipt config memory_mb does not match admitted invocation");
     }
-    if let Some(ref expected) = request.extra_cmdline
-        && config.extra_cmdline.as_ref() != Some(expected)
-    {
-        return Err("chaoscontrol repeatability receipt config extra_cmdline is missing or does not match invocation");
+    if config.extra_cmdline != request.extra_cmdline {
+        return Err("chaoscontrol repeatability receipt config extra_cmdline does not match admitted invocation");
     }
     validate_repeatability_disk_and_scenario(request, config)
 }
@@ -874,25 +917,13 @@ fn validate_repeatability_disk_and_scenario(
     if config.scenario != request.scenario {
         return Err("chaoscontrol repeatability receipt config scenario does not match admitted invocation");
     }
-    let has_unsolicited_scenario_params =
-        request.scenario.is_none() && (config.scenario_phase_ticks.is_some() || config.scenario_turns.is_some());
-    if has_unsolicited_scenario_params {
-        return Err("chaoscontrol repeatability receipt reports scenario parameters without an admitted scenario");
-    }
-    if config.scenario_phase_ticks == Some(0) || config.scenario_turns == Some(0) {
-        return Err("chaoscontrol repeatability receipt reports zero scenario_phase_ticks or scenario_turns");
-    }
-    if let Some(expected) = request.scenario_phase_ticks
-        && config.scenario_phase_ticks != Some(expected)
-    {
+    if config.scenario_phase_ticks != request.scenario_phase_ticks {
         return Err(
-            "chaoscontrol repeatability receipt config scenario_phase_ticks is missing or does not match invocation",
+            "chaoscontrol repeatability receipt config scenario_phase_ticks does not match admitted invocation",
         );
     }
-    if let Some(expected) = request.scenario_turns
-        && config.scenario_turns != Some(expected)
-    {
-        return Err("chaoscontrol repeatability receipt config scenario_turns is missing or does not match invocation");
+    if config.scenario_turns != request.scenario_turns {
+        return Err("chaoscontrol repeatability receipt config scenario_turns does not match admitted invocation");
     }
     Ok(())
 }
