@@ -6,7 +6,9 @@ pub use super::types::Blake3Hex;
 pub use super::types::BoundedCampaignSeeds;
 pub use super::types::BoundedMaxFrontier;
 pub use super::types::BoundedMemoryMb;
+pub use super::types::BoundedTimeoutSecs;
 pub use super::types::BoundedVmCount;
+pub use super::types::BoundedWorkersPerSeed;
 pub use super::types::ExplorationMode;
 pub use super::types::NormalizedAbsPath;
 pub use super::types::PinnedBlake3Identity;
@@ -38,7 +40,7 @@ pub const REPOSITORY_ROOT_TARGET: &str = crate::operation::runtime::REPOSITORY_R
 
 /// Process bounds for one deterministic exploration invocation.
 pub const BOUNDS: crate::operation::Bounds = crate::operation::Bounds {
-    timeout_seconds: 600,
+    timeout_seconds: BoundedTimeoutSecs::DEFAULT_TIMEOUT_SECS,
     input_bytes: 16_384,
     output_bytes: 262_144,
     artifact_bytes: 1_048_576,
@@ -92,8 +94,13 @@ pub const MIN_ROUNDS: u64 = 1;
 pub const MAX_ROUNDS: u64 = 10_000;
 pub const MIN_TICKS: u64 = 1;
 pub const MAX_TICKS: u64 = 1_000_000;
+pub const MIN_TIMEOUT_SECS: u64 = BoundedTimeoutSecs::MIN_TIMEOUT_SECS;
+pub const MAX_TIMEOUT_SECS: u64 = BoundedTimeoutSecs::MAX_TIMEOUT_SECS;
+pub const DEFAULT_TIMEOUT_SECS: u64 = BoundedTimeoutSecs::DEFAULT_TIMEOUT_SECS;
 pub const MIN_VMS: u64 = 1;
 pub const MAX_VMS: u64 = 8;
+pub const MIN_WORKERS_PER_SEED: u64 = BoundedWorkersPerSeed::MIN_WORKERS_PER_SEED;
+pub const MAX_WORKERS_PER_SEED: u64 = BoundedWorkersPerSeed::MAX_WORKERS_PER_SEED;
 
 const ALLOWED_ARGUMENT_KEYS: &[&str] = &[
     "bootstrap_budget",
@@ -118,6 +125,7 @@ const ALLOWED_ARGUMENT_KEYS: &[&str] = &[
     "scenario_turns",
     "seed",
     "ticks",
+    "timeout_secs",
     "vms",
 ];
 
@@ -147,12 +155,16 @@ const ALLOWED_CAMPAIGN_ARGUMENT_KEYS: &[&str] = &[
     "seed",
     "seeds",
     "ticks",
+    "timeout_secs",
     "vms",
+    "workers_per_seed",
 ];
 
 const ALLOWED_REPEATABILITY_ARGUMENT_KEYS: &[&str] = &[
     "bootstrap_budget",
     "branches",
+    "disk_image",
+    "disk_image_blake3",
     "extra_cmdline",
     "initrd",
     "initrd_blake3",
@@ -165,8 +177,12 @@ const ALLOWED_REPEATABILITY_ARGUMENT_KEYS: &[&str] = &[
     "quantum",
     "random_faults",
     "rounds",
+    "scenario",
+    "scenario_phase_ticks",
+    "scenario_turns",
     "seed",
     "ticks",
+    "timeout_secs",
     "vms",
     "workload",
 ];
@@ -283,6 +299,7 @@ pub struct ExploreRequest {
     pub max_frontier: Option<BoundedMaxFrontier>,
     pub memory_mb: Option<BoundedMemoryMb>,
     pub extra_cmdline: Option<ValidatedExtraCmdline>,
+    pub timeout_secs: Option<BoundedTimeoutSecs>,
 }
 
 /// Validated invocation request decoded from an admitted `InvocationPlan` for `campaign`.
@@ -313,6 +330,8 @@ pub struct CampaignRequest {
     pub max_frontier: Option<BoundedMaxFrontier>,
     pub memory_mb: Option<BoundedMemoryMb>,
     pub extra_cmdline: Option<ValidatedExtraCmdline>,
+    pub timeout_secs: Option<BoundedTimeoutSecs>,
+    pub workers_per_seed: Option<BoundedWorkersPerSeed>,
 }
 
 /// Validated invocation request decoded from an admitted `InvocationPlan` for `repeatability_gate`.
@@ -323,6 +342,8 @@ pub struct RepeatabilityGateRequest {
     pub kernel_blake3: Option<PinnedBlake3Identity>,
     pub initrd: NormalizedAbsPath,
     pub initrd_blake3: Option<PinnedBlake3Identity>,
+    pub disk_image: Option<NormalizedAbsPath>,
+    pub disk_image_blake3: Option<PinnedBlake3Identity>,
     pub workload: WorkloadName,
     pub output_root: NormalizedAbsPath,
     pub seed: u64,
@@ -332,11 +353,15 @@ pub struct RepeatabilityGateRequest {
     pub ticks: u64,
     pub quantum: u64,
     pub mode: ExplorationMode,
+    pub scenario: Option<ScenarioFamily>,
+    pub scenario_phase_ticks: Option<u64>,
+    pub scenario_turns: Option<usize>,
     pub bootstrap_budget: u64,
     pub random_faults: bool,
     pub max_frontier: Option<BoundedMaxFrontier>,
     pub memory_mb: Option<BoundedMemoryMb>,
     pub extra_cmdline: Option<ValidatedExtraCmdline>,
+    pub timeout_secs: Option<BoundedTimeoutSecs>,
 }
 
 /// Exhaustive decoded request for an admitted `chaoscontrol.explore` invocation plan.
@@ -442,6 +467,7 @@ pub fn arguments_contract() -> crate::operation::model::RecordContract {
             optional(field("scenario_turns", integer, INTEGER_FIELD_MAX_BYTES)),
             field("seed", integer, INTEGER_FIELD_MAX_BYTES),
             field("ticks", integer, INTEGER_FIELD_MAX_BYTES),
+            optional(field("timeout_secs", integer, INTEGER_FIELD_MAX_BYTES)),
             field("vms", integer, INTEGER_FIELD_MAX_BYTES),
         ],
         deny_unknown_fields: true,
@@ -483,7 +509,9 @@ pub fn campaign_arguments_contract() -> crate::operation::model::RecordContract 
             optional(field("seed", integer, INTEGER_FIELD_MAX_BYTES)),
             optional(field("seeds", array, SEEDS_FIELD_MAX_BYTES)),
             field("ticks", integer, INTEGER_FIELD_MAX_BYTES),
+            optional(field("timeout_secs", integer, INTEGER_FIELD_MAX_BYTES)),
             field("vms", integer, INTEGER_FIELD_MAX_BYTES),
+            optional(field("workers_per_seed", integer, INTEGER_FIELD_MAX_BYTES)),
         ],
         deny_unknown_fields: true,
     }
@@ -579,6 +607,8 @@ pub fn repeatability_arguments_contract() -> crate::operation::model::RecordCont
         fields: vec![
             field("bootstrap_budget", integer, INTEGER_FIELD_MAX_BYTES),
             field("branches", integer, INTEGER_FIELD_MAX_BYTES),
+            optional(field("disk_image", string, PATH_FIELD_MAX_BYTES)),
+            optional(field("disk_image_blake3", string, IDENTITY_FIELD_MAX_BYTES)),
             optional(field("extra_cmdline", string, CMDLINE_FIELD_MAX_BYTES)),
             field("initrd", string, PATH_FIELD_MAX_BYTES),
             optional(field("initrd_blake3", string, IDENTITY_FIELD_MAX_BYTES)),
@@ -591,8 +621,12 @@ pub fn repeatability_arguments_contract() -> crate::operation::model::RecordCont
             field("quantum", integer, INTEGER_FIELD_MAX_BYTES),
             field("random_faults", boolean, BOOLEAN_FIELD_MAX_BYTES),
             field("rounds", integer, INTEGER_FIELD_MAX_BYTES),
+            optional(field("scenario", string, SHORT_STRING_FIELD_MAX_BYTES)),
+            optional(field("scenario_phase_ticks", integer, INTEGER_FIELD_MAX_BYTES)),
+            optional(field("scenario_turns", integer, INTEGER_FIELD_MAX_BYTES)),
             field("seed", integer, INTEGER_FIELD_MAX_BYTES),
             field("ticks", integer, INTEGER_FIELD_MAX_BYTES),
+            optional(field("timeout_secs", integer, INTEGER_FIELD_MAX_BYTES)),
             field("vms", integer, INTEGER_FIELD_MAX_BYTES),
             field("workload", string, WORKLOAD_FIELD_MAX_BYTES),
         ],
@@ -837,6 +871,7 @@ pub fn decode_arguments(plan: &crate::operation::InvocationPlan) -> Result<Explo
         max_frontier: optional_max_frontier(&plan.arguments)?,
         memory_mb: optional_memory_mb(&plan.arguments)?,
         extra_cmdline: optional_extra_cmdline(&plan.arguments)?,
+        timeout_secs: optional_timeout_secs(&plan.arguments)?,
     })
 }
 
@@ -883,6 +918,8 @@ pub fn decode_campaign_arguments(plan: &crate::operation::InvocationPlan) -> Res
         max_frontier: optional_max_frontier(&plan.arguments)?,
         memory_mb: optional_memory_mb(&plan.arguments)?,
         extra_cmdline: optional_extra_cmdline(&plan.arguments)?,
+        timeout_secs: optional_timeout_secs(&plan.arguments)?,
+        workers_per_seed: optional_workers_per_seed(&plan.arguments)?,
     })
 }
 
@@ -894,12 +931,16 @@ pub fn decode_repeatability_arguments(
     let mode = required_mode(&plan.arguments)?;
     let seed = required_u64(&plan.arguments, "seed")?;
     let random_faults = required_bool(&plan.arguments, "random_faults")?;
+    let (disk_image, disk_image_blake3) = decode_optional_pinned_disk_image(&plan.arguments)?;
+    let scenario_args = decode_optional_scenario(&plan.arguments)?;
     Ok(RepeatabilityGateRequest {
         repository_root,
         kernel: required_normalized_path(&plan.arguments, "kernel")?,
         kernel_blake3: optional_blake3_identity(&plan.arguments, "kernel_blake3")?,
         initrd: required_normalized_path(&plan.arguments, "initrd")?,
         initrd_blake3: optional_blake3_identity(&plan.arguments, "initrd_blake3")?,
+        disk_image,
+        disk_image_blake3,
         workload: required_workload(&plan.arguments)?,
         output_root: required_normalized_path(&plan.arguments, "output_root")?,
         seed,
@@ -909,6 +950,9 @@ pub fn decode_repeatability_arguments(
         ticks: required_bounded_u64(&plan.arguments, "ticks", MIN_TICKS..=MAX_TICKS)?,
         quantum: required_bounded_u64(&plan.arguments, "quantum", MIN_QUANTUM..=MAX_QUANTUM)?,
         mode,
+        scenario: scenario_args.scenario,
+        scenario_phase_ticks: scenario_args.phase_ticks,
+        scenario_turns: scenario_args.turns,
         bootstrap_budget: required_bounded_u64(
             &plan.arguments,
             "bootstrap_budget",
@@ -918,6 +962,7 @@ pub fn decode_repeatability_arguments(
         max_frontier: optional_max_frontier(&plan.arguments)?,
         memory_mb: optional_memory_mb(&plan.arguments)?,
         extra_cmdline: optional_extra_cmdline(&plan.arguments)?,
+        timeout_secs: optional_timeout_secs(&plan.arguments)?,
     })
 }
 
@@ -1003,6 +1048,26 @@ fn optional_memory_mb(
     };
     let value = raw.as_u64().ok_or(super::Error::InvalidArguments)?;
     BoundedMemoryMb::new(value).map(Some)
+}
+
+fn optional_timeout_secs(
+    arguments: &std::collections::BTreeMap<String, serde_json::Value>,
+) -> Result<Option<BoundedTimeoutSecs>, super::Error> {
+    let Some(raw) = arguments.get("timeout_secs") else {
+        return Ok(None);
+    };
+    let value = raw.as_u64().ok_or(super::Error::InvalidArguments)?;
+    BoundedTimeoutSecs::new(value).map(Some)
+}
+
+fn optional_workers_per_seed(
+    arguments: &std::collections::BTreeMap<String, serde_json::Value>,
+) -> Result<Option<BoundedWorkersPerSeed>, super::Error> {
+    let Some(raw) = arguments.get("workers_per_seed") else {
+        return Ok(None);
+    };
+    let value = raw.as_u64().ok_or(super::Error::InvalidArguments)?;
+    BoundedWorkersPerSeed::new(value).map(Some)
 }
 
 fn required_bounded_u64(

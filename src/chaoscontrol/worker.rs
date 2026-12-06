@@ -170,6 +170,14 @@ pub struct RepeatabilityGateConfig {
     pub max_frontier: Option<u64>,
     #[serde(default)]
     pub memory_mb: Option<u64>,
+    #[serde(default)]
+    pub disk_image: Option<super::route::NormalizedAbsPath>,
+    #[serde(default)]
+    pub scenario: Option<ScenarioFamily>,
+    #[serde(default)]
+    pub scenario_phase_ticks: Option<u64>,
+    #[serde(default)]
+    pub scenario_turns: Option<usize>,
 }
 
 /// Typed projection of `chaoscontrol.explorer-repeatability-gate.v1` verified by [`observe`].
@@ -239,7 +247,9 @@ fn build_run_process_request(
         cwd: Some(request.repository_root.into_inner()),
         env: std::collections::BTreeMap::new(),
         stdin: Vec::new(),
-        timeout_secs: plan.bounds.timeout_seconds,
+        timeout_secs: request
+            .timeout_secs
+            .map_or(plan.bounds.timeout_seconds, super::route::BoundedTimeoutSecs::get),
         output_limit_bytes: plan.bounds.output_bytes,
     })
 }
@@ -261,7 +271,9 @@ fn build_campaign_process_request(
         cwd: Some(request.repository_root.into_inner()),
         env: std::collections::BTreeMap::new(),
         stdin: Vec::new(),
-        timeout_secs: plan.bounds.timeout_seconds,
+        timeout_secs: request
+            .timeout_secs
+            .map_or(plan.bounds.timeout_seconds, super::route::BoundedTimeoutSecs::get),
         output_limit_bytes: plan.bounds.output_bytes,
     })
 }
@@ -272,6 +284,7 @@ fn build_repeatability_process_request(
 ) -> Result<crate::agent_node::ProcessRequest, super::Error> {
     verify_regular_file(&request.kernel, request.kernel_blake3.as_ref())?;
     verify_regular_file(&request.initrd, request.initrd_blake3.as_ref())?;
+    verify_optional_pinned_disk_image(&request.disk_image, &request.disk_image_blake3)?;
     ensure_safe_output_dir(&request.output_root)?;
     let receipt_path = format!("{}/{REPEATABILITY_RECEIPT_FILENAME}", request.output_root.as_str());
     ensure_absent_receipt_path(std::path::Path::new(&receipt_path))?;
@@ -284,7 +297,9 @@ fn build_repeatability_process_request(
         cwd: Some(request.repository_root.into_inner()),
         env: std::collections::BTreeMap::new(),
         stdin: Vec::new(),
-        timeout_secs: plan.bounds.timeout_seconds,
+        timeout_secs: request
+            .timeout_secs
+            .map_or(plan.bounds.timeout_seconds, super::route::BoundedTimeoutSecs::get),
         output_limit_bytes: plan.bounds.output_bytes,
     })
 }
@@ -334,6 +349,13 @@ fn build_repeatability_argv(request: &super::route::RepeatabilityGateRequest, re
         args.push("--extra-cmdline".to_string());
         args.push(cmdline.as_str().to_string());
     }
+    append_optional_disk_and_scenario_args(
+        &mut args,
+        request.disk_image.as_ref(),
+        request.scenario,
+        request.scenario_phase_ticks,
+        request.scenario_turns,
+    );
     args.push("--json".to_string());
     args
 }
@@ -493,6 +515,10 @@ fn build_campaign_argv(request: &super::route::CampaignRequest) -> Vec<String> {
     );
     if request.auto_minimize {
         args.push("--auto-minimize".to_string());
+    }
+    if let Some(workers_per_seed) = request.workers_per_seed {
+        args.push("--workers-per-seed".to_string());
+        args.push(workers_per_seed.to_string());
     }
     args.push("--json".to_string());
     args
@@ -833,6 +859,39 @@ fn validate_repeatability_config(
         && config.extra_cmdline.as_ref() != Some(expected)
     {
         return Err("chaoscontrol repeatability receipt config extra_cmdline is missing or does not match invocation");
+    }
+    validate_repeatability_disk_and_scenario(request, config)
+}
+
+fn validate_repeatability_disk_and_scenario(
+    request: &super::route::RepeatabilityGateRequest,
+    config: &RepeatabilityGateConfig,
+) -> Result<(), &'static str> {
+    if config.disk_image != request.disk_image {
+        return Err("chaoscontrol repeatability receipt config disk_image does not match admitted invocation");
+    }
+    if config.scenario != request.scenario {
+        return Err("chaoscontrol repeatability receipt config scenario does not match admitted invocation");
+    }
+    let has_unsolicited_scenario_params =
+        request.scenario.is_none() && (config.scenario_phase_ticks.is_some() || config.scenario_turns.is_some());
+    if has_unsolicited_scenario_params {
+        return Err("chaoscontrol repeatability receipt reports scenario parameters without an admitted scenario");
+    }
+    if config.scenario_phase_ticks == Some(0) || config.scenario_turns == Some(0) {
+        return Err("chaoscontrol repeatability receipt reports zero scenario_phase_ticks or scenario_turns");
+    }
+    if let Some(expected) = request.scenario_phase_ticks
+        && config.scenario_phase_ticks != Some(expected)
+    {
+        return Err(
+            "chaoscontrol repeatability receipt config scenario_phase_ticks is missing or does not match invocation",
+        );
+    }
+    if let Some(expected) = request.scenario_turns
+        && config.scenario_turns != Some(expected)
+    {
+        return Err("chaoscontrol repeatability receipt config scenario_turns is missing or does not match invocation");
     }
     Ok(())
 }

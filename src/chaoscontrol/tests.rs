@@ -2255,3 +2255,372 @@ fn campaign_cli_plan_workflow_promotion_and_isolated_output_dir_conflict_detecti
     assert_eq!(route::isolated_output_dir(&camp_a), route::isolated_output_dir(&run_a));
     assert_ne!(route::isolated_output_dir(&camp_a), route::isolated_output_dir(&camp_b));
 }
+
+#[test]
+fn bounded_timeout_secs_and_workers_per_seed_enforce_ranges_and_wire_forwarding() {
+    // BoundedTimeoutSecs: 60..=1800, default 600.
+    assert_eq!(route::BoundedTimeoutSecs::MIN_TIMEOUT_SECS, 60);
+    assert_eq!(route::BoundedTimeoutSecs::MAX_TIMEOUT_SECS, 1_800);
+    assert_eq!(route::BoundedTimeoutSecs::DEFAULT_TIMEOUT_SECS, 600);
+    assert_eq!(route::BoundedTimeoutSecs::default().get(), 600);
+    assert_eq!(route::BOUNDS.timeout_seconds, 600);
+
+    for valid in [60_u64, 600, 1_800] {
+        let parsed = route::BoundedTimeoutSecs::new(valid).expect("valid timeout_secs");
+        assert_eq!(parsed.get(), valid);
+        assert_eq!(u64::from(parsed), valid);
+        assert_eq!(parsed.to_string(), valid.to_string());
+        assert_eq!(route::BoundedTimeoutSecs::try_from(valid), Ok(parsed));
+        let roundtrip: route::BoundedTimeoutSecs =
+            serde_json::from_value(serde_json::json!(valid)).expect("deserialize valid timeout_secs");
+        assert_eq!(roundtrip, parsed);
+    }
+    for bad in [0_u64, 1, 59, 1_801, 3_600, u64::MAX] {
+        assert_eq!(
+            route::BoundedTimeoutSecs::new(bad),
+            Err(Error::InvalidArguments),
+            "timeout_secs={bad} must fail closed"
+        );
+        assert!(
+            serde_json::from_value::<route::BoundedTimeoutSecs>(serde_json::json!(bad)).is_err(),
+            "Deserialize timeout_secs={bad} must fail closed"
+        );
+    }
+
+    // BoundedWorkersPerSeed: 1..=64.
+    assert_eq!(route::BoundedWorkersPerSeed::MIN_WORKERS_PER_SEED, 1);
+    assert_eq!(route::BoundedWorkersPerSeed::MAX_WORKERS_PER_SEED, 64);
+    for valid in [1_u64, 4, 64] {
+        let parsed = route::BoundedWorkersPerSeed::new(valid).expect("valid workers_per_seed");
+        assert_eq!(parsed.get(), valid);
+        assert_eq!(u64::from(parsed), valid);
+        assert_eq!(parsed.to_string(), valid.to_string());
+        assert_eq!(route::BoundedWorkersPerSeed::try_from(valid), Ok(parsed));
+        let roundtrip: route::BoundedWorkersPerSeed =
+            serde_json::from_value(serde_json::json!(valid)).expect("deserialize valid workers_per_seed");
+        assert_eq!(roundtrip, parsed);
+    }
+    for bad in [0_u64, 65, 128, u64::MAX] {
+        assert_eq!(
+            route::BoundedWorkersPerSeed::new(bad),
+            Err(Error::InvalidArguments),
+            "workers_per_seed={bad} must fail closed"
+        );
+        assert!(
+            serde_json::from_value::<route::BoundedWorkersPerSeed>(serde_json::json!(bad)).is_err(),
+            "Deserialize workers_per_seed={bad} must fail closed"
+        );
+    }
+
+    // ProcessRequest::timeout_secs defaults to plan.bounds.timeout_seconds (600) and honors 60..=1800
+    // across run, campaign, and repeatability_gate; <60 and >1800 fail closed.
+    let fixture = make_fixture();
+    for valid_timeout in [60_u64, 1_200, 1_800] {
+        let mut run_args = valid_arguments_json(&fixture);
+        run_args["timeout_secs"] = serde_json::json!(valid_timeout);
+        let run_req = worker::process_request(&admit_fixture_plan(&fixture, &run_args)).expect("run timeout");
+        assert_eq!(run_req.timeout_secs, valid_timeout);
+
+        let mut camp_args = valid_campaign_arguments_json(&fixture);
+        camp_args["timeout_secs"] = serde_json::json!(valid_timeout);
+        let camp_req =
+            worker::process_request(&admit_campaign_fixture_plan(&fixture, &camp_args)).expect("campaign timeout");
+        assert_eq!(camp_req.timeout_secs, valid_timeout);
+
+        let mut rep_args = valid_repeatability_arguments_json(&fixture);
+        rep_args["timeout_secs"] = serde_json::json!(valid_timeout);
+        let rep_req = worker::process_request(&admit_repeatability_fixture_plan(&fixture, &rep_args))
+            .expect("repeatability timeout");
+        assert_eq!(rep_req.timeout_secs, valid_timeout);
+    }
+
+    for bad_timeout in [0_u64, 59, 1_801] {
+        let mut run_args = valid_arguments_json(&fixture);
+        run_args["timeout_secs"] = serde_json::json!(bad_timeout);
+        assert_eq!(
+            worker::process_request(&admit_fixture_plan(&fixture, &run_args)),
+            Err(Error::InvalidArguments),
+            "run timeout_secs={bad_timeout} must fail"
+        );
+
+        let mut camp_args = valid_campaign_arguments_json(&fixture);
+        camp_args["timeout_secs"] = serde_json::json!(bad_timeout);
+        assert_eq!(
+            worker::process_request(&admit_campaign_fixture_plan(&fixture, &camp_args)),
+            Err(Error::InvalidArguments),
+            "campaign timeout_secs={bad_timeout} must fail"
+        );
+
+        let mut rep_args = valid_repeatability_arguments_json(&fixture);
+        rep_args["timeout_secs"] = serde_json::json!(bad_timeout);
+        assert_eq!(
+            worker::process_request(&admit_repeatability_fixture_plan(&fixture, &rep_args)),
+            Err(Error::InvalidArguments),
+            "repeatability timeout_secs={bad_timeout} must fail"
+        );
+    }
+
+    // Campaign workers_per_seed forwards `--workers-per-seed <N>` when set, omits when absent,
+    // and rejects out-of-range values (<1 or >64).
+    let base_camp_req =
+        worker::process_request(&admit_campaign_fixture_plan(&fixture, &valid_campaign_arguments_json(&fixture)))
+            .expect("base campaign request");
+    assert_eq!(base_camp_req.timeout_secs, 600);
+    assert!(!base_camp_req.args.iter().any(|arg| arg == "--workers-per-seed"));
+
+    for workers in [1_u64, 8, 64] {
+        let mut camp_args = valid_campaign_arguments_json(&fixture);
+        camp_args["workers_per_seed"] = serde_json::json!(workers);
+        let req =
+            worker::process_request(&admit_campaign_fixture_plan(&fixture, &camp_args)).expect("campaign workers");
+        let pos = req.args.iter().position(|arg| arg == "--workers-per-seed").expect("--workers-per-seed flag");
+        assert_eq!(req.args[pos + 1], workers.to_string());
+        assert_eq!(req.args.last().map(String::as_str), Some("--json"));
+    }
+
+    for bad_workers in [0_u64, 65] {
+        let mut camp_args = valid_campaign_arguments_json(&fixture);
+        camp_args["workers_per_seed"] = serde_json::json!(bad_workers);
+        assert_eq!(
+            worker::process_request(&admit_campaign_fixture_plan(&fixture, &camp_args)),
+            Err(Error::InvalidArguments),
+            "campaign workers_per_seed={bad_workers} must fail"
+        );
+    }
+}
+
+#[test]
+fn repeatability_gate_supports_pinned_disk_image_and_helical_scenario_and_fails_closed() {
+    let fixture = make_fixture();
+
+    // Full pinned disk_image + helical scenario + timeout_secs.
+    let mut args = valid_repeatability_arguments_json(&fixture);
+    args["disk_image"] = serde_json::json!(fixture.disk_image.to_str().unwrap());
+    args["disk_image_blake3"] = serde_json::json!(fixture.disk_image_blake3);
+    args["scenario"] = serde_json::json!("volatile-write-ring");
+    args["scenario_phase_ticks"] = serde_json::json!(2500);
+    args["scenario_turns"] = serde_json::json!(8);
+    args["timeout_secs"] = serde_json::json!(1_500);
+
+    let plan = admit_repeatability_fixture_plan(&fixture, &args);
+    let request = worker::process_request(&plan).expect("repeatability with disk_image and scenario");
+    assert_eq!(request.timeout_secs, 1_500);
+
+    let disk_pos = request.args.iter().position(|arg| arg == "--disk-image").expect("--disk-image");
+    assert_eq!(request.args[disk_pos + 1], fixture.disk_image.to_str().unwrap());
+    let sc_pos = request.args.iter().position(|arg| arg == "--scenario").expect("--scenario");
+    assert_eq!(request.args[sc_pos + 1], "volatile-write-ring");
+    let ticks_pos = request
+        .args
+        .iter()
+        .position(|arg| arg == "--scenario-phase-ticks")
+        .expect("--scenario-phase-ticks");
+    assert_eq!(request.args[ticks_pos + 1], "2500");
+    let turns_pos = request.args.iter().position(|arg| arg == "--scenario-turns").expect("--scenario-turns");
+    assert_eq!(request.args[turns_pos + 1], "8");
+    assert_eq!(request.args.last().map(String::as_str), Some("--json"));
+
+    // Omitting disk_image and scenario omits all 4 flags (100% backwards compatible).
+    let base_plan = admit_repeatability_fixture_plan(&fixture, &valid_repeatability_arguments_json(&fixture));
+    let base_req = worker::process_request(&base_plan).expect("base repeatability request");
+    assert_eq!(base_req.timeout_secs, 600);
+    for absent in ["--disk-image", "--scenario", "--scenario-phase-ticks", "--scenario-turns"] {
+        assert!(!base_req.args.iter().any(|arg| arg == absent), "unexpected flag {absent}");
+    }
+
+    // Half-paired disk_image / disk_image_blake3 must fail closed.
+    let mut only_disk = valid_repeatability_arguments_json(&fixture);
+    only_disk["disk_image"] = serde_json::json!(fixture.disk_image.to_str().unwrap());
+    assert_eq!(
+        worker::process_request(&admit_repeatability_fixture_plan(&fixture, &only_disk)),
+        Err(Error::InvalidArguments)
+    );
+
+    let mut only_digest = valid_repeatability_arguments_json(&fixture);
+    only_digest["disk_image_blake3"] = serde_json::json!(fixture.disk_image_blake3);
+    assert_eq!(
+        worker::process_request(&admit_repeatability_fixture_plan(&fixture, &only_digest)),
+        Err(Error::InvalidArguments)
+    );
+
+    // BLAKE3 mismatch on disk_image fails closed with IdentityMismatch.
+    let mut wrong_disk_hash = args.clone();
+    wrong_disk_hash["disk_image_blake3"] = serde_json::json!(raw_blake3(b"tampered-repeatability-disk"));
+    assert_eq!(
+        worker::process_request(&admit_repeatability_fixture_plan(&fixture, &wrong_disk_hash)),
+        Err(Error::IdentityMismatch)
+    );
+
+    // Symlink disk_image fails closed with ArtifactUnavailable.
+    #[cfg(unix)]
+    {
+        let disk_link = fixture._root.path().join("rep-disk.link");
+        std::os::unix::fs::symlink(&fixture.disk_image, &disk_link).expect("symlink rep disk");
+        let mut symlink_disk = args.clone();
+        symlink_disk["disk_image"] = serde_json::json!(disk_link.to_str().unwrap());
+        assert_eq!(
+            worker::process_request(&admit_repeatability_fixture_plan(&fixture, &symlink_disk)),
+            Err(Error::ArtifactUnavailable)
+        );
+    }
+
+    // Invalid scenario / zero phase ticks / zero turns / scenario params without scenario fail closed.
+    type ArgsMutation = fn(&mut serde_json::Value);
+    for (label, mutate) in [
+        ("unknown scenario", (|v: &mut serde_json::Value| v["scenario"] = serde_json::json!("unknown-ring")) as ArgsMutation),
+        ("scenario_phase_ticks == 0", |v| {
+            v["scenario"] = serde_json::json!("network-ring");
+            v["scenario_phase_ticks"] = serde_json::json!(0);
+        }),
+        ("scenario_turns == 0", |v| {
+            v["scenario"] = serde_json::json!("network-ring");
+            v["scenario_turns"] = serde_json::json!(0);
+        }),
+        ("scenario_phase_ticks without scenario", |v| {
+            v["scenario_phase_ticks"] = serde_json::json!(1000);
+        }),
+        ("scenario_turns without scenario", |v| {
+            v["scenario_turns"] = serde_json::json!(4);
+        }),
+    ] {
+        let mut bad = valid_repeatability_arguments_json(&fixture);
+        mutate(&mut bad);
+        assert_eq!(
+            worker::process_request(&admit_repeatability_fixture_plan(&fixture, &bad)),
+            Err(Error::InvalidArguments),
+            "repeatability scenario case '{label}' must fail closed"
+        );
+    }
+
+    // Observe accepts a receipt matching pinned disk_image + scenario*.
+    let mut matching_receipt = clean_repeatability_receipt(&fixture);
+    matching_receipt["config"]["disk_image"] = serde_json::json!(fixture.disk_image.to_str().unwrap());
+    matching_receipt["config"]["scenario"] = serde_json::json!("volatile-write-ring");
+    matching_receipt["config"]["scenario_phase_ticks"] = serde_json::json!(2500);
+    matching_receipt["config"]["scenario_turns"] = serde_json::json!(8);
+    let parsed_cfg: worker::RepeatabilityGateConfig =
+        serde_json::from_value(matching_receipt["config"].clone()).expect("deserialize config with disk + scenario");
+    assert_eq!(
+        parsed_cfg.disk_image.as_ref().map(route::NormalizedAbsPath::as_str),
+        fixture.disk_image.to_str()
+    );
+    assert_eq!(parsed_cfg.scenario, Some(route::ScenarioFamily::VolatileWriteRing));
+    assert_eq!(parsed_cfg.scenario_phase_ticks, Some(2500));
+    assert_eq!(parsed_cfg.scenario_turns, Some(8));
+    let obs_match =
+        worker::observe(&plan, &process_output(Some(0), serde_json::to_vec(&matching_receipt).unwrap()));
+    assert_eq!(obs_match.class, crate::operation::runtime::ObservationClass::Completed);
+
+    // Observe fails closed when pinned disk_image or scenario* is omitted, mismatched, or forged.
+    type ReceiptMutation = fn(&mut serde_json::Value);
+    let pinned_rejections: [(&str, ReceiptMutation); 10] = [
+        ("omitted disk_image when pinned", |v| {
+            v["config"].as_object_mut().unwrap().remove("disk_image");
+        }),
+        ("mismatched disk_image", |v| {
+            v["config"]["disk_image"] = serde_json::json!("/tmp/other-disk.img");
+        }),
+        ("relative disk_image", |v| {
+            v["config"]["disk_image"] = serde_json::json!("relative/disk.img");
+        }),
+        ("omitted scenario when pinned", |v| {
+            v["config"].as_object_mut().unwrap().remove("scenario");
+        }),
+        ("mismatched scenario", |v| {
+            v["config"]["scenario"] = serde_json::json!("network-ring");
+        }),
+        ("forged unknown scenario", |v| {
+            v["config"]["scenario"] = serde_json::json!("bogus-ring");
+        }),
+        ("omitted scenario_phase_ticks when pinned", |v| {
+            v["config"].as_object_mut().unwrap().remove("scenario_phase_ticks");
+        }),
+        ("mismatched scenario_phase_ticks", |v| {
+            v["config"]["scenario_phase_ticks"] = serde_json::json!(1000);
+        }),
+        ("omitted scenario_turns when pinned", |v| {
+            v["config"].as_object_mut().unwrap().remove("scenario_turns");
+        }),
+        ("mismatched scenario_turns", |v| {
+            v["config"]["scenario_turns"] = serde_json::json!(4);
+        }),
+    ];
+    for (label, mutate) in pinned_rejections {
+        let mut doc = matching_receipt.clone();
+        mutate(&mut doc);
+        let obs = worker::observe(&plan, &process_output(Some(0), serde_json::to_vec(&doc).unwrap()));
+        assert_eq!(
+            obs.class,
+            crate::operation::runtime::ObservationClass::DeterministicFailure,
+            "pinned repeatability disk/scenario case '{label}' must fail closed"
+        );
+    }
+
+    // Observe fails closed when unpinned invocation receives unsolicited disk_image or scenario*.
+    let unsolicited_cases: [(&str, ReceiptMutation); 4] = [
+        ("unsolicited disk_image", |v| {
+            v["config"]["disk_image"] = serde_json::json!("/tmp/unsolicited.img");
+        }),
+        ("unsolicited scenario", |v| {
+            v["config"]["scenario"] = serde_json::json!("degraded-io-ring");
+        }),
+        ("unsolicited scenario_phase_ticks", |v| {
+            v["config"]["scenario_phase_ticks"] = serde_json::json!(1000);
+        }),
+        ("unsolicited scenario_turns", |v| {
+            v["config"]["scenario_turns"] = serde_json::json!(6);
+        }),
+    ];
+    for (label, mutate) in unsolicited_cases {
+        let mut doc = clean_repeatability_receipt(&fixture);
+        mutate(&mut doc);
+        let obs = worker::observe(&base_plan, &process_output(Some(0), serde_json::to_vec(&doc).unwrap()));
+        assert_eq!(
+            obs.class,
+            crate::operation::runtime::ObservationClass::DeterministicFailure,
+            "unsolicited repeatability case '{label}' must fail closed"
+        );
+    }
+
+    // When scenario is pinned without scenario_phase_ticks/scenario_turns, receipts with either
+    // omitted or positive defaults are accepted, while zero values fail closed.
+    let mut scenario_only_args = valid_repeatability_arguments_json(&fixture);
+    scenario_only_args["scenario"] = serde_json::json!("degraded-io-ring");
+    let scenario_only_plan = admit_repeatability_fixture_plan(&fixture, &scenario_only_args);
+
+    let mut receipt_no_params = clean_repeatability_receipt(&fixture);
+    receipt_no_params["config"]["scenario"] = serde_json::json!("degraded-io-ring");
+    assert_eq!(
+        worker::observe(&scenario_only_plan, &process_output(Some(0), serde_json::to_vec(&receipt_no_params).unwrap()))
+            .class,
+        crate::operation::runtime::ObservationClass::Completed
+    );
+
+    let mut receipt_default_params = receipt_no_params.clone();
+    receipt_default_params["config"]["scenario_phase_ticks"] = serde_json::json!(1000);
+    receipt_default_params["config"]["scenario_turns"] = serde_json::json!(6);
+    assert_eq!(
+        worker::observe(
+            &scenario_only_plan,
+            &process_output(Some(0), serde_json::to_vec(&receipt_default_params).unwrap())
+        )
+        .class,
+        crate::operation::runtime::ObservationClass::Completed
+    );
+
+    let mut receipt_zero_ticks = receipt_no_params.clone();
+    receipt_zero_ticks["config"]["scenario_phase_ticks"] = serde_json::json!(0);
+    assert_eq!(
+        worker::observe(&scenario_only_plan, &process_output(Some(0), serde_json::to_vec(&receipt_zero_ticks).unwrap()))
+            .class,
+        crate::operation::runtime::ObservationClass::DeterministicFailure
+    );
+
+    let mut receipt_zero_turns = receipt_no_params;
+    receipt_zero_turns["config"]["scenario_turns"] = serde_json::json!(0);
+    assert_eq!(
+        worker::observe(&scenario_only_plan, &process_output(Some(0), serde_json::to_vec(&receipt_zero_turns).unwrap()))
+            .class,
+        crate::operation::runtime::ObservationClass::DeterministicFailure
+    );
+}

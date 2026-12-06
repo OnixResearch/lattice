@@ -1520,3 +1520,197 @@ impl<'de> serde::Deserialize<'de> for CampaignSummarySchemaV1 {
         Self::parse(&raw).map_err(serde::de::Error::custom)
     }
 }
+
+/// Validated per-invocation process timeout budget in seconds (`60..=1800`, default `600`).
+///
+/// Direct construction with an unchecked integer does not compile:
+///
+/// ```compile_fail
+/// use lattice::chaoscontrol::route::BoundedTimeoutSecs;
+///
+/// let _ = BoundedTimeoutSecs(0);
+/// ```
+///
+/// Distinct bounded numeric roles are not interchangeable at compile time:
+///
+/// ```compile_fail
+/// use lattice::chaoscontrol::route::BoundedMemoryMb;
+/// use lattice::chaoscontrol::route::BoundedTimeoutSecs;
+///
+/// fn takes_memory(_: BoundedMemoryMb) {}
+///
+/// let timeout = BoundedTimeoutSecs::new(600).unwrap();
+/// takes_memory(timeout);
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct BoundedTimeoutSecs(u64);
+
+impl BoundedTimeoutSecs {
+    /// Minimum admitted ChaosControl process timeout in seconds (1 minute).
+    pub const MIN_TIMEOUT_SECS: u64 = 60;
+    /// Maximum admitted ChaosControl process timeout in seconds (30 minutes).
+    pub const MAX_TIMEOUT_SECS: u64 = 1_800;
+    /// Default ChaosControl process timeout in seconds (10 minutes).
+    pub const DEFAULT_TIMEOUT_SECS: u64 = 600;
+
+    /// Validate that `value` lies within
+    /// [`Self::MIN_TIMEOUT_SECS`]..=[`Self::MAX_TIMEOUT_SECS`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`super::Error::InvalidArguments`] if `value` is outside `60..=1800`.
+    pub const fn new(value: u64) -> Result<Self, super::Error> {
+        const { assert!(Self::MIN_TIMEOUT_SECS <= Self::MAX_TIMEOUT_SECS) };
+        let is_in_range = value >= Self::MIN_TIMEOUT_SECS && value <= Self::MAX_TIMEOUT_SECS;
+        if !is_in_range {
+            return Err(super::Error::InvalidArguments);
+        }
+        Ok(Self(value))
+    }
+
+    /// Return the validated process timeout in seconds.
+    #[must_use]
+    pub const fn get(self) -> u64 {
+        self.0
+    }
+}
+
+impl Default for BoundedTimeoutSecs {
+    fn default() -> Self {
+        const {
+            assert!(Self::DEFAULT_TIMEOUT_SECS >= Self::MIN_TIMEOUT_SECS);
+            assert!(Self::DEFAULT_TIMEOUT_SECS <= Self::MAX_TIMEOUT_SECS);
+        };
+        Self(Self::DEFAULT_TIMEOUT_SECS)
+    }
+}
+
+impl std::fmt::Display for BoundedTimeoutSecs {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "{}", self.0)
+    }
+}
+
+impl TryFrom<u64> for BoundedTimeoutSecs {
+    type Error = super::Error;
+
+    fn try_from(value: u64) -> Result<Self, Self::Error> {
+        Self::new(value)
+    }
+}
+
+impl From<BoundedTimeoutSecs> for u64 {
+    fn from(value: BoundedTimeoutSecs) -> Self {
+        value.0
+    }
+}
+
+impl serde::Serialize for BoundedTimeoutSecs {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        serializer.serialize_u64(self.0)
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for BoundedTimeoutSecs {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let value = <u64 as serde::Deserialize>::deserialize(deserializer)?;
+        Self::new(value).map_err(serde::de::Error::custom)
+    }
+}
+
+/// Validated parallel worker count per campaign seed (`1..=64`).
+///
+/// Direct construction with an unchecked integer does not compile:
+///
+/// ```compile_fail
+/// use lattice::chaoscontrol::route::BoundedWorkersPerSeed;
+///
+/// let _ = BoundedWorkersPerSeed(0);
+/// ```
+///
+/// Distinct bounded numeric roles are not interchangeable at compile time:
+///
+/// ```compile_fail
+/// use lattice::chaoscontrol::route::BoundedVmCount;
+/// use lattice::chaoscontrol::route::BoundedWorkersPerSeed;
+///
+/// fn takes_vms(_: BoundedVmCount) {}
+///
+/// let workers = BoundedWorkersPerSeed::new(4).unwrap();
+/// takes_vms(workers);
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct BoundedWorkersPerSeed(u64);
+
+impl BoundedWorkersPerSeed {
+    /// Minimum admitted parallel workers per seed.
+    pub const MIN_WORKERS_PER_SEED: u64 = 1;
+    /// Maximum admitted parallel workers per seed.
+    pub const MAX_WORKERS_PER_SEED: u64 = 64;
+
+    /// Validate that `value` lies within
+    /// [`Self::MIN_WORKERS_PER_SEED`]..=[`Self::MAX_WORKERS_PER_SEED`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`super::Error::InvalidArguments`] if `value` is outside `1..=64`.
+    pub const fn new(value: u64) -> Result<Self, super::Error> {
+        const { assert!(Self::MIN_WORKERS_PER_SEED <= Self::MAX_WORKERS_PER_SEED) };
+        let is_in_range = value >= Self::MIN_WORKERS_PER_SEED && value <= Self::MAX_WORKERS_PER_SEED;
+        if !is_in_range {
+            return Err(super::Error::InvalidArguments);
+        }
+        Ok(Self(value))
+    }
+
+    /// Return the validated parallel worker count per seed.
+    #[must_use]
+    pub const fn get(self) -> u64 {
+        self.0
+    }
+}
+
+impl std::fmt::Display for BoundedWorkersPerSeed {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "{}", self.0)
+    }
+}
+
+impl TryFrom<u64> for BoundedWorkersPerSeed {
+    type Error = super::Error;
+
+    fn try_from(value: u64) -> Result<Self, Self::Error> {
+        Self::new(value)
+    }
+}
+
+impl From<BoundedWorkersPerSeed> for u64 {
+    fn from(value: BoundedWorkersPerSeed) -> Self {
+        value.0
+    }
+}
+
+impl serde::Serialize for BoundedWorkersPerSeed {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        serializer.serialize_u64(self.0)
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for BoundedWorkersPerSeed {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let value = <u64 as serde::Deserialize>::deserialize(deserializer)?;
+        Self::new(value).map_err(serde::de::Error::custom)
+    }
+}
