@@ -42,15 +42,7 @@ pub(in crate::tui::app) fn condition_branches_to_draft(config: &ConditionNodeCon
 }
 
 pub(in crate::tui::app) fn condition_predicate_to_draft(predicate: &control_flow::ConditionPredicate) -> String {
-    match predicate {
-        control_flow::ConditionPredicate::Always => "always".to_string(),
-        control_flow::ConditionPredicate::Exists => "exists".to_string(),
-        control_flow::ConditionPredicate::StringEquals(value) => format!("eq:{value}"),
-        control_flow::ConditionPredicate::StringContains(value) => format!("contains:{value}"),
-        control_flow::ConditionPredicate::NumberGreaterThan(value) => format!("gt:{value}"),
-        control_flow::ConditionPredicate::JsonPointerExists(value) => format!("json_exists:{value}"),
-        control_flow::ConditionPredicate::BoolEquals(value) => format!("bool:{value}"),
-    }
+    predicate.canonical_text()
 }
 
 pub(in crate::tui::app) fn image_input_config(path: String) -> NodeConfig {

@@ -294,7 +294,9 @@ fn condition_rows_reconcile_by_label_preserving_tags_edges_and_reorder() {
     for predicate in [
         "exists",
         "eq:x=y",
+        "ne:x=y",
         "contains:x",
+        "in:alpha,beta",
         "gt:-3.25",
         "json_exists:/a~1b",
         "bool:false",
@@ -306,6 +308,8 @@ fn condition_rows_reconcile_by_label_preserving_tags_edges_and_reorder() {
         ("branches.add", "keep=always"),
         ("branches.add", "=always"),
         ("branches.add", "bad=invalid"),
+        ("branches.0.predicate", "in:"),
+        ("branches.0.predicate", "in:a,,b"),
         ("branches.0.predicate", "gt:NaN"),
         ("branches.0.predicate", "gt:inf"),
         ("branches.0.predicate", "json_exists:relative"),

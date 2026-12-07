@@ -12,7 +12,9 @@ use crate::value::ValueData;
 const PREDICATE_ALWAYS: &str = "always";
 const PREDICATE_EXISTS: &str = "exists";
 const PREDICATE_EQ_PREFIX: &str = "eq:";
+const PREDICATE_NE_PREFIX: &str = "ne:";
 const PREDICATE_CONTAINS_PREFIX: &str = "contains:";
+const PREDICATE_IN_PREFIX: &str = "in:";
 const PREDICATE_GT_PREFIX: &str = "gt:";
 const PREDICATE_JSON_EXISTS_PREFIX: &str = "json_exists:";
 const PREDICATE_BOOL_PREFIX: &str = "bool:";
@@ -25,10 +27,29 @@ pub enum ConditionPredicate {
     Always,
     Exists,
     StringEquals(String),
+    StringNotEquals(String),
     StringContains(String),
+    StringIn(Vec<String>),
     NumberGreaterThan(f64),
     JsonPointerExists(String),
     BoolEquals(bool),
+}
+
+impl ConditionPredicate {
+    #[must_use]
+    pub fn canonical_text(&self) -> String {
+        match self {
+            Self::Always => PREDICATE_ALWAYS.to_string(),
+            Self::Exists => PREDICATE_EXISTS.to_string(),
+            Self::StringEquals(value) => format!("{PREDICATE_EQ_PREFIX}{value}"),
+            Self::StringNotEquals(value) => format!("{PREDICATE_NE_PREFIX}{value}"),
+            Self::StringContains(value) => format!("{PREDICATE_CONTAINS_PREFIX}{value}"),
+            Self::StringIn(items) => format!("{PREDICATE_IN_PREFIX}{}", items.join(",")),
+            Self::NumberGreaterThan(value) => format!("{PREDICATE_GT_PREFIX}{value}"),
+            Self::JsonPointerExists(value) => format!("{PREDICATE_JSON_EXISTS_PREFIX}{value}"),
+            Self::BoolEquals(value) => format!("{PREDICATE_BOOL_PREFIX}{value}"),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -169,8 +190,25 @@ pub fn parse_condition_predicate(input: &str) -> Result<ConditionPredicate, Cont
     if let Some(value) = trimmed.strip_prefix(PREDICATE_EQ_PREFIX) {
         return Ok(ConditionPredicate::StringEquals(value.to_string()));
     }
+    if let Some(value) = trimmed.strip_prefix(PREDICATE_NE_PREFIX) {
+        return Ok(ConditionPredicate::StringNotEquals(value.to_string()));
+    }
     if let Some(value) = trimmed.strip_prefix(PREDICATE_CONTAINS_PREFIX) {
         return Ok(ConditionPredicate::StringContains(value.to_string()));
+    }
+    if let Some(value) = trimmed.strip_prefix(PREDICATE_IN_PREFIX) {
+        if value.is_empty() {
+            return Err(ControlFlowError::InvalidPredicate(input.to_string()));
+        }
+        let mut items = Vec::new();
+        for part in value.split(',') {
+            let item = part.trim();
+            if item.is_empty() {
+                return Err(ControlFlowError::InvalidPredicate(input.to_string()));
+            }
+            items.push(item.to_string());
+        }
+        return Ok(ConditionPredicate::StringIn(items));
     }
     if let Some(value) = trimmed.strip_prefix(PREDICATE_GT_PREFIX) {
         return value
@@ -208,8 +246,14 @@ fn predicate_matches(predicate: &ConditionPredicate, value: Option<&Value>) -> b
         ConditionPredicate::StringEquals(expected) => {
             value.and_then(value_as_string).is_some_and(|value| value == *expected)
         }
+        ConditionPredicate::StringNotEquals(expected) => {
+            value.and_then(value_as_string).is_some_and(|value| value != *expected)
+        }
         ConditionPredicate::StringContains(needle) => {
             value.and_then(value_as_string).is_some_and(|value| value.contains(needle))
+        }
+        ConditionPredicate::StringIn(allowed) => {
+            value.and_then(value_as_string).is_some_and(|value| allowed.iter().any(|item| item == &value))
         }
         ConditionPredicate::NumberGreaterThan(threshold) => {
             value.and_then(value_as_number).is_some_and(|value| value > *threshold)
@@ -266,15 +310,30 @@ pub fn validate_condition_config(config: &ConditionNodeConfig) -> Result<(), Con
         if !seen.insert(branch.label.clone()) {
             return Err(ControlFlowError::DuplicateBranchLabel(branch.label.clone()));
         }
-        if let ConditionPredicate::NumberGreaterThan(value) = &branch.predicate
-            && !value.is_finite()
-        {
-            return Err(ControlFlowError::InvalidPredicate("numeric threshold must be finite".to_string()));
-        }
-        if let ConditionPredicate::JsonPointerExists(pointer) = &branch.predicate
-            && !valid_json_pointer(pointer)
-        {
-            return Err(ControlFlowError::InvalidPredicate(format!("invalid JSON pointer: {pointer}")));
+        match &branch.predicate {
+            ConditionPredicate::Always
+            | ConditionPredicate::Exists
+            | ConditionPredicate::StringEquals(_)
+            | ConditionPredicate::StringNotEquals(_)
+            | ConditionPredicate::StringContains(_)
+            | ConditionPredicate::BoolEquals(_) => {}
+            ConditionPredicate::StringIn(items) => {
+                if items.is_empty() || items.iter().any(|item| item.trim().is_empty() || item.contains(',')) {
+                    return Err(ControlFlowError::InvalidPredicate(
+                        "in predicate requires non-empty comma-free items".to_string(),
+                    ));
+                }
+            }
+            ConditionPredicate::NumberGreaterThan(value) => {
+                if !value.is_finite() {
+                    return Err(ControlFlowError::InvalidPredicate("numeric threshold must be finite".to_string()));
+                }
+            }
+            ConditionPredicate::JsonPointerExists(pointer) => {
+                if !valid_json_pointer(pointer) {
+                    return Err(ControlFlowError::InvalidPredicate(format!("invalid JSON pointer: {pointer}")));
+                }
+            }
         }
     }
     Ok(())
@@ -509,5 +568,100 @@ mod tests {
             ]),
             MergePredecessorAdmission::BlockedByFailureOrIncomplete
         );
+    }
+
+    #[test]
+    fn condition_predicate_parse_and_canonical_text_round_trip() {
+        let cases = [
+            ("always", ConditionPredicate::Always, "always"),
+            ("exists", ConditionPredicate::Exists, "exists"),
+            ("eq:PASS", ConditionPredicate::StringEquals("PASS".to_string()), "eq:PASS"),
+            ("ne:PASS", ConditionPredicate::StringNotEquals("PASS".to_string()), "ne:PASS"),
+            ("contains:err", ConditionPredicate::StringContains("err".to_string()), "contains:err"),
+            (
+                "in:PASS,RETRY,WARN",
+                ConditionPredicate::StringIn(vec!["PASS".to_string(), "RETRY".to_string(), "WARN".to_string()]),
+                "in:PASS,RETRY,WARN",
+            ),
+            (
+                " in: alpha , beta ",
+                ConditionPredicate::StringIn(vec!["alpha".to_string(), "beta".to_string()]),
+                "in:alpha,beta",
+            ),
+            ("gt:3.5", ConditionPredicate::NumberGreaterThan(3.5), "gt:3.5"),
+            (
+                "json_exists:/status/code",
+                ConditionPredicate::JsonPointerExists("/status/code".to_string()),
+                "json_exists:/status/code",
+            ),
+            ("bool:true", ConditionPredicate::BoolEquals(true), "bool:true"),
+            ("bool:false", ConditionPredicate::BoolEquals(false), "bool:false"),
+        ];
+
+        for (raw, expected, canonical) in cases {
+            let parsed = parse_condition_predicate(raw).expect("valid predicate parses");
+            assert_eq!(parsed, expected);
+            assert_eq!(parsed.canonical_text(), canonical);
+            assert_eq!(parse_condition_predicate(&parsed.canonical_text()), Ok(expected));
+        }
+    }
+
+    #[test]
+    fn string_not_equals_and_string_in_match_only_matching_strings() {
+        let config = ConditionNodeConfig {
+            branches: vec![
+                ConditionBranch {
+                    label: "not_ok".to_string(),
+                    predicate: parse_condition_predicate("ne:OK").expect("ne parses"),
+                },
+                ConditionBranch {
+                    label: "terminal".to_string(),
+                    predicate: parse_condition_predicate("in:FAIL,ABORT,HOLD").expect("in parses"),
+                },
+            ],
+        };
+        assert_eq!(validate_condition_config(&config), Ok(()));
+
+        let ok_str = Value::from_string("OK".to_string());
+        let fail_str = Value::from_string("FAIL".to_string());
+        let retry_str = Value::from_string("RETRY".to_string());
+        let json_str = Value::from_json(serde_json::json!("HOLD"));
+        let json_num = Value::from_json(serde_json::json!(42));
+        let json_bool = Value::from_json(serde_json::json!(false));
+
+        assert_eq!(evaluate_condition(&config, Some(&ok_str)), Vec::<String>::new());
+        assert_eq!(evaluate_condition(&config, Some(&fail_str)), vec!["not_ok", "terminal"]);
+        assert_eq!(evaluate_condition(&config, Some(&retry_str)), vec!["not_ok"]);
+        assert_eq!(evaluate_condition(&config, Some(&json_str)), vec!["not_ok", "terminal"]);
+        assert_eq!(evaluate_condition(&config, None), Vec::<String>::new());
+        assert_eq!(evaluate_condition(&config, Some(&json_num)), Vec::<String>::new());
+        assert_eq!(evaluate_condition(&config, Some(&json_bool)), Vec::<String>::new());
+    }
+
+    #[test]
+    fn string_in_rejects_empty_list_or_empty_items_on_parse_and_validation() {
+        for invalid in ["in:", "in:   ", "in:,", "in:a,", "in:,b", "in:a,,b", "in:a, ,b"] {
+            assert_eq!(
+                parse_condition_predicate(invalid),
+                Err(ControlFlowError::InvalidPredicate(invalid.to_string())),
+                "expected invalid predicate for {invalid:?}"
+            );
+        }
+
+        for invalid_items in [
+            Vec::new(),
+            vec![String::new()],
+            vec!["  ".to_string()],
+            vec!["ok".to_string(), String::new()],
+            vec!["a,b".to_string()],
+        ] {
+            let config = ConditionNodeConfig {
+                branches: vec![ConditionBranch {
+                    label: "bad".to_string(),
+                    predicate: ConditionPredicate::StringIn(invalid_items),
+                }],
+            };
+            assert!(matches!(validate_condition_config(&config), Err(ControlFlowError::InvalidPredicate(_))));
+        }
     }
 }
