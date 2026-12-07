@@ -652,6 +652,8 @@ pub(crate) fn load_nickel_as_json(path: &std::path::Path) -> Result<serde_json::
     crate::nickel::evaluate_file(path).map_err(|error| error.to_string())
 }
 
+const DEFAULT_DATA_DIR_LINE: &str = "  data_dir = \"./data\",";
+
 /// Generate a default config.ncl file.
 #[allow(unknown_lints)]
 #[allow(
@@ -660,6 +662,19 @@ pub(crate) fn load_nickel_as_json(path: &std::path::Path) -> Result<serde_json::
 )]
 pub fn default_config_ncl() -> &'static str {
     include_str!("default.ncl")
+}
+
+/// Generate a default config.ncl file, optionally overriding `data_dir` with a Nickel-escaped path.
+#[must_use]
+pub fn render_default_ncl(data_dir_override: Option<&std::path::Path>) -> String {
+    let base = default_config_ncl();
+    let Some(data_dir) = data_dir_override else {
+        return base.to_string();
+    };
+    let rendered = crate::nickel::string_literal(&data_dir.to_string_lossy());
+    let replacement = format!("  data_dir = {rendered},");
+    debug_assert!(base.contains(DEFAULT_DATA_DIR_LINE));
+    base.replacen(DEFAULT_DATA_DIR_LINE, &replacement, 1)
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DefaultNodeTemplateFile {
@@ -846,6 +861,20 @@ mod tests {
 
         let config = super::load_app_config(&path).expect("config loads");
         assert_eq!(config.data_dir, home::home_dir().expect("home directory").join(".lattice"));
+    }
+
+    #[test]
+    fn render_default_ncl_preserves_default_and_escapes_data_dir_override() {
+        assert_eq!(super::render_default_ncl(None), super::default_config_ncl());
+
+        let directory = tempfile::tempdir().expect("temporary config directory");
+        let custom_data = directory.path().join("custom \"quoted\" \\dir");
+        let config_path = directory.path().join("config.ncl");
+        let rendered = super::render_default_ncl(Some(&custom_data));
+        std::fs::write(&config_path, rendered).expect("rendered config writes");
+
+        let loaded = super::load_app_config(&config_path).expect("rendered config evaluates cleanly");
+        assert_eq!(loaded.data_dir, custom_data);
     }
 
     #[cfg(unix)]

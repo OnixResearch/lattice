@@ -7,7 +7,9 @@ mod record;
 
 pub use profile::AppConfigSnapshotRun;
 pub use profile::run_owned_workflow_with_app_config;
+pub use profile::run_owned_workflow_with_app_config_and_progress;
 pub use profile::run_saved_workflow_with_app_config;
+pub use profile::run_saved_workflow_with_app_config_and_progress;
 pub use profile::run_workflow_snapshot_with_app_config;
 
 #[derive(Debug, Clone)]
@@ -160,6 +162,15 @@ pub async fn run_workflow_snapshot_with_authority_provider_and_cancellation(
     request: SnapshotRunRequest,
     authority_provider: &dyn crate::engine::effect::execution::RunContextProvider,
 ) -> Result<SnapshotRunOutcome, super::HeadlessRunError> {
+    run_workflow_snapshot_with_progress(store, request, authority_provider, None).await
+}
+
+pub async fn run_workflow_snapshot_with_progress(
+    store: &crate::store::Store,
+    request: SnapshotRunRequest,
+    authority_provider: &dyn crate::engine::effect::execution::RunContextProvider,
+    progress: Option<crate::engine::executor::progress::Sender>,
+) -> Result<SnapshotRunOutcome, super::HeadlessRunError> {
     let workflow_name = request.workflow.meta.name.clone();
     run_workflow_snapshot_with_executor_factory(
         ProductRunRequest {
@@ -171,9 +182,13 @@ pub async fn run_workflow_snapshot_with_authority_provider_and_cancellation(
         },
         request.workflow,
         || {
-            crate::engine::executor::Executor::new_with_agent_runtime_config(request.agent_runtime)
+            let executor = crate::engine::executor::Executor::new_with_agent_runtime_config(request.agent_runtime)
                 .with_required_shell_success()
-                .with_cancellation(request.cancellation)
+                .with_cancellation(request.cancellation);
+            match progress {
+                Some(sender) => executor.with_progress_sender(sender),
+                None => executor,
+            }
         },
     )
     .await

@@ -68,11 +68,20 @@ struct PlannedFile<'a> {
 
 // r[impl lattice.workflow_templates.init]
 pub fn initialize(config_path: &std::path::Path) -> Result<InitializationReport, InitializationError> {
+    initialize_with_data_dir(config_path, None)
+}
+
+// r[impl lattice.workflow_templates.init]
+pub fn initialize_with_data_dir(
+    config_path: &std::path::Path,
+    data_dir_override: Option<&std::path::Path>,
+) -> Result<InitializationReport, InitializationError> {
     let root = config_path.parent().unwrap_or_else(|| std::path::Path::new("."));
     let config_name = config_path
         .file_name()
         .map_or_else(|| std::path::PathBuf::from(CONFIG_FILE_LABEL), std::path::PathBuf::from);
-    let planned = initialization_plan(config_name)?;
+    let config_bytes = crate::config::render_default_ncl(data_dir_override).into_bytes();
+    let planned = initialization_plan(config_name, &config_bytes)?;
     preflight(root, &planned)?;
     apply_plan(root, planned)
 }
@@ -105,7 +114,10 @@ fn apply_plan(
     Ok(InitializationReport { created })
 }
 
-fn initialization_plan(config_name: std::path::PathBuf) -> Result<Vec<PlannedFile<'static>>, InitializationError> {
+fn initialization_plan<'a>(
+    config_name: std::path::PathBuf,
+    config_bytes: &'a [u8],
+) -> Result<Vec<PlannedFile<'a>>, InitializationError> {
     let file_count = crate::config::DEFAULT_NODE_TEMPLATE_FILES
         .len()
         .saturating_add(BUILTIN_WORKFLOW_TEMPLATE_FILES.len())
@@ -116,7 +128,7 @@ fn initialization_plan(config_name: std::path::PathBuf) -> Result<Vec<PlannedFil
     let mut files = Vec::with_capacity(file_count);
     files.push(PlannedFile {
         relative_path: config_name,
-        bytes: crate::config::default_config_ncl().as_bytes(),
+        bytes: config_bytes,
     });
     for template in crate::config::DEFAULT_NODE_TEMPLATE_FILES {
         files.push(PlannedFile {
@@ -237,5 +249,22 @@ mod tests {
             other => panic!("expected partial initialization I/O error, got {other:?}"),
         }
         assert_eq!(std::fs::read(raced_target).expect("raced bytes read"), ORIGINAL_ROLE_BYTES);
+    }
+
+    #[test]
+    fn initialize_with_data_dir_writes_override_and_preserves_no_clobber() {
+        let root = tempfile::tempdir().expect("init tempdir");
+        let config_path = root.path().join("cfg").join("config.ncl");
+        let custom_data_dir = root.path().join("custom-store").join("nested \"data\"");
+
+        let report = super::initialize_with_data_dir(&config_path, Some(&custom_data_dir))
+            .expect("initialization with custom data_dir succeeds");
+        assert!(report.created.contains(&std::path::PathBuf::from("config.ncl")));
+
+        let loaded = crate::config::load_app_config(&config_path).expect("generated config loads");
+        assert_eq!(loaded.data_dir, custom_data_dir);
+
+        let second = super::initialize_with_data_dir(&config_path, Some(&custom_data_dir));
+        assert!(matches!(second, Err(InitializationError::ExistingTarget { .. })));
     }
 }

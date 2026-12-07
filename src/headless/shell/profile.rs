@@ -11,7 +11,25 @@ pub async fn run_saved_workflow_with_app_config(
     run_id: crate::engine::executor::RunId,
     app_config: &crate::config::AppConfig,
 ) -> Result<super::super::HeadlessRunSummary, super::super::HeadlessRunError> {
-    run_owned_workflow_with_app_config(store, workflow_name, run_id, crate::store::RunOwner::Unscoped, app_config).await
+    run_saved_workflow_with_app_config_and_progress(store, workflow_name, run_id, app_config, None).await
+}
+
+pub async fn run_saved_workflow_with_app_config_and_progress(
+    store: &crate::store::Store,
+    workflow_name: &str,
+    run_id: crate::engine::executor::RunId,
+    app_config: &crate::config::AppConfig,
+    progress: Option<crate::engine::executor::progress::Sender>,
+) -> Result<super::super::HeadlessRunSummary, super::super::HeadlessRunError> {
+    run_owned_workflow_with_app_config_and_progress(
+        store,
+        workflow_name,
+        run_id,
+        crate::store::RunOwner::Unscoped,
+        app_config,
+        progress,
+    )
+    .await
 }
 
 pub(in crate::headless) fn configured_executor_for_workflow(
@@ -71,12 +89,27 @@ pub async fn run_owned_workflow_with_app_config(
     owner: crate::store::RunOwner,
     app_config: &crate::config::AppConfig,
 ) -> Result<super::super::HeadlessRunSummary, super::super::HeadlessRunError> {
+    run_owned_workflow_with_app_config_and_progress(store, workflow_name, run_id, owner, app_config, None).await
+}
+
+pub async fn run_owned_workflow_with_app_config_and_progress(
+    store: &crate::store::Store,
+    workflow_name: &str,
+    run_id: crate::engine::executor::RunId,
+    owner: crate::store::RunOwner,
+    app_config: &crate::config::AppConfig,
+    progress: Option<crate::engine::executor::progress::Sender>,
+) -> Result<super::super::HeadlessRunSummary, super::super::HeadlessRunError> {
     debug_assert!(!workflow_name.is_empty());
     let workflow = store
         .load_workflow(workflow_name)?
         .ok_or_else(|| super::super::HeadlessRunError::WorkflowNotFound(workflow_name.to_string()))?;
     let cancellation = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let executor = configured_executor_for_workflow(app_config, &workflow, cancellation)?;
+    let executor = match progress {
+        Some(sender) => executor.with_progress_sender(sender),
+        None => executor,
+    };
     let authority_provider = app_config.effect_authority_provider();
     debug_assert_eq!(workflow.meta.name, workflow_name);
     super::run_workflow_snapshot_with_executor_factory(

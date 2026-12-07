@@ -57,6 +57,10 @@ struct Args {
     #[arg(short, long)]
     config: Option<String>,
 
+    /// Override data directory (store and logs); also written into config.ncl with --init
+    #[arg(long, global = true, value_name = "PATH")]
+    data_dir: Option<PathBuf>,
+
     /// Initialize config directory with defaults
     #[arg(long)]
     init: bool,
@@ -139,6 +143,10 @@ struct RunCommandArgs {
     /// Output format for the run summary
     #[arg(long, value_enum, default_value_t = RunOutputFormat::Text)]
     output: RunOutputFormat,
+
+    /// Stream live per-node progress events on stderr (keeps stdout pure)
+    #[arg(long, value_enum, default_value_t = RunProgressFormat::None)]
+    progress: RunProgressFormat,
 
     #[command(flatten)]
     input: InputArgs,
@@ -695,6 +703,13 @@ enum RunOutputFormat {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+enum RunProgressFormat {
+    None,
+    Text,
+    Jsonl,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
 enum DoctorOutputFormat {
     Text,
     Json,
@@ -724,7 +739,7 @@ async fn run_main() -> Result<ExitCode, lattice::error::Error> {
 
     if args.init {
         setup_logging(args.verbose, None);
-        init_config(&config_path)?;
+        init_config(&config_path, args.data_dir.as_deref())?;
         println!("Initialized config at {}", config_path.display());
         return Ok(ExitCode::SUCCESS);
     }
@@ -737,7 +752,7 @@ async fn run_main() -> Result<ExitCode, lattice::error::Error> {
 
     if let Some(CliCommand::Doctor(doctor_args)) = &args.command {
         setup_logging(args.verbose, None);
-        return Ok(run_doctor_command(&config_path, doctor_args));
+        return Ok(run_doctor_command(&config_path, args.data_dir.as_deref(), doctor_args));
     }
     if let Some(CliCommand::ImplementationAttempt(attempt_args)) = &args.command {
         // Only a `run` of a repair-policy request reads the configuration,
@@ -769,7 +784,10 @@ async fn run_main() -> Result<ExitCode, lattice::error::Error> {
         });
     }
 
-    let app_config = config::load_app_config(&config_path)?;
+    let mut app_config = config::load_app_config(&config_path)?;
+    if let Some(cli_data_dir) = &args.data_dir {
+        app_config.data_dir = config::normalize_data_dir(cli_data_dir.clone(), &config_path);
+    }
 
     if let Some(CliCommand::Runs(runs_args)) = &args.command {
         let log_dir = match &runs_args.command {
@@ -978,8 +996,8 @@ fn setup_logging(verbose: bool, data_dir: Option<&Path>) {
 }
 
 // r[impl n8nclone.operator_diagnostics.doctor_command]
-fn run_doctor_command(config_path: &Path, args: &DoctorCommandArgs) -> ExitCode {
-    let facts = collect_doctor_facts(config_path, args);
+fn run_doctor_command(config_path: &Path, data_dir_override: Option<&Path>, args: &DoctorCommandArgs) -> ExitCode {
+    let facts = collect_doctor_facts(config_path, data_dir_override, args);
     let report = doctor::evaluate(&facts);
     let rendered = match args.output {
         DoctorOutputFormat::Text => doctor::render_text(&report),
@@ -1010,9 +1028,9 @@ fn load_app_config_checked_for_doctor(config_path: &Path) -> Result<config::AppC
 }
 
 // r[impl n8nclone.operator_diagnostics.doctor_checks]
-fn collect_doctor_facts(config_path: &Path, args: &DoctorCommandArgs) -> doctor::Facts {
+fn collect_doctor_facts(config_path: &Path, data_dir_override: Option<&Path>, args: &DoctorCommandArgs) -> doctor::Facts {
     let mut checks = Vec::new();
-    let app_config = match load_app_config_checked_for_doctor(config_path) {
+    let mut app_config = match load_app_config_checked_for_doctor(config_path) {
         Ok(app_config) => {
             checks.push(doctor::Fact::healthy(
                 doctor::CHECK_CONFIG,
@@ -1028,6 +1046,9 @@ fn collect_doctor_facts(config_path: &Path, args: &DoctorCommandArgs) -> doctor:
             return doctor::Facts::new(checks);
         }
     };
+    if let Some(cli_data_dir) = data_dir_override {
+        app_config.data_dir = config::normalize_data_dir(cli_data_dir.to_path_buf(), config_path);
+    }
 
     collect_operation_doctor_facts(args, &mut checks);
     let store_path = config::store_path(&app_config.data_dir);
@@ -1871,6 +1892,7 @@ async fn run_headless_snapshot_with_app_config(
     workflow: lattice::engine::Workflow,
     run_id: lattice::engine::RunId,
     authority_provider: &dyn lattice::engine::effect::execution::RunContextProvider,
+    progress: Option<lattice::engine::executor::progress::Sender>,
 ) -> Result<headless::HeadlessRunSummary, headless::HeadlessRunError> {
     let diagnostics = workflow_validation::validate_workflow(&workflow);
     if workflow_validation::has_fatal_diagnostics(&diagnostics) {
@@ -1880,8 +1902,12 @@ async fn run_headless_snapshot_with_app_config(
     let started_epoch_ms = chrono::Utc::now().timestamp_millis();
     let workflow_catalog = std::sync::Arc::new(lattice::engine::WorkflowCatalogRepository::from_repository(store)?);
     let subworkflow_shell = lattice::engine::RepositorySubworkflowRunnerShell::product(workflow_catalog);
-    let mut executor = build_headless_snapshot_executor(app_config, &workflow, cancellation)?
+    let executor = build_headless_snapshot_executor(app_config, &workflow, cancellation)?
         .with_subworkflow_runner_shell(Box::new(subworkflow_shell));
+    let mut executor = match progress {
+        Some(sender) => executor.with_progress_sender(sender),
+        None => executor,
+    };
     let authority = authority_provider.load(run_id, Some(store.clone())).map_err(|error| {
         headless::HeadlessRunError::Validation(vec![workflow_validation::WorkflowDiagnostic {
             code: workflow_validation::WorkflowDiagnosticCode::RunnerRuntimeFailure,
@@ -1938,6 +1964,41 @@ async fn run_headless_snapshot_with_app_config(
     Ok(summary)
 }
 
+fn spawn_progress_stream(
+    workflow: &lattice::engine::workflow::Workflow,
+    format: RunProgressFormat,
+) -> (Option<lattice::engine::executor::progress::Sender>, Option<tokio::task::JoinHandle<()>>) {
+    let stream_format = match format {
+        RunProgressFormat::None => return (None, None),
+        RunProgressFormat::Text => headless::progress::StreamFormat::Text,
+        RunProgressFormat::Jsonl => headless::progress::StreamFormat::Jsonl,
+    };
+    let labels = headless::progress::node_labels(workflow);
+    let (sender, mut receiver) = match lattice::engine::executor::progress::channel(workflow) {
+        Ok(channel) => channel,
+        Err(error) => {
+            eprintln!("Warning: live progress stream unavailable: {error}");
+            return (None, None);
+        }
+    };
+    let handle = tokio::spawn(async move {
+        let mut stderr = std::io::stderr();
+        while let Some(event) = receiver.recv().await {
+            let ts_ms = now_epoch_ms_u64();
+            let line = headless::progress::format_line(stream_format, &event, &labels, ts_ms);
+            let _ = writeln!(stderr, "{line}");
+            let _ = stderr.flush();
+        }
+    });
+    (Some(sender), Some(handle))
+}
+
+async fn finish_progress_stream(handle: Option<tokio::task::JoinHandle<()>>) {
+    if let Some(handle) = handle {
+        let _ = handle.await;
+    }
+}
+
 /// Admit inputs when any were read, then reserve the run; without inputs, the run path and
 /// its records are unchanged. `None` means a failure was already reported.
 async fn execute_headless_run(
@@ -1954,7 +2015,10 @@ async fn execute_headless_run(
             lattice::workflow_template::admit_saved_inputs(store, &args.workflow, read.catalog_root, &read.raw)
                 .inspect_err(|error| eprintln!("Run failed: {error}"))
                 .ok()?;
-        return Some(admitted.run_with_app_config(store, app_config).await);
+        let (sender, handle) = spawn_progress_stream(admitted.bundle().workflow(), args.progress);
+        let result = admitted.run_with_app_config_and_progress(store, app_config, sender).await;
+        finish_progress_stream(handle).await;
+        return Some(result);
     }
     let run_id = store.next_run_id().inspect_err(|error| eprintln!("Run failed: {error}")).ok()?;
     if args.allow_local_effects || !env_overrides.is_empty() {
@@ -1982,12 +2046,31 @@ async fn execute_headless_run(
                     return None;
                 }
             };
-            return Some(run_headless_snapshot_with_app_config(store, app_config, workflow, run_id, &provider).await);
+            let (sender, handle) = spawn_progress_stream(&workflow, args.progress);
+            let result =
+                run_headless_snapshot_with_app_config(store, app_config, workflow, run_id, &provider, sender).await;
+            finish_progress_stream(handle).await;
+            return Some(result);
         }
         let provider = lattice::engine::effect::execution::UnavailableRunContextSource;
-        return Some(run_headless_snapshot_with_app_config(store, app_config, workflow, run_id, &provider).await);
+        let (sender, handle) = spawn_progress_stream(&workflow, args.progress);
+        let result =
+            run_headless_snapshot_with_app_config(store, app_config, workflow, run_id, &provider, sender).await;
+        finish_progress_stream(handle).await;
+        return Some(result);
     }
-    Some(headless::run_saved_workflow_with_app_config(store, &args.workflow, run_id, app_config).await)
+    if args.progress == RunProgressFormat::None {
+        return Some(headless::run_saved_workflow_with_app_config(store, &args.workflow, run_id, app_config).await);
+    }
+    let (sender, handle) = match store.load_workflow(&args.workflow) {
+        Ok(Some(workflow)) => spawn_progress_stream(&workflow, args.progress),
+        Ok(None) | Err(_) => (None, None),
+    };
+    let result =
+        headless::run_saved_workflow_with_app_config_and_progress(store, &args.workflow, run_id, app_config, sender)
+            .await;
+    finish_progress_stream(handle).await;
+    Some(result)
 }
 
 async fn run_headless_command(app_config: &config::AppConfig, catalog_root: &Path, args: &RunCommandArgs) -> ExitCode {
@@ -3265,8 +3348,8 @@ fn resolve_config_path(requested: Option<&str>, initializes_config: bool) -> Pat
 
 // r[impl lattice.config.init_no_clobber]
 // r[impl lattice.workflow_templates.init]
-fn init_config(config_path: &Path) -> Result<(), lattice::error::Error> {
-    lattice::workflow_template::initialize(config_path)
+fn init_config(config_path: &Path, data_dir_override: Option<&Path>) -> Result<(), lattice::error::Error> {
+    lattice::workflow_template::initialize_with_data_dir(config_path, data_dir_override)
         .map(|report| {
             debug_assert!(!report.created.is_empty());
         })

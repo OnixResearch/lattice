@@ -12,7 +12,16 @@ impl crate::workflow_template::inputs::Admitted {
         store: &crate::store::Store,
         app_config: &crate::config::AppConfig,
     ) -> Result<super::super::HeadlessRunSummary, super::super::HeadlessRunError> {
-        execute_with_app_config(store, self, app_config).await
+        execute_with_app_config(store, self, app_config, None).await
+    }
+
+    pub async fn run_with_app_config_and_progress(
+        self,
+        store: &crate::store::Store,
+        app_config: &crate::config::AppConfig,
+        progress: Option<crate::engine::executor::progress::Sender>,
+    ) -> Result<super::super::HeadlessRunSummary, super::super::HeadlessRunError> {
+        execute_with_app_config(store, self, app_config, progress).await
     }
 
     /// Run the bound workflow with an explicit effect authority source.
@@ -29,6 +38,7 @@ async fn execute_with_app_config(
     store: &crate::store::Store,
     admitted: crate::workflow_template::inputs::Admitted,
     app_config: &crate::config::AppConfig,
+    progress: Option<crate::engine::executor::progress::Sender>,
 ) -> Result<super::super::HeadlessRunSummary, super::super::HeadlessRunError> {
     crate::workflow_template::inputs::reverify_admitted(&admitted).map_err(|error| {
         super::super::HeadlessRunError::Validation(vec![super::authority_context_diagnostic(error.to_string())])
@@ -36,6 +46,10 @@ async fn execute_with_app_config(
     let (workflow, identity) = admitted.into_run_parts();
     let cancellation = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let executor = super::profile::configured_executor_for_workflow(app_config, &workflow, cancellation)?;
+    let executor = match progress {
+        Some(sender) => executor.with_progress_sender(sender),
+        None => executor,
+    };
     let workflow_name = identity.workflow.workflow_name.clone();
     debug_assert_eq!(workflow.meta.name, workflow_name);
     let authority_provider = app_config.effect_authority_provider();

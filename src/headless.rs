@@ -14,6 +14,7 @@ use crate::triggers::TriggerRunPlan;
 use crate::workflow_validation::WorkflowDiagnostic;
 
 pub mod local_authority;
+pub mod progress;
 mod shell;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -343,8 +344,11 @@ pub use shell::SnapshotRunRequest;
 pub use shell::TypedPolicyRunRequest;
 pub use shell::run_owned_workflow;
 pub use shell::run_owned_workflow_with_app_config;
+pub use shell::run_owned_workflow_with_app_config_and_progress;
 pub use shell::run_owned_workflow_with_authority_provider;
 pub use shell::run_owned_workflow_with_authority_provider_and_cancellation;
 pub use shell::run_saved_workflow_with_app_config;
+pub use shell::run_saved_workflow_with_app_config_and_progress;
 pub use shell::run_workflow_snapshot_with_app_config;
 pub use shell::run_workflow_snapshot_with_authority_provider_and_cancellation;
+pub use shell::run_workflow_snapshot_with_progress;
