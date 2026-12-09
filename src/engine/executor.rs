@@ -1073,6 +1073,18 @@ fn value_to_json(value: &crate::engine::value::Value) -> serde_json::Value {
     }
 }
 
+pub(super) fn failed_step_result(
+    node_id: crate::engine::workflow::NodeId,
+    input_hash: ContentHash,
+    error: impl Into<String>,
+) -> StepResult {
+    StepResult {
+        node_id,
+        status: NodeStatus::Failed { error: error.into() },
+        input_hash,
+    }
+}
+
 // r[impl n8nclone.workflow_execution.runtime_registry.typed_output_contract]
 pub(super) fn completed_step_result(
     node_id: crate::engine::workflow::NodeId,
@@ -1087,11 +1099,7 @@ pub(super) fn completed_step_result(
             status: NodeStatus::Completed { outputs, cached },
             input_hash,
         },
-        Err(error) => StepResult {
-            node_id,
-            status: NodeStatus::Failed { error },
-            input_hash,
-        },
+        Err(error) => failed_step_result(node_id, input_hash, error),
     }
 }
 
@@ -1262,6 +1270,19 @@ pub(super) struct NodeExecution<'a> {
     pub(super) input_hash: Option<ContentHash>,
     pub(super) parent_run_id: Option<RunId>,
     pub(super) effect: EffectExecution<'a>,
+}
+
+struct ConfiguredNodeExecution<'a> {
+    workflow: &'a Workflow,
+    node: &'a Node,
+    node_id: crate::engine::workflow::NodeId,
+    config: &'a NodeConfig,
+    node_credentials: Option<&'a NodeCredentialRefs>,
+    inputs: &'a HashMap<PortId, crate::engine::value::Value>,
+    expression_context: &'a ExpressionContext,
+    input_hash: ContentHash,
+    parent_run_id: Option<RunId>,
+    effect: EffectExecution<'a>,
 }
 
 /// The executor.
@@ -1604,32 +1625,18 @@ impl Executor {
             parent_run_id,
             effect,
         } = execution;
-        let node = match workflow.graph.node(node_id) {
-            Some(n) => n,
-            None => {
-                return StepResult {
-                    node_id,
-                    status: NodeStatus::Failed {
-                        error: "node not found in graph".into(),
-                    },
-                    input_hash: ContentHash::from_bytes(b""),
-                };
-            }
+        let Some(node) = workflow.graph.node(node_id) else {
+            return failed_step_result(node_id, ContentHash::from_bytes(b""), "node not found in graph");
         };
 
         let fallback_input_hash = precomputed_input_hash.unwrap_or_else(|| input_values_hash(inputs));
 
-        let config = match workflow.node_config(node_id) {
-            Some(c) => c,
-            None => {
-                return StepResult {
-                    node_id,
-                    status: NodeStatus::Failed {
-                        error: format!("no config for node {:?} '{}'", node_id, node.label),
-                    },
-                    input_hash: fallback_input_hash,
-                };
-            }
+        let Some(config) = workflow.node_config(node_id) else {
+            return failed_step_result(
+                node_id,
+                fallback_input_hash,
+                format!("no config for node {:?} '{}'", node_id, node.label),
+            );
         };
         let node_credentials = workflow.node_credentials(node_id);
         let input_hash = precomputed_input_hash
@@ -1639,24 +1646,12 @@ impl Executor {
             && (workflow.construction_profile
                 || crate::authoring::construction::has_retained_construction_lineage(workflow))
         {
-            return StepResult {
-                node_id,
-                status: NodeStatus::Failed {
-                    error: "construction effects require admitted authority".to_owned(),
-                },
-                input_hash,
-            };
+            return failed_step_result(node_id, input_hash, "construction effects require admitted authority");
         }
         if let EffectExecution::Exact { binding, .. } = &effect
             && !authorized_binding_matches_node(binding, node_id, config)
         {
-            return StepResult {
-                node_id,
-                status: NodeStatus::Failed {
-                    error: AUTHORIZED_EFFECT_BINDING_MISMATCH.to_owned(),
-                },
-                input_hash,
-            };
+            return failed_step_result(node_id, input_hash, AUTHORIZED_EFFECT_BINDING_MISMATCH);
         }
 
         if let Some(step) = self
@@ -1674,6 +1669,36 @@ impl Executor {
 
         info!(node = %node.label, "executing node");
 
+        self.execute_configured_node(ConfiguredNodeExecution {
+            workflow,
+            node,
+            node_id,
+            config,
+            node_credentials,
+            inputs,
+            expression_context,
+            input_hash,
+            parent_run_id,
+            effect,
+        })
+        .await
+        .unwrap_or_else(|error| failed_step_result(node_id, input_hash, error))
+    }
+
+    async fn execute_configured_node(&self, ctx: ConfiguredNodeExecution<'_>) -> Result<StepResult, String> {
+        let ConfiguredNodeExecution {
+            workflow,
+            node,
+            node_id,
+            config,
+            node_credentials,
+            inputs,
+            expression_context,
+            input_hash,
+            parent_run_id,
+            effect,
+        } = ctx;
+
         match config {
             NodeConfig::Shell {
                 command,
@@ -1682,55 +1707,11 @@ impl Executor {
                 timeout_secs,
                 pipe_stdin,
             } => {
-                if let Err(error) = crate::authoring::construction::check_runtime(workflow) {
-                    return StepResult {
-                        node_id,
-                        status: NodeStatus::Failed {
-                            error: error.to_owned(),
-                        },
-                        input_hash,
-                    };
-                }
-                let output_ports = match shell_output_port_ids(node) {
-                    Ok(ports) => ports,
-                    Err(error) => {
-                        return StepResult {
-                            node_id,
-                            status: NodeStatus::Failed { error },
-                            input_hash,
-                        };
-                    }
-                };
-                let resolved_command = match resolve_config_string(command, expression_context) {
-                    Ok(value) => value,
-                    Err(error) => {
-                        return StepResult {
-                            node_id,
-                            status: NodeStatus::Failed { error },
-                            input_hash,
-                        };
-                    }
-                };
-                let resolved_cwd = match resolve_optional_config_string(cwd, expression_context) {
-                    Ok(value) => value,
-                    Err(error) => {
-                        return StepResult {
-                            node_id,
-                            status: NodeStatus::Failed { error },
-                            input_hash,
-                        };
-                    }
-                };
-                let (resolved_env, env_sensitive_fragments) = match resolve_config_map(env, expression_context) {
-                    Ok(value) => value,
-                    Err(error) => {
-                        return StepResult {
-                            node_id,
-                            status: NodeStatus::Failed { error },
-                            input_hash,
-                        };
-                    }
-                };
+                crate::authoring::construction::check_runtime(workflow).map_err(str::to_owned)?;
+                let output_ports = shell_output_port_ids(node)?;
+                let resolved_command = resolve_config_string(command, expression_context)?;
+                let resolved_cwd = resolve_optional_config_string(cwd, expression_context)?;
+                let (resolved_env, env_sensitive_fragments) = resolve_config_map(env, expression_context)?;
                 let mut sensitive_fragments = zeroize::Zeroizing::new(Vec::new());
                 sensitive_fragments.extend(resolved_command.sensitive_fragments.clone());
                 sensitive_fragments.extend(env_sensitive_fragments);
@@ -1753,7 +1734,7 @@ impl Executor {
                 } else {
                     None
                 };
-                let result = match effect {
+                let output = match effect {
                     EffectExecution::Exact { binding, dispatch } => {
                         let request = shell_process_recipe(
                             &shell_input,
@@ -1761,23 +1742,21 @@ impl Executor {
                             construction_backend,
                             node_credentials,
                             std::sync::Arc::clone(&self.credential_provider),
+                        )?;
+                        if !authorized_request_matches_payload(binding, request.payload()) {
+                            return Err(AUTHORIZED_EFFECT_REQUEST_MISMATCH.to_owned());
+                        }
+                        let runtime = crate::engine::effect::runtime::Adapters::new_with_cancellation(
+                            dispatch,
+                            self.http_client.as_ref(),
+                            &self.local_process,
+                            self.cancellation.as_ref(),
                         );
-                        request.and_then(|request| {
-                            if !authorized_request_matches_payload(binding, request.payload()) {
-                                return Err(AUTHORIZED_EFFECT_REQUEST_MISMATCH.to_owned());
-                            }
-                            let runtime = crate::engine::effect::runtime::Adapters::new_with_cancellation(
-                                dispatch,
-                                self.http_client.as_ref(),
-                                &self.local_process,
-                                self.cancellation.as_ref(),
-                            );
-                            let result = dispatch.dispatch(&runtime, binding.clone(), &request).map_err(dispatch_error);
-                            if request.cancellation_observed() {
-                                self.cancellation_observed.store(true, std::sync::atomic::Ordering::Release);
-                            }
-                            result
-                        })
+                        let result = dispatch.dispatch(&runtime, binding.clone(), &request).map_err(dispatch_error);
+                        if request.cancellation_observed() {
+                            self.cancellation_observed.store(true, std::sync::atomic::Ordering::Release);
+                        }
+                        result?
                     }
                     EffectExecution::Product(session) => {
                         let request = shell_process_recipe(
@@ -1786,117 +1765,84 @@ impl Executor {
                             construction_backend,
                             node_credentials,
                             std::sync::Arc::clone(&self.credential_provider),
-                        );
-                        let prepared = request.and_then(|request| {
+                        )?;
+                        let (binding, dispatch) = {
                             let mut session = session.lock();
-                            session
-                                .bind_effect(node_id, request.payload())
-                                .map(|binding| (request, binding, session.dispatch_handle()))
-                                .map_err(choregraph_execution_error)
-                        });
-                        match prepared {
-                            Ok((request, binding, dispatch)) => {
-                                let local_process = self.local_process.clone();
-                                let cancellation = std::sync::Arc::clone(&self.cancellation);
-                                match tokio::task::spawn_blocking(move || {
-                                    let http_client = NativeHttpClient;
-                                    let runtime = crate::engine::effect::runtime::Adapters::new_with_cancellation(
-                                        dispatch.as_ref(),
-                                        &http_client,
-                                        &local_process,
-                                        cancellation.as_ref(),
-                                    );
-                                    let result = dispatch.dispatch(&runtime, binding, &request).map_err(dispatch_error);
-                                    (result, request.cancellation_observed())
-                                })
-                                .await
-                                {
-                                    Ok((result, cancelled)) => {
-                                        if cancelled {
-                                            self.cancellation_observed
-                                                .store(true, std::sync::atomic::Ordering::Release);
-                                        }
-                                        result
-                                    }
-                                    Err(_) => Err(PROCESS_TASK_FAILURE_DIAGNOSTIC.to_owned()),
-                                }
-                            }
-                            Err(error) => Err(error),
+                            let binding =
+                                session.bind_effect(node_id, request.payload()).map_err(choregraph_execution_error)?;
+                            (binding, session.dispatch_handle())
+                        };
+                        let local_process = self.local_process.clone();
+                        let cancellation = std::sync::Arc::clone(&self.cancellation);
+                        let (result, cancelled) = tokio::task::spawn_blocking(move || {
+                            let http_client = NativeHttpClient;
+                            let runtime = crate::engine::effect::runtime::Adapters::new_with_cancellation(
+                                dispatch.as_ref(),
+                                &http_client,
+                                &local_process,
+                                cancellation.as_ref(),
+                            );
+                            let result = dispatch.dispatch(&runtime, binding, &request).map_err(dispatch_error);
+                            (result, request.cancellation_observed())
+                        })
+                        .await
+                        .map_err(|_| PROCESS_TASK_FAILURE_DIAGNOSTIC.to_owned())?;
+                        if cancelled {
+                            self.cancellation_observed.store(true, std::sync::atomic::Ordering::Release);
                         }
+                        result?
                     }
                     EffectExecution::Compatibility => {
-                        let subject = credentials::execution::node_subject(workflow, node_id).map_err(str::to_owned);
-                        let secrets = subject.and_then(|subject| {
-                            credentials::resolve_secret_env_in_context(
-                                node_credentials.unwrap_or(&NodeCredentialRefs::default()),
-                                self.credential_provider.as_ref(),
-                                &subject,
-                                credentials::CredentialDestination::ShellEnvironment,
-                                Some(self.cancellation.as_ref()),
-                            )
-                            // Credential errors carry opaque reference identity and
-                            // bounded provider diagnostics, never resolved values.
-                            .map_err(|error| error.to_string())
-                        });
-                        match secrets {
-                            Ok(mut secrets) => {
-                                sensitive_fragments.extend(std::mem::take(&mut secrets.secret_values));
-                                let merged_env = credentials::ResolvedSecretEnv {
-                                    env: merged_shell_env(&resolved_env, &secrets.env),
-                                    secret_values: Vec::new(),
-                                };
-                                execute_shell(
-                                    ShellExecutionInput {
-                                        environment: &merged_env.env,
-                                        ..shell_input
-                                    },
-                                    &self.local_process,
-                                    std::sync::Arc::clone(&self.cancellation),
-                                )
-                                .await
-                                .map_err(|error| {
-                                    if matches!(error, crate::agent_node::ProcessError::Cancelled) {
-                                        self.cancellation_observed.store(true, std::sync::atomic::Ordering::Release);
-                                    }
-                                    error.to_string()
-                                })
+                        let subject = credentials::execution::node_subject(workflow, node_id).map_err(str::to_owned)?;
+                        let mut secrets = credentials::resolve_secret_env_in_context(
+                            node_credentials.unwrap_or(&NodeCredentialRefs::default()),
+                            self.credential_provider.as_ref(),
+                            &subject,
+                            credentials::CredentialDestination::ShellEnvironment,
+                            Some(self.cancellation.as_ref()),
+                        )
+                        // Credential errors carry opaque reference identity and
+                        // bounded provider diagnostics, never resolved values.
+                        .map_err(|error| error.to_string())?;
+                        sensitive_fragments.extend(std::mem::take(&mut secrets.secret_values));
+                        let merged_env = credentials::ResolvedSecretEnv {
+                            env: merged_shell_env(&resolved_env, &secrets.env),
+                            secret_values: Vec::new(),
+                        };
+                        execute_shell(
+                            ShellExecutionInput {
+                                environment: &merged_env.env,
+                                ..shell_input
+                            },
+                            &self.local_process,
+                            std::sync::Arc::clone(&self.cancellation),
+                        )
+                        .await
+                        .map_err(|error| {
+                            if matches!(error, crate::agent_node::ProcessError::Cancelled) {
+                                self.cancellation_observed.store(true, std::sync::atomic::Ordering::Release);
                             }
-                            Err(error) => Err(error),
-                        }
+                            error.to_string()
+                        })?
                     }
                 };
 
-                match result {
-                    Ok(output)
-                        if self.require_successful_shells && output.status_code != Some(SHELL_SUCCESS_EXIT_CODE) =>
-                    {
-                        StepResult {
-                            node_id,
-                            status: NodeStatus::Failed {
-                                error: format!(
-                                    "shell command exited with status {}",
-                                    output.status_code.unwrap_or(UNKNOWN_EXIT_CODE)
-                                ),
-                            },
-                            input_hash,
-                        }
-                    }
-                    Ok(output) => completed_step_result(
-                        node_id,
-                        input_hash,
-                        node,
-                        shell_outputs_by_real_port(
-                            output_ports,
-                            redact_shell_outputs(shell_output_values(output), &sensitive_fragments),
-                        ),
-                        false,
-                    ),
-                    Err(error) => StepResult {
-                        node_id,
-                        status: NodeStatus::Failed { error },
-                        input_hash,
-                    },
+                if self.require_successful_shells && output.status_code != Some(SHELL_SUCCESS_EXIT_CODE) {
+                    return Err(format!(
+                        "shell command exited with status {}",
+                        output.status_code.unwrap_or(UNKNOWN_EXIT_CODE)
+                    ));
                 }
+                Ok(completed_step_result(
+                    node_id,
+                    input_hash,
+                    node,
+                    shell_outputs_by_real_port(
+                        output_ports,
+                        redact_shell_outputs(shell_output_values(output), &sensitive_fragments),
+                    ),
+                    false,
+                ))
             }
             NodeConfig::Http {
                 method,
@@ -1905,56 +1851,12 @@ impl Executor {
                 body,
                 timeout_secs,
             } => {
-                let output_ports = match http_output_port_ids(node) {
-                    Ok(ports) => ports,
-                    Err(error) => {
-                        return StepResult {
-                            node_id,
-                            status: NodeStatus::Failed { error },
-                            input_hash,
-                        };
-                    }
-                };
-                let resolved_method = match resolve_config_string(method, expression_context) {
-                    Ok(value) => value,
-                    Err(error) => {
-                        return StepResult {
-                            node_id,
-                            status: NodeStatus::Failed { error },
-                            input_hash,
-                        };
-                    }
-                };
-                let resolved_url = match resolve_config_string(url, expression_context) {
-                    Ok(value) => value,
-                    Err(error) => {
-                        return StepResult {
-                            node_id,
-                            status: NodeStatus::Failed { error },
-                            input_hash,
-                        };
-                    }
-                };
-                let (resolved_headers, _) = match resolve_config_map(headers, expression_context) {
-                    Ok(value) => value,
-                    Err(error) => {
-                        return StepResult {
-                            node_id,
-                            status: NodeStatus::Failed { error },
-                            input_hash,
-                        };
-                    }
-                };
-                let resolved_body = match resolve_optional_config_string(body, expression_context) {
-                    Ok(value) => value.map(|value| value.value),
-                    Err(error) => {
-                        return StepResult {
-                            node_id,
-                            status: NodeStatus::Failed { error },
-                            input_hash,
-                        };
-                    }
-                };
+                let output_ports = http_output_port_ids(node)?;
+                let resolved_method = resolve_config_string(method, expression_context)?;
+                let resolved_url = resolve_config_string(url, expression_context)?;
+                let (resolved_headers, _) = resolve_config_map(headers, expression_context)?;
+                let resolved_body =
+                    resolve_optional_config_string(body, expression_context)?.map(|value| value.value);
                 let request = http_request_plan(
                     node,
                     &resolved_method.value,
@@ -1969,82 +1871,60 @@ impl Executor {
                 {
                     self.http_client
                         .execute_with_cancellation(&request, Some(self.cancellation.as_ref()))
-                        .map_err(|error| error.to_string())
+                        .map_err(|error| error.to_string())?
                 } else {
-                    let recipe = match crate::engine::effect::runtime::credential::NetworkRecipe::new(
+                    let recipe = crate::engine::effect::runtime::credential::NetworkRecipe::new(
                         request,
                         node_credentials,
                         std::sync::Arc::clone(&self.credential_provider),
-                    ) {
-                        Ok(recipe) => recipe,
-                        Err(error) => {
-                            return StepResult {
-                                node_id,
-                                status: NodeStatus::Failed { error },
-                                input_hash,
-                            };
-                        }
-                    };
+                    )?;
                     match effect {
                         EffectExecution::Exact { binding, dispatch } => {
                             if !authorized_request_matches_payload(binding, recipe.payload()) {
-                                Err(AUTHORIZED_EFFECT_REQUEST_MISMATCH.to_owned())
-                            } else {
-                                let runtime = crate::engine::effect::runtime::Adapters::new_with_cancellation(
-                                    dispatch,
-                                    self.http_client.as_ref(),
-                                    &self.local_process,
-                                    self.cancellation.as_ref(),
-                                );
-                                dispatch.dispatch(&runtime, binding.clone(), &recipe).map_err(dispatch_error)
+                                return Err(AUTHORIZED_EFFECT_REQUEST_MISMATCH.to_owned());
                             }
+                            let runtime = crate::engine::effect::runtime::Adapters::new_with_cancellation(
+                                dispatch,
+                                self.http_client.as_ref(),
+                                &self.local_process,
+                                self.cancellation.as_ref(),
+                            );
+                            dispatch.dispatch(&runtime, binding.clone(), &recipe).map_err(dispatch_error)?
                         }
                         EffectExecution::Product(session) => {
-                            let prepared = {
+                            let (binding, dispatch) = {
                                 let mut session = session.lock();
-                                session
+                                let binding = session
                                     .bind_effect(node_id, recipe.payload())
-                                    .map(|binding| (binding, session.dispatch_handle()))
+                                    .map_err(choregraph_execution_error)?;
+                                (binding, session.dispatch_handle())
                             };
-                            match prepared {
-                                Ok((binding, dispatch)) => {
-                                    let runtime = crate::engine::effect::runtime::Adapters::new_with_cancellation(
-                                        dispatch.as_ref(),
-                                        self.http_client.as_ref(),
-                                        &self.local_process,
-                                        self.cancellation.as_ref(),
-                                    );
-                                    dispatch.dispatch(&runtime, binding, &recipe).map_err(dispatch_error)
-                                }
-                                Err(error) => Err(choregraph_execution_error(error)),
-                            }
+                            let runtime = crate::engine::effect::runtime::Adapters::new_with_cancellation(
+                                dispatch.as_ref(),
+                                self.http_client.as_ref(),
+                                &self.local_process,
+                                self.cancellation.as_ref(),
+                            );
+                            dispatch.dispatch(&runtime, binding, &recipe).map_err(dispatch_error)?
                         }
                         EffectExecution::Compatibility => {
-                            match credentials::execution::node_subject(workflow, node_id) {
-                                Ok(subject) => recipe.consume_for_embedding(
-                                    self.http_client.as_ref(),
-                                    self.cancellation.as_ref(),
-                                    &subject,
-                                ),
-                                Err(error) => Err(error.to_owned()),
-                            }
+                            let subject =
+                                credentials::execution::node_subject(workflow, node_id).map_err(str::to_owned)?;
+                            recipe.consume_for_embedding(
+                                self.http_client.as_ref(),
+                                self.cancellation.as_ref(),
+                                &subject,
+                            )?
                         }
                     }
                 };
-                match response {
-                    Ok(response) => completed_step_result(
-                        node_id,
-                        input_hash,
-                        node,
-                        http_outputs_by_real_port(output_ports, response),
-                        false,
-                    ),
-                    Err(error) => StepResult {
-                        node_id,
-                        status: NodeStatus::Failed { error },
-                        input_hash,
-                    },
-                }
+                Ok(completed_step_result(
+                    node_id,
+                    input_hash,
+                    node,
+                    http_outputs_by_real_port(output_ports, response),
+                    false,
+                ))
             }
             NodeConfig::File {
                 operation,
@@ -2053,48 +1933,13 @@ impl Executor {
                 overwrite,
                 allowed_roots,
             } => {
-                let output_ports = match file_output_port_ids(node) {
-                    Ok(ports) => ports,
-                    Err(error) => {
-                        return StepResult {
-                            node_id,
-                            status: NodeStatus::Failed { error },
-                            input_hash,
-                        };
-                    }
-                };
-                let resolved_path = match resolve_config_string(path, expression_context) {
-                    Ok(value) => value,
-                    Err(error) => {
-                        return StepResult {
-                            node_id,
-                            status: NodeStatus::Failed { error },
-                            input_hash,
-                        };
-                    }
-                };
-                let resolved_content = match resolve_optional_config_string(content, expression_context) {
-                    Ok(value) => value.map(|value| value.value),
-                    Err(error) => {
-                        return StepResult {
-                            node_id,
-                            status: NodeStatus::Failed { error },
-                            input_hash,
-                        };
-                    }
-                };
-                let mut resolved_roots = Vec::new();
+                let output_ports = file_output_port_ids(node)?;
+                let resolved_path = resolve_config_string(path, expression_context)?;
+                let resolved_content =
+                    resolve_optional_config_string(content, expression_context)?.map(|value| value.value);
+                let mut resolved_roots = Vec::with_capacity(allowed_roots.len());
                 for root in allowed_roots {
-                    match resolve_config_string(root, expression_context) {
-                        Ok(value) => resolved_roots.push(value.value),
-                        Err(error) => {
-                            return StepResult {
-                                node_id,
-                                status: NodeStatus::Failed { error },
-                                input_hash,
-                            };
-                        }
-                    }
+                    resolved_roots.push(resolve_config_string(root, expression_context)?.value);
                 }
                 let plan = file_operation_plan(
                     node,
@@ -2107,27 +1952,27 @@ impl Executor {
                 );
                 let result = match effect {
                     EffectExecution::Exact { binding, dispatch } => {
-                        authorized_file_request(&plan).and_then(|request| {
-                            let payload = crate::engine::effect::runtime::file_plan_identity(&request);
-                            if !authorized_request_matches_payload(binding, &payload) {
-                                return Err(AUTHORIZED_EFFECT_REQUEST_MISMATCH.to_owned());
-                            }
-                            let runtime = crate::engine::effect::runtime::Adapters::new(
-                                dispatch,
-                                self.http_client.as_ref(),
-                                &self.local_process,
-                            );
-                            dispatch
-                                .dispatch(&runtime, binding.clone(), &request)
-                                .map_err(dispatch_error)
-                                .and_then(authorized_file_output)
-                        })
+                        let request = authorized_file_request(&plan)?;
+                        let payload = crate::engine::effect::runtime::file_plan_identity(&request);
+                        if !authorized_request_matches_payload(binding, &payload) {
+                            return Err(AUTHORIZED_EFFECT_REQUEST_MISMATCH.to_owned());
+                        }
+                        let runtime = crate::engine::effect::runtime::Adapters::new(
+                            dispatch,
+                            self.http_client.as_ref(),
+                            &self.local_process,
+                        );
+                        authorized_file_output(
+                            dispatch.dispatch(&runtime, binding.clone(), &request).map_err(dispatch_error)?,
+                        )?
                     }
-                    EffectExecution::Product(session) => authorized_file_request(&plan).and_then(|request| {
+                    EffectExecution::Product(session) => {
+                        let request = authorized_file_request(&plan)?;
                         let payload = crate::engine::effect::runtime::file_plan_identity(&request);
                         let (binding, dispatch) = {
                             let mut session = session.lock();
-                            let binding = session.bind_effect(node_id, &payload).map_err(choregraph_execution_error)?;
+                            let binding =
+                                session.bind_effect(node_id, &payload).map_err(choregraph_execution_error)?;
                             (binding, session.dispatch_handle())
                         };
                         let runtime = crate::engine::effect::runtime::Adapters::new(
@@ -2135,155 +1980,51 @@ impl Executor {
                             self.http_client.as_ref(),
                             &self.local_process,
                         );
-                        dispatch
-                            .dispatch(&runtime, binding, &request)
-                            .map_err(dispatch_error)
-                            .and_then(authorized_file_output)
-                    }),
+                        authorized_file_output(
+                            dispatch.dispatch(&runtime, binding, &request).map_err(dispatch_error)?,
+                        )?
+                    }
                     EffectExecution::Compatibility => {
-                        self.file_system.execute(&plan).map_err(|error| error.to_string())
+                        self.file_system.execute(&plan).map_err(|error| error.to_string())?
                     }
                 };
-                match result {
-                    Ok(result) => completed_step_result(
-                        node_id,
-                        input_hash,
-                        node,
-                        file_outputs_by_real_port(output_ports, &resolved_path.value, result),
-                        false,
-                    ),
-                    Err(error) => StepResult {
-                        node_id,
-                        status: NodeStatus::Failed { error },
-                        input_hash,
-                    },
-                }
+                Ok(completed_step_result(
+                    node_id,
+                    input_hash,
+                    node,
+                    file_outputs_by_real_port(output_ports, &resolved_path.value, result),
+                    false,
+                ))
             }
             NodeConfig::ImageInput {
                 path,
                 allowed_roots,
                 max_bytes,
             } => {
-                let output_ports = match image_output_port_ids(node) {
-                    Ok(ports) => ports,
-                    Err(error) => {
-                        return StepResult {
-                            node_id,
-                            status: NodeStatus::Failed { error },
-                            input_hash,
-                        };
-                    }
-                };
-                let resolved_path = match resolve_config_string(path, expression_context) {
-                    Ok(value) => value,
-                    Err(error) => {
-                        return StepResult {
-                            node_id,
-                            status: NodeStatus::Failed { error },
-                            input_hash,
-                        };
-                    }
-                };
-                let resolved_roots = match resolve_config_list(allowed_roots, expression_context) {
-                    Ok(value) => value,
-                    Err(error) => {
-                        return StepResult {
-                            node_id,
-                            status: NodeStatus::Failed { error },
-                            input_hash,
-                        };
-                    }
-                };
+                let output_ports = image_output_port_ids(node)?;
+                let resolved_path = resolve_config_string(path, expression_context)?;
+                let resolved_roots = resolve_config_list(allowed_roots, expression_context)?;
                 let plan = crate::image_node::image_input_plan(&resolved_path.value, &resolved_roots, *max_bytes);
-                match self.image_io.load(&plan) {
-                    Ok(image) => completed_step_result(
-                        node_id,
-                        input_hash,
-                        node,
-                        image_outputs_by_real_port(output_ports, image),
-                        false,
-                    ),
-                    Err(error) => StepResult {
-                        node_id,
-                        status: NodeStatus::Failed {
-                            error: error.to_string(),
-                        },
-                        input_hash,
-                    },
-                }
+                let image = self.image_io.load(&plan).map_err(|error| error.to_string())?;
+                Ok(completed_step_result(
+                    node_id,
+                    input_hash,
+                    node,
+                    image_outputs_by_real_port(output_ports, image),
+                    false,
+                ))
             }
             NodeConfig::Agent(settings) => {
-                let output_ports = match agent_output_port_ids(node) {
-                    Ok(ports) => ports,
-                    Err(error) => {
-                        return StepResult {
-                            node_id,
-                            status: NodeStatus::Failed { error },
-                            input_hash,
-                        };
-                    }
-                };
-                let resolved_prompt = match resolve_config_string(&settings.prompt, expression_context) {
-                    Ok(value) => value,
-                    Err(error) => {
-                        return StepResult {
-                            node_id,
-                            status: NodeStatus::Failed { error },
-                            input_hash,
-                        };
-                    }
-                };
-                let resolved_model_hint = match resolve_optional_config_string(&settings.model_hint, expression_context)
-                {
-                    Ok(value) => value.map(|value| value.value),
-                    Err(error) => {
-                        return StepResult {
-                            node_id,
-                            status: NodeStatus::Failed { error },
-                            input_hash,
-                        };
-                    }
-                };
-                let resolved_tool_policy = match resolve_config_string(&settings.tool_policy, expression_context) {
-                    Ok(value) => value.value,
-                    Err(error) => {
-                        return StepResult {
-                            node_id,
-                            status: NodeStatus::Failed { error },
-                            input_hash,
-                        };
-                    }
-                };
-                let resolved_context_refs = match resolve_config_list(&settings.context_refs, expression_context) {
-                    Ok(value) => value,
-                    Err(error) => {
-                        return StepResult {
-                            node_id,
-                            status: NodeStatus::Failed { error },
-                            input_hash,
-                        };
-                    }
-                };
-                let resolved_cwd = match resolve_optional_config_string(&settings.cwd, expression_context) {
-                    Ok(value) => value.map(|value| value.value),
-                    Err(error) => {
-                        return StepResult {
-                            node_id,
-                            status: NodeStatus::Failed { error },
-                            input_hash,
-                        };
-                    }
-                };
-                let resolved_session = match resolve_optional_config_string(&settings.session, expression_context) {
-                    Ok(value) => value.map(|value| value.value),
-                    Err(error) => {
-                        return StepResult {
-                            node_id,
-                            status: NodeStatus::Failed { error },
-                            input_hash,
-                        };
-                    }
-                };
+                let output_ports = agent_output_port_ids(node)?;
+                let resolved_prompt = resolve_config_string(&settings.prompt, expression_context)?;
+                let resolved_model_hint =
+                    resolve_optional_config_string(&settings.model_hint, expression_context)?.map(|value| value.value);
+                let resolved_tool_policy = resolve_config_string(&settings.tool_policy, expression_context)?.value;
+                let resolved_context_refs = resolve_config_list(&settings.context_refs, expression_context)?;
+                let resolved_cwd =
+                    resolve_optional_config_string(&settings.cwd, expression_context)?.map(|value| value.value);
+                let resolved_session =
+                    resolve_optional_config_string(&settings.session, expression_context)?.map(|value| value.value);
                 let request = agent_request_from_settings(
                     settings,
                     resolved_prompt.value,
@@ -2295,14 +2036,14 @@ impl Executor {
                     inputs,
                 );
                 let response = match effect {
-                    EffectExecution::Exact { binding, dispatch } => agent_node::authority::Recipe::new(
-                        request,
-                        self.agent_adapter.as_ref(),
-                        node_credentials,
-                        std::sync::Arc::clone(&self.credential_provider),
-                        self.cancellation.as_ref(),
-                    )
-                    .and_then(|recipe| {
+                    EffectExecution::Exact { binding, dispatch } => {
+                        let recipe = agent_node::authority::Recipe::new(
+                            request,
+                            self.agent_adapter.as_ref(),
+                            node_credentials,
+                            std::sync::Arc::clone(&self.credential_provider),
+                            self.cancellation.as_ref(),
+                        )?;
                         if !authorized_request_matches_payload(binding, recipe.payload()) {
                             return Err(AUTHORIZED_EFFECT_REQUEST_MISMATCH.to_owned());
                         }
@@ -2312,20 +2053,21 @@ impl Executor {
                             &self.local_process,
                             self.cancellation.as_ref(),
                         );
-                        dispatch.dispatch(&runtime, binding.clone(), &recipe).map_err(dispatch_error)
-                    }),
-                    EffectExecution::Product(session) => agent_node::authority::Recipe::new(
-                        request,
-                        self.agent_adapter.as_ref(),
-                        node_credentials,
-                        std::sync::Arc::clone(&self.credential_provider),
-                        self.cancellation.as_ref(),
-                    )
-                    .and_then(|recipe| {
+                        dispatch.dispatch(&runtime, binding.clone(), &recipe).map_err(dispatch_error)?
+                    }
+                    EffectExecution::Product(session) => {
+                        let recipe = agent_node::authority::Recipe::new(
+                            request,
+                            self.agent_adapter.as_ref(),
+                            node_credentials,
+                            std::sync::Arc::clone(&self.credential_provider),
+                            self.cancellation.as_ref(),
+                        )?;
                         let (binding, dispatch) = {
                             let mut session = session.lock();
-                            let binding =
-                                session.bind_effect(node_id, recipe.payload()).map_err(choregraph_execution_error)?;
+                            let binding = session
+                                .bind_effect(node_id, recipe.payload())
+                                .map_err(choregraph_execution_error)?;
                             (binding, session.dispatch_handle())
                         };
                         let runtime = crate::engine::effect::runtime::Adapters::new_with_cancellation(
@@ -2334,65 +2076,43 @@ impl Executor {
                             &self.local_process,
                             self.cancellation.as_ref(),
                         );
-                        dispatch.dispatch(&runtime, binding, &recipe).map_err(dispatch_error)
-                    }),
-                    EffectExecution::Compatibility => credentials::execution::node_subject(workflow, node_id)
-                        .map_err(str::to_owned)
-                        .and_then(|subject| {
-                            credentials::resolve_secret_env_in_context(
-                                node_credentials.unwrap_or(&NodeCredentialRefs::default()),
-                                self.credential_provider.as_ref(),
-                                &subject,
-                                credentials::CredentialDestination::AgentEnvironment,
-                                Some(self.cancellation.as_ref()),
-                            )
-                            .map_err(|error| error.to_string())
-                        })
-                        .and_then(|mut resolved| {
-                            let context = agent_node::ExecutionContext::new(std::mem::take(&mut resolved.env));
-                            agent_node::authority::execute_redacted(
-                                self.agent_adapter.as_ref(),
-                                &request,
-                                &context,
-                                Some(self.cancellation.as_ref()),
-                            )
-                            .map_err(|error| error.to_string())
-                        }),
+                        dispatch.dispatch(&runtime, binding, &recipe).map_err(dispatch_error)?
+                    }
+                    EffectExecution::Compatibility => {
+                        let subject = credentials::execution::node_subject(workflow, node_id).map_err(str::to_owned)?;
+                        let mut resolved = credentials::resolve_secret_env_in_context(
+                            node_credentials.unwrap_or(&NodeCredentialRefs::default()),
+                            self.credential_provider.as_ref(),
+                            &subject,
+                            credentials::CredentialDestination::AgentEnvironment,
+                            Some(self.cancellation.as_ref()),
+                        )
+                        .map_err(|error| error.to_string())?;
+                        let context = agent_node::ExecutionContext::new(std::mem::take(&mut resolved.env));
+                        agent_node::authority::execute_redacted(
+                            self.agent_adapter.as_ref(),
+                            &request,
+                            &context,
+                            Some(self.cancellation.as_ref()),
+                        )
+                        .map_err(|error| error.to_string())?
+                    }
                 };
-                match response {
-                    Ok(response) => match agent_node::validate_response_mode(&response, settings.output_mode) {
-                        Ok(()) => completed_step_result(
-                            node_id,
-                            input_hash,
-                            node,
-                            agent_outputs_by_real_port(output_ports, response),
-                            false,
-                        ),
-                        Err(error) => StepResult {
-                            node_id,
-                            status: NodeStatus::Failed {
-                                error: error.to_string(),
-                            },
-                            input_hash,
-                        },
-                    },
-                    Err(error) => StepResult {
-                        node_id,
-                        status: NodeStatus::Failed { error },
-                        input_hash,
-                    },
-                }
+                agent_node::validate_response_mode(&response, settings.output_mode).map_err(|error| error.to_string())?;
+                Ok(completed_step_result(
+                    node_id,
+                    input_hash,
+                    node,
+                    agent_outputs_by_real_port(output_ports, response),
+                    false,
+                ))
             }
             NodeConfig::Operation(plan) => {
-                let Some(output_port) = node.output_ports.first().map(|port| port.id) else {
-                    return StepResult {
-                        node_id,
-                        status: NodeStatus::Failed {
-                            error: "operation node output port is missing".to_string(),
-                        },
-                        input_hash,
-                    };
-                };
+                let output_port = node
+                    .output_ports
+                    .first()
+                    .map(|port| port.id)
+                    .ok_or_else(|| "operation node output port is missing".to_string())?;
                 let operation_context = if crate::render::operation::uses_runtime(plan) {
                     let authority_run = match &effect {
                         EffectExecution::Product(session) => Some(session.lock().run_identity().as_str().to_string()),
@@ -2413,22 +2133,12 @@ impl Executor {
                 } else {
                     None
                 };
-                let request = match crate::operation::runtime::prepare_process_request(
+                let request = crate::operation::runtime::prepare_process_request(
                     plan,
                     self.credential_provider.as_ref(),
                     operation_context.as_ref(),
-                ) {
-                    Ok(request) => request,
-                    Err(observation) => {
-                        return StepResult {
-                            node_id,
-                            status: NodeStatus::Failed {
-                                error: observation.diagnostic,
-                            },
-                            input_hash,
-                        };
-                    }
-                };
+                )
+                .map_err(|observation| observation.diagnostic)?;
                 let payload = crate::engine::effect::runtime::process_plan_identity(&request.process);
                 let dispatched = match effect {
                     EffectExecution::Exact { binding, dispatch } => {
@@ -2465,125 +2175,58 @@ impl Executor {
                     (crate::operation::runtime::ObservationClass::Completed, Some(output)) => {
                         let mut outputs = HashMap::new();
                         outputs.insert(output_port, crate::engine::value::Value::from_json(output));
-                        completed_step_result(node_id, input_hash, node, outputs, false)
+                        Ok(completed_step_result(node_id, input_hash, node, outputs, false))
                     }
-                    _ => StepResult {
-                        node_id,
-                        status: NodeStatus::Failed {
-                            error: observation.diagnostic,
-                        },
-                        input_hash,
-                    },
+                    _ => Err(observation.diagnostic),
                 }
             }
             NodeConfig::Condition(config) => {
                 let value = first_input_value(inputs);
                 let matched_labels = control_flow::evaluate_condition(config, value);
-                completed_step_result(
+                Ok(completed_step_result(
                     node_id,
                     input_hash,
                     node,
                     condition_outputs_by_real_port(node, &matched_labels, value),
                     false,
-                )
+                ))
             }
             NodeConfig::Merge(config) => {
-                let decision = match control_flow::merge_decision(config, merge_inputs_by_label(node, inputs)) {
-                    Ok(decision) => decision,
-                    Err(error) => {
-                        return StepResult {
-                            node_id,
-                            status: NodeStatus::Failed {
-                                error: error.to_string(),
-                            },
-                            input_hash,
-                        };
-                    }
-                };
+                let decision = control_flow::merge_decision(config, merge_inputs_by_label(node, inputs))
+                    .map_err(|error| error.to_string())?;
                 if !decision.ready {
-                    return StepResult {
+                    return Ok(StepResult {
                         node_id,
                         status: NodeStatus::Skipped,
                         input_hash,
-                    };
+                    });
                 }
-                completed_step_result(
+                Ok(completed_step_result(
                     node_id,
                     input_hash,
                     node,
                     merge_outputs_by_real_port(node, config.policy, decision.selected),
                     false,
-                )
+                ))
             }
             NodeConfig::Subworkflow(config) => {
-                if let Err(error) =
-                    control_flow::validate_subworkflow_admission(config, std::slice::from_ref(&workflow.meta.name))
-                {
-                    return StepResult {
-                        node_id,
-                        status: NodeStatus::Failed {
-                            error: error.to_string(),
-                        },
-                        input_hash,
-                    };
-                }
-                let Some(parent_run_id) = parent_run_id else {
-                    return StepResult {
-                        node_id,
-                        status: NodeStatus::Failed {
-                            error: "subworkflow execution requires a parent run identity".to_string(),
-                        },
-                        input_hash,
-                    };
-                };
-                let invocation = match crate::engine::child::build_invocation(
-                    &workflow.meta.name,
-                    parent_run_id,
-                    node,
-                    config,
-                    inputs,
-                ) {
-                    Ok(invocation) => invocation,
-                    Err(error) => {
-                        return StepResult {
-                            node_id,
-                            status: NodeStatus::Failed {
-                                error: error.to_string(),
-                            },
-                            input_hash,
-                        };
-                    }
-                };
-                let execution = match self.subworkflow_runner_shell.execute(&invocation).await {
-                    Ok(execution) => execution,
-                    Err(error) => {
-                        return StepResult {
-                            node_id,
-                            status: NodeStatus::Failed {
-                                error: error.to_string(),
-                            },
-                            input_hash,
-                        };
-                    }
-                };
-                match crate::engine::child::validate_and_map_execution(node, config, &invocation, execution) {
-                    Ok(outputs) => completed_step_result(node_id, input_hash, node, outputs, false),
-                    Err(error) => StepResult {
-                        node_id,
-                        status: NodeStatus::Failed {
-                            error: error.to_string(),
-                        },
-                        input_hash,
-                    },
-                }
+                control_flow::validate_subworkflow_admission(config, std::slice::from_ref(&workflow.meta.name))
+                    .map_err(|error| error.to_string())?;
+                let parent_run_id =
+                    parent_run_id.ok_or_else(|| "subworkflow execution requires a parent run identity".to_string())?;
+                let invocation =
+                    crate::engine::child::build_invocation(&workflow.meta.name, parent_run_id, node, config, inputs)
+                        .map_err(|error| error.to_string())?;
+                let execution = self
+                    .subworkflow_runner_shell
+                    .execute(&invocation)
+                    .await
+                    .map_err(|error| error.to_string())?;
+                let outputs = crate::engine::child::validate_and_map_execution(node, config, &invocation, execution)
+                    .map_err(|error| error.to_string())?;
+                Ok(completed_step_result(node_id, input_hash, node, outputs, false))
             }
-            NodeConfig::Approval(_) => StepResult {
-                node_id,
-                status: NodeStatus::Failed {
-                    error: APPROVAL_REQUIRES_DURABLE_SHELL.to_owned(),
-                },
-                input_hash,
-            },
+            NodeConfig::Approval(_) => Err(APPROVAL_REQUIRES_DURABLE_SHELL.to_owned()),
         }
     }
 

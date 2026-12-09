@@ -1549,31 +1549,23 @@ fn run_runs_command(app_config: &config::AppConfig, args: &RunsCommandArgs) -> E
 
 const RUN_DETAILS_TABLE: redb::TableDefinition<u64, &[u8]> = redb::TableDefinition::new("run_details");
 
+const REDACTED_ERROR_CODE_RULES: &[(&[&str], &str)] = &[
+    (&["authorityunavailable", "authority-unavailable"], "authority_unavailable"),
+    (&["authoritydenied", "authority-denied"], "authority_denied"),
+    (&["unknownroot", "unknown-root"], "unknown_root"),
+    (&["invalidpath", "invalid-path"], "invalid_path"),
+    (&["adapterrejected", "adapter-rejected"], "adapter_rejected"),
+    (&["timed out", "timeout"], "timeout"),
+    (&["exit", "non-zero", "nonzero"], "exit_nonzero"),
+    (&["validation", "invalid", "missing", "expression"], "validation_error"),
+];
+
 fn classify_redacted_error_code(error: &str) -> &'static str {
     let lower = error.to_ascii_lowercase();
-    if lower.contains("authorityunavailable") || lower.contains("authority-unavailable") {
-        "authority_unavailable"
-    } else if lower.contains("authoritydenied") || lower.contains("authority-denied") {
-        "authority_denied"
-    } else if lower.contains("unknownroot") || lower.contains("unknown-root") {
-        "unknown_root"
-    } else if lower.contains("invalidpath") || lower.contains("invalid-path") {
-        "invalid_path"
-    } else if lower.contains("adapterrejected") || lower.contains("adapter-rejected") {
-        "adapter_rejected"
-    } else if lower.contains("timed out") || lower.contains("timeout") {
-        "timeout"
-    } else if lower.contains("exit") || lower.contains("non-zero") || lower.contains("nonzero") {
-        "exit_nonzero"
-    } else if lower.contains("validation")
-        || lower.contains("invalid")
-        || lower.contains("missing")
-        || lower.contains("expression")
-    {
-        "validation_error"
-    } else {
-        "execution_error"
-    }
+    REDACTED_ERROR_CODE_RULES
+        .iter()
+        .find_map(|(patterns, code)| patterns.iter().any(|pattern| lower.contains(pattern)).then_some(*code))
+        .unwrap_or("execution_error")
 }
 
 fn load_run_node_error_codes_readonly(
@@ -2073,47 +2065,76 @@ async fn execute_headless_run(
     Some(result)
 }
 
-async fn run_headless_command(app_config: &config::AppConfig, catalog_root: &Path, args: &RunCommandArgs) -> ExitCode {
+fn print_json_pretty<T: serde::Serialize>(label: &str, value: &T) -> ExitCode {
+    match serde_json::to_string_pretty(value) {
+        Ok(rendered) => {
+            println!("{rendered}");
+            ExitCode::SUCCESS
+        }
+        Err(error) => {
+            eprintln!("{label} failed: {error}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn finish_cli_result(label: &str, result: Result<ExitCode, String>) -> ExitCode {
+    match result {
+        Ok(code) => code,
+        Err(error) => {
+            eprintln!("{label} failed: {error}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+struct PreparedHeadlessRun<'a> {
+    env_overrides: Vec<(String, String)>,
+    root_bindings: std::collections::BTreeMap<String, PathBuf>,
+    search_attributes: lattice_core::SearchAttributes,
+    inputs: Option<ReadInputs<'a>>,
+    workflow_inputs_blake3: String,
+    store: Store,
+}
+
+fn prepare_headless_run<'a>(
+    app_config: &config::AppConfig,
+    catalog_root: &'a Path,
+    args: &RunCommandArgs,
+) -> Result<PreparedHeadlessRun<'a>, String> {
     if args.record_cassette.is_some() && args.replay_cassette.is_some() {
-        eprintln!("Run failed: --record-cassette and --replay-cassette cannot be used together");
-        return ExitCode::FAILURE;
+        return Err("--record-cassette and --replay-cassette cannot be used together".to_string());
     }
-    let env_overrides = match parse_env_overrides(&args.env) {
-        Ok(overrides) => overrides,
-        Err(error) => {
-            eprintln!("Run failed: {error}");
-            return ExitCode::FAILURE;
-        }
-    };
-    let root_bindings = match parse_root_bindings(&args.root) {
-        Ok(bindings) => bindings,
-        Err(error) => {
-            eprintln!("Run failed: {error}");
-            return ExitCode::FAILURE;
-        }
-    };
+    let env_overrides = parse_env_overrides(&args.env)?;
+    let root_bindings = parse_root_bindings(&args.root)?;
     if !root_bindings.is_empty() && !args.allow_local_effects {
-        eprintln!("Run failed: --root requires --allow-local-effects");
-        return ExitCode::FAILURE;
+        return Err("--root requires --allow-local-effects".to_string());
     }
-    let search_attributes = match parse_search_attributes(&args.attr) {
-        Ok(attrs) => attrs,
-        Err(error) => {
-            eprintln!("Run failed: {error}");
-            return ExitCode::FAILURE;
-        }
-    };
+    let search_attributes = parse_search_attributes(&args.attr)?;
     // Read inputs before opening the store, so a refused input file never holds its lock.
-    let inputs = match args.input.read(catalog_root) {
-        Ok(inputs) => inputs,
-        Err(error) => {
-            eprintln!("Run failed: {error}");
-            return ExitCode::FAILURE;
-        }
-    };
+    let inputs = args.input.read(catalog_root).map_err(|error| error.to_string())?;
     let workflow_inputs_blake3 = compute_workflow_inputs_blake3(inputs.as_ref(), &env_overrides);
-    let store = match open_store(app_config) {
-        Ok(store) => store,
+    let store = open_store(app_config).map_err(|error| error.to_string())?;
+    Ok(PreparedHeadlessRun {
+        env_overrides,
+        root_bindings,
+        search_attributes,
+        inputs,
+        workflow_inputs_blake3,
+        store,
+    })
+}
+
+async fn run_headless_command(app_config: &config::AppConfig, catalog_root: &Path, args: &RunCommandArgs) -> ExitCode {
+    let PreparedHeadlessRun {
+        env_overrides,
+        root_bindings,
+        search_attributes,
+        inputs,
+        workflow_inputs_blake3,
+        store,
+    } = match prepare_headless_run(app_config, catalog_root, args) {
+        Ok(prepared) => prepared,
         Err(error) => {
             eprintln!("Run failed: {error}");
             return ExitCode::FAILURE;
@@ -2260,171 +2281,115 @@ async fn run_workflow_command(app_config: &config::AppConfig, args: &WorkflowCom
 }
 
 fn run_workflow_list_command(app_config: &config::AppConfig, output: RunOutputFormat) -> ExitCode {
-    let store = match open_store(app_config) {
-        Ok(store) => store,
-        Err(error) => {
-            eprintln!("Workflow list failed: {error}");
-            return ExitCode::FAILURE;
+    finish_cli_result("Workflow list", (|| -> Result<ExitCode, String> {
+        let store = open_store(app_config).map_err(|error| error.to_string())?;
+        let mut names = store.list_workflows().map_err(|error| error.to_string())?;
+        names.sort();
+        let mut entries = Vec::with_capacity(names.len());
+        for name in names {
+            let Some(workflow) = store.load_workflow(&name).map_err(|error| format!("for '{name}': {error}"))? else {
+                continue;
+            };
+            let revision = orchestration::workflow_revision(&workflow).map_err(|error| format!("for '{name}': {error}"))?;
+            let content_hash = revision.content_hash.to_string();
+            entries.push(WorkflowListEntry {
+                name: workflow.meta.name,
+                workflow_revision: format!("blake3:{content_hash}"),
+                content_hash,
+                node_count: workflow.graph.node_count(),
+                edge_count: workflow.graph.edges().len(),
+            });
         }
-    };
-    let mut names = match store.list_workflows() {
-        Ok(names) => names,
-        Err(error) => {
-            eprintln!("Workflow list failed: {error}");
-            return ExitCode::FAILURE;
-        }
-    };
-    names.sort();
-    let mut entries = Vec::with_capacity(names.len());
-    for name in names {
-        let workflow = match store.load_workflow(&name) {
-            Ok(Some(workflow)) => workflow,
-            Ok(None) => continue,
-            Err(error) => {
-                eprintln!("Workflow list failed for '{name}': {error}");
-                return ExitCode::FAILURE;
-            }
-        };
-        let revision = match orchestration::workflow_revision(&workflow) {
-            Ok(revision) => revision,
-            Err(error) => {
-                eprintln!("Workflow list failed for '{name}': {error}");
-                return ExitCode::FAILURE;
-            }
-        };
-        let content_hash = revision.content_hash.to_string();
-        entries.push(WorkflowListEntry {
-            name: workflow.meta.name,
-            workflow_revision: format!("blake3:{content_hash}"),
-            content_hash,
-            node_count: workflow.graph.node_count(),
-            edge_count: workflow.graph.edges().len(),
-        });
-    }
-    match output {
-        RunOutputFormat::Text => {
-            if entries.is_empty() {
-                println!("No saved workflows");
-            } else {
-                for entry in &entries {
-                    println!(
-                        "{} | {} | {} nodes | {} edges",
-                        entry.name, entry.workflow_revision, entry.node_count, entry.edge_count,
-                    );
+        Ok(match output {
+            RunOutputFormat::Text => {
+                if entries.is_empty() {
+                    println!("No saved workflows");
+                } else {
+                    for entry in &entries {
+                        println!(
+                            "{} | {} | {} nodes | {} edges",
+                            entry.name, entry.workflow_revision, entry.node_count, entry.edge_count,
+                        );
+                    }
                 }
-            }
-            ExitCode::SUCCESS
-        }
-        RunOutputFormat::Json => match serde_json::to_string_pretty(&entries) {
-            Ok(rendered) => {
-                println!("{rendered}");
                 ExitCode::SUCCESS
             }
-            Err(error) => {
-                eprintln!("Workflow list failed: {error}");
-                ExitCode::FAILURE
-            }
-        },
-    }
+            RunOutputFormat::Json => print_json_pretty("Workflow list", &entries),
+        })
+    })())
 }
 
 fn run_workflow_show_command(app_config: &config::AppConfig, name: &str, output: RunOutputFormat) -> ExitCode {
-    let store = match open_store(app_config) {
-        Ok(store) => store,
-        Err(error) => {
-            eprintln!("Workflow show failed: {error}");
-            return ExitCode::FAILURE;
-        }
-    };
-    let workflow = match store.load_workflow(name) {
-        Ok(Some(workflow)) => workflow,
-        Ok(None) => {
-            eprintln!("Workflow show failed: workflow not found: {name}");
-            return ExitCode::FAILURE;
-        }
-        Err(error) => {
-            eprintln!("Workflow show failed: {error}");
-            return ExitCode::FAILURE;
-        }
-    };
-    let revision = match orchestration::workflow_revision(&workflow) {
-        Ok(revision) => revision,
-        Err(error) => {
-            eprintln!("Workflow show failed: {error}");
-            return ExitCode::FAILURE;
-        }
-    };
-    let content_hash = revision.content_hash.to_string();
-    let mut port_owners = std::collections::HashMap::new();
-    let mut nodes: Vec<WorkflowShowNode> = workflow
-        .graph
-        .nodes()
-        .map(|node| {
-            for port in &node.input_ports {
-                port_owners.insert(port.id, node.id.0);
-            }
-            for port in &node.output_ports {
-                port_owners.insert(port.id, node.id.0);
-            }
-            WorkflowShowNode {
-                id: node.id.0,
-                label: node.label.clone(),
-                kind: workflow
-                    .node_config(node.id)
-                    .map_or("unknown", node_config_kind_label),
-            }
-        })
-        .collect();
-    nodes.sort_by_key(|node| node.id);
-    let edges: Vec<WorkflowShowEdge> = workflow
-        .graph
-        .edges()
-        .iter()
-        .map(|edge| WorkflowShowEdge {
-            from_node: port_owners.get(&edge.source).copied().unwrap_or(0),
-            from_port: edge.source.0,
-            to_node: port_owners.get(&edge.target).copied().unwrap_or(0),
-            to_port: edge.target.0,
-        })
-        .collect();
-    let report = WorkflowShowReport {
-        name: workflow.meta.name.clone(),
-        workflow_revision: format!("blake3:{content_hash}"),
-        content_hash,
-        node_count: nodes.len(),
-        edge_count: edges.len(),
-        nodes,
-        edges,
-    };
-    match output {
-        RunOutputFormat::Text => {
-            println!("name: {}", report.name);
-            println!("workflow_revision: {}", report.workflow_revision);
-            println!("content_hash: {}", report.content_hash);
-            println!("nodes: {}", report.node_count);
-            for node in &report.nodes {
-                println!("  node {} | {} | {}", node.id, node.kind, node.label);
-            }
-            println!("edges: {}", report.edge_count);
-            for edge in &report.edges {
-                println!(
-                    "  edge {}:{} -> {}:{}",
-                    edge.from_node, edge.from_port, edge.to_node, edge.to_port,
-                );
-            }
-            ExitCode::SUCCESS
-        }
-        RunOutputFormat::Json => match serde_json::to_string_pretty(&report) {
-            Ok(rendered) => {
-                println!("{rendered}");
+    finish_cli_result("Workflow show", (|| -> Result<ExitCode, String> {
+        let store = open_store(app_config).map_err(|error| error.to_string())?;
+        let workflow = store
+            .load_workflow(name)
+            .map_err(|error| error.to_string())?
+            .ok_or_else(|| format!("workflow not found: {name}"))?;
+        let revision = orchestration::workflow_revision(&workflow).map_err(|error| error.to_string())?;
+        let content_hash = revision.content_hash.to_string();
+        let mut port_owners = std::collections::HashMap::new();
+        let mut nodes: Vec<WorkflowShowNode> = workflow
+            .graph
+            .nodes()
+            .map(|node| {
+                for port in &node.input_ports {
+                    port_owners.insert(port.id, node.id.0);
+                }
+                for port in &node.output_ports {
+                    port_owners.insert(port.id, node.id.0);
+                }
+                WorkflowShowNode {
+                    id: node.id.0,
+                    label: node.label.clone(),
+                    kind: workflow
+                        .node_config(node.id)
+                        .map_or("unknown", node_config_kind_label),
+                }
+            })
+            .collect();
+        nodes.sort_by_key(|node| node.id);
+        let edges: Vec<WorkflowShowEdge> = workflow
+            .graph
+            .edges()
+            .iter()
+            .map(|edge| WorkflowShowEdge {
+                from_node: port_owners.get(&edge.source).copied().unwrap_or(0),
+                from_port: edge.source.0,
+                to_node: port_owners.get(&edge.target).copied().unwrap_or(0),
+                to_port: edge.target.0,
+            })
+            .collect();
+        let report = WorkflowShowReport {
+            name: workflow.meta.name.clone(),
+            workflow_revision: format!("blake3:{content_hash}"),
+            content_hash,
+            node_count: nodes.len(),
+            edge_count: edges.len(),
+            nodes,
+            edges,
+        };
+        Ok(match output {
+            RunOutputFormat::Text => {
+                println!("name: {}", report.name);
+                println!("workflow_revision: {}", report.workflow_revision);
+                println!("content_hash: {}", report.content_hash);
+                println!("nodes: {}", report.node_count);
+                for node in &report.nodes {
+                    println!("  node {} | {} | {}", node.id, node.kind, node.label);
+                }
+                println!("edges: {}", report.edge_count);
+                for edge in &report.edges {
+                    println!(
+                        "  edge {}:{} -> {}:{}",
+                        edge.from_node, edge.from_port, edge.to_node, edge.to_port,
+                    );
+                }
                 ExitCode::SUCCESS
             }
-            Err(error) => {
-                eprintln!("Workflow show failed: {error}");
-                ExitCode::FAILURE
-            }
-        },
-    }
+            RunOutputFormat::Json => print_json_pretty("Workflow show", &report),
+        })
+    })())
 }
 
 fn print_headless_run_error(error: &headless::HeadlessRunError) {
@@ -2675,35 +2640,17 @@ fn scheduler_occurrence_failure(message: &str) -> ExitCode {
 
 // r[impl n8nclone.tui_ux.triggers.manage]
 fn run_triggers_command(app_config: &config::AppConfig, args: &TriggersCommandArgs) -> ExitCode {
-    let store = match open_store(app_config) {
-        Ok(store) => store,
-        Err(error) => {
-            eprintln!("Triggers failed: {error}");
-            return ExitCode::FAILURE;
-        }
-    };
-    match &args.command {
-        TriggerCliCommand::List => match store.list_triggers() {
-            Ok(triggers) => {
-                print!("{}", render_trigger_list(&triggers));
-                ExitCode::SUCCESS
+    finish_cli_result("Triggers", (|| -> Result<ExitCode, String> {
+        let store = open_store(app_config).map_err(|error| error.to_string())?;
+        let rendered = match &args.command {
+            TriggerCliCommand::List => render_trigger_list(&store.list_triggers().map_err(|error| error.to_string())?),
+            TriggerCliCommand::History { limit } => {
+                render_trigger_history(&store.list_trigger_runs(*limit).map_err(|error| error.to_string())?)
             }
-            Err(error) => {
-                eprintln!("Triggers failed: {error}");
-                ExitCode::FAILURE
-            }
-        },
-        TriggerCliCommand::History { limit } => match store.list_trigger_runs(*limit) {
-            Ok(records) => {
-                print!("{}", render_trigger_history(&records));
-                ExitCode::SUCCESS
-            }
-            Err(error) => {
-                eprintln!("Triggers failed: {error}");
-                ExitCode::FAILURE
-            }
-        },
-    }
+        };
+        print!("{rendered}");
+        Ok(ExitCode::SUCCESS)
+    })())
 }
 
 fn render_trigger_list(triggers: &[TriggerDefinition]) -> String {
@@ -3802,61 +3749,38 @@ fn run_runs_list_command(
     where_filters: &[String],
     output: RunOutputFormat,
 ) -> ExitCode {
-    let filters = match parse_where_filters(where_filters) {
-        Ok(filters) => filters,
-        Err(error) => {
-            eprintln!("Runs list failed: {error}");
-            return ExitCode::FAILURE;
-        }
-    };
-    let records = match lattice::temporal_control::open_shared_database_read_only(&app_config.data_dir) {
-        Ok(None) => Vec::new(),
-        Ok(Some(ro_db)) => {
-            match lattice::temporal_control::SignalQueryStore::query_runs_where_clauses_read_only(
+    finish_cli_result("Runs list", (|| -> Result<ExitCode, String> {
+        let filters = parse_where_filters(where_filters)?;
+        let records = match lattice::temporal_control::open_shared_database_read_only(&app_config.data_dir)
+            .map_err(|error| error.to_string())?
+        {
+            None => Vec::new(),
+            Some(ro_db) => lattice::temporal_control::SignalQueryStore::query_runs_where_clauses_read_only(
                 &ro_db,
                 &filters,
-            ) {
-                Ok(records) => records,
-                Err(error) => {
-                    eprintln!("Runs list failed: {error}");
-                    return ExitCode::FAILURE;
+            )
+            .map_err(|error| error.to_string())?,
+        };
+        Ok(match output {
+            RunOutputFormat::Text => {
+                if records.is_empty() {
+                    println!("No matching runs");
+                } else {
+                    for record in &records {
+                        println!(
+                            "run {} | {} | {} | attrs={}",
+                            record.run_id,
+                            record.workflow_name,
+                            record.status,
+                            serde_json::to_string(&record.search_attributes).unwrap_or_else(|_| "{}".to_string()),
+                        );
+                    }
                 }
-            }
-        }
-        Err(error) => {
-            eprintln!("Runs list failed: {error}");
-            return ExitCode::FAILURE;
-        }
-    };
-
-    match output {
-        RunOutputFormat::Text => {
-            if records.is_empty() {
-                println!("No matching runs");
-            } else {
-                for record in &records {
-                    println!(
-                        "run {} | {} | {} | attrs={}",
-                        record.run_id,
-                        record.workflow_name,
-                        record.status,
-                        serde_json::to_string(&record.search_attributes).unwrap_or_else(|_| "{}".to_string()),
-                    );
-                }
-            }
-            ExitCode::SUCCESS
-        }
-        RunOutputFormat::Json => match serde_json::to_string_pretty(&records) {
-            Ok(rendered) => {
-                println!("{rendered}");
                 ExitCode::SUCCESS
             }
-            Err(error) => {
-                eprintln!("Runs list failed: {error}");
-                ExitCode::FAILURE
-            }
-        },
-    }
+            RunOutputFormat::Json => print_json_pretty("Runs list", &records),
+        })
+    })())
 }
 
 fn run_runs_signal_command(

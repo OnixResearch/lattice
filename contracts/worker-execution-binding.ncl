@@ -13,7 +13,20 @@ let enforcements = ["logical-fence-only", "backend-acknowledged", "backend-fence
 let has_only = fun allowed record => std.array.all (fun field => std.array.elem field allowed) (std.record.fields record) in
 let has_all = fun required record => std.array.all (fun field => std.record.has_field field record) required in
 let is_shape = fun fields value => std.is_record value && has_only fields value && has_all fields value in
+let is_record_with = fun allowed required schema value =>
+  std.is_record value && has_only allowed value && has_all required value && value.schema == schema
+in
+let is_optional_field = fun field check value =>
+  !(std.record.has_field field value) || check (std.record.get field value)
+in
 let is_variant = fun value => std.is_record value && std.record.has_field "kind" value in
+let is_tagged_variant = fun unit_kind data_kind data_fields data_check value =>
+  is_variant value
+  && (
+    (value.kind == unit_kind && is_shape ["kind"] value)
+    || (value.kind == data_kind && is_shape (["kind"] @ data_fields) value && data_check value)
+  )
+in
 
 let is_token = fun value =>
   std.is_string value
@@ -42,27 +55,15 @@ let is_accelerator = fun value =>
   && std.array.elem value.minimum_enforcement enforcements
 in
 
-let is_compute_requirement = fun value =>
-  is_variant value
-  && (
-    (value.kind == "host_local" && is_shape ["kind"] value)
-    || (
-      value.kind == "provider_execution"
-      && is_shape ["kind", "direct_accelerator"] value
-      && (value.direct_accelerator == null || is_accelerator value.direct_accelerator)
-    )
-  )
-in
+let is_compute_requirement = is_tagged_variant "host_local" "provider_execution" ["direct_accelerator"] (fun value =>
+  value.direct_accelerator == null || is_accelerator value.direct_accelerator
+) in
 
 let is_route_names = fun names => is_bounded 8 names && std.array.all is_token names && is_distinct names in
 
-let is_model_requirement = fun value =>
-  is_variant value
-  && (
-    (value.kind == "no_model" && is_shape ["kind"] value)
-    || (value.kind == "routes" && is_shape ["kind", "names"] value && is_route_names value.names)
-  )
-in
+let is_model_requirement = is_tagged_variant "no_model" "routes" ["names"] (fun value =>
+  is_route_names value.names
+) in
 
 let is_route = fun route => is_shape ["name", "route_identity"] route && is_token route.name && is_reference route.route_identity in
 let is_routes = fun routes =>
@@ -71,28 +72,16 @@ let is_routes = fun routes =>
   && is_distinct (std.array.map (fun route => route.name) routes)
 in
 
-let is_compute_declaration = fun value =>
-  is_variant value
-  && (
-    (value.kind == "host_local" && is_shape ["kind"] value)
-    || (
-      value.kind == "provider_allocation"
-      && is_shape ["kind", "allocation_id", "host_id", "consumer_id", "owner_generation"] value
-      && is_token value.allocation_id
-      && is_token value.host_id
-      && is_token value.consumer_id
-      && is_positive value.owner_generation
-    )
-  )
-in
+let is_compute_declaration = is_tagged_variant "host_local" "provider_allocation" ["allocation_id", "host_id", "consumer_id", "owner_generation"] (fun value =>
+  is_token value.allocation_id
+  && is_token value.host_id
+  && is_token value.consumer_id
+  && is_positive value.owner_generation
+) in
 
-let is_route_declaration = fun value =>
-  is_variant value
-  && (
-    (value.kind == "no_model" && is_shape ["kind"] value)
-    || (value.kind == "routes" && is_shape ["kind", "routes"] value && is_routes value.routes)
-  )
-in
+let is_route_declaration = is_tagged_variant "no_model" "routes" ["routes"] (fun value =>
+  is_routes value.routes
+) in
 
 let is_declaration = fun value =>
   is_shape ["schema", "compute", "model_routes"] value
@@ -126,41 +115,25 @@ let is_name = fun value =>
 in
 
 # A declared set is nonempty, bounded and distinct; `unavailable` offers none.
-let is_name_set = fun value =>
-  is_variant value
-  && (
-    (value.kind == "unavailable" && is_shape ["kind"] value)
-    || (
-      value.kind == "declared"
-      && is_shape ["kind", "names"] value
-      && is_bounded 32 value.names
-      && std.array.all is_name value.names
-      && is_distinct value.names
-    )
-  )
-in
+let is_name_set = is_tagged_variant "unavailable" "declared" ["names"] (fun value =>
+  is_bounded 32 value.names && std.array.all is_name value.names && is_distinct value.names
+) in
 
 # An absent set stays undeclared, which inventory reports as unknown.
 let is_capability = fun value =>
-  std.is_record value
-  && has_only ["schema", "definition", "task_families", "tools"] value
-  && has_all ["schema", "definition"] value
-  && value.schema == "lattice.worker-capability.v1"
+  is_record_with ["schema", "definition", "task_families", "tools"] ["schema", "definition"] "lattice.worker-capability.v1" value
   && is_name value.definition
-  && (!(std.record.has_field "task_families" value) || is_name_set value.task_families)
-  && (!(std.record.has_field "tools" value) || is_name_set value.tools)
+  && is_optional_field "task_families" is_name_set value
+  && is_optional_field "tools" is_name_set value
 in
 
 let is_configuration = fun value =>
-  std.is_record value
-  && has_only ["schema", "worker_compute", "worker_model", "execution_binding", "worker_capability"] value
-  && has_all ["schema", "worker_compute", "worker_model", "execution_binding"] value
-  && value.schema == "lattice.worker-execution-binding.v1"
+  is_record_with ["schema", "worker_compute", "worker_model", "execution_binding", "worker_capability"] ["schema", "worker_compute", "worker_model", "execution_binding"] "lattice.worker-execution-binding.v1" value
   && is_compute_requirement value.worker_compute
   && is_model_requirement value.worker_model
   && is_declaration value.execution_binding
   && is_consistent value
-  && (!(std.record.has_field "worker_capability" value) || is_capability value.worker_capability)
+  && is_optional_field "worker_capability" is_capability value
 in
 
 {

@@ -19,32 +19,36 @@ let ExactSchema = std.contract.from_predicate (fun value =>
   value == "lattice.workflow-transport-profile.v1"
 ) in
 
-let NonEmptyUsers = std.contract.from_predicate (fun value =>
+let NonEmptySortedIds = fun max_count max_inclusive => std.contract.from_predicate (fun value =>
   if !std.is_array value then false else
   let state = std.array.fold_left
-    (fun state user_id => {
+    (fun state item => {
       valid = state.valid
-        && std.is_number user_id
-        && user_id >= 0
-        && user_id <= MaximumUserId
-        && (state.previous == null || state.previous < user_id),
-      previous = user_id,
+        && std.is_number item
+        && item >= 0
+        && item <= max_inclusive
+        && (state.previous == null || state.previous < item),
+      previous = item,
     })
     { valid = true, previous = null }
     value in
   std.array.length value > 0
-  && std.array.length value <= MaximumAllowedUsers
+  && std.array.length value <= max_count
   && state.valid
 ) in
 
+let NonEmptyUsers = NonEmptySortedIds MaximumAllowedUsers MaximumUserId in
+
+let TransportNonClaims = [
+  "transport admission does not prove workflow correctness",
+  "transport peer identity does not prove peer intent",
+  "transport acceptance does not prove an operation executed",
+  "transport response does not prove an external effect succeeded",
+  "transport checks do not establish production deployment",
+] in
+
 let RequiredNonClaims = std.contract.from_predicate (fun value =>
-  value == [
-    "transport admission does not prove workflow correctness",
-    "transport peer identity does not prove peer intent",
-    "transport acceptance does not prove an operation executed",
-    "transport response does not prove an external effect succeeded",
-    "transport checks do not establish production deployment",
-  ]
+  value == TransportNonClaims
 ) in
 
 let TransportLimits = {
@@ -67,35 +71,13 @@ let VsockPort = std.contract.from_predicate (fun value =>
   std.is_number value && value > 0 && value < VsockAny
 ) in
 
-let NonEmptyCids = std.contract.from_predicate (fun value =>
-  if !std.is_array value then false else
-  let state = std.array.fold_left
-    (fun state cid => {
-      valid = state.valid
-        && std.is_number cid
-        && cid >= 0
-        && cid < VsockAny
-        && (state.previous == null || state.previous < cid),
-      previous = cid,
-    })
-    { valid = true, previous = null }
-    value in
-  std.array.length value > 0
-  && std.array.length value <= MaximumAllowedCids
-  && state.valid
-) in
+let NonEmptyCids = NonEmptySortedIds MaximumAllowedCids (VsockAny - 1) in
 
 let RequiredNonClaimsIncluded = std.contract.from_predicate (fun value =>
   std.is_array value
   && std.array.all
     (fun required => std.array.elem required value)
-    [
-      "transport admission does not prove workflow correctness",
-      "transport peer identity does not prove peer intent",
-      "transport acceptance does not prove an operation executed",
-      "transport response does not prove an external effect succeeded",
-      "transport checks do not establish production deployment",
-    ]
+    TransportNonClaims
 ) in
 
 let VsockPeerPolicy = {

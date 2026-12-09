@@ -203,7 +203,7 @@ fn strictly_ordered<T: Ord>(values: &[T]) -> bool {
     ordered_with(values, |previous, current| previous < current)
 }
 
-fn ordered_with<T>(values: &[T], compare: impl Fn(&T, &T) -> bool) -> bool {
+pub(super) fn ordered_with<T>(values: &[T], compare: impl Fn(&T, &T) -> bool) -> bool {
     let mut values = values.iter();
     let Some(mut previous) = values.next() else {
         return true;

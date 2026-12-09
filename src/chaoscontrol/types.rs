@@ -10,6 +10,108 @@
 //! and malformed BLAKE3 digests unrepresentable inside decoded requests and
 //! observed receipts.
 
+macro_rules! impl_validated_str_traits {
+    ($name:ident) => {
+        impl std::fmt::Display for $name {
+            fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str(self.as_str())
+            }
+        }
+
+        impl AsRef<str> for $name {
+            fn as_ref(&self) -> &str {
+                self.as_str()
+            }
+        }
+
+        impl std::str::FromStr for $name {
+            type Err = super::Error;
+
+            fn from_str(raw: &str) -> Result<Self, Self::Err> {
+                Self::parse(raw)
+            }
+        }
+
+        impl TryFrom<&str> for $name {
+            type Error = super::Error;
+
+            fn try_from(raw: &str) -> Result<Self, Self::Error> {
+                Self::parse(raw)
+            }
+        }
+
+        impl TryFrom<String> for $name {
+            type Error = super::Error;
+
+            fn try_from(raw: String) -> Result<Self, Self::Error> {
+                Self::parse(&raw)
+            }
+        }
+
+        impl serde::Serialize for $name {
+            fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+            where
+                S: serde::Serializer,
+            {
+                serializer.serialize_str(self.as_str())
+            }
+        }
+
+        impl<'de> serde::Deserialize<'de> for $name {
+            fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+            where
+                D: serde::Deserializer<'de>,
+            {
+                let raw = <String as serde::Deserialize>::deserialize(deserializer)?;
+                Self::parse(&raw).map_err(serde::de::Error::custom)
+            }
+        }
+    };
+}
+
+macro_rules! impl_bounded_u64_traits {
+    ($name:ident) => {
+        impl std::fmt::Display for $name {
+            fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                write!(formatter, "{}", self.0)
+            }
+        }
+
+        impl TryFrom<u64> for $name {
+            type Error = super::Error;
+
+            fn try_from(value: u64) -> Result<Self, Self::Error> {
+                Self::new(value)
+            }
+        }
+
+        impl From<$name> for u64 {
+            fn from(value: $name) -> Self {
+                value.0
+            }
+        }
+
+        impl serde::Serialize for $name {
+            fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+            where
+                S: serde::Serializer,
+            {
+                serializer.serialize_u64(self.0)
+            }
+        }
+
+        impl<'de> serde::Deserialize<'de> for $name {
+            fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+            where
+                D: serde::Deserializer<'de>,
+            {
+                let value = <u64 as serde::Deserialize>::deserialize(deserializer)?;
+                Self::new(value).map_err(serde::de::Error::custom)
+            }
+        }
+    };
+}
+
 /// Lexically normalized, non-root absolute path bounded by [`super::route::MAX_PATH_BYTES`]
 /// with no control characters, `.` segments, `..` traversal, trailing slashes, or
 /// platform prefixes.
@@ -91,66 +193,13 @@ impl NormalizedAbsPath {
     }
 }
 
-impl std::fmt::Display for NormalizedAbsPath {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str(&self.0)
-    }
-}
-
-impl AsRef<str> for NormalizedAbsPath {
-    fn as_ref(&self) -> &str {
-        &self.0
-    }
-}
-
 impl AsRef<std::path::Path> for NormalizedAbsPath {
     fn as_ref(&self) -> &std::path::Path {
         self.as_path()
     }
 }
 
-impl std::str::FromStr for NormalizedAbsPath {
-    type Err = super::Error;
-
-    fn from_str(raw: &str) -> Result<Self, Self::Err> {
-        Self::parse(raw)
-    }
-}
-
-impl TryFrom<&str> for NormalizedAbsPath {
-    type Error = super::Error;
-
-    fn try_from(raw: &str) -> Result<Self, Self::Error> {
-        Self::parse(raw)
-    }
-}
-
-impl TryFrom<String> for NormalizedAbsPath {
-    type Error = super::Error;
-
-    fn try_from(raw: String) -> Result<Self, Self::Error> {
-        Self::parse(&raw)
-    }
-}
-
-impl serde::Serialize for NormalizedAbsPath {
-    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: serde::Serializer,
-    {
-        serializer.serialize_str(&self.0)
-    }
-}
-
-impl<'de> serde::Deserialize<'de> for NormalizedAbsPath {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        let raw = <String as serde::Deserialize>::deserialize(deserializer)?;
-        Self::parse(&raw).map_err(serde::de::Error::custom)
-    }
-}
+impl_validated_str_traits!(NormalizedAbsPath);
 
 /// Validated `repeatability_gate` workload identifier (`1..=MAX_WORKLOAD_BYTES`,
 /// not `.` or `..`, ASCII alphanumeric plus `.`, `_`, `-`).
@@ -197,60 +246,7 @@ impl WorkloadName {
     }
 }
 
-impl std::fmt::Display for WorkloadName {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str(&self.0)
-    }
-}
-
-impl AsRef<str> for WorkloadName {
-    fn as_ref(&self) -> &str {
-        &self.0
-    }
-}
-
-impl std::str::FromStr for WorkloadName {
-    type Err = super::Error;
-
-    fn from_str(raw: &str) -> Result<Self, Self::Err> {
-        Self::parse(raw)
-    }
-}
-
-impl TryFrom<&str> for WorkloadName {
-    type Error = super::Error;
-
-    fn try_from(raw: &str) -> Result<Self, Self::Error> {
-        Self::parse(raw)
-    }
-}
-
-impl TryFrom<String> for WorkloadName {
-    type Error = super::Error;
-
-    fn try_from(raw: String) -> Result<Self, Self::Error> {
-        Self::parse(&raw)
-    }
-}
-
-impl serde::Serialize for WorkloadName {
-    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: serde::Serializer,
-    {
-        serializer.serialize_str(&self.0)
-    }
-}
-
-impl<'de> serde::Deserialize<'de> for WorkloadName {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        let raw = <String as serde::Deserialize>::deserialize(deserializer)?;
-        Self::parse(&raw).map_err(serde::de::Error::custom)
-    }
-}
+impl_validated_str_traits!(WorkloadName);
 
 /// Validated non-empty extra kernel command line bounded by
 /// [`super::route::MAX_EXTRA_CMDLINE_BYTES`] with no NUL, CR, LF, or other
@@ -295,60 +291,7 @@ impl ValidatedExtraCmdline {
     }
 }
 
-impl std::fmt::Display for ValidatedExtraCmdline {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str(&self.0)
-    }
-}
-
-impl AsRef<str> for ValidatedExtraCmdline {
-    fn as_ref(&self) -> &str {
-        &self.0
-    }
-}
-
-impl std::str::FromStr for ValidatedExtraCmdline {
-    type Err = super::Error;
-
-    fn from_str(raw: &str) -> Result<Self, Self::Err> {
-        Self::parse(raw)
-    }
-}
-
-impl TryFrom<&str> for ValidatedExtraCmdline {
-    type Error = super::Error;
-
-    fn try_from(raw: &str) -> Result<Self, Self::Error> {
-        Self::parse(raw)
-    }
-}
-
-impl TryFrom<String> for ValidatedExtraCmdline {
-    type Error = super::Error;
-
-    fn try_from(raw: String) -> Result<Self, Self::Error> {
-        Self::parse(&raw)
-    }
-}
-
-impl serde::Serialize for ValidatedExtraCmdline {
-    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: serde::Serializer,
-    {
-        serializer.serialize_str(&self.0)
-    }
-}
-
-impl<'de> serde::Deserialize<'de> for ValidatedExtraCmdline {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        let raw = <String as serde::Deserialize>::deserialize(deserializer)?;
-        Self::parse(&raw).map_err(serde::de::Error::custom)
-    }
-}
+impl_validated_str_traits!(ValidatedExtraCmdline);
 
 /// Validated guest VM memory budget in MiB (`MIN_MEMORY_MB..=MAX_MEMORY_MB`).
 ///
@@ -397,44 +340,7 @@ impl BoundedMemoryMb {
     }
 }
 
-impl std::fmt::Display for BoundedMemoryMb {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(formatter, "{}", self.0)
-    }
-}
-
-impl TryFrom<u64> for BoundedMemoryMb {
-    type Error = super::Error;
-
-    fn try_from(value: u64) -> Result<Self, Self::Error> {
-        Self::new(value)
-    }
-}
-
-impl From<BoundedMemoryMb> for u64 {
-    fn from(value: BoundedMemoryMb) -> Self {
-        value.0
-    }
-}
-
-impl serde::Serialize for BoundedMemoryMb {
-    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: serde::Serializer,
-    {
-        serializer.serialize_u64(self.0)
-    }
-}
-
-impl<'de> serde::Deserialize<'de> for BoundedMemoryMb {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        let value = <u64 as serde::Deserialize>::deserialize(deserializer)?;
-        Self::new(value).map_err(serde::de::Error::custom)
-    }
-}
+impl_bounded_u64_traits!(BoundedMemoryMb);
 
 /// Validated explorer frontier size cap (`MIN_MAX_FRONTIER..=MAX_MAX_FRONTIER`).
 ///
@@ -471,44 +377,7 @@ impl BoundedMaxFrontier {
     }
 }
 
-impl std::fmt::Display for BoundedMaxFrontier {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(formatter, "{}", self.0)
-    }
-}
-
-impl TryFrom<u64> for BoundedMaxFrontier {
-    type Error = super::Error;
-
-    fn try_from(value: u64) -> Result<Self, Self::Error> {
-        Self::new(value)
-    }
-}
-
-impl From<BoundedMaxFrontier> for u64 {
-    fn from(value: BoundedMaxFrontier) -> Self {
-        value.0
-    }
-}
-
-impl serde::Serialize for BoundedMaxFrontier {
-    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: serde::Serializer,
-    {
-        serializer.serialize_u64(self.0)
-    }
-}
-
-impl<'de> serde::Deserialize<'de> for BoundedMaxFrontier {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        let value = <u64 as serde::Deserialize>::deserialize(deserializer)?;
-        Self::new(value).map_err(serde::de::Error::custom)
-    }
-}
+impl_bounded_u64_traits!(BoundedMaxFrontier);
 
 /// Validated guest VM cluster size (`MIN_VMS..=MAX_VMS`).
 ///
@@ -544,44 +413,7 @@ impl BoundedVmCount {
     }
 }
 
-impl std::fmt::Display for BoundedVmCount {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(formatter, "{}", self.0)
-    }
-}
-
-impl TryFrom<u64> for BoundedVmCount {
-    type Error = super::Error;
-
-    fn try_from(value: u64) -> Result<Self, Self::Error> {
-        Self::new(value)
-    }
-}
-
-impl From<BoundedVmCount> for u64 {
-    fn from(value: BoundedVmCount) -> Self {
-        value.0
-    }
-}
-
-impl serde::Serialize for BoundedVmCount {
-    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: serde::Serializer,
-    {
-        serializer.serialize_u64(self.0)
-    }
-}
-
-impl<'de> serde::Deserialize<'de> for BoundedVmCount {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        let value = <u64 as serde::Deserialize>::deserialize(deserializer)?;
-        Self::new(value).map_err(serde::de::Error::custom)
-    }
-}
+impl_bounded_u64_traits!(BoundedVmCount);
 
 /// Validated 64-character lowercase hexadecimal BLAKE3 digest (`[0-9a-f]{64}`).
 ///
@@ -637,60 +469,7 @@ impl Blake3Hex {
     }
 }
 
-impl std::fmt::Display for Blake3Hex {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str(&self.0)
-    }
-}
-
-impl AsRef<str> for Blake3Hex {
-    fn as_ref(&self) -> &str {
-        &self.0
-    }
-}
-
-impl std::str::FromStr for Blake3Hex {
-    type Err = super::Error;
-
-    fn from_str(raw: &str) -> Result<Self, Self::Err> {
-        Self::parse(raw)
-    }
-}
-
-impl TryFrom<&str> for Blake3Hex {
-    type Error = super::Error;
-
-    fn try_from(raw: &str) -> Result<Self, Self::Error> {
-        Self::parse(raw)
-    }
-}
-
-impl TryFrom<String> for Blake3Hex {
-    type Error = super::Error;
-
-    fn try_from(raw: String) -> Result<Self, Self::Error> {
-        Self::parse(&raw)
-    }
-}
-
-impl serde::Serialize for Blake3Hex {
-    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: serde::Serializer,
-    {
-        serializer.serialize_str(&self.0)
-    }
-}
-
-impl<'de> serde::Deserialize<'de> for Blake3Hex {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        let raw = <String as serde::Deserialize>::deserialize(deserializer)?;
-        Self::parse(&raw).map_err(serde::de::Error::custom)
-    }
-}
+impl_validated_str_traits!(Blake3Hex);
 
 /// Canonical pinned BLAKE3 content identity (`b3:<64 lowercase hex chars>`)
 /// composed over a validated [`Blake3Hex`] digest.
@@ -752,60 +531,7 @@ impl PinnedBlake3Identity {
     }
 }
 
-impl std::fmt::Display for PinnedBlake3Identity {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str(&self.canonical)
-    }
-}
-
-impl AsRef<str> for PinnedBlake3Identity {
-    fn as_ref(&self) -> &str {
-        &self.canonical
-    }
-}
-
-impl std::str::FromStr for PinnedBlake3Identity {
-    type Err = super::Error;
-
-    fn from_str(raw: &str) -> Result<Self, Self::Err> {
-        Self::parse(raw)
-    }
-}
-
-impl TryFrom<&str> for PinnedBlake3Identity {
-    type Error = super::Error;
-
-    fn try_from(raw: &str) -> Result<Self, Self::Error> {
-        Self::parse(raw)
-    }
-}
-
-impl TryFrom<String> for PinnedBlake3Identity {
-    type Error = super::Error;
-
-    fn try_from(raw: String) -> Result<Self, Self::Error> {
-        Self::parse(&raw)
-    }
-}
-
-impl serde::Serialize for PinnedBlake3Identity {
-    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: serde::Serializer,
-    {
-        serializer.serialize_str(&self.canonical)
-    }
-}
-
-impl<'de> serde::Deserialize<'de> for PinnedBlake3Identity {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        let raw = <String as serde::Deserialize>::deserialize(deserializer)?;
-        Self::parse(&raw).map_err(serde::de::Error::custom)
-    }
-}
+impl_validated_str_traits!(PinnedBlake3Identity);
 
 /// Validated witness for the exact `chaoscontrol.run-summary.v1` receipt schema.
 ///
@@ -852,60 +578,7 @@ impl RunSummarySchemaV1 {
     }
 }
 
-impl std::fmt::Display for RunSummarySchemaV1 {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str(self.as_str())
-    }
-}
-
-impl AsRef<str> for RunSummarySchemaV1 {
-    fn as_ref(&self) -> &str {
-        self.as_str()
-    }
-}
-
-impl std::str::FromStr for RunSummarySchemaV1 {
-    type Err = super::Error;
-
-    fn from_str(raw: &str) -> Result<Self, Self::Err> {
-        Self::parse(raw)
-    }
-}
-
-impl TryFrom<&str> for RunSummarySchemaV1 {
-    type Error = super::Error;
-
-    fn try_from(raw: &str) -> Result<Self, Self::Error> {
-        Self::parse(raw)
-    }
-}
-
-impl TryFrom<String> for RunSummarySchemaV1 {
-    type Error = super::Error;
-
-    fn try_from(raw: String) -> Result<Self, Self::Error> {
-        Self::parse(&raw)
-    }
-}
-
-impl serde::Serialize for RunSummarySchemaV1 {
-    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: serde::Serializer,
-    {
-        serializer.serialize_str(self.as_str())
-    }
-}
-
-impl<'de> serde::Deserialize<'de> for RunSummarySchemaV1 {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        let raw = <String as serde::Deserialize>::deserialize(deserializer)?;
-        Self::parse(&raw).map_err(serde::de::Error::custom)
-    }
-}
+impl_validated_str_traits!(RunSummarySchemaV1);
 
 /// Validated witness for the exact `chaoscontrol.explorer-repeatability-gate.v1`
 /// receipt schema.
@@ -942,60 +615,7 @@ impl RepeatabilityGateSchemaV1 {
     }
 }
 
-impl std::fmt::Display for RepeatabilityGateSchemaV1 {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str(self.as_str())
-    }
-}
-
-impl AsRef<str> for RepeatabilityGateSchemaV1 {
-    fn as_ref(&self) -> &str {
-        self.as_str()
-    }
-}
-
-impl std::str::FromStr for RepeatabilityGateSchemaV1 {
-    type Err = super::Error;
-
-    fn from_str(raw: &str) -> Result<Self, Self::Err> {
-        Self::parse(raw)
-    }
-}
-
-impl TryFrom<&str> for RepeatabilityGateSchemaV1 {
-    type Error = super::Error;
-
-    fn try_from(raw: &str) -> Result<Self, Self::Error> {
-        Self::parse(raw)
-    }
-}
-
-impl TryFrom<String> for RepeatabilityGateSchemaV1 {
-    type Error = super::Error;
-
-    fn try_from(raw: String) -> Result<Self, Self::Error> {
-        Self::parse(&raw)
-    }
-}
-
-impl serde::Serialize for RepeatabilityGateSchemaV1 {
-    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: serde::Serializer,
-    {
-        serializer.serialize_str(self.as_str())
-    }
-}
-
-impl<'de> serde::Deserialize<'de> for RepeatabilityGateSchemaV1 {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        let raw = <String as serde::Deserialize>::deserialize(deserializer)?;
-        Self::parse(&raw).map_err(serde::de::Error::custom)
-    }
-}
+impl_validated_str_traits!(RepeatabilityGateSchemaV1);
 
 /// Closed exploration strategy accepted by `chaoscontrol-explore run --mode`
 /// and emitted in `chaoscontrol.run-summary.v1` and repeatability receipts.
@@ -1235,44 +855,7 @@ impl BoundedCampaignSeeds {
     }
 }
 
-impl std::fmt::Display for BoundedCampaignSeeds {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(formatter, "{}", self.0)
-    }
-}
-
-impl TryFrom<u64> for BoundedCampaignSeeds {
-    type Error = super::Error;
-
-    fn try_from(value: u64) -> Result<Self, Self::Error> {
-        Self::new(value)
-    }
-}
-
-impl From<BoundedCampaignSeeds> for u64 {
-    fn from(value: BoundedCampaignSeeds) -> Self {
-        value.0
-    }
-}
-
-impl serde::Serialize for BoundedCampaignSeeds {
-    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: serde::Serializer,
-    {
-        serializer.serialize_u64(self.0)
-    }
-}
-
-impl<'de> serde::Deserialize<'de> for BoundedCampaignSeeds {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        let value = <u64 as serde::Deserialize>::deserialize(deserializer)?;
-        Self::new(value).map_err(serde::de::Error::custom)
-    }
-}
+impl_bounded_u64_traits!(BoundedCampaignSeeds);
 
 /// Closed helical scenario family accepted by `chaoscontrol-explore --scenario`
 /// and emitted in `chaoscontrol.campaign-summary.v1`.
@@ -1552,60 +1135,7 @@ impl CampaignSummarySchemaV1 {
     }
 }
 
-impl std::fmt::Display for CampaignSummarySchemaV1 {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str(self.as_str())
-    }
-}
-
-impl AsRef<str> for CampaignSummarySchemaV1 {
-    fn as_ref(&self) -> &str {
-        self.as_str()
-    }
-}
-
-impl std::str::FromStr for CampaignSummarySchemaV1 {
-    type Err = super::Error;
-
-    fn from_str(raw: &str) -> Result<Self, Self::Err> {
-        Self::parse(raw)
-    }
-}
-
-impl TryFrom<&str> for CampaignSummarySchemaV1 {
-    type Error = super::Error;
-
-    fn try_from(raw: &str) -> Result<Self, Self::Error> {
-        Self::parse(raw)
-    }
-}
-
-impl TryFrom<String> for CampaignSummarySchemaV1 {
-    type Error = super::Error;
-
-    fn try_from(raw: String) -> Result<Self, Self::Error> {
-        Self::parse(&raw)
-    }
-}
-
-impl serde::Serialize for CampaignSummarySchemaV1 {
-    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: serde::Serializer,
-    {
-        serializer.serialize_str(self.as_str())
-    }
-}
-
-impl<'de> serde::Deserialize<'de> for CampaignSummarySchemaV1 {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        let raw = <String as serde::Deserialize>::deserialize(deserializer)?;
-        Self::parse(&raw).map_err(serde::de::Error::custom)
-    }
-}
+impl_validated_str_traits!(CampaignSummarySchemaV1);
 
 /// Validated per-invocation process timeout budget in seconds (`60..=1800`, default `600`).
 ///
@@ -1671,44 +1201,7 @@ impl Default for BoundedTimeoutSecs {
     }
 }
 
-impl std::fmt::Display for BoundedTimeoutSecs {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(formatter, "{}", self.0)
-    }
-}
-
-impl TryFrom<u64> for BoundedTimeoutSecs {
-    type Error = super::Error;
-
-    fn try_from(value: u64) -> Result<Self, Self::Error> {
-        Self::new(value)
-    }
-}
-
-impl From<BoundedTimeoutSecs> for u64 {
-    fn from(value: BoundedTimeoutSecs) -> Self {
-        value.0
-    }
-}
-
-impl serde::Serialize for BoundedTimeoutSecs {
-    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: serde::Serializer,
-    {
-        serializer.serialize_u64(self.0)
-    }
-}
-
-impl<'de> serde::Deserialize<'de> for BoundedTimeoutSecs {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        let value = <u64 as serde::Deserialize>::deserialize(deserializer)?;
-        Self::new(value).map_err(serde::de::Error::custom)
-    }
-}
+impl_bounded_u64_traits!(BoundedTimeoutSecs);
 
 /// Validated parallel worker count per campaign seed (`1..=64`).
 ///
@@ -1762,44 +1255,7 @@ impl BoundedWorkersPerSeed {
     }
 }
 
-impl std::fmt::Display for BoundedWorkersPerSeed {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(formatter, "{}", self.0)
-    }
-}
-
-impl TryFrom<u64> for BoundedWorkersPerSeed {
-    type Error = super::Error;
-
-    fn try_from(value: u64) -> Result<Self, Self::Error> {
-        Self::new(value)
-    }
-}
-
-impl From<BoundedWorkersPerSeed> for u64 {
-    fn from(value: BoundedWorkersPerSeed) -> Self {
-        value.0
-    }
-}
-
-impl serde::Serialize for BoundedWorkersPerSeed {
-    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: serde::Serializer,
-    {
-        serializer.serialize_u64(self.0)
-    }
-}
-
-impl<'de> serde::Deserialize<'de> for BoundedWorkersPerSeed {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        let value = <u64 as serde::Deserialize>::deserialize(deserializer)?;
-        Self::new(value).map_err(serde::de::Error::custom)
-    }
-}
+impl_bounded_u64_traits!(BoundedWorkersPerSeed);
 
 /// Validated non-empty list of non-empty, trimmed, printable non-claim
 /// statements carried by `chaoscontrol.run-summary.v1`,

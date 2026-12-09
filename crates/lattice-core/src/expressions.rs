@@ -119,6 +119,24 @@ pub fn contains_expression(input: &str) -> bool {
     false
 }
 
+fn advance_escaped_delimiter<'a>(rest: &'a str, output: &mut String, keep_escaped: bool) -> Option<&'a str> {
+    if let Some(after) = rest.strip_prefix(ESCAPED_OPEN_DELIMITER) {
+        output.push_str(if keep_escaped { ESCAPED_OPEN_DELIMITER } else { OPEN_DELIMITER });
+        Some(after)
+    } else if let Some(after) = rest.strip_prefix(ESCAPED_CLOSE_DELIMITER) {
+        output.push_str(if keep_escaped { ESCAPED_CLOSE_DELIMITER } else { CLOSE_DELIMITER });
+        Some(after)
+    } else {
+        None
+    }
+}
+
+fn advance_one_char<'a>(rest: &'a str, output: &mut String) -> Option<&'a str> {
+    let ch = rest.chars().next()?;
+    output.push(ch);
+    Some(&rest[ch.len_utf8()..])
+}
+
 fn unescape_literal_delimiters(input: &str) -> String {
     if !input.contains(ESCAPED_OPEN_DELIMITER) && !input.contains(ESCAPED_CLOSE_DELIMITER) {
         return input.to_string();
@@ -126,15 +144,10 @@ fn unescape_literal_delimiters(input: &str) -> String {
     let mut output = String::with_capacity(input.len());
     let mut rest = input;
     while !rest.is_empty() {
-        if rest.starts_with(ESCAPED_OPEN_DELIMITER) {
-            output.push_str(OPEN_DELIMITER);
-            rest = &rest[ESCAPED_OPEN_DELIMITER.len()..];
-        } else if rest.starts_with(ESCAPED_CLOSE_DELIMITER) {
-            output.push_str(CLOSE_DELIMITER);
-            rest = &rest[ESCAPED_CLOSE_DELIMITER.len()..];
-        } else if let Some(ch) = rest.chars().next() {
-            output.push(ch);
-            rest = &rest[ch.len_utf8()..];
+        if let Some(after) = advance_escaped_delimiter(rest, &mut output, false) {
+            rest = after;
+        } else if let Some(after) = advance_one_char(rest, &mut output) {
+            rest = after;
         } else {
             break;
         }
@@ -150,17 +163,12 @@ pub fn parse_expression_template(input: &str) -> Result<ExpressionTemplate, Expr
     let mut literal = String::new();
     let mut rest = input;
     while !rest.is_empty() {
-        if rest.starts_with(ESCAPED_OPEN_DELIMITER) {
-            literal.push_str(OPEN_DELIMITER);
-            rest = &rest[ESCAPED_OPEN_DELIMITER.len()..];
-        } else if rest.starts_with(ESCAPED_CLOSE_DELIMITER) {
-            literal.push_str(CLOSE_DELIMITER);
-            rest = &rest[ESCAPED_CLOSE_DELIMITER.len()..];
-        } else if rest.starts_with(OPEN_DELIMITER) {
+        if let Some(after) = advance_escaped_delimiter(rest, &mut literal, false) {
+            rest = after;
+        } else if let Some(after_open) = rest.strip_prefix(OPEN_DELIMITER) {
             if !literal.is_empty() {
                 segments.push(ExpressionSegment::Literal(std::mem::take(&mut literal)));
             }
-            let after_open = &rest[OPEN_DELIMITER.len()..];
             let Some(close_index) = after_open.find(CLOSE_DELIMITER) else {
                 return Err(ExpressionError::InvalidSyntax("missing closing delimiter".to_string()));
             };
@@ -172,9 +180,8 @@ pub fn parse_expression_template(input: &str) -> Result<ExpressionTemplate, Expr
             rest = &after_open[close_index + CLOSE_DELIMITER.len()..];
         } else if rest.starts_with(CLOSE_DELIMITER) {
             return Err(ExpressionError::InvalidSyntax("unexpected closing delimiter".to_string()));
-        } else if let Some(ch) = rest.chars().next() {
-            literal.push(ch);
-            rest = &rest[ch.len_utf8()..];
+        } else if let Some(after) = advance_one_char(rest, &mut literal) {
+            rest = after;
         } else {
             break;
         }
@@ -195,14 +202,9 @@ where
     let mut output = String::with_capacity(input.len());
     let mut rest = input;
     while !rest.is_empty() {
-        if rest.starts_with(ESCAPED_OPEN_DELIMITER) {
-            output.push_str(ESCAPED_OPEN_DELIMITER);
-            rest = &rest[ESCAPED_OPEN_DELIMITER.len()..];
-        } else if rest.starts_with(ESCAPED_CLOSE_DELIMITER) {
-            output.push_str(ESCAPED_CLOSE_DELIMITER);
-            rest = &rest[ESCAPED_CLOSE_DELIMITER.len()..];
-        } else if rest.starts_with(OPEN_DELIMITER) {
-            let after_open = &rest[OPEN_DELIMITER.len()..];
+        if let Some(after) = advance_escaped_delimiter(rest, &mut output, true) {
+            rest = after;
+        } else if let Some(after_open) = rest.strip_prefix(OPEN_DELIMITER) {
             let Some(close_index) = after_open.find(CLOSE_DELIMITER) else {
                 output.push_str(rest);
                 break;
@@ -235,9 +237,8 @@ where
                 output.push_str(&rest[..consumed]);
             }
             rest = &after_open[close_index + CLOSE_DELIMITER.len()..];
-        } else if let Some(ch) = rest.chars().next() {
-            output.push(ch);
-            rest = &rest[ch.len_utf8()..];
+        } else if let Some(after) = advance_one_char(rest, &mut output) {
+            rest = after;
         } else {
             break;
         }

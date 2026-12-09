@@ -26,50 +26,35 @@ let NonNegativeNumber = std.contract.from_predicate (fun value =>
   std.is_number value && value >= 0
 ) in
 
-let EffectClass = std.contract.from_predicate (fun value =>
-  std.is_string value && (
-    value == "read"
-    || value == "build"
-    || value == "test"
-    || value == "publish"
-    || value == "notify"
-    || value == "custom"
-  )
+let OneOf = fun allowed => std.contract.from_predicate (fun value =>
+  std.is_string value && std.array.elem value allowed
 ) in
 
-let ExecutionState = std.contract.from_predicate (fun value =>
-  std.is_string value && (
-    value == "accepted"
-    || value == "queued"
-    || value == "running"
-    || value == "paused"
-    || value == "completed"
-    || value == "failed"
-    || value == "cancelled"
-    || value == "unknown"
-  )
-) in
+let EffectClass = OneOf ["read", "build", "test", "publish", "notify", "custom"] in
 
-let NodeState = std.contract.from_predicate (fun value =>
-  std.is_string value && (
-    value == "pending"
-    || value == "running"
-    || value == "paused"
-    || value == "completed"
-    || value == "failed"
-    || value == "cancelled"
-    || value == "skipped"
-    || value == "unknown"
-  )
-) in
+let ExecutionState = OneOf [
+  "accepted",
+  "queued",
+  "running",
+  "paused",
+  "completed",
+  "failed",
+  "cancelled",
+  "unknown",
+] in
 
-let LogStream = std.contract.from_predicate (fun value =>
-  std.is_string value && (
-    value == "stdout"
-    || value == "stderr"
-    || value == "diagnostic"
-  )
-) in
+let NodeState = OneOf [
+  "pending",
+  "running",
+  "paused",
+  "completed",
+  "failed",
+  "cancelled",
+  "skipped",
+  "unknown",
+] in
+
+let LogStream = OneOf ["stdout", "stderr", "diagnostic"] in
 
 let OptionalIdentity = std.contract.from_predicate (fun value =>
   value == null || (std.is_string value && std.string.is_match "^b3:[0-9a-f]{64}$" value)
@@ -144,11 +129,7 @@ let WorkflowGraph = {
   edges | Array WorkflowEdge,
 } in
 
-let RequestedControls = {
-  cancel | Bool,
-  pause | Bool,
-  resume | Bool,
-} in
+let RequestedControls = ControlCapabilities in
 
 let ObservationPolicy = {
   maximum_log_references | PositiveNumber,
@@ -213,9 +194,7 @@ let ExecutionObservation = {
   receipt_identity | OptionalIdentity,
 } in
 
-let ControlAction = std.contract.from_predicate (fun value =>
-  std.is_string value && (value == "cancel" || value == "pause" || value == "resume")
-) in
+let ControlAction = OneOf ["cancel", "pause", "resume"] in
 
 let ControlRequest = {
   schema | std.contract.from_predicate (fun value => value == "lattice.workflow-control.v1"),

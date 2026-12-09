@@ -115,25 +115,11 @@ fn has_cycle(graph: &WorkflowGraph, node_ids: &BTreeSet<crate::model::Label>) ->
 }
 
 fn ordered<T: Ord>(values: &[T]) -> bool {
-    ordered_with(values, |previous, current| previous <= current)
+    super::ordered_with(values, |previous, current| previous <= current)
 }
 
 fn ordered_by<T, K: Ord>(values: &[T], key: impl Fn(&T) -> &K) -> bool {
-    ordered_with(values, |previous, current| key(previous) <= key(current))
-}
-
-fn ordered_with<T>(values: &[T], compare: impl Fn(&T, &T) -> bool) -> bool {
-    let mut values = values.iter();
-    let Some(mut previous) = values.next() else {
-        return true;
-    };
-    for current in values {
-        if !compare(previous, current) {
-            return false;
-        }
-        previous = current;
-    }
-    true
+    super::ordered_with(values, |previous, current| key(previous) <= key(current))
 }
 
 const fn error(code: ErrorCode, path: &'static str) -> ContractError {
