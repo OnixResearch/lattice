@@ -2734,6 +2734,7 @@ dependencies = [
  "redb 3.1.1",
  "reqwest",
  "rustls",
+ "secret-screen-core",
  "serde",
  "serde_json",
  "snafu 0.9.0",
@@ -4613,6 +4614,11 @@ dependencies = [
  "serde",
  "zeroize",
 ]
+
+[[package]]
+name = "secret-screen-core"
+version = "0.1.0"
+source = "git+https://github.com/OnixResearch/secret-screen-core.git?rev=51a42ca3f0f5be5bf15802e2ebdbf6e941497bca#51a42ca3f0f5be5bf15802e2ebdbf6e941497bca"
 
 [[package]]
 name = "secretspec"
