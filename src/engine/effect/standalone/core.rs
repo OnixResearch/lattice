@@ -11,7 +11,6 @@ pub const MAX_ROOT_ID_BYTES: usize = 128;
 
 const PROFILE_IDENTITY_DOMAIN: &[u8] = b"lattice.standalone-effect-authority.profile.v1";
 const BLAKE3_PREFIX: &str = "blake3:";
-const BLAKE3_HEX_BYTES: usize = 64;
 const MAX_NODE_ID_DIGITS: usize = 20;
 const NODE_PREFIX: &str = "lattice-node/";
 const START_TRANSITION: &str = "ready->start";
@@ -203,9 +202,7 @@ pub fn check_subject(admitted: &AdmittedProfile, subject: Subject<'_>, now_ms: u
 }
 
 fn is_blake3_reference(value: &str) -> bool {
-    value.strip_prefix(BLAKE3_PREFIX).is_some_and(|hex| {
-        hex.len() == BLAKE3_HEX_BYTES && hex.bytes().all(|byte| byte.is_ascii_digit() || matches!(byte, b'a'..=b'f'))
-    })
+    content_identity_core::is_prefixed_blake3(value, BLAKE3_PREFIX)
 }
 
 fn canonical_node_number(value: &str) -> Option<u64> {

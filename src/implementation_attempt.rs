@@ -187,7 +187,7 @@ fn commit(value: &str) -> bool {
 }
 
 fn is_blake3(value: &str) -> bool {
-    value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    content_identity_core::is_blake3_hex(value)
 }
 
 fn push_str(bytes: &mut Vec<u8>, value: &str) {

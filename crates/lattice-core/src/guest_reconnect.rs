@@ -284,10 +284,7 @@ fn validate_token(value: &str, field: &'static str) -> Result<(), ReconnectRefus
 }
 
 fn validate_blake3_digest(value: &str, field: &'static str) -> Result<(), ReconnectRefusal> {
-    let valid = value
-        .strip_prefix("blake3:")
-        .is_some_and(|hex| hex.len() == 64 && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')));
-    if !valid {
+    if !content_identity_core::is_prefixed_blake3(value, "blake3:") {
         return Err(ReconnectRefusal::InvalidDigest(field));
     }
     Ok(())

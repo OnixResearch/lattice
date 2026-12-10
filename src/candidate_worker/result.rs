@@ -50,7 +50,7 @@ impl super::AttemptResult {
 }
 
 pub(super) fn is_blake3(value: &str) -> bool {
-    value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    content_identity_core::is_blake3_hex(value)
 }
 
 pub(super) fn absent_compatibility() -> Option<super::Compatibility> {
