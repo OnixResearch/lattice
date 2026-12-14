@@ -5,7 +5,6 @@ const IDENTITY_SEPARATOR: &str = "\0";
 const MAX_INSPECTION_DIAGNOSTICS: usize = 16;
 const MAX_REPLAY_DIAGNOSTIC_CODES: usize = 16;
 const BLAKE3_IDENTITY_PREFIX: &str = "b3:";
-const BLAKE3_HEX_LENGTH: usize = 64;
 const INVALID_IDENTITY: &str = "[invalid]";
 
 struct Diagnostics {
@@ -282,5 +281,56 @@ fn safe_identity(identity: &str) -> String {
 
 fn is_blake3_identity(identity: &str) -> bool {
     let hex = identity.strip_prefix(BLAKE3_IDENTITY_PREFIX).unwrap_or(identity);
-    hex.len() == BLAKE3_HEX_LENGTH && hex.bytes().all(|byte| byte.is_ascii_hexdigit())
+    content_identity_core::is_blake3_hex(hex)
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn is_blake3_identity_accepts_canonical_lowercase_hex() {
+        let lower_bare = "0123456789abcdef".repeat(4);
+        let lower_prefixed = format!("b3:{lower_bare}");
+        assert!(super::is_blake3_identity(&lower_bare));
+        assert!(super::is_blake3_identity(&lower_prefixed));
+        assert_eq!(super::safe_identity(&lower_prefixed), lower_prefixed);
+    }
+
+    #[test]
+    fn is_blake3_identity_rejects_uppercase_hex() {
+        let upper_prefixed = "b3:".to_owned() + &"A".repeat(64);
+        let upper_bare = "A".repeat(64);
+        let mixed_prefixed = format!("b3:{}F", "a".repeat(63));
+        assert!(!super::is_blake3_identity(&upper_prefixed));
+        assert!(!super::is_blake3_identity(&upper_bare));
+        assert!(!super::is_blake3_identity(&mixed_prefixed));
+        assert_eq!(super::safe_identity(&upper_prefixed), super::INVALID_IDENTITY);
+    }
+
+    #[test]
+    fn inspect_rejects_uppercase_schedule_occurrence_identity() {
+        let record = crate::store::RunRecord {
+            run_id: crate::engine::RunId(1),
+            owner: crate::store::RunOwner::ScheduleOccurrence {
+                identity: "b3:".to_owned() + &"A".repeat(64),
+            },
+            workflow_name: "workflow".to_string(),
+            started_epoch_ms: 1_000,
+            finished_epoch_ms: Some(2_000),
+            node_count: 1,
+            cache_hits: 0,
+            failures: 0,
+        };
+        let report = super::inspect(super::super::model::Input {
+            record: &record,
+            details: None,
+            replay_events: None,
+            orchestration: None,
+        });
+        assert!(!report.valid);
+        assert!(report.diagnostic_codes.contains(&super::super::model::DiagnosticCode::OwnerIdentityMalformed));
+        assert!(matches!(
+            report.owner,
+            super::super::model::SafeOwner::ScheduleOccurrence { identity } if identity == super::INVALID_IDENTITY
+        ));
+    }
 }
