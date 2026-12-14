@@ -183,7 +183,7 @@ fn repository(value: &str) -> bool {
 }
 
 fn commit(value: &str) -> bool {
-    matches!(value.len(), 40 | 64) && value.bytes().all(|byte| byte.is_ascii_hexdigit())
+    matches!(value.len(), 40 | 64) && value.bytes().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 fn is_blake3(value: &str) -> bool {
@@ -285,5 +285,18 @@ mod tests {
         artifact.source_kind = SourceKind::CairnArtifact;
         assert_eq!(serde_json::to_string(&artifact.source_kind).expect("source kind serializes"), "\"cairn_artifact\"");
         assert_ne!(artifact.identity(), envelope().identity());
+    }
+
+    #[test]
+    fn commit_base_rejects_uppercase_hex() {
+        let mut sha256 = envelope();
+        sha256.base = "a".repeat(64);
+        assert!(admit_implementation_attempt(&sha256).is_ok());
+
+        for uppercase_base in ["A".repeat(40), "A".repeat(64)] {
+            let mut invalid = envelope();
+            invalid.base = uppercase_base;
+            assert_eq!(admit_implementation_attempt(&invalid), Err(ImplementationAttemptError::InvalidBase));
+        }
     }
 }
