@@ -221,6 +221,7 @@ pub(super) fn collect_requested_outputs(
             };
             for port in &node.output_ports {
                 if port.label == *requested_output
+                    && !workflow.graph.edges().iter().any(|edge| edge.source == port.id)
                     && let Some(value) = outputs.get(&port.id)
                 {
                     matches.push(value.clone());
@@ -268,4 +269,88 @@ fn validate_events(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::engine::executor::{NodeStatus, StepResult};
+    use crate::engine::value::ContentHash;
+    use crate::engine::workflow::WorkflowTimestamp;
+
+    fn port_id(workflow: &Workflow, node_id: NodeId, label: &str, output: bool) -> PortId {
+        let node = workflow.graph.node(node_id).expect("node exists");
+        let ports = if output {
+            &node.output_ports
+        } else {
+            &node.input_ports
+        };
+        ports
+            .iter()
+            .find(|port| port.label == label)
+            .expect("port exists")
+            .id
+    }
+
+    fn completed_step(node_id: NodeId, output_port: PortId, text: &str) -> StepResult {
+        let mut outputs = HashMap::new();
+        outputs.insert(output_port, Value::from_string(text.to_string()));
+        StepResult {
+            node_id,
+            status: NodeStatus::Completed {
+                outputs,
+                cached: false,
+            },
+            input_hash: ContentHash::from_bytes(b"test-input"),
+        }
+    }
+
+    #[test]
+    fn collect_requested_outputs_resolves_unique_terminal_stdout_in_pipeline() {
+        let mut workflow = Workflow::new("pipeline-child", WorkflowTimestamp::epoch());
+        let first = workflow.add_shell_node("first", "echo first");
+        let second = workflow.add_shell_node("second", "echo final");
+        let first_stdout = port_id(&workflow, first, "stdout", true);
+        let second_stdin = port_id(&workflow, second, "stdin", false);
+        let second_stdout = port_id(&workflow, second, "stdout", true);
+        workflow
+            .graph
+            .add_edge(first_stdout, second_stdin)
+            .expect("pipeline edge connects");
+
+        let steps = vec![
+            completed_step(first, first_stdout, "first"),
+            completed_step(second, second_stdout, "final"),
+        ];
+        let requested = vec!["stdout".to_string()];
+
+        let collected = collect_requested_outputs(&workflow, &steps, &requested)
+            .expect("terminal stdout resolves uniquely");
+        assert_eq!(
+            collected.get("stdout").map(Value::as_display_string).as_deref(),
+            Some("final")
+        );
+    }
+
+    #[test]
+    fn collect_requested_outputs_rejects_ambiguous_terminal_outputs() {
+        let mut workflow = Workflow::new("fanout-child", WorkflowTimestamp::epoch());
+        let left = workflow.add_shell_node("left", "echo left");
+        let right = workflow.add_shell_node("right", "echo right");
+        let left_stdout = port_id(&workflow, left, "stdout", true);
+        let right_stdout = port_id(&workflow, right, "stdout", true);
+
+        let steps = vec![
+            completed_step(left, left_stdout, "left"),
+            completed_step(right, right_stdout, "right"),
+        ];
+        let requested = vec!["stdout".to_string()];
+
+        let err = collect_requested_outputs(&workflow, &steps, &requested)
+            .expect_err("two unconnected stdout ports remain ambiguous");
+        assert_eq!(
+            err,
+            SubworkflowExecutionError::AmbiguousChildOutput("stdout".to_string())
+        );
+    }
 }
