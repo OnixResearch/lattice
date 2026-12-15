@@ -1,0 +1,17 @@
+{
+  "depends_on": [
+    "add-wasm-component-operation-pack-runtime",
+    "bind-workflow-agent-revisions",
+    "compile-workflow-intent",
+    "orchestrate-asynchronous-mantle-checks"
+  ],
+  "groups": [
+    "derive-world",
+    "wave-4"
+  ],
+  "workflow_profile": {
+    "id": "spec-driven",
+    "source": "change_create",
+    "version": 1
+  }
+}
