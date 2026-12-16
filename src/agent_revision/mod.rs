@@ -21,12 +21,25 @@ pub mod bundle;
 mod commands;
 pub mod composite;
 mod decisions;
+pub mod fod_governance;
 mod port;
 pub mod seam;
 
 pub use commands::Seed;
 pub use commands::operator;
 pub use commands::transact;
+pub use fod_governance::AGENT_REVISION_LIFECYCLE_SCHEMA;
+pub use fod_governance::AgentRevisionFodBindingV1;
+pub use fod_governance::AnnotationDriftOverride;
+pub use fod_governance::ApprovalBypassDecision;
+pub use fod_governance::FodGovernanceError;
+pub use fod_governance::ReviewClassRoute;
+pub use fod_governance::RevocationCascadePlan;
+pub use fod_governance::RevocationRemediationItem;
+pub use fod_governance::admit_fod_binding;
+pub use fod_governance::plan_revocation_cascade;
+pub use fod_governance::route_conditional_approval;
+pub use fod_governance::verify_durable_approval_resume;
 
 type Ticket = lattice_core::agent_revision::ops::prepare::Ticket;
 type Bundle = lattice_core::agent_revision::facts::Bundle;

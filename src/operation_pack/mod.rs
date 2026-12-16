@@ -23,6 +23,7 @@ pub mod shell;
 pub mod skill;
 pub mod validation;
 pub mod wasm;
+pub mod wasm_commit_pack;
 pub mod wasm_output;
 
 pub use admission::admit;
@@ -33,6 +34,17 @@ pub use identity::manifest_identity;
 pub use identity::pack_identity;
 pub use model::*;
 pub use validation::validate_manifest;
+pub use wasm_commit_pack::ARCH_AARCH64_LINUX;
+pub use wasm_commit_pack::ARCH_X86_64_LINUX;
+pub use wasm_commit_pack::ArchReplayExecution;
+pub use wasm_commit_pack::CrossArchParityReceipt;
+pub use wasm_commit_pack::OPERATION_PACK_WORLD_REF;
+pub use wasm_commit_pack::WASM_PACK_PARITY_RECEIPT_SCHEMA;
+pub use wasm_commit_pack::WASM_PACK_RECIPE_SCHEMA;
+pub use wasm_commit_pack::WasmCommitPackError;
+pub use wasm_commit_pack::WasmCommitPackRecipeV1;
+pub use wasm_commit_pack::WasmPackFlavor;
+pub use wasm_commit_pack::verify_wasm_commit_pack_replay;
 
 #[derive(Debug)]
 pub enum Error {
