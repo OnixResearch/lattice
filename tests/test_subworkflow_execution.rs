@@ -275,3 +275,97 @@ async fn recursive_child_reference_is_rejected_before_runner_dispatch() {
     };
     assert!(error.contains("recursive subworkflow reference"));
 }
+
+#[tokio::test]
+async fn product_shell_with_local_effect_authority_executes_child_with_env_and_enforces_shell_success() {
+    let temporary = tempfile::tempdir().expect("temporary store directory");
+    let store = Store::new(temporary.path().join("lattice.redb")).expect("open store");
+    let mut child = Workflow::new(CHILD_WORKFLOW, lattice::engine::workflow::WorkflowTimestamp::epoch());
+    child.add_shell_node("Child env result", "printf '%s' \"$PROPAGATED_TOKEN\"");
+    store.save_workflow(&child).expect("save child workflow");
+
+    let mut parent = Workflow::new(PARENT_WORKFLOW, lattice::engine::workflow::WorkflowTimestamp::epoch());
+    let subworkflow_node_id = parent.add_subworkflow_node("Saved child", SubworkflowNodeConfig {
+        workflow_name: CHILD_WORKFLOW.to_string(),
+        input_mappings: Vec::new(),
+        output_mappings: vec![SubworkflowOutputMapping {
+            child_output: CHILD_OUTPUT.to_string(),
+            parent_output: PARENT_OUTPUT.to_string(),
+        }],
+    });
+    let parent_output_port = parent
+        .graph
+        .node(subworkflow_node_id)
+        .expect("subworkflow node")
+        .output_ports
+        .iter()
+        .find(|port| port.label == PARENT_OUTPUT)
+        .expect("declared parent output")
+        .id;
+
+    let catalog = Arc::new(
+        lattice::engine::WorkflowCatalogRepository::from_repository(&store).expect("catalog from store"),
+    );
+    let shell = RepositorySubworkflowRunnerShell::product(Arc::clone(&catalog))
+        .with_local_effect_authority(store.clone(), BTreeMap::new())
+        .with_env_overrides(vec![("PROPAGATED_TOKEN".to_string(), "child-authorized-ok".to_string())])
+        .with_required_shell_success();
+    let mut executor = Executor::new_with_subworkflow_runner_shell(Box::new(shell));
+    let parent_run_id = store.next_run_id().expect("parent run id");
+    let provider =
+        lattice::headless::local_authority::LocalExactWorkflowAuthorityProvider::for_workflow(&parent, parent_run_id)
+            .expect("parent local authority provider");
+    let authority = lattice::engine::effect::execution::RunContextProvider::load(
+        &provider,
+        parent_run_id,
+        Some(store.clone()),
+    )
+    .expect("parent authority");
+
+    let outcome = executor.run_authorized_until_approval(&parent, &HashMap::new(), &authority).await;
+    assert_eq!(outcome.results.len(), EXPECTED_STEP_COUNT);
+    let outputs = completed_outputs(&outcome.results[0].status);
+    assert_eq!(
+        outputs.get(&parent_output_port).expect("mapped child output").as_display_string(),
+        "child-authorized-ok"
+    );
+
+    // Non-zero exit inside an authorized child fails closed when `with_required_shell_success` is set.
+    let mut failing_child = Workflow::new("failing-child", lattice::engine::workflow::WorkflowTimestamp::epoch());
+    failing_child.add_shell_node("Failing child", "echo boom; exit 7");
+    store.save_workflow(&failing_child).expect("save failing child");
+    let mut failing_parent = Workflow::new("failing-parent", lattice::engine::workflow::WorkflowTimestamp::epoch());
+    failing_parent.add_subworkflow_node("Failing saved child", SubworkflowNodeConfig {
+        workflow_name: "failing-child".to_string(),
+        input_mappings: Vec::new(),
+        output_mappings: vec![SubworkflowOutputMapping {
+            child_output: CHILD_OUTPUT.to_string(),
+            parent_output: PARENT_OUTPUT.to_string(),
+        }],
+    });
+    let failing_catalog = Arc::new(
+        lattice::engine::WorkflowCatalogRepository::from_repository(&store).expect("failing catalog"),
+    );
+    let failing_shell = RepositorySubworkflowRunnerShell::product(failing_catalog)
+        .with_local_effect_authority(store.clone(), BTreeMap::new())
+        .with_required_shell_success();
+    let mut failing_executor = Executor::new_with_subworkflow_runner_shell(Box::new(failing_shell));
+    let failing_run_id = store.next_run_id().expect("failing parent run id");
+    let failing_provider =
+        lattice::headless::local_authority::LocalExactWorkflowAuthorityProvider::for_workflow(
+            &failing_parent,
+            failing_run_id,
+        )
+        .expect("failing parent authority provider");
+    let failing_authority = lattice::engine::effect::execution::RunContextProvider::load(
+        &failing_provider,
+        failing_run_id,
+        Some(store.clone()),
+    )
+    .expect("failing parent authority");
+
+    let failing_outcome = failing_executor
+        .run_authorized_until_approval(&failing_parent, &HashMap::new(), &failing_authority)
+        .await;
+    assert!(matches!(failing_outcome.results[0].status, NodeStatus::Failed { .. }));
+}

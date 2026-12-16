@@ -1884,6 +1884,8 @@ async fn run_headless_snapshot_with_app_config(
     workflow: lattice::engine::Workflow,
     run_id: lattice::engine::RunId,
     authority_provider: &dyn lattice::engine::effect::execution::RunContextProvider,
+    local_effect_roots: Option<&std::collections::BTreeMap<String, PathBuf>>,
+    env_overrides: &[(String, String)],
     progress: Option<lattice::engine::executor::progress::Sender>,
 ) -> Result<headless::HeadlessRunSummary, headless::HeadlessRunError> {
     let diagnostics = workflow_validation::validate_workflow(&workflow);
@@ -1893,7 +1895,12 @@ async fn run_headless_snapshot_with_app_config(
     let cancellation = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let started_epoch_ms = chrono::Utc::now().timestamp_millis();
     let workflow_catalog = std::sync::Arc::new(lattice::engine::WorkflowCatalogRepository::from_repository(store)?);
-    let subworkflow_shell = lattice::engine::RepositorySubworkflowRunnerShell::product(workflow_catalog);
+    let mut subworkflow_shell = lattice::engine::RepositorySubworkflowRunnerShell::product(workflow_catalog)
+        .with_env_overrides(env_overrides.to_vec())
+        .with_required_shell_success();
+    if let Some(roots) = local_effect_roots {
+        subworkflow_shell = subworkflow_shell.with_local_effect_authority(store.clone(), roots.clone());
+    }
     let executor = build_headless_snapshot_executor(app_config, &workflow, cancellation)?
         .with_subworkflow_runner_shell(Box::new(subworkflow_shell));
     let mut executor = match progress {
@@ -2039,15 +2046,33 @@ async fn execute_headless_run(
                 }
             };
             let (sender, handle) = spawn_progress_stream(&workflow, args.progress);
-            let result =
-                run_headless_snapshot_with_app_config(store, app_config, workflow, run_id, &provider, sender).await;
+            let result = run_headless_snapshot_with_app_config(
+                store,
+                app_config,
+                workflow,
+                run_id,
+                &provider,
+                Some(root_bindings),
+                env_overrides,
+                sender,
+            )
+            .await;
             finish_progress_stream(handle).await;
             return Some(result);
         }
         let provider = lattice::engine::effect::execution::UnavailableRunContextSource;
         let (sender, handle) = spawn_progress_stream(&workflow, args.progress);
-        let result =
-            run_headless_snapshot_with_app_config(store, app_config, workflow, run_id, &provider, sender).await;
+        let result = run_headless_snapshot_with_app_config(
+            store,
+            app_config,
+            workflow,
+            run_id,
+            &provider,
+            None,
+            env_overrides,
+            sender,
+        )
+        .await;
         finish_progress_stream(handle).await;
         return Some(result);
     }

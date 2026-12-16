@@ -70,9 +70,30 @@ impl WorkflowRepository for WorkflowCatalogRepository {
     }
 }
 
+#[derive(Clone)]
+struct LocalEffectAuthorityConfig {
+    store: crate::store::Store,
+    roots: OrderedMap<String, std::path::PathBuf>,
+}
+
 pub struct RepositorySubworkflowRunnerShell<R> {
     repository: Arc<R>,
     product_authority_required: bool,
+    local_effect_authority: Option<LocalEffectAuthorityConfig>,
+    env_overrides: Vec<(String, String)>,
+    require_shell_success: bool,
+}
+
+impl<R> Clone for RepositorySubworkflowRunnerShell<R> {
+    fn clone(&self) -> Self {
+        Self {
+            repository: Arc::clone(&self.repository),
+            product_authority_required: self.product_authority_required,
+            local_effect_authority: self.local_effect_authority.clone(),
+            env_overrides: self.env_overrides.clone(),
+            require_shell_success: self.require_shell_success,
+        }
+    }
 }
 
 impl<R> RepositorySubworkflowRunnerShell<R> {
@@ -80,6 +101,9 @@ impl<R> RepositorySubworkflowRunnerShell<R> {
         Self {
             repository,
             product_authority_required: false,
+            local_effect_authority: None,
+            env_overrides: Vec::new(),
+            require_shell_success: false,
         }
     }
 
@@ -87,20 +111,90 @@ impl<R> RepositorySubworkflowRunnerShell<R> {
         Self {
             repository,
             product_authority_required: true,
+            local_effect_authority: None,
+            env_overrides: Vec::new(),
+            require_shell_success: false,
         }
+    }
+
+    /// Explicitly opt child subworkflows executed by this shell into local
+    /// exact-workflow-revision effect authority (matching `lattice run
+    /// --allow-local-effects`). Default `product(...)` shells remain fail-closed
+    /// when this method is not called.
+    pub fn with_local_effect_authority(
+        mut self,
+        store: crate::store::Store,
+        roots: OrderedMap<String, std::path::PathBuf>,
+    ) -> Self {
+        self.local_effect_authority = Some(LocalEffectAuthorityConfig { store, roots });
+        self
+    }
+
+    /// Propagate CLI `--env KEY=VAL` overrides onto shell nodes inside child
+    /// subworkflows before revision hashing and execution.
+    pub fn with_env_overrides(mut self, overrides: Vec<(String, String)>) -> Self {
+        self.env_overrides = overrides;
+        self
+    }
+
+    /// Require child workflow shell nodes to exit with status `0` (matching
+    /// headless product execution).
+    pub fn with_required_shell_success(mut self) -> Self {
+        self.require_shell_success = true;
+        self
+    }
+}
+
+fn apply_child_env_overrides(workflow: &mut Workflow, overrides: &[(String, String)]) {
+    if overrides.is_empty() {
+        return;
+    }
+    let updates: Vec<(crate::engine::workflow::NodeId, crate::engine::workflow::NodeConfig)> = workflow
+        .graph
+        .nodes()
+        .filter_map(|node| {
+            if let Some(crate::engine::workflow::NodeConfig::Shell {
+                command,
+                cwd,
+                env,
+                timeout_secs,
+                pipe_stdin,
+            }) = workflow.node_config(node.id)
+            {
+                let mut merged_env = env.clone();
+                for (key, value) in overrides {
+                    merged_env.insert(key.clone(), value.clone());
+                }
+                Some((
+                    node.id,
+                    crate::engine::workflow::NodeConfig::Shell {
+                        command: command.clone(),
+                        cwd: cwd.clone(),
+                        env: merged_env,
+                        timeout_secs: *timeout_secs,
+                        pipe_stdin: *pipe_stdin,
+                    },
+                ))
+            } else {
+                None
+            }
+        })
+        .collect();
+    for (node_id, config) in updates {
+        workflow.set_node_config(node_id, config);
     }
 }
 
 #[async_trait::async_trait]
 impl<R> SubworkflowRunnerShell for RepositorySubworkflowRunnerShell<R>
-where R: WorkflowRepository + Send + Sync
+where R: WorkflowRepository + Send + Sync + 'static
 {
     // r[impl n8nclone.workflow_execution.subworkflows.events]
     async fn execute(
         &self,
         invocation: &super::SubworkflowInvocation,
     ) -> Result<super::SubworkflowExecution, super::SubworkflowExecutionError> {
-        let workflow = self
+        let mut workflow = self
             .repository
             .load_workflow(&invocation.workflow_name)
             .map_err(|_| super::SubworkflowExecutionError::ChildWorkflowLoadFailed)?
@@ -114,21 +208,56 @@ where R: WorkflowRepository + Send + Sync
             &invocation.ancestry,
         )
         .map_err(|_| super::SubworkflowExecutionError::WorkflowIdentityMismatch)?;
+        apply_child_env_overrides(&mut workflow, &self.env_overrides);
 
-        let mut executor = Executor::new();
+        let mut executor = Executor::new().with_subworkflow_runner_shell(Box::new(self.clone()));
+        if self.require_shell_success {
+            executor = executor.with_required_shell_success();
+        }
         let (child_run_id, steps) = if self.product_authority_required {
-            let context = crate::engine::effect::execution::RunContext::unavailable_for_store(
-                invocation.correlation.parent_run_id,
-                None,
-            )
-            .map_err(|_| super::SubworkflowExecutionError::ChildWorkflowExecutionFailed)?;
-            executor
+            let (allocated_run_id, context) = if let Some(local_authority) = &self.local_effect_authority {
+                let child_run_id = local_authority
+                    .store
+                    .next_run_id()
+                    .map_err(|_| super::SubworkflowExecutionError::ChildWorkflowExecutionFailed)?;
+                let provider = crate::headless::local_authority::LocalExactWorkflowAuthorityProvider::for_workflow_with_roots(
+                    &workflow,
+                    child_run_id,
+                    local_authority.roots.clone(),
+                )
+                .map_err(|_| super::SubworkflowExecutionError::ChildWorkflowExecutionFailed)?;
+                let context = crate::engine::effect::execution::RunContextProvider::load(
+                    &provider,
+                    child_run_id,
+                    Some(local_authority.store.clone()),
+                )
+                .map_err(|_| super::SubworkflowExecutionError::ChildWorkflowExecutionFailed)?;
+                (Some(child_run_id), context)
+            } else {
+                let context = crate::engine::effect::execution::RunContext::unavailable_for_store(
+                    invocation.correlation.parent_run_id,
+                    None,
+                )
+                .map_err(|_| super::SubworkflowExecutionError::ChildWorkflowExecutionFailed)?;
+                (None, context)
+            };
+            let (executor_run_id, steps) = executor
                 .run_authorized_with_named_inputs(&workflow, &HashMap::new(), &invocation.inputs, &context)
-                .await?
+                .await?;
+            (allocated_run_id.unwrap_or(executor_run_id), steps)
         } else {
             executor.run_with_named_inputs(&workflow, &HashMap::new(), &invocation.inputs).await?
         };
-        if steps.iter().any(|step| matches!(step.status, NodeStatus::Failed { .. })) {
+        if let Some(failed) = steps.iter().find(|step| matches!(step.status, NodeStatus::Failed { .. })) {
+            if let NodeStatus::Failed { error } = &failed.status {
+                tracing::warn!(
+                    child_workflow = %invocation.workflow_name,
+                    child_run_id = %child_run_id,
+                    node_id = ?failed.node_id,
+                    error = %error,
+                    "child subworkflow node failed"
+                );
+            }
             return Err(super::SubworkflowExecutionError::ChildWorkflowExecutionFailed);
         }
         let outputs = super::collect_requested_outputs(&workflow, &steps, &invocation.requested_outputs)?;
