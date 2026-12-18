@@ -1,11 +1,13 @@
 //! Explicit operator-selected standalone authority; absence remains fail-closed.
 
 pub mod core;
+pub mod grant;
 mod shell;
 
 pub use shell::OperatorRunContextSource;
 pub use shell::SubjectRefusal;
 pub use shell::check_subjects;
+pub use shell::current_unix_millis;
 
 /// Read-only requirements for authoring a profile, not an admitted grant or receipt.
 #[derive(Debug, Clone, serde::Serialize)]

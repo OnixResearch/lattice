@@ -415,6 +415,35 @@ struct AuthorityCommandArgs {
     command: AuthorityCliCommand,
 }
 
+#[derive(clap::Args, Debug)]
+struct AuthorityGrantArgs {
+    /// Saved workflow name to authorize
+    workflow_name: String,
+
+    /// Explicit named filesystem capability root bindings (NAME=ABS_PATH), repeatable
+    #[arg(long = "root", value_name = "NAME=ABS_PATH")]
+    root: Vec<String>,
+
+    /// Grant lifetime (e.g. 30m, 24h, 30d, or integer seconds; default 24h)
+    #[arg(
+        long = "ttl",
+        value_name = "DURATION",
+        default_value = lattice::engine::effect::standalone::grant::DEFAULT_TTL
+    )]
+    ttl: String,
+
+    /// Write authority profile to PATH (.ncl emits Nickel record; otherwise JSON; omitted prints JSON to stdout)
+    #[arg(long = "output", short = 'o', value_name = "PATH")]
+    output: Option<PathBuf>,
+
+    /// Emit a ready-to-use Lattice config.ncl pointing data_dir at the active data dir and effect_authority at --output
+    #[arg(long = "write-config", value_name = "PATH")]
+    write_config: Option<PathBuf>,
+
+    #[command(flatten)]
+    input: InputArgs,
+}
+
 #[derive(Subcommand, Debug)]
 enum AuthorityCliCommand {
     /// Print exact workflow identities and required grants as JSON without executing it
@@ -425,6 +454,8 @@ enum AuthorityCliCommand {
         #[command(flatten)]
         input: InputArgs,
     },
+    /// Generate a standalone effect authority profile for a saved workflow
+    Grant(AuthorityGrantArgs),
 }
 
 #[derive(clap::Args, Debug)]
@@ -1485,7 +1516,20 @@ struct InputAuthorityInspection<'a> {
 // r[impl lattice.standalone_effect_authority.hosts.scenario.inspect]
 // r[impl lattice.workflow_templates.run_inputs.authority]
 fn run_authority_command(app_config: &config::AppConfig, catalog_root: &Path, args: &AuthorityCommandArgs) -> ExitCode {
-    let AuthorityCliCommand::Inspect { workflow_name, input } = &args.command;
+    match &args.command {
+        AuthorityCliCommand::Inspect { workflow_name, input } => {
+            run_authority_inspect_command(app_config, catalog_root, workflow_name, input)
+        }
+        AuthorityCliCommand::Grant(grant_args) => run_authority_grant_command(app_config, catalog_root, grant_args),
+    }
+}
+
+fn run_authority_inspect_command(
+    app_config: &config::AppConfig,
+    catalog_root: &Path,
+    workflow_name: &str,
+    input: &InputArgs,
+) -> ExitCode {
     let store_path = config::store_path(&app_config.data_dir);
     let result = (|| -> Result<String, String> {
         if let Some(read) = input.read(catalog_root).map_err(|error| error.to_string())? {
@@ -1524,6 +1568,154 @@ fn run_authority_command(app_config: &config::AppConfig, catalog_root: &Path, ar
             eprintln!("Authority inspection failed: {error}");
             ExitCode::FAILURE
         }
+    }
+}
+
+fn run_authority_grant_command(
+    app_config: &config::AppConfig,
+    catalog_root: &Path,
+    args: &AuthorityGrantArgs,
+) -> ExitCode {
+    match execute_authority_grant(app_config, catalog_root, args) {
+        Ok(stdout_text) => match write_stdout_and_flush(&stdout_text) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("Authority grant failed: {error}");
+                ExitCode::FAILURE
+            }
+        },
+        Err(error) => {
+            eprintln!("Authority grant failed: {error}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn execute_authority_grant(
+    app_config: &config::AppConfig,
+    catalog_root: &Path,
+    args: &AuthorityGrantArgs,
+) -> Result<String, String> {
+    use lattice::engine::effect::standalone;
+
+    let output_path = args.output.as_deref();
+    let write_config_path = args.write_config.as_deref();
+    if write_config_path.is_some() {
+        let Some(path) = output_path else {
+            return Err("--write-config requires --output <PATH.ncl>".to_owned());
+        };
+        if !path.extension().is_some_and(|ext| ext == "ncl") {
+            return Err(
+                "--write-config requires --output ending in .ncl (Lattice evaluates effect_authority profiles as Nickel)"
+                    .to_owned(),
+            );
+        }
+    }
+
+    let ttl_ms = standalone::grant::parse_ttl_millis(&args.ttl)?;
+    let roots = parse_canonical_grant_roots(&args.root)?;
+    let store_path = config::store_path(&app_config.data_dir);
+    let workflow = load_workflow_read_only_with_inputs(&store_path, &args.workflow_name, catalog_root, &args.input)?;
+    let now_ms = standalone::current_unix_millis().map_err(|error| format!("failed to observe clock: {error:?}"))?;
+    let profile = standalone::grant::build_profile(&workflow, roots, now_ms, ttl_ms)?;
+
+    let Some(output_path) = output_path else {
+        let rendered = standalone::grant::render_profile_json(&profile)?;
+        return Ok(format!("{rendered}\n"));
+    };
+
+    let is_nickel = output_path.extension().is_some_and(|ext| ext == "ncl");
+    let rendered = if is_nickel {
+        standalone::grant::render_profile_nickel(&profile)?
+    } else {
+        standalone::grant::render_profile_json(&profile)?
+    };
+    write_file_with_parents(output_path, &format!("{rendered}\n"))?;
+
+    let mut summary = format!(
+        "Granted standalone effect authority for '{}' ({} grant(s), expires_at_unix_ms={}) -> {}\n",
+        workflow.meta.name,
+        profile.grants.len(),
+        profile.expires_at_unix_ms,
+        output_path.display()
+    );
+    if let Some(config_path) = write_config_path {
+        let abs_output = std::fs::canonicalize(output_path)
+            .map_err(|error| format!("failed to canonicalize {}: {error}", output_path.display()))?;
+        let abs_data_dir = absolutize_path(&app_config.data_dir)?;
+        let rendered_config = standalone::grant::render_config_nickel(app_config, &abs_data_dir, &abs_output)?;
+        write_file_with_parents(config_path, &format!("{rendered_config}\n"))?;
+        summary.push_str(&format!("Wrote Lattice config -> {}\n", config_path.display()));
+    }
+    Ok(summary)
+}
+
+fn load_workflow_read_only_with_inputs(
+    store_path: &Path,
+    workflow_name: &str,
+    catalog_root: &Path,
+    input: &InputArgs,
+) -> Result<lattice::engine::Workflow, String> {
+    if let Some(read) = input.read(catalog_root).map_err(|error| error.to_string())? {
+        let admitted = lattice::workflow_template::admit_saved_inputs_read_only(
+            store_path,
+            workflow_name,
+            read.catalog_root,
+            &read.raw,
+        )
+        .map_err(|error| error.to_string())?;
+        return Ok(admitted.bundle().workflow().clone());
+    }
+    Store::load_workflow_read_only(store_path, workflow_name)
+        .map_err(|error| error.to_string())?
+        .ok_or_else(|| format!("workflow not found: {workflow_name}"))
+}
+
+fn parse_canonical_grant_roots(entries: &[String]) -> Result<std::collections::BTreeMap<String, PathBuf>, String> {
+    let mut roots = std::collections::BTreeMap::new();
+    for entry in entries {
+        let (name, path) = lattice::engine::effect::standalone::grant::parse_root_binding_entry(entry)?;
+        if roots.contains_key(&name) {
+            return Err(format!("duplicate --root binding for `{name}`"));
+        }
+        let canonical = std::fs::canonicalize(&path).map_err(|error| {
+            format!("invalid --root path `{}` for `{name}`: path does not exist or cannot be canonicalized ({error})", path.display())
+        })?;
+        if !canonical.is_dir() {
+            return Err(format!(
+                "invalid --root path `{}` for `{name}`: must be an existing directory",
+                path.display()
+            ));
+        }
+        if canonical.to_str().is_none() {
+            return Err(format!("invalid --root path for `{name}`: canonical path is not valid UTF-8"));
+        }
+        roots.insert(name, canonical);
+    }
+    Ok(roots)
+}
+
+fn write_file_with_parents(path: &Path, contents: &str) -> Result<(), String> {
+    if let Some(parent) = path.parent().filter(|parent| !parent.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent)
+            .map_err(|error| format!("failed to create directory {}: {error}", parent.display()))?;
+    }
+    std::fs::write(path, contents).map_err(|error| format!("failed to write {}: {error}", path.display()))
+}
+
+fn absolutize_path(path: &Path) -> Result<PathBuf, String> {
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map_err(|error| format!("failed to determine current directory: {error}"))?
+            .join(path)
+    };
+    if absolute.exists() {
+        std::fs::canonicalize(&absolute)
+            .map_err(|error| format!("failed to canonicalize {}: {error}", absolute.display()))
+    } else {
+        Ok(absolute)
     }
 }
 

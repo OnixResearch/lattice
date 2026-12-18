@@ -181,6 +181,11 @@ fn load_profile(
     Ok((admitted, now))
 }
 
+/// Explicitly observe current Unix epoch time in milliseconds at the authority shell boundary.
+pub fn current_unix_millis() -> Result<u64, crate::engine::effect::dispatch::Error> {
+    observe_unix_millis()
+}
+
 #[allow(
     unknown_lints,
     ambient_clock,
