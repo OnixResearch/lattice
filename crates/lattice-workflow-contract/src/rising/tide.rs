@@ -510,7 +510,8 @@ pub fn is_forbidden_shell_glue_executable(executable: &str) -> bool {
 
 fn is_forbidden_env_invocation<'a>(mut tokens: impl Iterator<Item = &'a str>) -> bool {
     let mut parsing_options = true;
-    while let Some(raw_token) = tokens.next() {
+    let mut pending_token: Option<&'a str> = None;
+    while let Some(raw_token) = pending_token.take().or_else(|| tokens.next()) {
         let token = raw_token.trim_matches(['"', '\'']);
         if token.is_empty() {
             continue;
@@ -520,9 +521,9 @@ fn is_forbidden_env_invocation<'a>(mut tokens: impl Iterator<Item = &'a str>) ->
                 parsing_options = false;
                 continue;
             }
-            if let Some(split_cmd) = token.strip_prefix("--split-string=") {
-                let first_split_token = split_cmd.trim_matches(['"', '\'']).split_whitespace().next();
-                return first_split_token.is_none_or(is_forbidden_executable_token);
+            if let Some(attached) = extract_attached_split_string(token) {
+                pending_token = Some(attached);
+                continue;
             }
             if env_option_takes_separate_value(token) {
                 if tokens.next().is_none() {
@@ -542,18 +543,23 @@ fn is_forbidden_env_invocation<'a>(mut tokens: impl Iterator<Item = &'a str>) ->
     true
 }
 
+fn extract_attached_split_string(token: &str) -> Option<&str> {
+    if let Some(split_arg) = token.strip_prefix("--split-string=") {
+        return Some(split_arg);
+    }
+    if let Some(short_flags) = token.strip_prefix('-')
+        && !short_flags.starts_with('-')
+        && let Some((prefix, rest)) = short_flags.split_once('S')
+        && !rest.is_empty()
+        && prefix.chars().all(|flag| matches!(flag, 'i' | '0' | 'v'))
+    {
+        return Some(rest);
+    }
+    None
+}
+
 fn env_option_takes_separate_value(token: &str) -> bool {
-    if matches!(
-        token,
-        "-u" | "-C"
-            | "-a"
-            | "--unset"
-            | "--chdir"
-            | "--argv0"
-            | "--block-signal"
-            | "--default-signal"
-            | "--ignore-signal"
-    ) {
+    if matches!(token, "-u" | "-C" | "-a" | "-f" | "--unset" | "--chdir" | "--argv0" | "--file") {
         return true;
     }
     if let Some(short_flags) = token.strip_prefix('-')
@@ -562,7 +568,7 @@ fn env_option_takes_separate_value(token: &str) -> bool {
     {
         let mut chars = short_flags.chars();
         if let Some(last) = chars.next_back()
-            && matches!(last, 'u' | 'C' | 'a')
+            && matches!(last, 'u' | 'C' | 'a' | 'f')
             && chars.all(|flag| matches!(flag, 'i' | '0' | 'v'))
         {
             return true;
@@ -695,7 +701,7 @@ fn is_valid_rfc1123_hostname(host: &str) -> bool {
     }
 
     let mut last_label = "";
-    let mut label_count = 0_usize;
+    let mut all_numeric_or_hex = true;
     for label in host.split('.') {
         if label.is_empty() || label.len() > MAX_LABEL_BYTES {
             return false;
@@ -706,26 +712,31 @@ fn is_valid_rfc1123_hostname(host: &str) -> bool {
         if !label.bytes().all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-') {
             return false;
         }
+        all_numeric_or_hex &= is_numeric_or_hex_label(label);
         last_label = label;
-        label_count = label_count.saturating_add(1);
     }
 
-    // Reject all-numeric final labels (RFC 1123 / RFC 3696) so malformed IPv4 or decimal IP
-    // literals (e.g., `2130706433`, `127.1`, `0177.0.0.1`) cannot masquerade as DNS hostnames.
-    if last_label.bytes().all(|byte| byte.is_ascii_digit()) {
-        return false;
-    }
-
-    // Reject single-label hex IPv4 literals accepted by legacy resolvers (e.g., `0x7f000001`).
-    if label_count == 1
-        && let Some(hex_part) = last_label.strip_prefix("0x")
-        && !hex_part.is_empty()
-        && hex_part.bytes().all(|byte| byte.is_ascii_hexdigit())
-    {
+    // Reject all-numeric final labels (RFC 1123 / RFC 3696) and legacy `inet_aton` numeric/hex
+    // IPv4 forms (e.g., `2130706433`, `127.1`, `0177.0.0.1`, `0x7f000001`, `0x7f.0x0.0x0.0x1`,
+    // `127.0x1`).
+    if all_numeric_or_hex || last_label.bytes().all(|byte| byte.is_ascii_digit()) {
         return false;
     }
 
     true
+}
+
+fn is_numeric_or_hex_label(label: &str) -> bool {
+    if label.bytes().all(|byte| byte.is_ascii_digit()) {
+        return true;
+    }
+    if let Some(hex_part) = label.strip_prefix("0x")
+        && !hex_part.is_empty()
+        && hex_part.bytes().all(|byte| byte.is_ascii_hexdigit())
+    {
+        return true;
+    }
+    false
 }
 
 fn extract_host_component(address: &str) -> Option<ExtractedHost<'_>> {
