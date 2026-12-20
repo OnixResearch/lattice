@@ -264,6 +264,82 @@ fn negative_two_host_ids_sharing_same_routable_address_or_loopback_fail_closed()
 }
 
 #[test]
+fn negative_malformed_or_scheme_wrapped_loopback_addresses_cannot_bypass_host_validation() {
+    let gate = RisingTidePromotionGate::fresh_multi_host(2);
+    let invalid_addresses = [
+        "http://127.0.0.1:9100",
+        "http://localhost:9100",
+        "::1:9100",
+        "127.0.0.1/a",
+        "localhost%eth0",
+        "2130706433",
+        "0x7f000001",
+        "127.1",
+        "[host-a]:9100",
+        "-bad-host",
+        "bad..host",
+        "user@host-a",
+    ];
+
+    for bad_addr in invalid_addresses {
+        let observations = vec![StageEvidenceObservation {
+            stage_id: "bypass-attempt".to_owned(),
+            status: StageExecutionStatus::Passed,
+            provenance: EvidenceProvenanceClass::FreshPhysicalHost,
+            executable: "/usr/local/bin/aspen-fabric-probe".to_owned(),
+            host_endpoints: vec![endpoint("host-a", "10.42.0.10:9100"), endpoint("host-b", bad_addr)],
+            non_claims: vec!["malformed address must not count as a routable host".to_owned()],
+        }];
+
+        let verdict = evaluate_rising_tide_promotion_gate(&gate, &observations);
+        assert!(!verdict.is_promoted(), "invalid address `{bad_addr}` must fail closed");
+        assert_eq!(verdict.distinct_physical_host_count, 1, "invalid address `{bad_addr}` must not count");
+        assert_eq!(verdict.distinct_routable_address_count, 1, "invalid address `{bad_addr}` must not count");
+        assert!(verdict.has_violation(RisingTideViolationCode::SameHostSubstitution));
+    }
+
+    // Valid RFC 1123 hostnames and routable IPv6 ULA endpoints must remain accepted.
+    let valid_dns_and_v6 = vec![StageEvidenceObservation {
+        stage_id: "valid-dns-and-v6".to_owned(),
+        status: StageExecutionStatus::Passed,
+        provenance: EvidenceProvenanceClass::FreshPhysicalHost,
+        executable: "/usr/local/bin/aspen-fabric-probe".to_owned(),
+        host_endpoints: vec![
+            endpoint("host-a", "node-a.tailnet.ts.net:443"),
+            endpoint("host-b", "[fd7a:115c:a1e0::1]:9100"),
+        ],
+        non_claims: vec!["does not prove kernel hardware ECC".to_owned()],
+    }];
+    let valid_verdict = evaluate_rising_tide_promotion_gate(&gate, &valid_dns_and_v6);
+    assert!(valid_verdict.is_promoted());
+    assert_eq!(valid_verdict.distinct_physical_host_count, 2);
+    assert_eq!(valid_verdict.distinct_routable_address_count, 2);
+}
+
+#[test]
+fn negative_ipv4_mapped_ipv6_same_ip_substitution_fails_closed() {
+    let gate = RisingTidePromotionGate::fresh_multi_host(2);
+    let observations = vec![StageEvidenceObservation {
+        stage_id: "ipv4-mapped-v6-spoof".to_owned(),
+        status: StageExecutionStatus::Passed,
+        provenance: EvidenceProvenanceClass::FreshPhysicalHost,
+        executable: "/usr/local/bin/aspen-fabric-probe".to_owned(),
+        host_endpoints: vec![
+            endpoint("host-a", "10.42.0.10:9100"),
+            endpoint("host-b", "[::ffff:10.42.0.10]:9200"),
+        ],
+        non_claims: vec!["IPv4-mapped IPv6 of the same host IP is not a second host".to_owned()],
+    }];
+
+    let verdict = evaluate_rising_tide_promotion_gate(&gate, &observations);
+
+    assert!(!verdict.is_promoted());
+    assert_eq!(verdict.distinct_physical_host_count, 2);
+    assert_eq!(verdict.distinct_routable_address_count, 1);
+    assert!(verdict.has_violation(RisingTideViolationCode::SameHostSubstitution));
+}
+
+#[test]
 fn negative_shell_and_python_glue_executables_fail_closed() {
     let gate = RisingTidePromotionGate::fresh_multi_host(3);
     let forbidden_executables = [
@@ -277,6 +353,13 @@ fn negative_shell_and_python_glue_executables_fail_closed() {
         "python3.12",
         "/usr/bin/env bash",
         "/usr/bin/env -S python3",
+        "/usr/bin/env -u FOO bash",
+        "/usr/bin/env -C /tmp sh",
+        "/usr/bin/env --unset FOO --chdir /tmp BAR=1 /usr/bin/python3",
+        "/usr/bin/env -iu FOO bash",
+        "/usr/bin/env --block-signal SIGINT bash",
+        "/usr/bin/env --split-string=bash",
+        "/usr/bin/env -S \"-u FOO bash\"",
         "   ",
     ];
 
@@ -292,9 +375,11 @@ fn negative_shell_and_python_glue_executables_fail_closed() {
         assert_eq!(violation.code.as_code(), "E_RT_SHELL_GLUE_FORBIDDEN");
     }
 
-    // Compiled Rust binaries whose names happen to end in `sh` or `py` must NOT be falsely rejected.
+    // Compiled Rust binaries whose names happen to end in `sh` or `py`, or `env`-wrapped compiled
+    // binaries, must NOT be falsely rejected.
     for allowed in [
         "/nix/store/abcd-aspen-fabric-probe/bin/aspen-fabric-probe",
+        "/usr/bin/env -u FOO /nix/store/abcd-aspen-fabric-probe/bin/aspen-fabric-probe",
         "/usr/local/bin/publish",
         "target/release/flash",
         "target/release/copy",

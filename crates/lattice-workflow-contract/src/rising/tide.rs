@@ -19,6 +19,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 use core::fmt;
 use core::net::IpAddr;
+use core::net::Ipv6Addr;
 use core::str::FromStr;
 
 /// Canonical wire schema identifier for Rising-Tide promotion gate policies.
@@ -502,13 +503,70 @@ pub fn is_forbidden_shell_glue_executable(executable: &str) -> bool {
         return true;
     }
     if executable_basename_lowercase(first).as_deref() == Some("env") {
-        for token in tokens {
-            if token.starts_with('-') || token.contains('=') {
+        return is_forbidden_env_invocation(tokens);
+    }
+    false
+}
+
+fn is_forbidden_env_invocation<'a>(mut tokens: impl Iterator<Item = &'a str>) -> bool {
+    let mut parsing_options = true;
+    while let Some(raw_token) = tokens.next() {
+        let token = raw_token.trim_matches(['"', '\'']);
+        if token.is_empty() {
+            continue;
+        }
+        if parsing_options {
+            if token == "--" {
+                parsing_options = false;
                 continue;
             }
-            return is_forbidden_executable_token(token);
+            if let Some(split_cmd) = token.strip_prefix("--split-string=") {
+                let first_split_token = split_cmd.trim_matches(['"', '\'']).split_whitespace().next();
+                return first_split_token.is_none_or(is_forbidden_executable_token);
+            }
+            if env_option_takes_separate_value(token) {
+                if tokens.next().is_none() {
+                    return true;
+                }
+                continue;
+            }
+            if token.starts_with('-') {
+                continue;
+            }
         }
+        if token.contains('=') {
+            continue;
+        }
+        return is_forbidden_executable_token(token);
+    }
+    true
+}
+
+fn env_option_takes_separate_value(token: &str) -> bool {
+    if matches!(
+        token,
+        "-u" | "-C"
+            | "-a"
+            | "--unset"
+            | "--chdir"
+            | "--argv0"
+            | "--block-signal"
+            | "--default-signal"
+            | "--ignore-signal"
+    ) {
         return true;
+    }
+    if let Some(short_flags) = token.strip_prefix('-')
+        && !short_flags.starts_with('-')
+        && short_flags.len() > 1
+    {
+        let mut chars = short_flags.chars();
+        if let Some(last) = chars.next_back()
+            && matches!(last, 'u' | 'C' | 'a')
+            && chars.all(|flag| matches!(flag, 'i' | '0' | 'v'))
+        {
+            return true;
+        }
     }
     false
 }
@@ -554,53 +612,147 @@ fn normalize_physical_host_id(raw: &str) -> Option<String> {
     Some(trimmed.to_ascii_lowercase())
 }
 
+enum ExtractedHost<'a> {
+    BracketedIpv6(&'a str),
+    Unbracketed(&'a str),
+}
+
 fn normalize_routable_address(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed.bytes().any(|byte| byte.is_ascii_control() || byte.is_ascii_whitespace()) {
         return None;
     }
 
-    let host_part = extract_host_component(trimmed)?;
-    let normalized_host = host_part.trim_end_matches('.').to_ascii_lowercase();
-    if normalized_host.is_empty() {
-        return None;
-    }
-
-    let without_zone = normalized_host.split_once('%').map_or(normalized_host.as_str(), |(address, _zone)| address);
-    if let Ok(ip) = IpAddr::from_str(without_zone) {
-        if is_loopback_or_unspecified_ip(ip) {
-            return None;
+    match extract_host_component(trimmed)? {
+        ExtractedHost::BracketedIpv6(inner) => normalize_ipv6_with_optional_zone(inner),
+        ExtractedHost::Unbracketed(inner) => {
+            if inner.contains('%') {
+                return normalize_ipv6_with_optional_zone(inner);
+            }
+            if let Ok(ip) = IpAddr::from_str(inner) {
+                return canonicalize_routable_ip(ip).map(|canonical| canonical.to_string());
+            }
+            let lowercase = inner.to_ascii_lowercase();
+            let hostname = lowercase.strip_suffix('.').unwrap_or(&lowercase);
+            if !is_valid_rfc1123_hostname(hostname) {
+                return None;
+            }
+            if hostname == "localhost" || hostname.ends_with(".localhost") {
+                return None;
+            }
+            Some(hostname.to_string())
         }
-        return Some(ip.to_string());
     }
-
-    if normalized_host == "localhost" || normalized_host.ends_with(".localhost") {
-        return None;
-    }
-    Some(normalized_host)
 }
 
-fn extract_host_component(address: &str) -> Option<&str> {
+fn normalize_ipv6_with_optional_zone(raw: &str) -> Option<String> {
+    let address = match raw.split_once('%') {
+        Some((addr, zone)) => {
+            if !is_valid_ipv6_zone(zone) {
+                return None;
+            }
+            addr
+        }
+        None => raw,
+    };
+    let v6 = Ipv6Addr::from_str(address).ok()?;
+    canonicalize_routable_ip(IpAddr::V6(v6)).map(|canonical| canonical.to_string())
+}
+
+fn is_valid_ipv6_zone(zone: &str) -> bool {
+    !zone.is_empty() && zone.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
+}
+
+fn canonicalize_routable_ip(ip: IpAddr) -> Option<IpAddr> {
+    let canonical = match ip {
+        IpAddr::V4(v4) => IpAddr::V4(v4),
+        IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+            Some(v4) => IpAddr::V4(v4),
+            None => {
+                if is_ipv6_reserved_zero_prefix(v6) {
+                    return None;
+                }
+                IpAddr::V6(v6)
+            }
+        },
+    };
+    if is_loopback_or_unspecified_ip(canonical) {
+        return None;
+    }
+    Some(canonical)
+}
+
+fn is_ipv6_reserved_zero_prefix(v6: Ipv6Addr) -> bool {
+    matches!(v6.segments(), [0, 0, 0, 0, 0, 0, _, _])
+}
+
+fn is_valid_rfc1123_hostname(host: &str) -> bool {
+    const MAX_HOSTNAME_BYTES: usize = 253;
+    const MAX_LABEL_BYTES: usize = 63;
+
+    if host.is_empty() || host.len() > MAX_HOSTNAME_BYTES {
+        return false;
+    }
+
+    let mut last_label = "";
+    let mut label_count = 0_usize;
+    for label in host.split('.') {
+        if label.is_empty() || label.len() > MAX_LABEL_BYTES {
+            return false;
+        }
+        if label.starts_with('-') || label.ends_with('-') {
+            return false;
+        }
+        if !label.bytes().all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-') {
+            return false;
+        }
+        last_label = label;
+        label_count = label_count.saturating_add(1);
+    }
+
+    // Reject all-numeric final labels (RFC 1123 / RFC 3696) so malformed IPv4 or decimal IP
+    // literals (e.g., `2130706433`, `127.1`, `0177.0.0.1`) cannot masquerade as DNS hostnames.
+    if last_label.bytes().all(|byte| byte.is_ascii_digit()) {
+        return false;
+    }
+
+    // Reject single-label hex IPv4 literals accepted by legacy resolvers (e.g., `0x7f000001`).
+    if label_count == 1
+        && let Some(hex_part) = last_label.strip_prefix("0x")
+        && !hex_part.is_empty()
+        && hex_part.bytes().all(|byte| byte.is_ascii_hexdigit())
+    {
+        return false;
+    }
+
+    true
+}
+
+fn extract_host_component(address: &str) -> Option<ExtractedHost<'_>> {
     if let Some(after_open) = address.strip_prefix('[') {
         let (inside, remainder) = after_open.split_once(']')?;
         if remainder.is_empty() {
-            return Some(inside);
+            return Some(ExtractedHost::BracketedIpv6(inside));
         }
         let port = remainder.strip_prefix(':')?;
         if is_valid_port(port) {
-            return Some(inside);
+            return Some(ExtractedHost::BracketedIpv6(inside));
         }
         return None;
     }
 
     let colon_count = address.bytes().filter(|byte| *byte == b':').count();
     match colon_count {
-        0 => Some(address),
+        0 => Some(ExtractedHost::Unbracketed(address)),
         1 => {
             let (host, port) = address.split_once(':')?;
-            if is_valid_port(port) { Some(host) } else { None }
+            if is_valid_port(port) {
+                Some(ExtractedHost::Unbracketed(host))
+            } else {
+                None
+            }
         }
-        _ => Some(address),
+        _ => Some(ExtractedHost::Unbracketed(address)),
     }
 }
 
@@ -611,11 +763,7 @@ fn is_valid_port(port: &str) -> bool {
 fn is_loopback_or_unspecified_ip(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => v4.is_loopback() || v4.is_unspecified(),
-        IpAddr::V6(v6) => {
-            v6.is_loopback()
-                || v6.is_unspecified()
-                || v6.to_ipv4_mapped().is_some_and(|mapped| mapped.is_loopback() || mapped.is_unspecified())
-        }
+        IpAddr::V6(v6) => v6.is_loopback() || v6.is_unspecified(),
     }
 }
 
