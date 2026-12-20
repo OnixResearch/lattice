@@ -20,6 +20,8 @@ mod admission;
 mod identity;
 mod model;
 mod observation;
+#[path = "rising/tide.rs"]
+pub mod rising_tide;
 
 pub use admission::validate_accepted;
 pub use admission::validate_control_request;
@@ -32,6 +34,17 @@ pub use identity::profile_identity;
 pub use identity::request_identity;
 pub use model::*;
 pub use observation::validate_observation;
+pub use rising_tide::EvidenceProvenanceClass;
+pub use rising_tide::HostEndpointObservation;
+pub use rising_tide::RISING_TIDE_GATE_SCHEMA;
+pub use rising_tide::RisingTideGateVerdict;
+pub use rising_tide::RisingTidePromotionGate;
+pub use rising_tide::RisingTideViolation;
+pub use rising_tide::RisingTideViolationCode;
+pub use rising_tide::StageEvidenceObservation;
+pub use rising_tide::StageExecutionStatus;
+pub use rising_tide::evaluate_rising_tide_promotion_gate;
+pub use rising_tide::is_forbidden_shell_glue_executable;
 
 #[cfg(test)]
 mod tests;
