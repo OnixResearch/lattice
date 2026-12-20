@@ -495,6 +495,9 @@ struct ExportWorkflowArgs {
 struct ImportWorkflowArgs {
     /// Nickel workflow file to import
     path: PathBuf,
+    /// Validate and lower the workflow without persisting it to the store.
+    #[arg(long)]
+    check: bool,
     /// Compile captured modules with the selected native graph-construction target.
     #[arg(long)]
     construction: bool,
@@ -3262,6 +3265,24 @@ fn import_workflow_command(app_config: &config::AppConfig, args: &ImportWorkflow
             eprintln!("  {}", workflow_validation::format_diagnostic(&diagnostic));
         }
         return ExitCode::FAILURE;
+    }
+
+    if args.check {
+        let revision = match lattice::orchestration::workflow_revision(&workflow) {
+            Ok(revision) => revision,
+            Err(error) => {
+                eprintln!("Check failed: {error}");
+                return ExitCode::FAILURE;
+            }
+        };
+        println!(
+            "Checked '{}' ({} nodes, {} edges, workflow_revision=blake3:{})",
+            workflow.meta.name,
+            workflow.graph.node_count(),
+            workflow.graph.edges().len(),
+            revision.content_hash.as_str(),
+        );
+        return ExitCode::SUCCESS;
     }
 
     let store = match open_store(app_config) {

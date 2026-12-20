@@ -1,12 +1,26 @@
 //! Inventory projection for portable workflow configuration fields.
 
-const MAX_EXPRESSION_FIELDS_PER_CONFIG: usize = 18;
+fn expected_field_bound(config: &crate::workflow_format::PortableNodeConfig) -> usize {
+    match config.kind.as_str() {
+        "shell" => 1 + usize::from(!config.cwd.is_empty()) + config.env.len(),
+        "http" => 2 + usize::from(!config.body.is_empty()) + config.headers.len(),
+        "file" => 1 + usize::from(!config.file_content.is_empty()) + config.allowed_roots.len(),
+        "image_input" => 1 + config.image_allowed_roots.len(),
+        "agent" => {
+            2 + usize::from(!config.agent_model_hint.is_empty())
+                + usize::from(!config.agent_cwd.is_empty())
+                + usize::from(!config.agent_session.is_empty())
+                + config.agent_context_refs.len()
+        }
+        _ => 0,
+    }
+}
 
 pub(super) fn fields(
     configs: &[crate::workflow_format::PortableNodeConfig],
 ) -> Vec<lattice_core::expression_dependencies::ExpressionField> {
     let fields = configs.iter().flat_map(fields_for_config).collect::<Vec<_>>();
-    let maximum_fields = configs.len().saturating_mul(MAX_EXPRESSION_FIELDS_PER_CONFIG);
+    let maximum_fields: usize = configs.iter().map(expected_field_bound).sum();
     debug_assert!(fields.len() <= maximum_fields);
     debug_assert!(fields.iter().all(|field| configs.iter().any(|config| config.node_id == field.consumer_node)));
     fields
@@ -23,7 +37,7 @@ fn fields_for_config(
         "agent" => agent_fields(config),
         _ => Vec::new(),
     };
-    debug_assert!(fields.len() <= MAX_EXPRESSION_FIELDS_PER_CONFIG);
+    debug_assert!(fields.len() <= expected_field_bound(config));
     debug_assert!(fields.iter().all(|field| field.consumer_node == config.node_id));
     fields
 }
@@ -117,7 +131,7 @@ fn agent_fields(
     .chain(cwd)
     .chain(session)
     .collect::<Vec<_>>();
-    debug_assert!(fields.len() <= MAX_EXPRESSION_FIELDS_PER_CONFIG);
+    debug_assert!(fields.len() <= expected_field_bound(config));
     debug_assert!(fields.iter().all(|field| field.consumer_node == config.node_id));
     fields
 }

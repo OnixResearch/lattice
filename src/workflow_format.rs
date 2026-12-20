@@ -4,6 +4,11 @@
 //! evaluation and filesystem access stay in shell helpers.
 
 pub mod choregraph;
+pub mod matrix;
+
+pub use matrix::PortableMatrixFanout;
+pub use matrix::PortableMatrixItem;
+pub use matrix::expand_matrix_fanouts;
 
 use std::collections::HashMap;
 use std::collections::HashSet;
@@ -93,6 +98,8 @@ pub struct PortableWorkflow {
     pub signals: Vec<crate::temporal_control::SignalSpec>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub continue_as_new: Option<crate::temporal_control::ContinueAsNewPolicy>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub matrix_fanouts: Vec<PortableMatrixFanout>,
 }
 
 fn empty_control_dependencies() -> Vec<PortableEdge> {
@@ -426,6 +433,10 @@ pub enum WorkflowFormatError {
     },
     InvalidTemporalConfig(String),
     UnsupportedTemporalConfig(String),
+    InvalidMatrixFanout {
+        name: String,
+        message: String,
+    },
     InvalidGraph(String),
 }
 
@@ -519,6 +530,13 @@ impl std::fmt::Display for WorkflowFormatError {
             Self::UnsupportedTemporalConfig(message) => {
                 write!(f, "unsupported temporal execution policy on import: {message}")
             }
+            Self::InvalidMatrixFanout { name, message } => {
+                if name.is_empty() {
+                    write!(f, "invalid matrix fan-out: {message}")
+                } else {
+                    write!(f, "matrix fan-out '{name}' is invalid: {message}")
+                }
+            }
             Self::InvalidGraph(message) => write!(f, "invalid graph: {message}"),
         }
     }
@@ -586,6 +604,7 @@ pub fn workflow_to_portable(workflow: &Workflow) -> PortableWorkflow {
         hooks: Vec::new(),
         signals: workflow.signals.clone(),
         continue_as_new: workflow.continue_as_new.clone(),
+        matrix_fanouts: Vec::new(),
     }
 }
 
@@ -1476,6 +1495,7 @@ fn portable_to_runtime_with_agent_prompts(
     portable: PortableWorkflow,
     resolved_agent_prompts: &HashMap<u64, String>,
 ) -> Result<Workflow, WorkflowFormatError> {
+    let portable = matrix::expand_matrix_fanouts(portable)?;
     validate_portable_identity(&portable)?;
     debug_assert!(resolved_agent_prompts.len() <= portable.configs.len());
     debug_assert!(
@@ -2735,6 +2755,7 @@ pub fn load_workflow_nickel_file(path: &Path) -> Result<Workflow, WorkflowFormat
     let evaluated_output = crate::authoring::identity("lattice.author-evaluation-json.v1", &json)
         .map_err(|message| WorkflowFormatError::Nickel(message.into()))?;
     let portable = serde_json::from_value(json).map_err(|error| WorkflowFormatError::Json(error.to_string()))?;
+    let portable = matrix::expand_matrix_fanouts(portable)?;
     validate_portable_identity(&portable)?;
     let resolved_agent_prompts = load_markdown_agent_prompts(path, &portable)?;
     let captured = captured.and_then(|program| capture_prompt_assets(program, &portable, &resolved_agent_prompts));
@@ -2795,6 +2816,7 @@ pub fn from_nickel_value(
 ) -> Result<Workflow, WorkflowFormatError> {
     let portable: PortableWorkflow =
         serde_json::from_value(value).map_err(|error| WorkflowFormatError::Json(error.to_string()))?;
+    let portable = matrix::expand_matrix_fanouts(portable)?;
     validate_portable_identity(&portable)?;
     let resolved_agent_prompts = captured_markdown_agent_prompts(&portable, assets)?;
     let mut workflow = portable_to_runtime_with_agent_prompts(portable, &resolved_agent_prompts)?;
