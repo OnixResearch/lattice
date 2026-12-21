@@ -166,6 +166,7 @@ pub mod render;
 pub mod replay;
 pub mod run;
 pub mod scheduler;
+pub mod shift_left;
 pub mod store;
 pub mod temporal_control;
 pub mod temporal_runtime;
