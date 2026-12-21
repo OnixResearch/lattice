@@ -15,9 +15,15 @@
 
 mod draft;
 pub mod gate;
+pub mod live;
 mod port;
 pub mod readiness;
 mod receipt;
+
+pub use live::LiveServingConfig;
+pub use live::LiveServingOwnerPort;
+pub use live::LiveServingOwnerServer;
+pub use live::ServingEndpoint;
 
 type Intent = lattice_core::execution_binding::serving::record::DispatchIntent;
 type Record = lattice_core::execution_binding::serving::record::Observation;

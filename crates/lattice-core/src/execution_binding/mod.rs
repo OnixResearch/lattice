@@ -13,6 +13,7 @@
 
 pub mod admission;
 pub mod capability;
+pub mod lifecycle;
 pub mod model;
 pub mod projection;
 pub mod request;

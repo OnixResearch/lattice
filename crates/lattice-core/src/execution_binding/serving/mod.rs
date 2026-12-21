@@ -13,6 +13,7 @@
 
 pub mod brokered;
 pub mod envelope;
+pub mod live;
 pub mod record;
 pub mod usage;
 

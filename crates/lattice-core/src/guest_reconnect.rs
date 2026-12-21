@@ -11,10 +11,20 @@ use serde::Serialize;
 
 /// Canonical schema identifier for Lattice guest reconnect receipts.
 pub const GUEST_RECONNECT_SCHEMA: &str = "lattice.guest-reconnect.v1";
+/// Domain separator for deterministic BLAKE3 migration handoff tokens.
+pub const HANDOFF_TOKEN_DOMAIN: &str = "lattice.guest-reconnect.handoff.v1";
 /// Maximum bytes for bounded identifier tokens (`session_id`, `attempt_id`, `guest_id`, `host`).
 pub const MAX_RECONNECT_TOKEN_BYTES: usize = 256;
 /// Maximum bytes for diagnostic strings.
 pub const MAX_DIAGNOSTIC_BYTES: usize = 512;
+/// Maximum framed message size in bytes on live guest reconnect sockets.
+pub const MAX_RECONNECT_FRAME_BYTES: u32 = 65_536;
+/// Maximum buffered in-flight stream messages held while paused for migration.
+pub const MAX_BUFFERED_STREAM_MESSAGES: usize = 256;
+/// Maximum payload bytes per tool/workflow stream message.
+pub const MAX_STREAM_PAYLOAD_BYTES: usize = 16_384;
+/// Maximum consumed handoff tokens retained for anti-replay protection per session.
+pub const MAX_CONSUMED_HANDOFF_TOKENS: usize = 256;
 
 /// Lifecycle phase of an epoch-scoped guest session binding.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -75,6 +85,13 @@ pub enum ReconnectRefusal {
     PhaseNotActive,
     PhaseNotReconnecting,
     HostMismatch { active_host: String, frame_host: String },
+    HandoffTokenMismatch,
+    ReplayDetected,
+    StreamBufferFull,
+    UnknownSession,
+    SchemaMismatch,
+    InvalidPayload,
+    NonMonotonicSequence { last: u64, got: u64 },
 }
 
 /// Admit the initial epoch (`epoch = 1`) for a newly started guest session.
@@ -319,6 +336,250 @@ fn compute_epoch_receipt(
     format!("blake3:{}", hasher.finalize().to_hex())
 }
 
+/// Deterministic BLAKE3 handoff token binding the authoritative previous epoch
+/// receipt to the exact destination `(host, epoch, placement_fence, checkpoint)`.
+#[must_use]
+pub fn compute_handoff_token(binding: &GuestSessionBinding, request: &ReconnectRequest) -> String {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(HANDOFF_TOKEN_DOMAIN.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(binding.epoch_receipt.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(request.session_id.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(request.attempt_id.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(request.guest_id.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(request.destination_host.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(&request.target_epoch.to_be_bytes());
+    hasher.update(&request.placement_fence.to_be_bytes());
+    hasher.update(b"\x1f");
+    hasher.update(request.checkpoint_digest.as_bytes());
+    format!("blake3:{}", hasher.finalize().to_hex())
+}
+
+/// Verify a presented BLAKE3 handoff token against the expected digest using
+/// constant-time byte comparison.
+///
+/// # Errors
+/// Fails closed on malformed digest shape or mismatched token bytes.
+pub fn verify_handoff_token(
+    binding: &GuestSessionBinding,
+    request: &ReconnectRequest,
+    presented_token: &str,
+) -> Result<(), ReconnectRefusal> {
+    validate_blake3_digest(presented_token, "handoff_token")?;
+    let expected = compute_handoff_token(binding, request);
+    if !constant_time_eq(expected.as_bytes(), presented_token.as_bytes()) {
+        return Err(ReconnectRefusal::HandoffTokenMismatch);
+    }
+    debug_assert_eq!(expected, presented_token);
+    Ok(())
+}
+
+/// One in-flight tool or workflow stream message bound to an epoch and host.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StreamMessage {
+    pub sequence: u64,
+    pub stream_id: String,
+    pub epoch: u64,
+    pub host_label: String,
+    pub payload: String,
+}
+
+/// Disposition of a submitted stream message under the session state machine.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum StreamDisposition {
+    Delivered(StreamMessage),
+    Buffered { buffered_count: u64 },
+}
+
+/// Stateful per-session reconnect coordinator with bounded in-flight stream
+/// buffering and anti-replay handoff token tracking.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GuestSessionState {
+    binding: GuestSessionBinding,
+    pending_handoff_token: Option<String>,
+    last_stream_sequence: u64,
+    paused_buffer: std::collections::VecDeque<StreamMessage>,
+    consumed_handoff_tokens: std::collections::BTreeSet<String>,
+}
+
+impl GuestSessionState {
+    /// Admit a new active guest session at `epoch = 1`.
+    ///
+    /// # Errors
+    /// Returns [`ReconnectRefusal`] if tokens are malformed or `placement_fence == 0`.
+    pub fn admit(
+        session_id: impl Into<String>,
+        attempt_id: impl Into<String>,
+        guest_id: impl Into<String>,
+        host_label: impl Into<String>,
+        placement_fence: u64,
+    ) -> Result<Self, ReconnectRefusal> {
+        let binding = admit_initial_binding(session_id, attempt_id, guest_id, host_label, placement_fence)?;
+        Ok(Self {
+            binding,
+            pending_handoff_token: None,
+            last_stream_sequence: 0,
+            paused_buffer: std::collections::VecDeque::new(),
+            consumed_handoff_tokens: std::collections::BTreeSet::new(),
+        })
+    }
+
+    /// Current authoritative session binding.
+    #[must_use]
+    pub const fn binding(&self) -> &GuestSessionBinding {
+        &self.binding
+    }
+
+    /// Number of in-flight stream messages currently buffered during migration.
+    #[must_use]
+    pub fn buffered_count(&self) -> u64 {
+        u64::try_from(self.paused_buffer.len()).unwrap_or(u64::MAX)
+    }
+
+    /// Submit one tool/workflow stream message.
+    ///
+    /// - When `Active`, gates via [`fence_frame`] and delivers immediately.
+    /// - When `Reconnecting`, pauses cleanly by buffering in-flight messages from the pre-migration
+    ///   active epoch/host without dropping them.
+    /// - When `Uncertain`, fails closed.
+    ///
+    /// # Errors
+    /// Fails closed on stale epoch, wrong host, non-monotonic sequence,
+    /// oversized payload, or full migration buffer.
+    pub fn submit_stream_message(&mut self, message: StreamMessage) -> Result<StreamDisposition, ReconnectRefusal> {
+        validate_token(&message.stream_id, "stream_id")?;
+        validate_token(&message.host_label, "host_label")?;
+        if message.payload.len() > MAX_STREAM_PAYLOAD_BYTES {
+            return Err(ReconnectRefusal::InvalidPayload);
+        }
+        if message.sequence == 0 || message.sequence <= self.last_stream_sequence {
+            return Err(ReconnectRefusal::NonMonotonicSequence {
+                last: self.last_stream_sequence,
+                got: message.sequence,
+            });
+        }
+        match &self.binding.phase {
+            ReconnectPhase::Active => {
+                fence_frame(&self.binding, message.epoch, &message.host_label)?;
+                self.last_stream_sequence = message.sequence;
+                debug_assert_eq!(self.binding.epoch, message.epoch);
+                Ok(StreamDisposition::Delivered(message))
+            }
+            ReconnectPhase::Reconnecting { .. } => {
+                if message.epoch != self.binding.epoch {
+                    return Err(ReconnectRefusal::StaleEpoch {
+                        expected: self.binding.epoch,
+                        got: message.epoch,
+                    });
+                }
+                if message.host_label != self.binding.host_label {
+                    return Err(ReconnectRefusal::HostMismatch {
+                        active_host: self.binding.host_label.clone(),
+                        frame_host: message.host_label,
+                    });
+                }
+                if self.paused_buffer.len() >= MAX_BUFFERED_STREAM_MESSAGES {
+                    return Err(ReconnectRefusal::StreamBufferFull);
+                }
+                self.last_stream_sequence = message.sequence;
+                self.paused_buffer.push_back(message);
+                Ok(StreamDisposition::Buffered {
+                    buffered_count: self.buffered_count(),
+                })
+            }
+            ReconnectPhase::Uncertain { .. } => Err(ReconnectRefusal::PhaseNotActive),
+        }
+    }
+
+    /// Pause active stream delivery and record two-phase migration intent after
+    /// verifying the BLAKE3 handoff token and anti-replay set.
+    ///
+    /// # Errors
+    /// Fails closed on replayed/forged token, stale epoch/fence, or identity mismatch.
+    pub fn pause_for_migration(
+        &mut self,
+        request: &ReconnectRequest,
+        handoff_token: &str,
+    ) -> Result<GuestSessionBinding, ReconnectRefusal> {
+        if self.consumed_handoff_tokens.contains(handoff_token) {
+            return Err(ReconnectRefusal::ReplayDetected);
+        }
+        verify_handoff_token(&self.binding, request, handoff_token)?;
+        let pending = begin_reconnect(&self.binding, request)?;
+        self.binding = pending;
+        self.pending_handoff_token = Some(handoff_token.to_owned());
+        debug_assert!(matches!(self.binding.phase, ReconnectPhase::Reconnecting { .. }));
+        Ok(self.binding.clone())
+    }
+
+    /// Confirm destination migration, advance `(epoch, placement_fence)`,
+    /// consume the handoff token against replay, and drain all buffered
+    /// in-flight stream messages in FIFO order without dropping any.
+    ///
+    /// # Errors
+    /// Fails closed on phase mismatch, forged/replayed token, or mismatched
+    /// `(host, epoch, placement_fence)`.
+    pub fn resume_after_migration(
+        &mut self,
+        confirmed_host: &str,
+        confirmed_epoch: u64,
+        confirmed_fence: u64,
+        handoff_token: &str,
+    ) -> Result<(GuestSessionBinding, Vec<StreamMessage>), ReconnectRefusal> {
+        if self.consumed_handoff_tokens.contains(handoff_token) {
+            return Err(ReconnectRefusal::ReplayDetected);
+        }
+        validate_blake3_digest(handoff_token, "handoff_token")?;
+        let Some(expected_token) = self.pending_handoff_token.as_deref() else {
+            return Err(ReconnectRefusal::PhaseNotReconnecting);
+        };
+        if !constant_time_eq(expected_token.as_bytes(), handoff_token.as_bytes()) {
+            return Err(ReconnectRefusal::HandoffTokenMismatch);
+        }
+        let resumed = confirm_reconnect(&self.binding, confirmed_host, confirmed_epoch, confirmed_fence)?;
+        self.binding = resumed;
+        self.pending_handoff_token = None;
+        if self.consumed_handoff_tokens.len() < MAX_CONSUMED_HANDOFF_TOKENS {
+            let _inserted = self.consumed_handoff_tokens.insert(handoff_token.to_owned());
+        }
+        let mut flushed = Vec::with_capacity(self.paused_buffer.len());
+        while let Some(message) = self.paused_buffer.pop_front() {
+            flushed.push(message);
+        }
+        debug_assert!(self.paused_buffer.is_empty());
+        debug_assert_eq!(self.binding.epoch, confirmed_epoch);
+        Ok((self.binding.clone(), flushed))
+    }
+
+    /// Lock an in-flight migration into `Uncertain` after a lost transport reply.
+    ///
+    /// # Errors
+    /// Fails closed if the session is not currently `Reconnecting`.
+    pub fn mark_uncertain(&mut self, cause: &str) -> Result<GuestSessionBinding, ReconnectRefusal> {
+        let uncertain = mark_reconnect_uncertain(&self.binding, cause)?;
+        self.binding = uncertain;
+        self.pending_handoff_token = None;
+        Ok(self.binding.clone())
+    }
+}
+
+fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
+    if left.len() != right.len() {
+        return false;
+    }
+    let mut diff = 0_u8;
+    for (lhs, rhs) in left.iter().zip(right.iter()) {
+        diff |= lhs ^ rhs;
+    }
+    diff == 0
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -436,5 +697,52 @@ mod tests {
             mark_reconnect_uncertain(&pending, "transport EOF during handshake").unwrap_or_else(|_| unreachable!());
         assert_eq!(begin_reconnect(&uncertain, &base_req), Err(ReconnectRefusal::PhaseNotActive));
         assert_eq!(confirm_reconnect(&uncertain, "aspen3", 2, 11), Err(ReconnectRefusal::PhaseNotReconnecting));
+    }
+
+    #[test]
+    fn session_state_buffers_during_migration_and_rejects_forged_or_replayed_tokens() {
+        let mut state =
+            GuestSessionState::admit("sess-2", "att-2", "guest-2", "host-a", 10).unwrap_or_else(|_| unreachable!());
+        let first = state
+            .submit_stream_message(StreamMessage {
+                sequence: 1,
+                stream_id: "tool-1".into(),
+                epoch: 1,
+                host_label: "host-a".into(),
+                payload: "ok-1".into(),
+            })
+            .unwrap_or_else(|_| unreachable!());
+        assert!(matches!(first, StreamDisposition::Delivered(_)));
+
+        let req = ReconnectRequest {
+            session_id: "sess-2".into(),
+            attempt_id: "att-2".into(),
+            guest_id: "guest-2".into(),
+            destination_host: "host-b".into(),
+            target_epoch: 2,
+            placement_fence: 11,
+            checkpoint_digest: ckpt('c'),
+        };
+        let token = compute_handoff_token(state.binding(), &req);
+        assert_eq!(state.pause_for_migration(&req, &ckpt('f')), Err(ReconnectRefusal::HandoffTokenMismatch));
+
+        let _pending = state.pause_for_migration(&req, &token).unwrap_or_else(|_| unreachable!());
+        let buffered = state
+            .submit_stream_message(StreamMessage {
+                sequence: 2,
+                stream_id: "tool-1".into(),
+                epoch: 1,
+                host_label: "host-a".into(),
+                payload: "inflight-2".into(),
+            })
+            .unwrap_or_else(|_| unreachable!());
+        assert_eq!(buffered, StreamDisposition::Buffered { buffered_count: 1 });
+
+        let (resumed, flushed) =
+            state.resume_after_migration("host-b", 2, 11, &token).unwrap_or_else(|_| unreachable!());
+        assert_eq!(resumed.epoch, 2);
+        assert_eq!(flushed.len(), 1);
+        assert_eq!(flushed[0].sequence, 2);
+        assert_eq!(state.pause_for_migration(&req, &token), Err(ReconnectRefusal::ReplayDetected));
     }
 }

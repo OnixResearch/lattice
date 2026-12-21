@@ -12,9 +12,15 @@
 // r[impl lattice.execution_binding.port_boundary]
 // r[impl lattice.execution_binding.port_boundary.scenario.read_only]
 
+pub mod aspen;
 pub mod format;
 mod port;
 pub mod serving;
+
+pub use aspen::AllocationLifecycleReply;
+pub use aspen::AspenComputeAllocationPort;
+pub use aspen::AspenEndpoint;
+pub use aspen::AspenPortConfig;
 
 /// The pure decision core, re-exported from `lattice-core`.
 pub mod core {
@@ -28,6 +34,29 @@ pub(crate) const MAX_ISSUE_DETAIL_BYTES: usize = 256;
 pub trait ComputeAllocationPort: Send {
     /// Observe the allocation. Never reserves, activates, releases or probes.
     fn observe_allocation(&mut self, query: &AllocationQuery) -> Result<AllocationReply, ComputePortIssue>;
+}
+
+/// Full compute allocation lifecycle boundary (`observe`, `reserve`, `renew`,
+/// `release`) implemented by live Aspen compute ports while keeping
+/// [`ComputeAllocationPort`] strictly read-only for observation consumers.
+pub trait ComputeAllocationLifecyclePort: ComputeAllocationPort {
+    /// Reserve compute capacity against a live Aspen host offer.
+    fn reserve_allocation(
+        &mut self,
+        request: &lattice_core::execution_binding::lifecycle::ReserveAllocationRequest,
+    ) -> Result<AllocationLifecycleReply, ComputePortIssue>;
+
+    /// Renew an active compute allocation lease under an expected owner generation.
+    fn renew_allocation(
+        &mut self,
+        request: &lattice_core::execution_binding::lifecycle::RenewAllocationRequest,
+    ) -> Result<AllocationLifecycleReply, ComputePortIssue>;
+
+    /// Release an active compute allocation and return its capacity to the host offer.
+    fn release_allocation(
+        &mut self,
+        request: &lattice_core::execution_binding::lifecycle::ReleaseAllocationRequest,
+    ) -> Result<AllocationLifecycleReply, ComputePortIssue>;
 }
 
 /// The dispatcher-declared allocation and the admitted Lattice attempt.
