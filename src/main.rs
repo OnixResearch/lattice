@@ -133,6 +133,16 @@ enum CliCommand {
     Lineage(LineageCommandArgs),
     /// Manage capability-tagged multi-host fleet task queues and lease heartbeats
     Queue(QueueCommandArgs),
+    /// Statically lint a Nickel workflow for deadlocks, broken template refs, shell-injection, budgets, and typed edge contracts
+    Lint(lattice::shift_left_cli::LintCommandArgs),
+    /// Explain a workflow's topological execution waves, critical path, and required authorities
+    Plan(lattice::shift_left_cli::PlanCommandArgs),
+    /// Deterministically simulate all reachable workflow branches or inject node failures without executing subprocesses
+    Sim(lattice::shift_left_cli::SimCommandArgs),
+    /// Run the strictly read-only JSON-RPC 2.0 MCP server over stdio
+    Mcp(lattice::shift_left_cli::McpCommandArgs),
+    /// Evaluate Valence proof-cache short-circuits, emit signed receipts/lineage, or run Noble .nssa/.npkg gates
+    ValenceGate(lattice::shift_left_cli::ValenceGateCommandArgs),
 }
 
 #[derive(clap::Args, Debug)]
@@ -288,6 +298,8 @@ enum RunsCliCommand {
     },
     /// Explicitly repair an existing redb store after an unclean writer exit
     Repair,
+    /// Export a failed persisted run as a `mneme` executable guard incident + `lattice sim` regression fixture
+    ExportIncident(lattice::shift_left_cli::ExportIncidentArgs),
 }
 
 #[derive(clap::Args, Debug)]
@@ -821,6 +833,21 @@ async fn run_main() -> Result<ExitCode, lattice::error::Error> {
             message: error.to_string(),
         });
     }
+    if let Some(CliCommand::Lint(lint_args)) = &args.command {
+        return Ok(lattice::shift_left_cli::run_lint(lint_args));
+    }
+    if let Some(CliCommand::Plan(plan_args)) = &args.command {
+        return Ok(lattice::shift_left_cli::run_plan(plan_args));
+    }
+    if let Some(CliCommand::Sim(sim_args)) = &args.command {
+        return Ok(lattice::shift_left_cli::run_sim(sim_args));
+    }
+    if let Some(CliCommand::Mcp(mcp_args)) = &args.command {
+        return Ok(lattice::shift_left_cli::run_mcp(mcp_args));
+    }
+    if let Some(CliCommand::ValenceGate(gate_args)) = &args.command {
+        return Ok(lattice::shift_left_cli::run_valence_gate(gate_args));
+    }
 
     let mut app_config = config::load_app_config(&config_path)?;
     if let Some(cli_data_dir) = &args.data_dir {
@@ -829,7 +856,10 @@ async fn run_main() -> Result<ExitCode, lattice::error::Error> {
 
     if let Some(CliCommand::Runs(runs_args)) = &args.command {
         let log_dir = match &runs_args.command {
-            RunsCliCommand::Show { .. } | RunsCliCommand::List { .. } | RunsCliCommand::Query { .. } => None,
+            RunsCliCommand::Show { .. }
+            | RunsCliCommand::List { .. }
+            | RunsCliCommand::Query { .. }
+            | RunsCliCommand::ExportIncident(_) => None,
             RunsCliCommand::Signal { .. } | RunsCliCommand::Repair => Some(app_config.data_dir.as_path()),
         };
         setup_logging(args.verbose, log_dir);
@@ -947,6 +977,13 @@ async fn run_main() -> Result<ExitCode, lattice::error::Error> {
         Some(CliCommand::WorkflowIntent(_) | CliCommand::Authoring(_) | CliCommand::Render(_)) => {
             unreachable!("specialized command returns before generic data-directory side effects")
         }
+        Some(
+            CliCommand::Lint(_)
+            | CliCommand::Plan(_)
+            | CliCommand::Sim(_)
+            | CliCommand::Mcp(_)
+            | CliCommand::ValenceGate(_),
+        ) => unreachable!("shift-left command returns before app config side effects"),
         Some(CliCommand::Lineage(lineage_args)) => Ok(run_lineage_command(&app_config, &lineage_args)),
         Some(CliCommand::Queue(queue_args)) => Ok(run_queue_command(&app_config, &queue_args)),
         None => {
@@ -1743,6 +1780,9 @@ fn run_runs_command(app_config: &config::AppConfig, args: &RunsCommandArgs) -> E
             output,
         } => run_runs_query_command(app_config, *run_id, query_name, *output),
         RunsCliCommand::Repair => run_repair_command(app_config),
+        RunsCliCommand::ExportIncident(export_args) => {
+            lattice::shift_left_cli::run_export_incident(&config::store_path(&app_config.data_dir), export_args)
+        }
     }
 }
 

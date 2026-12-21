@@ -168,6 +168,7 @@ pub mod replay;
 pub mod run;
 pub mod scheduler;
 pub mod shift_left;
+pub mod shift_left_cli;
 pub mod store;
 pub mod temporal_control;
 pub mod temporal_runtime;
