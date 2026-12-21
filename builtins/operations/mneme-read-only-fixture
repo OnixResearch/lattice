@@ -1,0 +1,21 @@
+#!/bin/sh
+set -eu
+case "${1:-}" in
+  check)
+    printf '%s\n' '{"consistent":true,"scope":"project:fixture","diagnostics":[]}'
+    ;;
+  playbook)
+    printf '%s\n' '{"playbooks":[]}'
+    ;;
+  lab)
+    printf '%s\n' '{"blockers":[],"frontier":[]}'
+    ;;
+  direction)
+    printf '%s\n' '{"scope":"project:fixture","summary":"fixture context"}'
+    ;;
+  *)
+    printf '%s\n' '{"consistent":false,"diagnostics":["unsupported mneme fixture request"]}'
+    unsupported_request_exit=2
+    exit "$unsupported_request_exit"
+    ;;
+esac

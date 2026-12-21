@@ -1,0 +1,30 @@
+# OnixResearch/lattice architectural contracts, crate layers, and execution invariants.
+# Checked zero-write via `mneme check docs/architecture.mneme --strict --json`.
+
+scope project:lattice-architecture
+
+declare functional crate_layer
+declare functional dsl_format
+declare inertial unsafe_policy
+
+propose c_lattice_core: lattice-core crate_layer pure-core source "Cargo.toml"
+ratify c_lattice_core by architecture-owner because "Pure workflow graph, scheduling, and execution semantics core"
+
+propose c_budget_ledger: budget-ledger-core crate_layer pure-core source "Cargo.toml"
+ratify c_budget_ledger by architecture-owner because "Pure resource budget accounting and deterministic ledger core"
+
+propose c_workflow_contract: lattice-workflow-contract crate_layer contract-schema source "Cargo.toml"
+ratify c_workflow_contract by architecture-owner because "Typed workflow interchange contract definitions"
+
+propose c_compose_binding: lattice-compose-binding crate_layer compose-adapter source "Cargo.toml"
+ratify c_compose_binding by architecture-owner because "Compose projection and binding adapter"
+
+propose c_lattice_root: lattice crate_layer runtime-and-cli source "Cargo.toml"
+ratify c_lattice_root by architecture-owner because "Durable graph runtime, read-only operation host (Cairn and Mneme), and CLI"
+
+propose c_dsl_format: workflows dsl_format nickel source "Cargo.toml"
+ratify c_dsl_format by architecture-owner because "Typed workflow DAGs and operation catalogs are authored in Nickel"
+
+event e_unsafe_forbid at 2026-12-21T00:00:00Z accepted { sets repo unsafe_policy forbidden; }
+
+rule pure_core_crate(C) :- assertion(C, crate_layer, "pure-core", A).

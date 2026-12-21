@@ -12,10 +12,12 @@ use serde::Deserialize;
 use serde::Serialize;
 
 pub mod component;
+pub mod mneme;
 mod request;
 
 pub const CAIRN_RUNTIME_KIND: &str = "process";
 pub const CAIRN_RUNTIME_KEY: &str = "cairn-read-only-v1";
+pub const MNEME_RUNTIME_KEY: &str = mneme::MNEME_RUNTIME_KEY;
 pub const CAIRN_CHANGE_LIST_METHOD: &str = "change_list";
 pub const CAIRN_VALIDATE_METHOD: &str = "validate";
 pub const REPOSITORY_ROOT_TARGET: &str = "repository_root";
@@ -91,6 +93,9 @@ pub fn process_request_plan(
     }
     if crate::chaoscontrol::route::uses_runtime(plan) {
         return crate::chaoscontrol::worker::process_request(plan).map_err(|error| deterministic(&error.to_string()));
+    }
+    if mneme::uses_runtime(plan) {
+        return mneme::process_request(plan);
     }
     if plan.runtime.kind != CAIRN_RUNTIME_KIND || plan.runtime.key != CAIRN_RUNTIME_KEY {
         return Err(deterministic("operation runtime binding is unsupported"));
