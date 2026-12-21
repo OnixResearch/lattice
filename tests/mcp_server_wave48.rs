@@ -655,3 +655,219 @@ fn full_stdio_multi_message_session_in_memory() {
         serde_json::from_str(responses[4]["result"]["content"][0]["text"].as_str().expect("text")).expect("json");
     assert_eq!(audit_json["authorized"], json!(true));
 }
+
+fn build_agent_prompt_file_nickel(prompt_file_literal: &str) -> String {
+    format!(
+        r#"
+{{
+  meta = {{
+    name = "mcp-agent-prompt-file",
+    description = "Workflow with relative Markdown agent prompt file for MCP confinement tests",
+    created = "2026-12-21T00:00:00Z",
+    modified = "2026-12-21T00:00:00Z",
+  }},
+  nodes = [
+    {{
+      id = 1,
+      label = "prepare",
+      x = 0,
+      y = 0,
+      input_ports = [{{ id = 10, label = "stdin", type_tag = "string" }}],
+      output_ports = [
+        {{ id = 11, label = "stdout", type_tag = "string" }},
+        {{ id = 12, label = "stderr", type_tag = "string" }},
+        {{ id = 13, label = "exit", type_tag = "exitcode" }},
+      ],
+    }},
+    {{
+      id = 2,
+      label = "review",
+      x = 240,
+      y = 0,
+      input_ports = [
+        {{ id = 20, label = "prompt", type_tag = "string" }},
+        {{ id = 21, label = "image", type_tag = "image" }},
+        {{ id = 22, label = "json", type_tag = "json" }},
+      ],
+      output_ports = [
+        {{ id = 23, label = "text", type_tag = "string" }},
+        {{ id = 24, label = "json", type_tag = "json" }},
+        {{ id = 25, label = "image", type_tag = "image" }},
+        {{ id = 26, label = "artifact", type_tag = "bytes" }},
+        {{ id = 27, label = "metadata", type_tag = "json" }},
+      ],
+    }},
+  ],
+  edges = [
+    {{ source = 11, target = 20 }},
+  ],
+  configs = [
+    {{
+      node_id = 1,
+      kind = "shell",
+      command = "printf 'context'",
+      timeout_secs = 30,
+      pipe_stdin = false,
+    }},
+    {{
+      node_id = 2,
+      kind = "agent",
+      agent_target = "pi",
+      agent_prompt = "",
+      agent_prompt_file = ["{prompt_file_literal}"],
+      agent_output_mode = "text",
+      agent_tool_policy = "read-only",
+    }},
+  ],
+}}
+"#
+    )
+}
+
+#[test]
+fn on_disk_workflow_with_relative_markdown_agent_prompt_succeeds_across_mcp_tools() {
+    let root = tempfile::tempdir().expect("temp root");
+    let wf_dir = root.path().join("workflows");
+    let prompts_dir = wf_dir.join("prompts");
+    std::fs::create_dir_all(&prompts_dir).expect("create prompts dir");
+    std::fs::write(prompts_dir.join("review.md"), "# Review\nAudit the upstream context.\n").expect("write prompt");
+    std::fs::write(
+        wf_dir.join("agent-review.ncl"),
+        build_agent_prompt_file_nickel("prompts/review.md"),
+    )
+    .expect("write workflow");
+
+    let ctx = McpServerContext::new(root.path());
+    let rel_path = "workflows/agent-review.ncl";
+
+    let (_, check, check_err) = call_tool(&ctx, 50, TOOL_CHECK_WORKFLOW, json!({ "path": rel_path }));
+    assert!(!check_err, "check failed: {check}");
+    assert_eq!(check["valid"], json!(true));
+    assert_eq!(check["node_count"], json!(2));
+
+    let (_, lint, lint_err) = call_tool(&ctx, 51, TOOL_LINT_WORKFLOW, json!({ "path": rel_path }));
+    assert!(!lint_err, "lint failed: {lint}");
+    assert_eq!(lint["ok"], json!(true));
+    assert_eq!(lint["fatal_count"], json!(0));
+
+    let (_, plan, plan_err) = call_tool(&ctx, 52, TOOL_EXPLAIN_PLAN, json!({ "path": rel_path }));
+    assert!(!plan_err, "plan failed: {plan}");
+    assert_eq!(plan["waves"].as_array().expect("waves").len(), 2);
+
+    let (_, sim, sim_err) = call_tool(&ctx, 53, TOOL_SIMULATE_BRANCHES, json!({ "path": rel_path }));
+    assert!(!sim_err, "sim failed: {sim}");
+    assert_eq!(sim["completed_scenarios"], json!(1));
+    assert_eq!(sim["deadlocked_scenarios"], json!(0));
+
+    let (_, audit, audit_err) = call_tool(
+        &ctx,
+        54,
+        TOOL_AUTHORITY_AUDIT,
+        json!({ "path": rel_path, "granted_authorities": ["shell", "agent"] }),
+    );
+    assert!(!audit_err, "audit failed: {audit}");
+    assert_eq!(audit["authorized"], json!(true));
+    assert_eq!(audit["required_authorities"], json!(["agent", "shell"]));
+
+    // Live smoke verification against production kiln workflows if present on disk.
+    let kiln_root = Path::new("/home/brittonr/git/OnixResearch/kiln");
+    for rel_kiln_wf in ["workflows/kiln-arena.ncl", "workflows/kiln-gc.ncl"] {
+        if kiln_root.join(rel_kiln_wf).exists() {
+            let kiln_ctx = McpServerContext::new(kiln_root);
+            let (_, kiln_check, kiln_check_err) =
+                call_tool(&kiln_ctx, 55, TOOL_CHECK_WORKFLOW, json!({ "path": rel_kiln_wf }));
+            assert!(!kiln_check_err, "live kiln check failed for {rel_kiln_wf}: {kiln_check}");
+            assert_eq!(kiln_check["valid"], json!(true));
+
+            let (_, kiln_lint, kiln_lint_err) =
+                call_tool(&kiln_ctx, 56, TOOL_LINT_WORKFLOW, json!({ "path": rel_kiln_wf }));
+            assert!(!kiln_lint_err, "live kiln lint failed for {rel_kiln_wf}: {kiln_lint}");
+            assert_eq!(kiln_lint["ok"], json!(true), "live kiln lint diagnostics: {kiln_lint}");
+        }
+    }
+}
+
+#[test]
+fn agent_prompt_path_escape_rejected_fail_closed_in_mcp_server() {
+    let root = tempfile::tempdir().expect("temp root");
+    let outside = tempfile::tempdir().expect("outside dir");
+    let outside_secret = outside.path().join("outside.md");
+    std::fs::write(&outside_secret, "# Secret\nDo not leak this file.\n").expect("write outside secret");
+
+    let wf_dir = root.path().join("workflows");
+    let prompts_dir = wf_dir.join("prompts");
+    std::fs::create_dir_all(&prompts_dir).expect("create prompts dir");
+
+    // 1. Relative parent-directory traversal (`../../outside.md`)
+    std::fs::write(
+        wf_dir.join("escape-rel.ncl"),
+        build_agent_prompt_file_nickel("../../outside.md"),
+    )
+    .expect("write escape-rel.ncl");
+
+    // 2. Relative non-.md traversal (`../../../etc/passwd`)
+    std::fs::write(
+        wf_dir.join("escape-passwd.ncl"),
+        build_agent_prompt_file_nickel("../../../etc/passwd"),
+    )
+    .expect("write escape-passwd.ncl");
+
+    // 3. Absolute prompt path outside workspace root
+    let abs_escaped = outside_secret.to_string_lossy().replace('\\', "\\\\");
+    std::fs::write(
+        wf_dir.join("escape-abs.ncl"),
+        build_agent_prompt_file_nickel(&abs_escaped),
+    )
+    .expect("write escape-abs.ncl");
+
+    let ctx = McpServerContext::new(root.path());
+
+    for (idx, rel_wf) in [
+        "workflows/escape-rel.ncl",
+        "workflows/escape-passwd.ncl",
+        "workflows/escape-abs.ncl",
+    ]
+    .iter()
+    .enumerate()
+    {
+        for tool in [
+            TOOL_CHECK_WORKFLOW,
+            TOOL_LINT_WORKFLOW,
+            TOOL_EXPLAIN_PLAN,
+            TOOL_SIMULATE_BRANCHES,
+            TOOL_AUTHORITY_AUDIT,
+        ] {
+            let (_, payload, is_err) = call_tool(&ctx, 60 + idx as i64, tool, json!({ "path": rel_wf }));
+            assert!(is_err, "{tool} on {rel_wf} must fail closed: {payload}");
+            assert_eq!(
+                payload["error"]["code"],
+                json!("path_escape"),
+                "{tool} on {rel_wf} must report path_escape: {payload}"
+            );
+        }
+    }
+
+    // 4. Symlink inside prompts/ pointing outside workspace root
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(&outside_secret, prompts_dir.join("sneaky.md")).expect("symlink");
+        std::fs::write(
+            wf_dir.join("escape-symlink.ncl"),
+            build_agent_prompt_file_nickel("prompts/sneaky.md"),
+        )
+        .expect("write escape-symlink.ncl");
+
+        let (_, payload, is_err) = call_tool(
+            &ctx,
+            70,
+            TOOL_LINT_WORKFLOW,
+            json!({ "path": "workflows/escape-symlink.ncl" }),
+        );
+        assert!(is_err, "escaping prompt symlink must fail closed: {payload}");
+        assert_eq!(
+            payload["error"]["code"],
+            json!("path_escape"),
+            "escaping prompt symlink must report path_escape: {payload}"
+        );
+    }
+}

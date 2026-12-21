@@ -661,3 +661,177 @@ fn lint_nickel_source_and_live_fleet_workflow() {
         }
     }
 }
+
+fn build_markdown_agent_prompt_nickel(prompt_file_literal: &str) -> String {
+    format!(
+        r#"
+{{
+  meta = {{
+    name = "markdown-agent-pipeline",
+    description = "Workflow with relative Markdown agent prompt file",
+    created = "2026-12-21T00:00:00Z",
+    modified = "2026-12-21T00:00:00Z",
+  }},
+  nodes = [
+    {{
+      id = 1,
+      label = "collect",
+      x = 0,
+      y = 0,
+      input_ports = [{{ id = 10, label = "stdin", type_tag = "string" }}],
+      output_ports = [
+        {{ id = 11, label = "stdout", type_tag = "string" }},
+        {{ id = 12, label = "stderr", type_tag = "string" }},
+        {{ id = 13, label = "exit", type_tag = "exitcode" }},
+      ],
+    }},
+    {{
+      id = 2,
+      label = "reviewer",
+      x = 240,
+      y = 0,
+      input_ports = [
+        {{ id = 20, label = "prompt", type_tag = "string" }},
+        {{ id = 21, label = "image", type_tag = "image" }},
+        {{ id = 22, label = "json", type_tag = "json" }},
+      ],
+      output_ports = [
+        {{ id = 23, label = "text", type_tag = "string" }},
+        {{ id = 24, label = "json", type_tag = "json" }},
+        {{ id = 25, label = "image", type_tag = "image" }},
+        {{ id = 26, label = "artifact", type_tag = "bytes" }},
+        {{ id = 27, label = "metadata", type_tag = "json" }},
+      ],
+    }},
+  ],
+  edges = [
+    {{ source = 11, target = 20 }},
+  ],
+  configs = [
+    {{
+      node_id = 1,
+      kind = "shell",
+      command = "printf 'ready'",
+      timeout_secs = 30,
+      pipe_stdin = false,
+    }},
+    {{
+      node_id = 2,
+      kind = "agent",
+      agent_target = "pi",
+      agent_prompt = "",
+      agent_prompt_file = ["{prompt_file_literal}"],
+      agent_output_mode = "text",
+      agent_tool_policy = "read-only",
+    }},
+  ],
+  triggers = [],
+}}
+"#
+    )
+}
+
+#[test]
+fn markdown_agent_prompt_file_resolves_cleanly_in_lint_plan_and_sim() {
+    let root = tempfile::tempdir().expect("tempdir");
+    let wf_dir = root.path().join("workflows");
+    let prompt_dir = wf_dir.join("prompts");
+    std::fs::create_dir_all(&prompt_dir).expect("create prompts dir");
+
+    let prompt_body = "# Review Agent\nInspect upstream context and emit a concise summary.\n";
+    std::fs::write(prompt_dir.join("review.md"), prompt_body).expect("write prompt");
+    let wf_path = wf_dir.join("agent-pipeline.ncl");
+    std::fs::write(&wf_path, build_markdown_agent_prompt_nickel("prompts/review.md")).expect("write workflow");
+
+    let workflow = load_workflow_from_nickel_file(&wf_path).expect("workflow with Markdown prompt file loads");
+    let agent_settings = workflow
+        .graph
+        .nodes()
+        .find_map(|node| match workflow.node_config(node.id) {
+            Some(NodeConfig::Agent(settings)) => Some(settings),
+            _ => None,
+        })
+        .expect("agent node present");
+    assert_eq!(agent_settings.prompt, prompt_body);
+    assert_eq!(agent_settings.prompt_file.as_deref(), Some("prompts/review.md"));
+
+    let lint = lint_nickel_file(&wf_path, LintOptions::default()).expect("lint resolves Markdown prompt file");
+    assert_eq!(lint.schema, LINT_REPORT_SCHEMA);
+    assert!(lint.passed, "expected zero fatal diagnostics, got: {:?}", lint.diagnostics);
+    assert_eq!(lint.fatal_count, 0);
+
+    let plan = explain_workflow_plan(&workflow);
+    assert_eq!(plan.schema, PLAN_REPORT_SCHEMA);
+    assert!(!plan.has_cycle);
+    assert_eq!(plan.waves, vec![vec!["collect".to_string()], vec!["reviewer".to_string()]]);
+    assert_eq!(plan.required_authorities["reviewer"], vec!["agent_model".to_string()]);
+
+    let sim = simulate_workflow(&workflow, SimulationMode::default());
+    assert_eq!(sim.schema, SIM_REPORT_SCHEMA);
+    assert_eq!(sim.completed_scenarios, 1);
+    assert_eq!(sim.deadlocked_scenarios, 0);
+    assert_eq!(sim.failed_scenarios, 0);
+
+    // Traversal prompt path must still be rejected cleanly.
+    let escape_path = wf_dir.join("escape-agent.ncl");
+    std::fs::write(&escape_path, build_markdown_agent_prompt_nickel("../../outside.md")).expect("write escape wf");
+    let escape_err = load_workflow_from_nickel_file(&escape_path).expect_err("traversal prompt path must fail");
+    assert!(
+        escape_err.contains("traversal") || escape_err.contains("relative"),
+        "unexpected error message for traversal prompt path: {escape_err}"
+    );
+}
+
+#[test]
+fn live_kiln_markdown_agent_workflows_load_lint_plan_and_sim() {
+    let kiln_candidates = [
+        "/home/brittonr/git/OnixResearch/kiln/workflows/kiln-arena.ncl",
+        "/home/brittonr/git/OnixResearch/kiln/workflows/kiln-gc.ncl",
+    ];
+    for candidate in kiln_candidates {
+        let path = Path::new(candidate);
+        if !path.exists() {
+            continue;
+        }
+        let wf = load_workflow_from_nickel_file(path)
+            .unwrap_or_else(|err| panic!("live kiln workflow {candidate} failed to load: {err}"));
+        let agent_count = wf
+            .graph
+            .nodes()
+            .filter(|node| match wf.node_config(node.id) {
+                Some(NodeConfig::Agent(settings)) => {
+                    assert!(
+                        !settings.prompt.trim().is_empty(),
+                        "{candidate} node '{}' must have resolved non-empty prompt",
+                        node.label
+                    );
+                    assert!(
+                        settings.prompt_file.is_some(),
+                        "{candidate} node '{}' expected prompt_file metadata",
+                        node.label
+                    );
+                    true
+                }
+                _ => false,
+            })
+            .count();
+        assert!(agent_count >= 1, "expected at least one agent node in {candidate}");
+
+        let lint = lint_nickel_file(path, LintOptions::default())
+            .unwrap_or_else(|err| panic!("live kiln workflow {candidate} failed to lint: {err}"));
+        assert_eq!(lint.schema, LINT_REPORT_SCHEMA);
+        assert!(
+            lint.passed,
+            "live kiln workflow {candidate} should pass lint with 0 fatal diagnostics: {:?}",
+            lint.diagnostics
+        );
+
+        let plan = explain_workflow_plan(&wf);
+        assert!(!plan.has_cycle, "{candidate} should be acyclic");
+        assert!(!plan.waves.is_empty(), "{candidate} should have execution waves");
+
+        let sim = simulate_workflow(&wf, SimulationMode::default());
+        assert_eq!(sim.deadlocked_scenarios, 0, "{candidate} should have zero deadlocks");
+        assert!(sim.completed_scenarios >= 1, "{candidate} should complete at least one scenario");
+    }
+}

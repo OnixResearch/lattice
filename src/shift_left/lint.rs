@@ -167,13 +167,13 @@ pub fn load_workflow_from_nickel_source(source: &str) -> Result<Workflow, String
     crate::workflow_format::portable_to_workflow(portable).map_err(|error| error.to_string())
 }
 
-/// Evaluate a Nickel workflow file from disk (supporting relative `import`s) and decode into
-/// `Workflow`.
+/// Evaluate a Nickel workflow file from disk (supporting relative `import`s and relative Markdown
+/// agent prompt files) and decode into `Workflow`.
 pub fn load_workflow_from_nickel_file(path: &Path) -> Result<Workflow, String> {
     let json = crate::config::load_nickel_as_json(path)?;
     let portable: crate::workflow_format::PortableWorkflow =
         serde_json::from_value(json).map_err(|error| format!("workflow JSON decode failed: {error}"))?;
-    crate::workflow_format::portable_to_workflow(portable).map_err(|error| error.to_string())
+    crate::workflow_format::portable_to_workflow_from_file(path, portable).map_err(|error| error.to_string())
 }
 
 /// Parse Nickel workflow source via Lattice's Nickel loader and lint it.

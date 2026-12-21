@@ -1491,6 +1491,42 @@ pub fn portable_to_workflow(portable: PortableWorkflow) -> Result<Workflow, Work
     portable_to_runtime_with_agent_prompts(portable, &HashMap::new())
 }
 
+/// Decode a `PortableWorkflow` while resolving Markdown agent prompt files relative to
+/// `workflow_path`'s parent directory, without running Choregraph admission.
+///
+/// Used by shift-left static analysis (`lattice lint`, `lattice plan`, `lattice sim`) so
+/// workflows with external Markdown prompt files load cleanly and still surface static
+/// diagnostics.
+pub fn portable_to_workflow_from_file(
+    workflow_path: &Path,
+    portable: PortableWorkflow,
+) -> Result<Workflow, WorkflowFormatError> {
+    let portable = matrix::expand_matrix_fanouts(portable)?;
+    validate_portable_identity(&portable)?;
+    let resolved_agent_prompts = load_markdown_agent_prompts(workflow_path, &portable)?;
+    portable_to_runtime_with_agent_prompts(portable, &resolved_agent_prompts)
+}
+
+pub(crate) fn prepare_portable_workflow_from_value(
+    value: serde_json::Value,
+) -> Result<PortableWorkflow, WorkflowFormatError> {
+    let portable: PortableWorkflow =
+        serde_json::from_value(value).map_err(|error| WorkflowFormatError::Json(error.to_string()))?;
+    let portable = matrix::expand_matrix_fanouts(portable)?;
+    validate_portable_identity(&portable)?;
+    Ok(portable)
+}
+
+pub(crate) fn admit_portable_workflow_from_file(
+    workflow_path: &Path,
+    portable: PortableWorkflow,
+) -> Result<Workflow, WorkflowFormatError> {
+    let resolved_agent_prompts = load_markdown_agent_prompts(workflow_path, &portable)?;
+    let mut workflow = portable_to_runtime_with_agent_prompts(portable, &resolved_agent_prompts)?;
+    admit_imported(&mut workflow)?;
+    Ok(workflow)
+}
+
 fn portable_to_runtime_with_agent_prompts(
     portable: PortableWorkflow,
     resolved_agent_prompts: &HashMap<u64, String>,
@@ -2884,11 +2920,18 @@ fn empty_prompt_files() -> Vec<String> {
     Vec::new()
 }
 
+fn workflow_root_dir(workflow_path: &Path) -> &Path {
+    match workflow_path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    }
+}
+
 fn load_markdown_agent_prompts(
     workflow_path: &Path,
     portable: &PortableWorkflow,
 ) -> Result<HashMap<u64, String>, WorkflowFormatError> {
-    let workflow_root = workflow_path.parent().unwrap_or_else(|| Path::new("."));
+    let workflow_root = workflow_root_dir(workflow_path);
     let mut prompts = HashMap::with_capacity(portable.configs.len());
 
     for config in &portable.configs {

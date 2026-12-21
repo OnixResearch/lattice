@@ -155,8 +155,54 @@ fn load_workflow_from_confined_path(root: &Path, rel_or_abs: &Path) -> Result<Wo
         ));
     }
 
-    workflow_format::load_workflow_nickel_file(&confined)
+    let evaluated =
+        nickel::evaluate_file(&confined).map_err(|error| WorkflowLoadError::from_safe_nickel_error(&error))?;
+    let portable = workflow_format::prepare_portable_workflow_from_value(evaluated)
+        .map_err(|error| WorkflowLoadError::simple("workflow_decode_error", error.to_string()))?;
+
+    confine_agent_prompt_paths(root, &confined, &portable)?;
+
+    workflow_format::admit_portable_workflow_from_file(&confined, portable)
         .map_err(|error| WorkflowLoadError::simple("workflow_import_error", error.to_string()))
+}
+
+fn confine_agent_prompt_paths(
+    workspace_root: &Path,
+    confined_workflow_path: &Path,
+    portable: &workflow_format::PortableWorkflow,
+) -> Result<(), WorkflowLoadError> {
+    let workflow_dir = confined_workflow_path.parent().ok_or_else(|| {
+        WorkflowLoadError::simple("invalid_path", "confined workflow path has no parent directory")
+    })?;
+
+    for config in &portable.configs {
+        if config.kind != "agent" {
+            continue;
+        }
+        for prompt_file in &config.agent_prompt_file {
+            let prompt_path = Path::new(prompt_file);
+            let candidate = if prompt_path.is_absolute() {
+                prompt_path.to_path_buf()
+            } else {
+                workflow_dir.join(prompt_path)
+            };
+            confine_path_to_root(workspace_root, &candidate)
+                .and_then(|_| confine_path_to_root(workflow_dir, prompt_path))
+                .map_err(|message| {
+                    let code = if message.starts_with("path escape rejected") {
+                        "path_escape"
+                    } else {
+                        "invalid_path"
+                    };
+                    WorkflowLoadError::simple(
+                        code,
+                        format!("node {} agent prompt `{prompt_file}`: {message}", config.node_id),
+                    )
+                })?;
+        }
+    }
+
+    Ok(())
 }
 
 fn load_workflow_from_inline_source(source: &str) -> Result<Workflow, WorkflowLoadError> {
