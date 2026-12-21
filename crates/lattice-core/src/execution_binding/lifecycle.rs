@@ -321,11 +321,12 @@ pub fn verify_observation_matches(
 }
 
 /// Whether the provider's logical clock has reached or passed the allocation's expiry.
+/// Fails closed (`true`) when `provider_logical_now` is absent.
 #[must_use]
 pub const fn is_observation_expired(observation: &super::model::ComputeAllocationObservation) -> bool {
     match observation.port.provider_logical_now {
         Some(now_tick) => now_tick >= observation.allocation.valid_until,
-        None => false,
+        None => true,
     }
 }
 

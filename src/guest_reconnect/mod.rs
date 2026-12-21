@@ -53,18 +53,24 @@ impl ReconnectPortConfig {
         io_timeout_ms: u64,
         max_frame_bytes: u32,
     ) -> Result<Self, ReconnectTransportError> {
-        if !(1..=MAX_IO_TIMEOUT_MS).contains(&io_timeout_ms) {
-            return Err(ReconnectTransportError::InvalidConfig("guest reconnect io_timeout_ms out of bounds".into()));
-        }
-        if max_frame_bytes == 0 || max_frame_bytes > MAX_FRAME_BYTES {
-            return Err(ReconnectTransportError::InvalidConfig("guest reconnect max_frame_bytes out of bounds".into()));
-        }
-        validate_endpoint(&endpoint)?;
-        Ok(Self {
+        let config = Self {
             endpoint,
             io_timeout_ms,
             max_frame_bytes,
-        })
+        };
+        config.validate()?;
+        Ok(config)
+    }
+
+    /// Re-validate all timeout, frame ceiling, and endpoint invariants fail-closed.
+    pub fn validate(&self) -> Result<(), ReconnectTransportError> {
+        if !(1..=MAX_IO_TIMEOUT_MS).contains(&self.io_timeout_ms) {
+            return Err(ReconnectTransportError::InvalidConfig("guest reconnect io_timeout_ms out of bounds".into()));
+        }
+        if self.max_frame_bytes == 0 || self.max_frame_bytes > MAX_FRAME_BYTES {
+            return Err(ReconnectTransportError::InvalidConfig("guest reconnect max_frame_bytes out of bounds".into()));
+        }
+        validate_endpoint(&self.endpoint)
     }
 
     /// Construct a configuration with standard 5s timeout and 64 KiB frame ceiling.
@@ -92,16 +98,17 @@ pub(crate) fn reject_symlink_path(path: &std::path::Path) -> Result<(), Reconnec
     if path.as_os_str().is_empty() {
         return Err(ReconnectTransportError::InvalidConfig("guest reconnect socket path must not be empty".into()));
     }
-    if let Some(parent) = path.parent().filter(|parent| !parent.as_os_str().is_empty())
-        && let Ok(meta) = std::fs::symlink_metadata(parent)
-        && meta.file_type().is_symlink()
-    {
-        return Err(ReconnectTransportError::SymlinkRefused("guest reconnect parent directory symlink refused".into()));
-    }
-    if let Ok(meta) = std::fs::symlink_metadata(path)
-        && meta.file_type().is_symlink()
-    {
-        return Err(ReconnectTransportError::SymlinkRefused("guest reconnect socket symlink refused".into()));
+    for ancestor in path.ancestors() {
+        if ancestor.as_os_str().is_empty() {
+            continue;
+        }
+        if let Ok(meta) = std::fs::symlink_metadata(ancestor)
+            && meta.file_type().is_symlink()
+        {
+            return Err(ReconnectTransportError::SymlinkRefused(
+                "guest reconnect socket path or ancestor symlink refused".into(),
+            ));
+        }
     }
     Ok(())
 }

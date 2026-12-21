@@ -46,24 +46,30 @@ impl AspenPortConfig {
         io_timeout_ms: u64,
         max_frame_bytes: u32,
     ) -> Result<Self, super::ComputePortIssue> {
-        if !(1..=MAX_IO_TIMEOUT_MS).contains(&io_timeout_ms) {
+        let config = Self {
+            endpoint,
+            io_timeout_ms,
+            max_frame_bytes,
+        };
+        config.validate()?;
+        Ok(config)
+    }
+
+    /// Re-validate all config bounds and endpoint safety invariants fail-closed.
+    pub fn validate(&self) -> Result<(), super::ComputePortIssue> {
+        if !(1..=MAX_IO_TIMEOUT_MS).contains(&self.io_timeout_ms) {
             return Err(super::ComputePortIssue::new(
                 super::PortIssueKind::Transport,
                 "aspen io_timeout_ms out of bounds",
             ));
         }
-        if max_frame_bytes == 0 || max_frame_bytes > MAX_FRAME_BYTES {
+        if self.max_frame_bytes == 0 || self.max_frame_bytes > MAX_FRAME_BYTES {
             return Err(super::ComputePortIssue::new(
                 super::PortIssueKind::Transport,
                 "aspen max_frame_bytes out of bounds",
             ));
         }
-        validate_endpoint(&endpoint)?;
-        Ok(Self {
-            endpoint,
-            io_timeout_ms,
-            max_frame_bytes,
-        })
+        validate_endpoint(&self.endpoint)
     }
 
     /// Construct a configuration with standard 5s timeout and 64 KiB frame ceiling.
@@ -104,44 +110,43 @@ pub(crate) fn validate_endpoint(endpoint: &AspenEndpoint) -> Result<(), super::C
     }
 }
 
-/// Refuse symbolic links at `path` or its immediate parent directory.
+/// Refuse symbolic links at `path` or any ancestor directory.
 pub(crate) fn reject_symlink_path(path: &std::path::Path) -> Result<(), super::ComputePortIssue> {
     if path.as_os_str().is_empty() {
         return Err(super::ComputePortIssue::new(super::PortIssueKind::Transport, "aspen path must not be empty"));
     }
-    if let Some(parent) = path.parent().filter(|parent| !parent.as_os_str().is_empty())
-        && let Ok(meta) = std::fs::symlink_metadata(parent)
-        && meta.file_type().is_symlink()
-    {
-        return Err(super::ComputePortIssue::new(
-            super::PortIssueKind::Transport,
-            "aspen parent directory symlink refused",
-        ));
-    }
-    if let Ok(meta) = std::fs::symlink_metadata(path)
-        && meta.file_type().is_symlink()
-    {
-        return Err(super::ComputePortIssue::new(super::PortIssueKind::Transport, "aspen symlink path refused"));
+    for ancestor in path.ancestors() {
+        if ancestor.as_os_str().is_empty() {
+            continue;
+        }
+        if let Ok(meta) = std::fs::symlink_metadata(ancestor)
+            && meta.file_type().is_symlink()
+        {
+            return Err(super::ComputePortIssue::new(
+                super::PortIssueKind::Transport,
+                "aspen symlink path or ancestor refused",
+            ));
+        }
     }
     Ok(())
 }
 
-/// Read at most `max_bytes` from a regular non-symlink file.
+/// Read at most `max_bytes` from a regular non-symlink file using `O_NOFOLLOW` on Unix.
 pub(crate) fn read_bounded_regular_file(
     path: &std::path::Path,
     max_bytes: u64,
 ) -> Result<Vec<u8>, super::ComputePortIssue> {
     reject_symlink_path(path)?;
-    let meta = std::fs::symlink_metadata(path)
-        .map_err(|_| super::ComputePortIssue::new(super::PortIssueKind::Transport, "aspen store file unavailable"))?;
+    let file = open_regular_no_follow(path)?;
+    let meta = file.metadata().map_err(|_| {
+        super::ComputePortIssue::new(super::PortIssueKind::Transport, "aspen store file metadata failed")
+    })?;
     if !meta.file_type().is_file() {
         return Err(super::ComputePortIssue::new(
             super::PortIssueKind::Transport,
             "aspen store path is not a regular file",
         ));
     }
-    let file = std::fs::File::open(path)
-        .map_err(|_| super::ComputePortIssue::new(super::PortIssueKind::Transport, "aspen store file open failed"))?;
     let mut bytes = Vec::new();
     let limit = max_bytes.saturating_add(1);
     std::io::Read::read_to_end(&mut std::io::Read::take(file, limit), &mut bytes)
@@ -155,4 +160,20 @@ pub(crate) fn read_bounded_regular_file(
     }
     debug_assert!(u64::try_from(bytes.len()).is_ok_and(|length_bytes| length_bytes <= max_bytes));
     Ok(bytes)
+}
+
+#[cfg(unix)]
+fn open_regular_no_follow(path: &std::path::Path) -> Result<std::fs::File, super::ComputePortIssue> {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    std::os::unix::fs::OpenOptionsExt::custom_flags(&mut options, libc::O_NOFOLLOW);
+    options
+        .open(path)
+        .map_err(|_| super::ComputePortIssue::new(super::PortIssueKind::Transport, "aspen store file open failed"))
+}
+
+#[cfg(not(unix))]
+fn open_regular_no_follow(path: &std::path::Path) -> Result<std::fs::File, super::ComputePortIssue> {
+    std::fs::File::open(path)
+        .map_err(|_| super::ComputePortIssue::new(super::PortIssueKind::Transport, "aspen store file open failed"))
 }

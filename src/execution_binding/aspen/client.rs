@@ -15,7 +15,7 @@ pub struct AspenComputeAllocationPort {
 impl AspenComputeAllocationPort {
     /// Construct a live port after validating endpoint safety, timeout, and frame ceilings.
     pub fn new(config: super::AspenPortConfig) -> Result<Self, crate::execution_binding::ComputePortIssue> {
-        super::validate_endpoint(&config.endpoint)?;
+        config.validate()?;
         Ok(Self { config })
     }
 

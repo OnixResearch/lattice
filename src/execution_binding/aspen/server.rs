@@ -9,7 +9,9 @@ use lattice_core::execution_binding::model as core_model;
 
 const ACCEPT_POLL_MS: u64 = 5;
 const SERVER_IO_TIMEOUT_MS: u64 = 2_000;
-const MAX_LEDGER_ALLOCATIONS: usize = 256;
+/// Bounded to match `lattice_core::execution_binding::MAX_ITEMS` (128) so
+/// `ReadbackProjection.row_count` never exceeds the validation ceiling.
+const MAX_LEDGER_ALLOCATIONS: usize = 128;
 
 /// One advertised capacity pool on an Aspen host offer.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -90,8 +92,8 @@ impl AspenLedger {
     }
 
     fn handle_observe(&mut self, query: &core_lifecycle::ObserveAllocationRequest) -> core_lifecycle::AspenPortReply {
-        if core_lifecycle::validate_observe_request(query).is_err() {
-            return rejected(core_lifecycle::MutationRejection::InvalidRequest, "invalid observe query");
+        if let Err(rejection) = core_lifecycle::validate_observe_request(query) {
+            return rejected(map_validation_rejection(rejection), "invalid observe query");
         }
         let Some(allocation) = self.allocations.get(&query.allocation_id).cloned() else {
             return core_lifecycle::AspenPortReply::NotFound {};
@@ -114,15 +116,7 @@ impl AspenLedger {
 
     fn handle_reserve(&mut self, request: &core_lifecycle::ReserveAllocationRequest) -> core_lifecycle::AspenPortReply {
         if let Err(rejection) = core_lifecycle::validate_reserve_request(request) {
-            let reason = if matches!(
-                rejection,
-                lattice_core::execution_binding::validation::ObservationRejection::ProducerLabel { .. }
-            ) {
-                core_lifecycle::MutationRejection::SchemaMismatch
-            } else {
-                core_lifecycle::MutationRejection::InvalidRequest
-            };
-            return rejected(reason, "reserve request validation failed");
+            return rejected(map_validation_rejection(rejection), "reserve request validation failed");
         }
         if self.allocations.contains_key(&request.allocation_id) {
             return rejected(core_lifecycle::MutationRejection::AlreadyExists, "allocation already exists");
@@ -130,17 +124,29 @@ impl AspenLedger {
         if self.allocations.len() >= MAX_LEDGER_ALLOCATIONS {
             return rejected(core_lifecycle::MutationRejection::Oversubscribed, "ledger allocation ceiling reached");
         }
+        let Some(valid_until) = self.logical_now.checked_add(request.lease_ticks) else {
+            return rejected(core_lifecycle::MutationRejection::InvalidRequest, "lease_ticks overflow");
+        };
         let Some(offer) = self.offers.get_mut(&request.host_id) else {
             return rejected(core_lifecycle::MutationRejection::HostUnavailable, "unknown host offer");
         };
         if offer.health == core_model::Health::Unavailable {
             return rejected(core_lifecycle::MutationRejection::HostUnavailable, "host offer unavailable");
         }
+        if !offer_has_unique_pools(offer) {
+            return rejected(core_lifecycle::MutationRejection::HostUnavailable, "host offer has duplicate pool_id");
+        }
+        if request.offer_revision != offer.revision || request.topology_generation != offer.topology_generation {
+            return rejected(
+                core_lifecycle::MutationRejection::InvalidRequest,
+                "offer revision or topology generation mismatch",
+            );
+        }
         if !can_satisfy_claims(offer, &request.claims, &request.authority_ids) {
             return rejected(core_lifecycle::MutationRejection::Oversubscribed, "pool capacity oversubscribed");
         }
         apply_pool_claims(offer, &request.claims);
-        let record = build_allocation_record(request, offer, self.logical_now);
+        let record = build_allocation_record(request, offer, self.logical_now, valid_until);
         let _prev = self.allocations.insert(record.id.clone(), record.clone());
         let Some(observation) = self.build_observation(&record) else {
             return core_lifecycle::AspenPortReply::Unavailable {
@@ -153,8 +159,8 @@ impl AspenLedger {
     }
 
     fn handle_renew(&mut self, request: &core_lifecycle::RenewAllocationRequest) -> core_lifecycle::AspenPortReply {
-        if core_lifecycle::validate_renew_request(request).is_err() {
-            return rejected(core_lifecycle::MutationRejection::InvalidRequest, "invalid renew request");
+        if let Err(rejection) = core_lifecycle::validate_renew_request(request) {
+            return rejected(map_validation_rejection(rejection), "invalid renew request");
         }
         let Some(existing) = self.allocations.get_mut(&request.allocation_id) else {
             return rejected(core_lifecycle::MutationRejection::NotFound, "allocation not found");
@@ -177,12 +183,21 @@ impl AspenLedger {
                 "stale owner generation on renew",
             );
         }
+        if !self.offers.contains_key(&existing.host_id) {
+            return rejected(core_lifecycle::MutationRejection::HostUnavailable, "host offer unavailable");
+        }
         let Some(new_valid_until) = existing.valid_until.checked_add(request.additional_lease_ticks) else {
             return rejected(core_lifecycle::MutationRejection::InvalidRequest, "lease overflow");
         };
+        let Some(next_owner_generation) = existing.owner_generation.checked_add(1) else {
+            return rejected(core_lifecycle::MutationRejection::InvalidRequest, "owner_generation overflow");
+        };
+        let Some(next_charge_cursor) = existing.charge_cursor.checked_add(1) else {
+            return rejected(core_lifecycle::MutationRejection::InvalidRequest, "charge_cursor overflow");
+        };
         existing.valid_until = new_valid_until;
-        existing.owner_generation = existing.owner_generation.saturating_add(1);
-        existing.charge_cursor = existing.charge_cursor.saturating_add(1);
+        existing.owner_generation = next_owner_generation;
+        existing.charge_cursor = next_charge_cursor;
         existing.record_ref = digest_ref("aspen-alloc-renew", &existing.id, existing.owner_generation);
         let updated = existing.clone();
         let Some(observation) = self.build_observation(&updated) else {
@@ -196,8 +211,8 @@ impl AspenLedger {
     }
 
     fn handle_release(&mut self, request: &core_lifecycle::ReleaseAllocationRequest) -> core_lifecycle::AspenPortReply {
-        if core_lifecycle::validate_release_request(request).is_err() {
-            return rejected(core_lifecycle::MutationRejection::InvalidRequest, "invalid release request");
+        if let Err(rejection) = core_lifecycle::validate_release_request(request) {
+            return rejected(map_validation_rejection(rejection), "invalid release request");
         }
         let Some(existing) = self.allocations.get_mut(&request.allocation_id) else {
             return rejected(core_lifecycle::MutationRejection::NotFound, "allocation not found");
@@ -217,10 +232,16 @@ impl AspenLedger {
         if existing.status == core_model::ReservationStatus::Released {
             return rejected(core_lifecycle::MutationRejection::Expired, "allocation already released");
         }
+        if !self.offers.contains_key(&existing.host_id) {
+            return rejected(core_lifecycle::MutationRejection::HostUnavailable, "host offer unavailable");
+        }
+        let Some(next_owner_generation) = existing.owner_generation.checked_add(1) else {
+            return rejected(core_lifecycle::MutationRejection::InvalidRequest, "owner_generation overflow");
+        };
         let claims = existing.claims.clone();
         let host_id = existing.host_id.clone();
         existing.status = core_model::ReservationStatus::Released;
-        existing.owner_generation = existing.owner_generation.saturating_add(1);
+        existing.owner_generation = next_owner_generation;
         existing.record_ref = digest_ref("aspen-alloc-release", &existing.id, existing.owner_generation);
         let released = existing.clone();
         if let Some(offer) = self.offers.get_mut(&host_id) {
@@ -317,6 +338,25 @@ fn can_satisfy_claims(offer: &AspenHostOffer, claims: &[core_model::Claim], auth
     })
 }
 
+fn offer_has_unique_pools(offer: &AspenHostOffer) -> bool {
+    let unique = offer.pools.iter().map(|pool| pool.pool_id.as_str()).collect::<std::collections::BTreeSet<_>>();
+    unique.len() == offer.pools.len()
+}
+
+fn map_validation_rejection(
+    rejection: lattice_core::execution_binding::validation::ObservationRejection,
+) -> core_lifecycle::MutationRejection {
+    if matches!(
+        rejection,
+        lattice_core::execution_binding::validation::ObservationRejection::ProducerLabel { .. }
+            | lattice_core::execution_binding::validation::ObservationRejection::Schema
+    ) {
+        core_lifecycle::MutationRejection::SchemaMismatch
+    } else {
+        core_lifecycle::MutationRejection::InvalidRequest
+    }
+}
+
 fn apply_pool_claims(offer: &mut AspenHostOffer, claims: &[core_model::Claim]) {
     for claim in claims {
         if let Some(pool) = offer.pools.iter_mut().find(|pool| pool.pool_id == claim.pool_id) {
@@ -337,6 +377,7 @@ fn build_allocation_record(
     request: &core_lifecycle::ReserveAllocationRequest,
     offer: &AspenHostOffer,
     logical_now: u64,
+    valid_until: u64,
 ) -> core_model::AllocationRecord {
     core_model::AllocationRecord {
         record_ref: digest_ref("aspen-alloc-reserve", &request.allocation_id, request.owner_generation),
@@ -349,7 +390,7 @@ fn build_allocation_record(
         topology_generation: offer.topology_generation,
         charge_cursor: 1,
         charge_at: logical_now,
-        valid_until: logical_now.saturating_add(request.lease_ticks),
+        valid_until,
         authority_ids: request.authority_ids.clone(),
         view_id: request.view_id.clone(),
         granularity: request.granularity,
@@ -440,18 +481,20 @@ impl AspenComputeServer {
                 "aspen unix listener bind failed",
             )
         })?;
-        std::fs::set_permissions(&socket_path, std::os::unix::fs::PermissionsExt::from_mode(0o600)).map_err(|_| {
-            crate::execution_binding::ComputePortIssue::new(
+        if std::fs::set_permissions(&socket_path, std::os::unix::fs::PermissionsExt::from_mode(0o600)).is_err() {
+            let _removed = std::fs::remove_file(&socket_path);
+            return Err(crate::execution_binding::ComputePortIssue::new(
                 crate::execution_binding::PortIssueKind::Transport,
                 "aspen unix listener chmod failed",
-            )
-        })?;
-        listener.set_nonblocking(true).map_err(|_| {
-            crate::execution_binding::ComputePortIssue::new(
+            ));
+        }
+        if listener.set_nonblocking(true).is_err() {
+            let _removed = std::fs::remove_file(&socket_path);
+            return Err(crate::execution_binding::ComputePortIssue::new(
                 crate::execution_binding::PortIssueKind::Transport,
                 "aspen unix listener nonblocking failed",
-            )
-        })?;
+            ));
+        }
         let stopped = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let shared_ledger = std::sync::Arc::new(parking_lot::Mutex::new(ledger));
         let stop_flag = std::sync::Arc::clone(&stopped);
@@ -523,9 +566,12 @@ fn serve_unix_loop(
         match listener.accept() {
             Ok((mut stream, _)) => {
                 let timeout = std::time::Duration::from_millis(SERVER_IO_TIMEOUT_MS);
-                let _mode = stream.set_nonblocking(false);
-                let _rt = stream.set_read_timeout(Some(timeout));
-                let _wt = stream.set_write_timeout(Some(timeout));
+                if stream.set_nonblocking(false).is_err()
+                    || stream.set_read_timeout(Some(timeout)).is_err()
+                    || stream.set_write_timeout(Some(timeout)).is_err()
+                {
+                    continue;
+                }
                 handle_connection(&mut stream, ledger);
             }
             Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => std::thread::sleep(poll),
@@ -545,9 +591,12 @@ fn serve_tcp_loop(
         match listener.accept() {
             Ok((mut stream, _)) => {
                 let timeout = std::time::Duration::from_millis(SERVER_IO_TIMEOUT_MS);
-                let _mode = stream.set_nonblocking(false);
-                let _rt = stream.set_read_timeout(Some(timeout));
-                let _wt = stream.set_write_timeout(Some(timeout));
+                if stream.set_nonblocking(false).is_err()
+                    || stream.set_read_timeout(Some(timeout)).is_err()
+                    || stream.set_write_timeout(Some(timeout)).is_err()
+                {
+                    continue;
+                }
                 handle_connection(&mut stream, ledger);
             }
             Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => std::thread::sleep(poll),

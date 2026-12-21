@@ -114,22 +114,30 @@ impl LiveServingPolicy {
         allowed_backends: Vec<ServingBackend>,
         token_envelope: TokenEnvelopeLimit,
     ) -> Result<Self, PolicyRejection> {
-        if !(1..=super::MAX_SNAPSHOT_AGE_TICKS).contains(&max_snapshot_age_ticks) {
-            return Err(PolicyRejection::InvalidSnapshotAge);
-        }
-        if allowed_backends.is_empty() {
-            return Err(PolicyRejection::EmptyAllowedBackends);
-        }
-        if token_envelope.max_output_tokens == 0 || token_envelope.max_context_tokens < token_envelope.max_output_tokens
-        {
-            return Err(PolicyRejection::InvalidTokenEnvelope);
-        }
-        Ok(Self {
+        let policy = Self {
             privacy,
             max_snapshot_age_ticks,
             allowed_backends,
             token_envelope,
-        })
+        };
+        policy.validate()?;
+        Ok(policy)
+    }
+
+    /// Re-validate all policy bounds so manually constructed values cannot bypass limits.
+    pub fn validate(&self) -> Result<(), PolicyRejection> {
+        if !(1..=super::MAX_SNAPSHOT_AGE_TICKS).contains(&self.max_snapshot_age_ticks) {
+            return Err(PolicyRejection::InvalidSnapshotAge);
+        }
+        if self.allowed_backends.is_empty() {
+            return Err(PolicyRejection::EmptyAllowedBackends);
+        }
+        if self.token_envelope.max_output_tokens == 0
+            || self.token_envelope.max_context_tokens < self.token_envelope.max_output_tokens
+        {
+            return Err(PolicyRejection::InvalidTokenEnvelope);
+        }
+        Ok(())
     }
 
     /// Whether `backend` is allowed by this policy.
@@ -402,6 +410,8 @@ pub enum LiveServingRequest {
         deployment_generation: u64,
         model_id: String,
         configuration_ref: String,
+        #[serde(default)]
+        policy_generation: Option<u64>,
     },
 }
 

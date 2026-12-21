@@ -21,9 +21,12 @@ pub const MAX_DIAGNOSTIC_BYTES: usize = 512;
 pub const MAX_RECONNECT_FRAME_BYTES: u32 = 65_536;
 /// Maximum buffered in-flight stream messages held while paused for migration.
 pub const MAX_BUFFERED_STREAM_MESSAGES: usize = 256;
+/// Maximum total serialized bytes of buffered in-flight stream messages so a
+/// `Resumed` reply can never exceed `MAX_RECONNECT_FRAME_BYTES`.
+pub const MAX_BUFFERED_STREAM_TOTAL_BYTES: usize = 32_768;
 /// Maximum payload bytes per tool/workflow stream message.
 pub const MAX_STREAM_PAYLOAD_BYTES: usize = 16_384;
-/// Maximum consumed handoff tokens retained for anti-replay protection per session.
+/// Maximum consumed handoff tokens retained in the anti-replay FIFO ring per session.
 pub const MAX_CONSUMED_HANDOFF_TOKENS: usize = 256;
 
 /// Lifecycle phase of an epoch-scoped guest session binding.
@@ -154,7 +157,12 @@ pub fn begin_reconnect(
     if request.guest_id != binding.guest_id {
         return Err(ReconnectRefusal::IdentityMismatch("guest_id"));
     }
-    let expected_epoch = binding.epoch.saturating_add(1);
+    let Some(expected_epoch) = binding.epoch.checked_add(1) else {
+        return Err(ReconnectRefusal::StaleEpoch {
+            expected: u64::MAX,
+            got: request.target_epoch,
+        });
+    };
     if request.target_epoch != expected_epoch {
         return Err(ReconnectRefusal::StaleEpoch {
             expected: expected_epoch,
@@ -398,14 +406,16 @@ pub enum StreamDisposition {
 }
 
 /// Stateful per-session reconnect coordinator with bounded in-flight stream
-/// buffering and anti-replay handoff token tracking.
+/// buffering and bounded FIFO-ring anti-replay handoff token tracking.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GuestSessionState {
     binding: GuestSessionBinding,
     pending_handoff_token: Option<String>,
     last_stream_sequence: u64,
     paused_buffer: std::collections::VecDeque<StreamMessage>,
+    paused_buffer_bytes: usize,
     consumed_handoff_tokens: std::collections::BTreeSet<String>,
+    consumed_handoff_order: std::collections::VecDeque<String>,
 }
 
 impl GuestSessionState {
@@ -426,7 +436,9 @@ impl GuestSessionState {
             pending_handoff_token: None,
             last_stream_sequence: 0,
             paused_buffer: std::collections::VecDeque::new(),
+            paused_buffer_bytes: 0,
             consumed_handoff_tokens: std::collections::BTreeSet::new(),
+            consumed_handoff_order: std::collections::VecDeque::new(),
         })
     }
 
@@ -442,11 +454,17 @@ impl GuestSessionState {
         u64::try_from(self.paused_buffer.len()).unwrap_or(u64::MAX)
     }
 
+    /// Total serialized bytes currently held in the paused migration buffer.
+    #[must_use]
+    pub fn buffered_bytes(&self) -> u64 {
+        u64::try_from(self.paused_buffer_bytes).unwrap_or(u64::MAX)
+    }
+
     /// Submit one tool/workflow stream message.
     ///
     /// - When `Active`, gates via [`fence_frame`] and delivers immediately.
     /// - When `Reconnecting`, pauses cleanly by buffering in-flight messages from the pre-migration
-    ///   active epoch/host without dropping them.
+    ///   active epoch/host without dropping them, enforcing both count and serialized byte limits.
     /// - When `Uncertain`, fails closed.
     ///
     /// # Errors
@@ -484,11 +502,19 @@ impl GuestSessionState {
                         frame_host: message.host_label,
                     });
                 }
-                if self.paused_buffer.len() >= MAX_BUFFERED_STREAM_MESSAGES {
+                let encoded_bytes = serialized_message_bytes(&message)?;
+                let Some(next_total_bytes) = self.paused_buffer_bytes.checked_add(encoded_bytes) else {
+                    return Err(ReconnectRefusal::StreamBufferFull);
+                };
+                if self.paused_buffer.len() >= MAX_BUFFERED_STREAM_MESSAGES
+                    || next_total_bytes > MAX_BUFFERED_STREAM_TOTAL_BYTES
+                {
                     return Err(ReconnectRefusal::StreamBufferFull);
                 }
                 self.last_stream_sequence = message.sequence;
+                self.paused_buffer_bytes = next_total_bytes;
                 self.paused_buffer.push_back(message);
+                debug_assert!(self.paused_buffer_bytes <= MAX_BUFFERED_STREAM_TOTAL_BYTES);
                 Ok(StreamDisposition::Buffered {
                     buffered_count: self.buffered_count(),
                 })
@@ -519,8 +545,8 @@ impl GuestSessionState {
     }
 
     /// Confirm destination migration, advance `(epoch, placement_fence)`,
-    /// consume the handoff token against replay, and drain all buffered
-    /// in-flight stream messages in FIFO order without dropping any.
+    /// consume the handoff token in the bounded anti-replay FIFO ring, and drain
+    /// all buffered in-flight stream messages in FIFO order without dropping any.
     ///
     /// # Errors
     /// Fails closed on phase mismatch, forged/replayed token, or mismatched
@@ -545,13 +571,12 @@ impl GuestSessionState {
         let resumed = confirm_reconnect(&self.binding, confirmed_host, confirmed_epoch, confirmed_fence)?;
         self.binding = resumed;
         self.pending_handoff_token = None;
-        if self.consumed_handoff_tokens.len() < MAX_CONSUMED_HANDOFF_TOKENS {
-            let _inserted = self.consumed_handoff_tokens.insert(handoff_token.to_owned());
-        }
+        self.record_consumed_token(handoff_token.to_owned());
         let mut flushed = Vec::with_capacity(self.paused_buffer.len());
         while let Some(message) = self.paused_buffer.pop_front() {
             flushed.push(message);
         }
+        self.paused_buffer_bytes = 0;
         debug_assert!(self.paused_buffer.is_empty());
         debug_assert_eq!(self.binding.epoch, confirmed_epoch);
         Ok((self.binding.clone(), flushed))
@@ -567,6 +592,25 @@ impl GuestSessionState {
         self.pending_handoff_token = None;
         Ok(self.binding.clone())
     }
+
+    fn record_consumed_token(&mut self, token: String) {
+        if self.consumed_handoff_order.len() >= MAX_CONSUMED_HANDOFF_TOKENS
+            && let Some(oldest) = self.consumed_handoff_order.pop_front()
+        {
+            let _removed = self.consumed_handoff_tokens.remove(&oldest);
+        }
+        if self.consumed_handoff_tokens.insert(token.clone()) {
+            self.consumed_handoff_order.push_back(token);
+        }
+        debug_assert_eq!(self.consumed_handoff_tokens.len(), self.consumed_handoff_order.len());
+        debug_assert!(self.consumed_handoff_order.len() <= MAX_CONSUMED_HANDOFF_TOKENS);
+    }
+}
+
+fn serialized_message_bytes(message: &StreamMessage) -> Result<usize, ReconnectRefusal> {
+    serde_json::to_vec(message)
+        .map(|bytes| bytes.len().saturating_add(1))
+        .map_err(|_| ReconnectRefusal::InvalidPayload)
 }
 
 fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
@@ -744,5 +788,108 @@ mod tests {
         assert_eq!(flushed.len(), 1);
         assert_eq!(flushed[0].sequence, 2);
         assert_eq!(state.pause_for_migration(&req, &token), Err(ReconnectRefusal::ReplayDetected));
+    }
+
+    #[test]
+    fn epoch_max_overflow_buffer_byte_ceiling_and_fifo_replay_ring_hold() {
+        // 1. Epoch u64::MAX fails closed instead of wrapping or saturating to u64::MAX.
+        let mut maxed =
+            admit_initial_binding("sess-max", "att-max", "guest-max", "host-a", 10).unwrap_or_else(|_| unreachable!());
+        maxed.epoch = u64::MAX;
+        let max_req = ReconnectRequest {
+            session_id: "sess-max".into(),
+            attempt_id: "att-max".into(),
+            guest_id: "guest-max".into(),
+            destination_host: "host-b".into(),
+            target_epoch: u64::MAX,
+            placement_fence: 11,
+            checkpoint_digest: ckpt('e'),
+        };
+        assert_eq!(
+            begin_reconnect(&maxed, &max_req),
+            Err(ReconnectRefusal::StaleEpoch {
+                expected: u64::MAX,
+                got: u64::MAX,
+            })
+        );
+
+        // 2. Total serialized buffer byte ceiling enforces MAX_BUFFERED_STREAM_TOTAL_BYTES.
+        let mut state = GuestSessionState::admit("sess-cap", "att-cap", "guest-cap", "host-a", 10)
+            .unwrap_or_else(|_| unreachable!());
+        let cap_req = ReconnectRequest {
+            session_id: "sess-cap".into(),
+            attempt_id: "att-cap".into(),
+            guest_id: "guest-cap".into(),
+            destination_host: "host-b".into(),
+            target_epoch: 2,
+            placement_fence: 11,
+            checkpoint_digest: ckpt('d'),
+        };
+        let cap_token = compute_handoff_token(state.binding(), &cap_req);
+        let _pending = state.pause_for_migration(&cap_req, &cap_token).unwrap_or_else(|_| unreachable!());
+        let big_payload = "x".repeat(12_000);
+        assert!(
+            state
+                .submit_stream_message(StreamMessage {
+                    sequence: 1,
+                    stream_id: "s1".into(),
+                    epoch: 1,
+                    host_label: "host-a".into(),
+                    payload: big_payload.clone(),
+                })
+                .is_ok()
+        );
+        assert!(
+            state
+                .submit_stream_message(StreamMessage {
+                    sequence: 2,
+                    stream_id: "s1".into(),
+                    epoch: 1,
+                    host_label: "host-a".into(),
+                    payload: big_payload.clone(),
+                })
+                .is_ok()
+        );
+        // Third 12 KiB message exceeds 32 KiB total serialized ceiling -> StreamBufferFull!
+        assert_eq!(
+            state.submit_stream_message(StreamMessage {
+                sequence: 3,
+                stream_id: "s1".into(),
+                epoch: 1,
+                host_label: "host-a".into(),
+                payload: big_payload,
+            }),
+            Err(ReconnectRefusal::StreamBufferFull)
+        );
+
+        // 3. Anti-replay FIFO ring keeps recording past MAX_CONSUMED_HANDOFF_TOKENS.
+        let mut ring_state = GuestSessionState::admit("sess-ring", "att-ring", "guest-ring", "host-0", 1)
+            .unwrap_or_else(|_| unreachable!());
+        let mut last_token = String::new();
+        let mut last_req = cap_req;
+        for step in 0..=(MAX_CONSUMED_HANDOFF_TOKENS + 2) {
+            let next_epoch = ring_state.binding().epoch + 1;
+            let next_fence = ring_state.binding().placement_fence + 1;
+            let dest = format!("host-{next_epoch}");
+            let req = ReconnectRequest {
+                session_id: "sess-ring".into(),
+                attempt_id: "att-ring".into(),
+                guest_id: "guest-ring".into(),
+                destination_host: dest.clone(),
+                target_epoch: next_epoch,
+                placement_fence: next_fence,
+                checkpoint_digest: ckpt('a'),
+            };
+            let token = compute_handoff_token(ring_state.binding(), &req);
+            let _p = ring_state.pause_for_migration(&req, &token).unwrap_or_else(|_| unreachable!());
+            let _r = ring_state
+                .resume_after_migration(&dest, next_epoch, next_fence, &token)
+                .unwrap_or_else(|_| unreachable!());
+            if step == MAX_CONSUMED_HANDOFF_TOKENS + 2 {
+                last_token = token;
+                last_req = req;
+            }
+        }
+        assert_eq!(ring_state.pause_for_migration(&last_req, &last_token), Err(ReconnectRefusal::ReplayDetected));
     }
 }

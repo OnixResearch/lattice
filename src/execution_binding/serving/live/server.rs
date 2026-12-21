@@ -30,6 +30,7 @@ pub struct LiveRouteEntry {
     pub replica: Option<String>,
     pub resource_consumer_ref: Option<String>,
     pub admission_epoch: u64,
+    pub policy_generation: Option<u64>,
     pub is_revoked: bool,
     pub observed_tick: u64,
     pub valid_until_tick: u64,
@@ -123,9 +124,12 @@ impl LiveServingRouteTable {
                 replica,
                 policy_generation,
             }),
-            core_live::LiveServingRequest::Recheck { schema, service_id, .. } => {
-                self.handle_recheck(&schema, &service_id)
-            }
+            core_live::LiveServingRequest::Recheck {
+                schema,
+                service_id,
+                policy_generation,
+                ..
+            } => self.handle_recheck(&schema, &service_id, policy_generation),
         }
     }
 
@@ -236,8 +240,28 @@ impl LiveServingRouteTable {
                 reason: core_live::WireOwnerRejection::PolicyDenied,
             });
         }
-        let issued_tick = entry.observed_tick;
-        let valid_until_tick = issued_tick.saturating_add(DEFAULT_GRANT_LEASE_TICKS);
+        let Some(now_tick) = self.now_tick else {
+            return admit_reply(backend, core_live::WireAdmitDecision::Rejected {
+                reason: core_live::WireOwnerRejection::NotReady,
+            });
+        };
+        if now_tick < entry.observed_tick || now_tick >= entry.valid_until_tick {
+            return admit_reply(backend, core_live::WireAdmitDecision::Rejected {
+                reason: core_live::WireOwnerRejection::NotReady,
+            });
+        }
+        let issued_tick = now_tick;
+        let Some(lease_end) = issued_tick.checked_add(DEFAULT_GRANT_LEASE_TICKS) else {
+            return admit_reply(backend, core_live::WireAdmitDecision::Rejected {
+                reason: core_live::WireOwnerRejection::PolicyDenied,
+            });
+        };
+        let valid_until_tick = lease_end.min(entry.valid_until_tick);
+        if valid_until_tick <= issued_tick {
+            return admit_reply(backend, core_live::WireAdmitDecision::Rejected {
+                reason: core_live::WireOwnerRejection::NotReady,
+            });
+        }
         entry.available_slots = entry.available_slots.saturating_sub(1);
         self.grant_counter = self.grant_counter.saturating_add(1);
         let grant_ref = format!("grant-{}-{}", backend.as_str(), self.grant_counter);
@@ -257,13 +281,18 @@ impl LiveServingRouteTable {
             max_context_tokens: entry.max_context_tokens,
             max_output_tokens: entry.max_output_tokens,
             replica: args.replica.or_else(|| entry.replica.clone()),
-            policy_generation: args.policy_generation,
+            policy_generation: entry.policy_generation.or(args.policy_generation),
             is_revoked: entry.is_revoked,
         };
         admit_reply(backend, core_live::WireAdmitDecision::Granted(Box::new(grant)))
     }
 
-    fn handle_recheck(&self, schema: &str, service_id: &str) -> core_live::LiveServingReply {
+    fn handle_recheck(
+        &self,
+        schema: &str,
+        service_id: &str,
+        requested_policy_generation: Option<u64>,
+    ) -> core_live::LiveServingReply {
         if schema != lattice_core::execution_binding::serving::DECLARATION_SCHEMA {
             return core_live::LiveServingReply::Unavailable {
                 detail: "schema mismatch".to_owned(),
@@ -289,7 +318,7 @@ impl LiveServingRouteTable {
                 admission_epoch: entry.admission_epoch,
                 valid_until_tick: entry.valid_until_tick,
                 now_tick: self.now_tick,
-                policy_generation: None,
+                policy_generation: entry.policy_generation.or(requested_policy_generation),
                 is_revoked: self.is_snapshot_revoked || entry.is_revoked,
             }),
         }
@@ -373,9 +402,14 @@ impl LiveServingOwnerServer {
         super::reject_symlink_path(&socket_path)?;
         let listener =
             std::os::unix::net::UnixListener::bind(&socket_path).map_err(|_| "serving unix listener bind failed")?;
-        std::fs::set_permissions(&socket_path, std::os::unix::fs::PermissionsExt::from_mode(0o600))
-            .map_err(|_| "serving unix listener chmod failed")?;
-        listener.set_nonblocking(true).map_err(|_| "serving unix listener nonblocking failed")?;
+        if std::fs::set_permissions(&socket_path, std::os::unix::fs::PermissionsExt::from_mode(0o600)).is_err() {
+            let _removed = std::fs::remove_file(&socket_path);
+            return Err("serving unix listener chmod failed".into());
+        }
+        if listener.set_nonblocking(true).is_err() {
+            let _removed = std::fs::remove_file(&socket_path);
+            return Err("serving unix listener nonblocking failed".into());
+        }
         let stopped = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let shared = std::sync::Arc::new(parking_lot::Mutex::new(table));
         let stop_flag = std::sync::Arc::clone(&stopped);
@@ -429,9 +463,12 @@ fn serve_unix_loop(
         match listener.accept() {
             Ok((mut stream, _)) => {
                 let timeout = std::time::Duration::from_millis(SERVER_IO_TIMEOUT_MS);
-                let _mode = stream.set_nonblocking(false);
-                let _rt = stream.set_read_timeout(Some(timeout));
-                let _wt = stream.set_write_timeout(Some(timeout));
+                if stream.set_nonblocking(false).is_err()
+                    || stream.set_read_timeout(Some(timeout)).is_err()
+                    || stream.set_write_timeout(Some(timeout)).is_err()
+                {
+                    continue;
+                }
                 handle_connection(&mut stream, table);
             }
             Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => std::thread::sleep(poll),
@@ -451,9 +488,12 @@ fn serve_tcp_loop(
         match listener.accept() {
             Ok((mut stream, _)) => {
                 let timeout = std::time::Duration::from_millis(SERVER_IO_TIMEOUT_MS);
-                let _mode = stream.set_nonblocking(false);
-                let _rt = stream.set_read_timeout(Some(timeout));
-                let _wt = stream.set_write_timeout(Some(timeout));
+                if stream.set_nonblocking(false).is_err()
+                    || stream.set_read_timeout(Some(timeout)).is_err()
+                    || stream.set_write_timeout(Some(timeout)).is_err()
+                {
+                    continue;
+                }
                 handle_connection(&mut stream, table);
             }
             Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => std::thread::sleep(poll),

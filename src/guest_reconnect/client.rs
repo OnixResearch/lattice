@@ -59,7 +59,7 @@ pub struct LatticeGuestReconnectPort {
 impl LatticeGuestReconnectPort {
     /// Construct a validated live guest reconnect client port.
     pub fn new(config: super::ReconnectPortConfig) -> Result<Self, super::protocol::ReconnectTransportError> {
-        super::validate_endpoint(&config.endpoint)?;
+        config.validate()?;
         Ok(Self { config })
     }
 
@@ -139,10 +139,28 @@ impl GuestReconnectPort for LatticeGuestReconnectPort {
         &mut self,
         params: &super::protocol::RegisterSessionParams,
     ) -> Result<super::protocol::ReconnectReply, super::protocol::ReconnectTransportError> {
-        self.exchange(&super::protocol::ReconnectCommand::RegisterSession {
+        let reply = self.exchange(&super::protocol::ReconnectCommand::RegisterSession {
             schema: core_reconnect::GUEST_RECONNECT_SCHEMA.to_owned(),
             params: params.clone(),
-        })
+        })?;
+        match &reply {
+            super::protocol::ReconnectReply::Registered { binding }
+                if is_valid_binding_identity(binding, &params.session_id, Some(&params.guest_id))
+                    && binding.attempt_id == params.attempt_id =>
+            {
+                Ok(reply)
+            }
+            super::protocol::ReconnectReply::Refused { .. } => Ok(reply),
+            super::protocol::ReconnectReply::Registered { .. }
+            | super::protocol::ReconnectReply::Delivered { .. }
+            | super::protocol::ReconnectReply::Buffered { .. }
+            | super::protocol::ReconnectReply::HandoffPending { .. }
+            | super::protocol::ReconnectReply::Resumed { .. }
+            | super::protocol::ReconnectReply::Observed { .. }
+            | super::protocol::ReconnectReply::MarkedUncertain { .. } => {
+                Err(super::protocol::ReconnectTransportError::UnexpectedReply)
+            }
+        }
     }
 
     fn send_stream_frame(
@@ -150,11 +168,29 @@ impl GuestReconnectPort for LatticeGuestReconnectPort {
         session_id: &str,
         message: &core_reconnect::StreamMessage,
     ) -> Result<super::protocol::ReconnectReply, super::protocol::ReconnectTransportError> {
-        self.exchange(&super::protocol::ReconnectCommand::StreamFrame {
+        let reply = self.exchange(&super::protocol::ReconnectCommand::StreamFrame {
             schema: core_reconnect::GUEST_RECONNECT_SCHEMA.to_owned(),
             session_id: session_id.to_owned(),
             message: message.clone(),
-        })
+        })?;
+        match &reply {
+            super::protocol::ReconnectReply::Delivered { sequence, .. }
+            | super::protocol::ReconnectReply::Buffered { sequence, .. }
+                if *sequence == message.sequence =>
+            {
+                Ok(reply)
+            }
+            super::protocol::ReconnectReply::Refused { .. } => Ok(reply),
+            super::protocol::ReconnectReply::Delivered { .. }
+            | super::protocol::ReconnectReply::Buffered { .. }
+            | super::protocol::ReconnectReply::Registered { .. }
+            | super::protocol::ReconnectReply::HandoffPending { .. }
+            | super::protocol::ReconnectReply::Resumed { .. }
+            | super::protocol::ReconnectReply::Observed { .. }
+            | super::protocol::ReconnectReply::MarkedUncertain { .. } => {
+                Err(super::protocol::ReconnectTransportError::UnexpectedReply)
+            }
+        }
     }
 
     fn begin_handoff(
@@ -162,31 +198,86 @@ impl GuestReconnectPort for LatticeGuestReconnectPort {
         request: &core_reconnect::ReconnectRequest,
         handoff_token: &str,
     ) -> Result<super::protocol::ReconnectReply, super::protocol::ReconnectTransportError> {
-        self.exchange(&super::protocol::ReconnectCommand::BeginHandoff {
+        let reply = self.exchange(&super::protocol::ReconnectCommand::BeginHandoff {
             schema: core_reconnect::GUEST_RECONNECT_SCHEMA.to_owned(),
             request: request.clone(),
             handoff_token: handoff_token.to_owned(),
-        })
+        })?;
+        match &reply {
+            super::protocol::ReconnectReply::HandoffPending { binding }
+                if is_valid_binding_identity(binding, &request.session_id, Some(&request.guest_id))
+                    && binding.attempt_id == request.attempt_id =>
+            {
+                Ok(reply)
+            }
+            super::protocol::ReconnectReply::Refused { .. } => Ok(reply),
+            super::protocol::ReconnectReply::HandoffPending { .. }
+            | super::protocol::ReconnectReply::Registered { .. }
+            | super::protocol::ReconnectReply::Delivered { .. }
+            | super::protocol::ReconnectReply::Buffered { .. }
+            | super::protocol::ReconnectReply::Resumed { .. }
+            | super::protocol::ReconnectReply::Observed { .. }
+            | super::protocol::ReconnectReply::MarkedUncertain { .. } => {
+                Err(super::protocol::ReconnectTransportError::UnexpectedReply)
+            }
+        }
     }
 
     fn confirm_handoff(
         &mut self,
         params: &super::protocol::ConfirmHandoffParams,
     ) -> Result<super::protocol::ReconnectReply, super::protocol::ReconnectTransportError> {
-        self.exchange(&super::protocol::ReconnectCommand::ConfirmHandoff {
+        let reply = self.exchange(&super::protocol::ReconnectCommand::ConfirmHandoff {
             schema: core_reconnect::GUEST_RECONNECT_SCHEMA.to_owned(),
             params: params.clone(),
-        })
+        })?;
+        match &reply {
+            super::protocol::ReconnectReply::Resumed { binding, .. }
+                if is_valid_binding_identity(binding, &params.session_id, None)
+                    && binding.host_label == params.confirmed_host
+                    && binding.epoch == params.confirmed_epoch
+                    && binding.placement_fence == params.confirmed_fence =>
+            {
+                Ok(reply)
+            }
+            super::protocol::ReconnectReply::Refused { .. } => Ok(reply),
+            super::protocol::ReconnectReply::Resumed { .. }
+            | super::protocol::ReconnectReply::Registered { .. }
+            | super::protocol::ReconnectReply::Delivered { .. }
+            | super::protocol::ReconnectReply::Buffered { .. }
+            | super::protocol::ReconnectReply::HandoffPending { .. }
+            | super::protocol::ReconnectReply::Observed { .. }
+            | super::protocol::ReconnectReply::MarkedUncertain { .. } => {
+                Err(super::protocol::ReconnectTransportError::UnexpectedReply)
+            }
+        }
     }
 
     fn observe_session(
         &mut self,
         session_id: &str,
     ) -> Result<super::protocol::ReconnectReply, super::protocol::ReconnectTransportError> {
-        self.exchange(&super::protocol::ReconnectCommand::ObserveSession {
+        let reply = self.exchange(&super::protocol::ReconnectCommand::ObserveSession {
             schema: core_reconnect::GUEST_RECONNECT_SCHEMA.to_owned(),
             session_id: session_id.to_owned(),
-        })
+        })?;
+        match &reply {
+            super::protocol::ReconnectReply::Observed { binding, .. }
+                if is_valid_binding_identity(binding, session_id, None) =>
+            {
+                Ok(reply)
+            }
+            super::protocol::ReconnectReply::Refused { .. } => Ok(reply),
+            super::protocol::ReconnectReply::Observed { .. }
+            | super::protocol::ReconnectReply::Registered { .. }
+            | super::protocol::ReconnectReply::Delivered { .. }
+            | super::protocol::ReconnectReply::Buffered { .. }
+            | super::protocol::ReconnectReply::HandoffPending { .. }
+            | super::protocol::ReconnectReply::Resumed { .. }
+            | super::protocol::ReconnectReply::MarkedUncertain { .. } => {
+                Err(super::protocol::ReconnectTransportError::UnexpectedReply)
+            }
+        }
     }
 
     fn mark_uncertain(
@@ -194,12 +285,39 @@ impl GuestReconnectPort for LatticeGuestReconnectPort {
         session_id: &str,
         cause: &str,
     ) -> Result<super::protocol::ReconnectReply, super::protocol::ReconnectTransportError> {
-        self.exchange(&super::protocol::ReconnectCommand::MarkUncertain {
+        let reply = self.exchange(&super::protocol::ReconnectCommand::MarkUncertain {
             schema: core_reconnect::GUEST_RECONNECT_SCHEMA.to_owned(),
             session_id: session_id.to_owned(),
             cause: cause.to_owned(),
-        })
+        })?;
+        match &reply {
+            super::protocol::ReconnectReply::MarkedUncertain { binding }
+                if is_valid_binding_identity(binding, session_id, None) =>
+            {
+                Ok(reply)
+            }
+            super::protocol::ReconnectReply::Refused { .. } => Ok(reply),
+            super::protocol::ReconnectReply::MarkedUncertain { .. }
+            | super::protocol::ReconnectReply::Registered { .. }
+            | super::protocol::ReconnectReply::Delivered { .. }
+            | super::protocol::ReconnectReply::Buffered { .. }
+            | super::protocol::ReconnectReply::HandoffPending { .. }
+            | super::protocol::ReconnectReply::Resumed { .. }
+            | super::protocol::ReconnectReply::Observed { .. } => {
+                Err(super::protocol::ReconnectTransportError::UnexpectedReply)
+            }
+        }
     }
+}
+
+fn is_valid_binding_identity(
+    binding: &core_reconnect::GuestSessionBinding,
+    expected_session_id: &str,
+    expected_guest_id: Option<&str>,
+) -> bool {
+    binding.schema == core_reconnect::GUEST_RECONNECT_SCHEMA
+        && binding.session_id == expected_session_id
+        && expected_guest_id.is_none_or(|guest_id| binding.guest_id == guest_id)
 }
 
 fn send_and_receive<S: std::io::Read + Write>(

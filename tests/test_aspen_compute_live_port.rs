@@ -334,4 +334,169 @@ fn aspen_symlink_refusal_and_store_file_readback() {
     let sock_link = dir.path().join("link.sock");
     std::os::unix::fs::symlink(&sock_target, &sock_link).expect("symlink sock");
     assert!(AspenPortConfig::with_defaults(AspenEndpoint::UnixSocket(sock_link)).is_err());
+
+    // Symlink two directories up (ancestor walk) refused fail-closed for both socket and store file!
+    let real_parent = dir.path().join("real-parent");
+    let nested_dir = real_parent.join("nested");
+    std::fs::create_dir_all(&nested_dir).expect("mkdir nested");
+    let link_parent = dir.path().join("link-parent");
+    std::os::unix::fs::symlink(&real_parent, &link_parent).expect("symlink parent");
+    let deep_sock = link_parent.join("nested").join("aspen.sock");
+    let deep_file = link_parent.join("nested").join("obs.json");
+    assert!(AspenPortConfig::with_defaults(AspenEndpoint::UnixSocket(deep_sock)).is_err());
+    assert!(AspenPortConfig::with_defaults(AspenEndpoint::StoreFile(deep_file)).is_err());
+}
+
+#[test]
+fn aspen_port_new_enforces_config_bounds_and_ledger_fences_overflow_revisions_and_missing_clock() {
+    // 1. Manually constructed out-of-bounds config is rejected in AspenComputeAllocationPort::new!
+    let bad_timeout = AspenPortConfig {
+        endpoint: AspenEndpoint::LoopbackTcp("127.0.0.1:9000".parse().expect("addr")),
+        io_timeout_ms: 0,
+        max_frame_bytes: 1_024,
+    };
+    assert!(AspenComputeAllocationPort::new(bad_timeout).is_err());
+    let bad_frame = AspenPortConfig {
+        endpoint: AspenEndpoint::LoopbackTcp("127.0.0.1:9000".parse().expect("addr")),
+        io_timeout_ms: 1_000,
+        max_frame_bytes: 1_000_000,
+    };
+    assert!(AspenComputeAllocationPort::new(bad_frame).is_err());
+
+    // 2. is_observation_expired fails closed when provider_logical_now is None.
+    let fixture_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/execution-binding/observations/positive/agent-a-1-active.json");
+    let mut obs = lattice::execution_binding::core::validation::decode_observation(
+        &std::fs::read(fixture_path).expect("read fixture"),
+    )
+    .expect("valid obs");
+    obs.port.provider_logical_now = None;
+    assert!(lattice::execution_binding::core::lifecycle::is_observation_expired(&obs));
+
+    // 3. Revision mismatch, topology mismatch, lease overflow (without consuming capacity), duplicate
+    //    pool_id offer, and owner_generation u64::MAX overflow all fail closed!
+    let bind: std::net::SocketAddr = "127.0.0.1:0".parse().expect("loopback");
+    let server = AspenComputeServer::spawn_loopback_tcp(bind, sample_ledger()).expect("spawn tcp");
+    let mut port =
+        AspenComputeAllocationPort::new(AspenPortConfig::with_defaults(server.endpoint()).expect("cfg")).expect("port");
+
+    // Wrong offer_revision rejected.
+    let mut wrong_rev = reserve_req("alloc-rev", 10_000, 30);
+    wrong_rev.offer_revision = 99;
+    assert!(matches!(
+        port.reserve_allocation(&wrong_rev).expect("wrong rev"),
+        AllocationLifecycleReply::Rejected {
+            reason: MutationRejection::InvalidRequest,
+            ..
+        }
+    ));
+
+    // Wrong topology_generation rejected.
+    let mut wrong_topo = reserve_req("alloc-topo", 10_000, 30);
+    wrong_topo.topology_generation = 99;
+    assert!(matches!(
+        port.reserve_allocation(&wrong_topo).expect("wrong topo"),
+        AllocationLifecycleReply::Rejected {
+            reason: MutationRejection::InvalidRequest,
+            ..
+        }
+    ));
+
+    // Lease overflow rejected BEFORE consuming pool capacity!
+    let overflow_lease = reserve_req("alloc-ovf", 24_000, u64::MAX);
+    assert!(matches!(
+        port.reserve_allocation(&overflow_lease).expect("lease ovf"),
+        AllocationLifecycleReply::Rejected {
+            reason: MutationRejection::InvalidRequest,
+            ..
+        }
+    ));
+
+    // Full 24_000 pool is STILL free after the failed overflow reserve!
+    let mut max_gen = reserve_req("alloc-maxgen", 24_000, 50);
+    max_gen.owner_generation = u64::MAX;
+    assert!(matches!(
+        port.reserve_allocation(&max_gen).expect("reserve maxgen"),
+        AllocationLifecycleReply::Active(_)
+    ));
+
+    // Renewing or releasing at owner_generation == u64::MAX fails closed on overflow!
+    assert!(matches!(
+        port.renew_allocation(&RenewAllocationRequest {
+            schema: RESERVATION_SCHEMA.into(),
+            allocation_id: "alloc-maxgen".into(),
+            host_id: "aspen3".into(),
+            consumer_id: "worker-l1b".into(),
+            attempt_id: "attempt-1".into(),
+            expected_owner_generation: u64::MAX,
+            additional_lease_ticks: 10,
+        })
+        .expect("renew maxgen"),
+        AllocationLifecycleReply::Rejected {
+            reason: MutationRejection::InvalidRequest,
+            ..
+        }
+    ));
+    assert!(matches!(
+        port.release_allocation(&ReleaseAllocationRequest {
+            schema: RESERVATION_SCHEMA.into(),
+            allocation_id: "alloc-maxgen".into(),
+            host_id: "aspen3".into(),
+            consumer_id: "worker-l1b".into(),
+            attempt_id: "attempt-1".into(),
+            expected_owner_generation: u64::MAX,
+            reason: "done".into(),
+        })
+        .expect("release maxgen"),
+        AllocationLifecycleReply::Rejected {
+            reason: MutationRejection::InvalidRequest,
+            ..
+        }
+    ));
+
+    // Offer with duplicate pool_id fails closed!
+    let mut dup_offer = sample_ledger();
+    dup_offer.register_offer(AspenHostOffer {
+        host_id: "aspen-dup".into(),
+        host_incarnation: "inc-dup".into(),
+        device_incarnation: "dev-dup".into(),
+        revision: 7,
+        topology_generation: 3,
+        health: Health::Healthy,
+        label_authority: LabelAuthority::Authoritative,
+        compatibility: OfferCompatibility {
+            backend: Some("rocm".into()),
+            runtime: None,
+            architecture: None,
+            topology: None,
+            qualification_refs: vec![digest('2')],
+        },
+        qualification_refs: vec![digest('2')],
+        pools: vec![
+            AspenPoolCapacity {
+                pool_id: "pool-vram-0".into(),
+                kind: PoolKind::DedicatedMemoryBytes,
+                authority_id: "auth-aspen3".into(),
+                total_quantity: 10_000,
+                reserved_quantity: 0,
+            },
+            AspenPoolCapacity {
+                pool_id: "pool-vram-0".into(),
+                kind: PoolKind::DedicatedMemoryBytes,
+                authority_id: "auth-aspen3".into(),
+                total_quantity: 10_000,
+                reserved_quantity: 0,
+            },
+        ],
+    });
+    let mut dup_req = reserve_req("alloc-dup-pool", 1_000, 10);
+    dup_req.host_id = "aspen-dup".into();
+    let reply =
+        dup_offer.handle_request(lattice::execution_binding::core::lifecycle::AspenPortRequest::Reserve(dup_req));
+    assert!(matches!(reply, lattice::execution_binding::core::lifecycle::AspenPortReply::Rejected {
+        reason: MutationRejection::HostUnavailable,
+        ..
+    }));
+
+    server.shutdown();
 }

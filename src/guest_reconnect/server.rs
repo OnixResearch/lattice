@@ -40,6 +40,45 @@ impl GuestReconnectCoordinator {
         self.dropped_malformed_frames = self.dropped_malformed_frames.saturating_add(1);
     }
 
+    /// Execute one validated [`super::protocol::ReconnectCommand`] and encode its reply
+    /// atomically so `ConfirmHandoff` never drains buffered messages or consumes a handoff
+    /// token if the encoded reply would exceed `max_frame_bytes`.
+    pub fn handle_command_framed(
+        &mut self,
+        command: super::protocol::ReconnectCommand,
+        max_frame_bytes: u32,
+    ) -> Result<Vec<u8>, lattice_workflow_transport::FrameFailure> {
+        if let super::protocol::ReconnectCommand::ConfirmHandoff { schema, params } = command {
+            if schema != core_reconnect::GUEST_RECONNECT_SCHEMA {
+                let reply = refused(super::protocol::WireRefusal::SchemaMismatch {});
+                return lattice_workflow_transport::encode_frame(&reply, max_frame_bytes);
+            }
+            let Some(mut candidate_state) = self.sessions.get(&params.session_id).cloned() else {
+                let reply = refused(super::protocol::WireRefusal::UnknownSession {});
+                return lattice_workflow_transport::encode_frame(&reply, max_frame_bytes);
+            };
+            let reply = match candidate_state.resume_after_migration(
+                &params.confirmed_host,
+                params.confirmed_epoch,
+                params.confirmed_fence,
+                &params.handoff_token,
+            ) {
+                Ok((binding, flushed_messages)) => super::protocol::ReconnectReply::Resumed {
+                    binding: Box::new(binding),
+                    flushed_messages,
+                },
+                Err(reason) => refused(super::protocol::WireRefusal::from_core(&reason)),
+            };
+            let frame = lattice_workflow_transport::encode_frame(&reply, max_frame_bytes)?;
+            if matches!(reply, super::protocol::ReconnectReply::Resumed { .. }) {
+                let _prev = self.sessions.insert(params.session_id, candidate_state);
+            }
+            return Ok(frame);
+        }
+        let reply = self.handle_command(command);
+        lattice_workflow_transport::encode_frame(&reply, max_frame_bytes)
+    }
+
     /// Execute one validated [`super::protocol::ReconnectCommand`] deterministically.
     pub fn handle_command(&mut self, command: super::protocol::ReconnectCommand) -> super::protocol::ReconnectReply {
         match command {
@@ -264,11 +303,14 @@ impl GuestReconnectServer {
         super::reject_symlink_path(&socket_path)?;
         let listener = std::os::unix::net::UnixListener::bind(&socket_path)
             .map_err(|_| super::protocol::ReconnectTransportError::ConnectFailed("unix bind failed".into()))?;
-        std::fs::set_permissions(&socket_path, std::os::unix::fs::PermissionsExt::from_mode(0o600))
-            .map_err(|_| super::protocol::ReconnectTransportError::IoFailed("unix chmod failed".into()))?;
-        listener
-            .set_nonblocking(true)
-            .map_err(|_| super::protocol::ReconnectTransportError::IoFailed("unix nonblocking failed".into()))?;
+        if std::fs::set_permissions(&socket_path, std::os::unix::fs::PermissionsExt::from_mode(0o600)).is_err() {
+            let _removed = std::fs::remove_file(&socket_path);
+            return Err(super::protocol::ReconnectTransportError::IoFailed("unix chmod failed".into()));
+        }
+        if listener.set_nonblocking(true).is_err() {
+            let _removed = std::fs::remove_file(&socket_path);
+            return Err(super::protocol::ReconnectTransportError::IoFailed("unix nonblocking failed".into()));
+        }
         let stopped = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let coordinator = std::sync::Arc::new(parking_lot::Mutex::new(GuestReconnectCoordinator::new()));
         let stop_flag = std::sync::Arc::clone(&stopped);
@@ -328,9 +370,12 @@ fn serve_unix_loop(
         match listener.accept() {
             Ok((mut stream, _)) => {
                 let timeout = std::time::Duration::from_millis(SERVER_IO_TIMEOUT_MS);
-                let _mode = stream.set_nonblocking(false);
-                let _rt = stream.set_read_timeout(Some(timeout));
-                let _wt = stream.set_write_timeout(Some(timeout));
+                if stream.set_nonblocking(false).is_err()
+                    || stream.set_read_timeout(Some(timeout)).is_err()
+                    || stream.set_write_timeout(Some(timeout)).is_err()
+                {
+                    continue;
+                }
                 handle_connection(&mut stream, coordinator);
             }
             Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => std::thread::sleep(poll),
@@ -350,9 +395,12 @@ fn serve_tcp_loop(
         match listener.accept() {
             Ok((mut stream, _)) => {
                 let timeout = std::time::Duration::from_millis(SERVER_IO_TIMEOUT_MS);
-                let _mode = stream.set_nonblocking(false);
-                let _rt = stream.set_read_timeout(Some(timeout));
-                let _wt = stream.set_write_timeout(Some(timeout));
+                if stream.set_nonblocking(false).is_err()
+                    || stream.set_read_timeout(Some(timeout)).is_err()
+                    || stream.set_write_timeout(Some(timeout)).is_err()
+                {
+                    continue;
+                }
                 handle_connection(&mut stream, coordinator);
             }
             Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => std::thread::sleep(poll),
@@ -374,9 +422,10 @@ fn handle_connection<S: std::io::Read + Write>(
         coordinator.lock().record_dropped_frame();
         return;
     };
-    let reply = coordinator.lock().handle_command(command);
-    if let Ok(frame) = lattice_workflow_transport::encode_frame(&reply, super::MAX_FRAME_BYTES) {
-        let _written = lattice_workflow_transport::write_frame(stream, &frame);
-        let _flushed = stream.flush();
-    }
+    let Ok(frame) = coordinator.lock().handle_command_framed(command, super::MAX_FRAME_BYTES) else {
+        coordinator.lock().record_dropped_frame();
+        return;
+    };
+    let _written = lattice_workflow_transport::write_frame(stream, &frame);
+    let _flushed = stream.flush();
 }

@@ -45,19 +45,26 @@ impl LiveServingConfig {
         io_timeout_ms: u64,
         max_frame_bytes: u32,
     ) -> Result<Self, String> {
-        if !(1..=MAX_IO_TIMEOUT_MS).contains(&io_timeout_ms) {
-            return Err("live serving io_timeout_ms out of bounds".into());
-        }
-        if max_frame_bytes == 0 || max_frame_bytes > MAX_FRAME_BYTES {
-            return Err("live serving max_frame_bytes out of bounds".into());
-        }
-        validate_endpoint(&endpoint)?;
-        Ok(Self {
+        let config = Self {
             endpoint,
             policy,
             io_timeout_ms,
             max_frame_bytes,
-        })
+        };
+        config.validate()?;
+        Ok(config)
+    }
+
+    /// Re-validate all config bounds, policy bounds, and endpoint invariants fail-closed.
+    pub fn validate(&self) -> Result<(), String> {
+        if !(1..=MAX_IO_TIMEOUT_MS).contains(&self.io_timeout_ms) {
+            return Err("live serving io_timeout_ms out of bounds".into());
+        }
+        if self.max_frame_bytes == 0 || self.max_frame_bytes > MAX_FRAME_BYTES {
+            return Err("live serving max_frame_bytes out of bounds".into());
+        }
+        self.policy.validate().map_err(|reason| format!("live serving policy invalid: {reason:?}"))?;
+        validate_endpoint(&self.endpoint)
     }
 
     /// Construct a configuration using default 5s timeout and 64 KiB frame bound.
@@ -83,16 +90,15 @@ pub(crate) fn reject_symlink_path(path: &std::path::Path) -> Result<(), String> 
     if path.as_os_str().is_empty() {
         return Err("live serving socket path must not be empty".into());
     }
-    if let Some(parent) = path.parent().filter(|parent| !parent.as_os_str().is_empty())
-        && let Ok(meta) = std::fs::symlink_metadata(parent)
-        && meta.file_type().is_symlink()
-    {
-        return Err("live serving parent directory symlink refused".into());
-    }
-    if let Ok(meta) = std::fs::symlink_metadata(path)
-        && meta.file_type().is_symlink()
-    {
-        return Err("live serving socket symlink refused".into());
+    for ancestor in path.ancestors() {
+        if ancestor.as_os_str().is_empty() {
+            continue;
+        }
+        if let Ok(meta) = std::fs::symlink_metadata(ancestor)
+            && meta.file_type().is_symlink()
+        {
+            return Err("live serving socket path or ancestor symlink refused".into());
+        }
     }
     Ok(())
 }

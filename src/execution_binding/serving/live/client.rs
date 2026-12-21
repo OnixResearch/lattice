@@ -16,7 +16,7 @@ pub struct LiveServingOwnerPort {
 impl LiveServingOwnerPort {
     /// Construct a validated live serving-owner port.
     pub fn new(config: super::LiveServingConfig) -> Result<Self, String> {
-        super::validate_endpoint(&config.endpoint)?;
+        config.validate()?;
         Ok(Self { config })
     }
 
@@ -177,6 +177,7 @@ impl crate::execution_binding::serving::OwnerPort for LiveServingOwnerPort {
             deployment_generation: deployment.deployment_generation(),
             model_id: query.model().model_id().to_owned(),
             configuration_ref: query.model().configuration_ref().to_owned(),
+            policy_generation: query.policy_generation(),
         };
         let reply = match self.exchange(&request) {
             Ok(reply) => reply,

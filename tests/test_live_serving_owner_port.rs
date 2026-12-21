@@ -156,6 +156,7 @@ fn route_entry(
         replica: Some("replica-0".into()),
         resource_consumer_ref: Some(format!("consumer-{}", backend.as_str())),
         admission_epoch: 1,
+        policy_generation: None,
         is_revoked: false,
         observed_tick: 100,
         valid_until_tick: 160,
@@ -416,5 +417,113 @@ fn live_serving_owner_refuses_symlink_socket_and_non_loopback_tcp() {
     assert!(LiveServingConfig::with_defaults(ServingEndpoint::UnixSocket(link), policy.clone()).is_err());
 
     let public_ip: std::net::SocketAddr = "198.51.100.5:8080".parse().expect("addr");
-    assert!(LiveServingConfig::with_defaults(ServingEndpoint::LoopbackTcp(public_ip), policy).is_err());
+    assert!(LiveServingConfig::with_defaults(ServingEndpoint::LoopbackTcp(public_ip), policy.clone()).is_err());
+
+    // Symlink two directories up (ancestor walk) refused fail-closed!
+    let real_parent = dir.path().join("real-parent");
+    let nested_dir = real_parent.join("nested");
+    std::fs::create_dir_all(&nested_dir).expect("mkdir nested");
+    let link_parent = dir.path().join("link-parent");
+    std::os::unix::fs::symlink(&real_parent, &link_parent).expect("symlink parent");
+    let deep_sock = link_parent.join("nested").join("serving.sock");
+    assert!(LiveServingConfig::with_defaults(ServingEndpoint::UnixSocket(deep_sock), policy).is_err());
+}
+
+#[test]
+fn live_serving_port_new_enforces_config_and_server_enforces_fresh_grants_and_policy_generation() {
+    // 1. Manually constructed invalid config/policy rejected inside LiveServingOwnerPort::new!
+    let bad_policy = LiveServingPolicy {
+        privacy: Privacy::LocalOnly,
+        max_snapshot_age_ticks: 0,
+        allowed_backends: vec![],
+        token_envelope: TokenEnvelopeLimit {
+            max_input_tokens: 10,
+            max_output_tokens: 0,
+            max_context_tokens: 10,
+        },
+    };
+    let bad_cfg = LiveServingConfig {
+        endpoint: ServingEndpoint::LoopbackTcp("127.0.0.1:8080".parse().expect("addr")),
+        policy: bad_policy,
+        io_timeout_ms: 0,
+        max_frame_bytes: 999_999,
+    };
+    assert!(LiveServingOwnerPort::new(bad_cfg).is_err());
+
+    // 2. Server handle_admit fails closed when now_tick is None or expired WITHOUT decrementing slots,
+    //    issues grants from now_tick (never pre-expired), and handle_recheck propagates
+    //    policy_generation!
+    let mut table = LiveServingRouteTable::new("live-owner".into(), 1, 145);
+    let mut entry = route_entry(ServingBackend::MeshLlm, "svc-mesh", WireLocality::Local, 8_192, 1_024);
+    entry.available_slots = 1;
+    entry.policy_generation = Some(7);
+    entry.observed_tick = 100;
+    entry.valid_until_tick = 160;
+    table.register_route(entry);
+
+    let admit_req = || lattice::execution_binding::core::serving::live::LiveServingRequest::AdmitRequest {
+        schema: DECLARATION_SCHEMA.into(),
+        request_id: "req-1".into(),
+        service_id: "svc-mesh".into(),
+        deployment_id: "deploy-svc-mesh".into(),
+        deployment_generation: 1,
+        model_id: MODEL_ID.into(),
+        configuration_ref: CONFIG_REF.into(),
+        input_tokens: 200,
+        output_tokens: 100,
+        replica: Some("replica-0".into()),
+        policy_generation: Some(7),
+    };
+
+    // Missing now_tick -> rejected without consuming the 1 available slot!
+    table.set_now_tick(None);
+    assert!(matches!(
+        table.handle_request(admit_req()),
+        lattice::execution_binding::core::serving::live::LiveServingReply::Admit {
+            decision: lattice::execution_binding::core::serving::live::WireAdmitDecision::Rejected { .. },
+            ..
+        }
+    ));
+
+    // Expired now_tick (160 >= valid_until_tick 160) -> rejected without consuming the 1 slot!
+    table.set_now_tick(Some(160));
+    assert!(matches!(
+        table.handle_request(admit_req()),
+        lattice::execution_binding::core::serving::live::LiveServingReply::Admit {
+            decision: lattice::execution_binding::core::serving::live::WireAdmitDecision::Rejected { .. },
+            ..
+        }
+    ));
+
+    // Fresh now_tick = 145 (> observed_tick + 30!): slot is STILL intact, and grant is issued
+    // from issued_tick = 145 with valid_until_tick = min(145 + 30, 160) = 160 (NOT pre-expired 130)!
+    table.set_now_tick(Some(145));
+    let grant = match table.handle_request(admit_req()) {
+        lattice::execution_binding::core::serving::live::LiveServingReply::Admit {
+            decision: lattice::execution_binding::core::serving::live::WireAdmitDecision::Granted(grant),
+            ..
+        } => grant,
+        other => panic!("expected fresh Granted, got {other:?}"),
+    };
+    assert_eq!(grant.issued_tick, 145);
+    assert_eq!(grant.valid_until_tick, 160);
+    assert_eq!(grant.policy_generation, Some(7));
+
+    // handle_recheck propagates policy_generation = Some(7) instead of hardcoding None!
+    let recheck = table.handle_request(lattice::execution_binding::core::serving::live::LiveServingRequest::Recheck {
+        schema: DECLARATION_SCHEMA.into(),
+        request_id: "req-1".into(),
+        service_id: "svc-mesh".into(),
+        deployment_id: "deploy-svc-mesh".into(),
+        deployment_generation: 1,
+        model_id: MODEL_ID.into(),
+        configuration_ref: CONFIG_REF.into(),
+        policy_generation: Some(7),
+    });
+    match recheck {
+        lattice::execution_binding::core::serving::live::LiveServingReply::Recheck { current, .. } => {
+            assert_eq!(current.policy_generation, Some(7));
+        }
+        other => panic!("expected Recheck, got {other:?}"),
+    }
 }
