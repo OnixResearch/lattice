@@ -1,0 +1,234 @@
+//! Durable step-level resume checkpoint reconstruction for headless workflow runs.
+
+use std::fmt;
+
+use crate::engine::ContentHash;
+use crate::engine::executor::NodeStatus;
+use crate::engine::executor::RunId;
+use crate::engine::executor::StepResult;
+use crate::engine::workflow::NodeId;
+use crate::engine::workflow::Workflow;
+use crate::store::RunNodeDetailStatus;
+use crate::store::Store;
+use crate::store::StoreError;
+
+const LATEST_TARGET_TOKEN: &str = "latest";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResumeTarget {
+    LatestForWorkflow,
+    RunId(RunId),
+}
+
+impl ResumeTarget {
+    pub fn parse(raw: &str) -> Result<Self, ResumeCheckpointError> {
+        if raw == LATEST_TARGET_TOKEN {
+            return Ok(Self::LatestForWorkflow);
+        }
+        let id = raw.parse::<u64>().map_err(|_| ResumeCheckpointError::InvalidTarget(raw.to_string()))?;
+        Ok(Self::RunId(RunId(id)))
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ResumeCheckpointError {
+    InvalidTarget(String),
+    Store(String),
+    RunNotFound(RunId),
+    NoPriorRunForWorkflow(String),
+    WorkflowMismatch {
+        run_id: RunId,
+        expected: String,
+        actual: String,
+    },
+    MissingRunDetails(RunId),
+    MissingNodeInWorkflow {
+        run_id: RunId,
+        node_id: NodeId,
+    },
+    MissingInputHash {
+        run_id: RunId,
+        node_id: NodeId,
+        node_label: String,
+    },
+    InvalidInputHash {
+        run_id: RunId,
+        node_id: NodeId,
+        raw_hash: String,
+    },
+    MissingCachedOutputs {
+        run_id: RunId,
+        node_id: NodeId,
+        node_label: String,
+        input_hash: String,
+    },
+}
+
+impl From<StoreError> for ResumeCheckpointError {
+    fn from(error: StoreError) -> Self {
+        Self::Store(error.to_string())
+    }
+}
+
+impl fmt::Display for ResumeCheckpointError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidTarget(raw) => {
+                write!(f, "invalid --resume target '{raw}': expected a numeric run id or '{LATEST_TARGET_TOKEN}'")
+            }
+            Self::Store(error) => write!(f, "resume store error: {error}"),
+            Self::RunNotFound(run_id) => write!(f, "resume run {} not found in store", run_id.0),
+            Self::NoPriorRunForWorkflow(workflow) => {
+                write!(f, "no prior run found in store for workflow '{workflow}'")
+            }
+            Self::WorkflowMismatch {
+                run_id,
+                expected,
+                actual,
+            } => write!(
+                f,
+                "resume run {} belongs to workflow '{actual}', not '{expected}'",
+                run_id.0
+            ),
+            Self::MissingRunDetails(run_id) => {
+                write!(f, "resume run {} has no persisted node details", run_id.0)
+            }
+            Self::MissingNodeInWorkflow { run_id, node_id } => write!(
+                f,
+                "resume run {} completed node {} which is missing from the current workflow",
+                run_id.0, node_id.0
+            ),
+            Self::MissingInputHash {
+                run_id,
+                node_id,
+                node_label,
+            } => write!(
+                f,
+                "resume run {} completed node {} ('{node_label}') has no persisted input_hash",
+                run_id.0, node_id.0
+            ),
+            Self::InvalidInputHash {
+                run_id,
+                node_id,
+                raw_hash,
+            } => write!(
+                f,
+                "resume run {} completed node {} has malformed input_hash '{raw_hash}'",
+                run_id.0, node_id.0
+            ),
+            Self::MissingCachedOutputs {
+                run_id,
+                node_id,
+                node_label,
+                input_hash,
+            } => write!(
+                f,
+                "resume run {} completed node {} ('{node_label}') is missing cached outputs for input_hash {input_hash}",
+                run_id.0, node_id.0
+            ),
+        }
+    }
+}
+
+impl std::error::Error for ResumeCheckpointError {}
+
+/// Reconstruct completed-node checkpoint steps from a prior run in `store`.
+///
+/// Only nodes that reached `RunNodeDetailStatus::Completed` in the resolved prior run are
+/// restored (marked `cached: true`), so failed, skipped, or unrun downstream nodes execute fresh
+/// from the frontier.
+pub fn load_resume_checkpoint(
+    store: &Store,
+    workflow: &Workflow,
+    target: ResumeTarget,
+) -> Result<(RunId, Vec<StepResult>), ResumeCheckpointError> {
+    let prior_run_id = resolve_prior_run_id(store, &workflow.meta.name, target)?;
+    let details = store
+        .load_run_details(prior_run_id)?
+        .ok_or(ResumeCheckpointError::MissingRunDetails(prior_run_id))?;
+
+    let mut checkpoint = Vec::with_capacity(details.nodes.len());
+    for detail in &details.nodes {
+        match detail.status {
+            RunNodeDetailStatus::Completed => {
+                if workflow.graph.node(detail.node_id).is_none() {
+                    return Err(ResumeCheckpointError::MissingNodeInWorkflow {
+                        run_id: prior_run_id,
+                        node_id: detail.node_id,
+                    });
+                }
+                let raw_hash = detail.input_hash.as_deref().ok_or_else(|| ResumeCheckpointError::MissingInputHash {
+                    run_id: prior_run_id,
+                    node_id: detail.node_id,
+                    node_label: detail.node_label.clone(),
+                })?;
+                let input_hash =
+                    ContentHash::from_hex(raw_hash).map_err(|_| ResumeCheckpointError::InvalidInputHash {
+                        run_id: prior_run_id,
+                        node_id: detail.node_id,
+                        raw_hash: raw_hash.to_string(),
+                    })?;
+                let outputs = store.get_cache(&input_hash)?.ok_or_else(|| {
+                    ResumeCheckpointError::MissingCachedOutputs {
+                        run_id: prior_run_id,
+                        node_id: detail.node_id,
+                        node_label: detail.node_label.clone(),
+                        input_hash: raw_hash.to_string(),
+                    }
+                })?;
+                checkpoint.push(StepResult {
+                    node_id: detail.node_id,
+                    status: NodeStatus::Completed { outputs, cached: true },
+                    input_hash,
+                });
+            }
+            RunNodeDetailStatus::Pending
+            | RunNodeDetailStatus::Running
+            | RunNodeDetailStatus::Failed
+            | RunNodeDetailStatus::Skipped => {}
+        }
+    }
+    Ok((prior_run_id, checkpoint))
+}
+
+fn resolve_prior_run_id(
+    store: &Store,
+    workflow_name: &str,
+    target: ResumeTarget,
+) -> Result<RunId, ResumeCheckpointError> {
+    match target {
+        ResumeTarget::RunId(run_id) => {
+            let record = store.load_run(run_id)?.ok_or(ResumeCheckpointError::RunNotFound(run_id))?;
+            if record.workflow_name != workflow_name {
+                return Err(ResumeCheckpointError::WorkflowMismatch {
+                    run_id,
+                    expected: workflow_name.to_string(),
+                    actual: record.workflow_name,
+                });
+            }
+            Ok(run_id)
+        }
+        ResumeTarget::LatestForWorkflow => {
+            let runs = store.list_runs(usize::MAX)?;
+            let matched = runs
+                .into_iter()
+                .find(|record| record.workflow_name == workflow_name)
+                .ok_or_else(|| ResumeCheckpointError::NoPriorRunForWorkflow(workflow_name.to_string()))?;
+            Ok(matched.run_id)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_resume_target_handles_latest_numeric_and_invalid() {
+        assert_eq!(ResumeTarget::parse("latest"), Ok(ResumeTarget::LatestForWorkflow));
+        assert_eq!(ResumeTarget::parse("42"), Ok(ResumeTarget::RunId(RunId(42))));
+        assert!(matches!(ResumeTarget::parse(""), Err(ResumeCheckpointError::InvalidTarget(_))));
+        assert!(matches!(ResumeTarget::parse("abc"), Err(ResumeCheckpointError::InvalidTarget(_))));
+        assert!(matches!(ResumeTarget::parse("-1"), Err(ResumeCheckpointError::InvalidTarget(_))));
+    }
+}

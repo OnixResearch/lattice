@@ -15,6 +15,7 @@ use crate::workflow_validation::WorkflowDiagnostic;
 
 pub mod local_authority;
 pub mod progress;
+pub mod resume;
 mod shell;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

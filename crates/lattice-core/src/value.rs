@@ -31,6 +31,11 @@ impl ContentHash {
         self.as_blake3().to_hex().to_string()
     }
 
+    pub fn from_hex(hex: &str) -> Result<Self, blake3::HexError> {
+        let hash = Hash::from_hex(hex)?;
+        Ok(Self(*hash.as_bytes()))
+    }
+
     /// Combine multiple hashes into one (for input-tree hashing).
     pub fn combine(hashes: &[ContentHash]) -> Self {
         let mut hasher = blake3::Hasher::new();

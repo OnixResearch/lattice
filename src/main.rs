@@ -174,6 +174,10 @@ struct RunCommandArgs {
     /// Typed indexed search attributes (KEY=VAL: bool, int, or string), repeatable
     #[arg(long = "attr", value_name = "KEY=VAL")]
     attr: Vec<String>,
+
+    /// Resume from a prior run in this store (`<run_id>` or `latest`), replaying completed node outputs as cache hits
+    #[arg(long, value_name = "RUN_ID|latest")]
+    resume: Option<String>,
 }
 
 /// Typed inputs for a saved workflow retained from a parameterized workflow-template bundle.
@@ -2081,6 +2085,7 @@ async fn run_headless_snapshot_with_app_config(
     authority_provider: &dyn lattice::engine::effect::execution::RunContextProvider,
     local_effect_roots: Option<&std::collections::BTreeMap<String, PathBuf>>,
     env_overrides: &[(String, String)],
+    resume_checkpoint: &[lattice::engine::executor::StepResult],
     progress: Option<lattice::engine::executor::progress::Sender>,
 ) -> Result<headless::HeadlessRunSummary, headless::HeadlessRunError> {
     let diagnostics = workflow_validation::validate_workflow(&workflow);
@@ -2112,7 +2117,11 @@ async fn run_headless_snapshot_with_app_config(
         }])
     })?;
     let cache = std::collections::HashMap::new();
-    let outcome = executor.run_authorized_until_approval(&workflow, &cache, &authority).await;
+    let outcome = if resume_checkpoint.is_empty() {
+        executor.run_authorized_until_approval(&workflow, &cache, &authority).await
+    } else {
+        executor.run_authorized_from_checkpoint(&workflow, &cache, &authority, resume_checkpoint).await
+    };
     let observed_completion_order = executor.observed_completion_order().to_vec();
     for step in &outcome.results {
         if let lattice::engine::executor::NodeStatus::Completed { outputs, cached, .. } = &step.status
@@ -2202,6 +2211,7 @@ async fn execute_headless_run(
     inputs: Option<ReadInputs<'_>>,
     env_overrides: &[(String, String)],
     root_bindings: &std::collections::BTreeMap<String, PathBuf>,
+    resume_target: Option<headless::resume::ResumeTarget>,
 ) -> Option<Result<lattice::headless::HeadlessRunSummary, headless::HeadlessRunError>> {
     if let Some(read) = inputs {
         // Every input check runs before a run id is reserved or any record is written.
@@ -2214,8 +2224,7 @@ async fn execute_headless_run(
         finish_progress_stream(handle).await;
         return Some(result);
     }
-    let run_id = store.next_run_id().inspect_err(|error| eprintln!("Run failed: {error}")).ok()?;
-    if args.allow_local_effects || !env_overrides.is_empty() {
+    if args.allow_local_effects || !env_overrides.is_empty() || resume_target.is_some() {
         let mut workflow = match store.load_workflow(&args.workflow) {
             Ok(Some(workflow)) => workflow,
             Ok(None) => {
@@ -2227,6 +2236,25 @@ async fn execute_headless_run(
                 return None;
             }
         };
+        let resume_checkpoint = match resume_target {
+            Some(target) => match headless::resume::load_resume_checkpoint(store, &workflow, target) {
+                Ok((prior_run_id, checkpoint)) => {
+                    info!(
+                        workflow = %workflow.meta.name,
+                        prior_run_id = prior_run_id.0,
+                        restored_nodes = checkpoint.len(),
+                        "loaded durable resume checkpoint"
+                    );
+                    checkpoint
+                }
+                Err(error) => {
+                    eprintln!("Run failed: {error}");
+                    return None;
+                }
+            },
+            None => Vec::new(),
+        };
+        let run_id = store.next_run_id().inspect_err(|error| eprintln!("Run failed: {error}")).ok()?;
         apply_env_overrides(&mut workflow, env_overrides);
         if args.allow_local_effects {
             let provider = match headless::local_authority::LocalExactWorkflowAuthorityProvider::for_workflow_with_roots(
@@ -2249,6 +2277,7 @@ async fn execute_headless_run(
                 &provider,
                 Some(root_bindings),
                 env_overrides,
+                &resume_checkpoint,
                 sender,
             )
             .await;
@@ -2265,12 +2294,14 @@ async fn execute_headless_run(
             &provider,
             None,
             env_overrides,
+            &resume_checkpoint,
             sender,
         )
         .await;
         finish_progress_stream(handle).await;
         return Some(result);
     }
+    let run_id = store.next_run_id().inspect_err(|error| eprintln!("Run failed: {error}")).ok()?;
     if args.progress == RunProgressFormat::None {
         return Some(headless::run_saved_workflow_with_app_config(store, &args.workflow, run_id, app_config).await);
     }
@@ -2313,6 +2344,7 @@ struct PreparedHeadlessRun<'a> {
     root_bindings: std::collections::BTreeMap<String, PathBuf>,
     search_attributes: lattice_core::SearchAttributes,
     inputs: Option<ReadInputs<'a>>,
+    resume_target: Option<headless::resume::ResumeTarget>,
     workflow_inputs_blake3: String,
     store: Store,
 }
@@ -2325,6 +2357,15 @@ fn prepare_headless_run<'a>(
     if args.record_cassette.is_some() && args.replay_cassette.is_some() {
         return Err("--record-cassette and --replay-cassette cannot be used together".to_string());
     }
+    if args.resume.is_some() && args.replay_cassette.is_some() {
+        return Err("--resume and --replay-cassette cannot be used together".to_string());
+    }
+    let resume_target = args
+        .resume
+        .as_deref()
+        .map(headless::resume::ResumeTarget::parse)
+        .transpose()
+        .map_err(|error| error.to_string())?;
     let env_overrides = parse_env_overrides(&args.env)?;
     let root_bindings = parse_root_bindings(&args.root)?;
     if !root_bindings.is_empty() && !args.allow_local_effects {
@@ -2333,6 +2374,9 @@ fn prepare_headless_run<'a>(
     let search_attributes = parse_search_attributes(&args.attr)?;
     // Read inputs before opening the store, so a refused input file never holds its lock.
     let inputs = args.input.read(catalog_root).map_err(|error| error.to_string())?;
+    if resume_target.is_some() && inputs.is_some() {
+        return Err("--resume cannot be combined with template --input/--input-file".to_string());
+    }
     let workflow_inputs_blake3 = compute_workflow_inputs_blake3(inputs.as_ref(), &env_overrides);
     let store = open_store(app_config).map_err(|error| error.to_string())?;
     Ok(PreparedHeadlessRun {
@@ -2340,6 +2384,7 @@ fn prepare_headless_run<'a>(
         root_bindings,
         search_attributes,
         inputs,
+        resume_target,
         workflow_inputs_blake3,
         store,
     })
@@ -2351,6 +2396,7 @@ async fn run_headless_command(app_config: &config::AppConfig, catalog_root: &Pat
         root_bindings,
         search_attributes,
         inputs,
+        resume_target,
         workflow_inputs_blake3,
         store,
     } = match prepare_headless_run(app_config, catalog_root, args) {
@@ -2360,7 +2406,9 @@ async fn run_headless_command(app_config: &config::AppConfig, catalog_root: &Pat
             return ExitCode::FAILURE;
         }
     };
-    let Some(result) = execute_headless_run(&store, app_config, args, inputs, &env_overrides, &root_bindings).await else {
+    let Some(result) =
+        execute_headless_run(&store, app_config, args, inputs, &env_overrides, &root_bindings, resume_target).await
+    else {
         return ExitCode::FAILURE;
     };
 
