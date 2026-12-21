@@ -171,6 +171,7 @@ pub mod store;
 pub mod temporal_control;
 pub mod temporal_runtime;
 pub mod triggers;
+pub mod trust_bridge;
 pub mod tui;
 pub mod vm_profile;
 pub mod webhooks;
