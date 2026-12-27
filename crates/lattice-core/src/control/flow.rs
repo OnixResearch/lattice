@@ -1,7 +1,9 @@
 //! Pure control-flow and subworkflow admission core.
 
+use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::collections::HashMap;
+use std::fmt;
 
 use serde::Deserialize;
 use serde::Serialize;
@@ -17,6 +19,7 @@ const PREDICATE_CONTAINS_PREFIX: &str = "contains:";
 const PREDICATE_IN_PREFIX: &str = "in:";
 const PREDICATE_GT_PREFIX: &str = "gt:";
 const PREDICATE_JSON_EXISTS_PREFIX: &str = "json_exists:";
+const PREDICATE_JSON_EQ_PREFIX: &str = "json_eq:";
 const PREDICATE_BOOL_PREFIX: &str = "bool:";
 const MERGE_OUTPUT_PORT_LABEL: &str = "merged";
 const SUBWORKFLOW_DEFAULT_OUTPUT_PORT_LABEL: &str = "result";
@@ -32,6 +35,10 @@ pub enum ConditionPredicate {
     StringIn(Vec<String>),
     NumberGreaterThan(f64),
     JsonPointerExists(String),
+    JsonEquals {
+        pointer: String,
+        expected: serde_json::Value,
+    },
     BoolEquals(bool),
 }
 
@@ -47,8 +54,15 @@ impl ConditionPredicate {
             Self::StringIn(items) => format!("{PREDICATE_IN_PREFIX}{}", items.join(",")),
             Self::NumberGreaterThan(value) => format!("{PREDICATE_GT_PREFIX}{value}"),
             Self::JsonPointerExists(value) => format!("{PREDICATE_JSON_EXISTS_PREFIX}{value}"),
+            Self::JsonEquals { pointer, expected } => format!("{PREDICATE_JSON_EQ_PREFIX}{pointer}={expected}"),
             Self::BoolEquals(value) => format!("{PREDICATE_BOOL_PREFIX}{value}"),
         }
+    }
+}
+
+impl fmt::Display for ConditionPredicate {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.canonical_text())
     }
 }
 
@@ -224,6 +238,9 @@ pub fn parse_condition_predicate(input: &str) -> Result<ConditionPredicate, Cont
     if let Some(value) = trimmed.strip_prefix(PREDICATE_JSON_EXISTS_PREFIX) {
         return Ok(ConditionPredicate::JsonPointerExists(value.to_string()));
     }
+    if let Some(value) = trimmed.strip_prefix(PREDICATE_JSON_EQ_PREFIX) {
+        return parse_json_equals_predicate(value, input);
+    }
     if let Some(value) = trimmed.strip_prefix(PREDICATE_BOOL_PREFIX) {
         return match value {
             "true" => Ok(ConditionPredicate::BoolEquals(true)),
@@ -232,6 +249,21 @@ pub fn parse_condition_predicate(input: &str) -> Result<ConditionPredicate, Cont
         };
     }
     Err(ControlFlowError::InvalidPredicate(input.to_string()))
+}
+
+fn parse_json_equals_predicate(raw_body: &str, original_input: &str) -> Result<ConditionPredicate, ControlFlowError> {
+    let Some((pointer, raw_expected)) = raw_body.split_once('=') else {
+        return Err(ControlFlowError::InvalidPredicate(original_input.to_string()));
+    };
+    if !valid_json_pointer(pointer) {
+        return Err(ControlFlowError::InvalidPredicate(original_input.to_string()));
+    }
+    let expected: serde_json::Value = serde_json::from_str(raw_expected)
+        .map_err(|_| ControlFlowError::InvalidPredicate(original_input.to_string()))?;
+    Ok(ConditionPredicate::JsonEquals {
+        pointer: pointer.to_string(),
+        expected,
+    })
 }
 
 // r[impl n8nclone.workflow_execution.control_flow.condition]
@@ -266,6 +298,9 @@ fn predicate_matches(predicate: &ConditionPredicate, value: Option<&Value>) -> b
         ConditionPredicate::JsonPointerExists(pointer) => {
             value.and_then(value_as_json).is_some_and(|value| value.pointer(pointer).is_some())
         }
+        ConditionPredicate::JsonEquals { pointer, expected } => {
+            value.and_then(value_as_parsed_json).is_some_and(|doc| doc.pointer(pointer) == Some(expected))
+        }
         ConditionPredicate::BoolEquals(expected) => value.and_then(value_as_bool) == Some(*expected),
     }
 }
@@ -290,6 +325,14 @@ fn value_as_json(value: &Value) -> Option<&serde_json::Value> {
     match &value.data {
         ValueData::Json(value) => Some(value),
         _ => None,
+    }
+}
+
+fn value_as_parsed_json(value: &Value) -> Option<Cow<'_, serde_json::Value>> {
+    match &value.data {
+        ValueData::Json(doc) => Some(Cow::Borrowed(doc)),
+        ValueData::String(raw) => serde_json::from_str::<serde_json::Value>(raw).ok().map(Cow::Owned),
+        ValueData::Bytes(_) | ValueData::Image(_) | ValueData::ExitCode(_) | ValueData::Error { .. } => None,
     }
 }
 
@@ -334,7 +377,8 @@ pub fn validate_condition_config(config: &ConditionNodeConfig) -> Result<(), Con
                     return Err(ControlFlowError::InvalidPredicate("numeric threshold must be finite".to_string()));
                 }
             }
-            ConditionPredicate::JsonPointerExists(pointer) => {
+            ConditionPredicate::JsonPointerExists(pointer)
+            | ConditionPredicate::JsonEquals { pointer, expected: _ } => {
                 if !valid_json_pointer(pointer) {
                     return Err(ControlFlowError::InvalidPredicate(format!("invalid JSON pointer: {pointer}")));
                 }
@@ -666,6 +710,46 @@ mod tests {
                 ConditionPredicate::JsonPointerExists("/status/code".to_string()),
                 "json_exists:/status/code",
             ),
+            (
+                "json_eq:/bugs_found=true",
+                ConditionPredicate::JsonEquals {
+                    pointer: "/bugs_found".to_string(),
+                    expected: serde_json::json!(true),
+                },
+                "json_eq:/bugs_found=true",
+            ),
+            (
+                "json_eq:/status/code=200",
+                ConditionPredicate::JsonEquals {
+                    pointer: "/status/code".to_string(),
+                    expected: serde_json::json!(200),
+                },
+                "json_eq:/status/code=200",
+            ),
+            (
+                "json_eq:/expr=\"a=b\"",
+                ConditionPredicate::JsonEquals {
+                    pointer: "/expr".to_string(),
+                    expected: serde_json::json!("a=b"),
+                },
+                "json_eq:/expr=\"a=b\"",
+            ),
+            (
+                "json_eq:=null",
+                ConditionPredicate::JsonEquals {
+                    pointer: String::new(),
+                    expected: serde_json::Value::Null,
+                },
+                "json_eq:=null",
+            ),
+            (
+                "json_eq:/a~1b/c~0d={\"k\":1}",
+                ConditionPredicate::JsonEquals {
+                    pointer: "/a~1b/c~0d".to_string(),
+                    expected: serde_json::json!({"k": 1}),
+                },
+                "json_eq:/a~1b/c~0d={\"k\":1}",
+            ),
             ("bool:true", ConditionPredicate::BoolEquals(true), "bool:true"),
             ("bool:false", ConditionPredicate::BoolEquals(false), "bool:false"),
         ];
@@ -674,7 +758,11 @@ mod tests {
             let parsed = parse_condition_predicate(raw).expect("valid predicate parses");
             assert_eq!(parsed, expected);
             assert_eq!(parsed.canonical_text(), canonical);
-            assert_eq!(parse_condition_predicate(&parsed.canonical_text()), Ok(expected));
+            assert_eq!(parsed.to_string(), canonical);
+            assert_eq!(parse_condition_predicate(&parsed.canonical_text()), Ok(expected.clone()));
+            let serialized = serde_json::to_string(&parsed).expect("predicate serializes");
+            let deserialized: ConditionPredicate = serde_json::from_str(&serialized).expect("predicate deserializes");
+            assert_eq!(deserialized, expected);
         }
     }
 
@@ -731,6 +819,106 @@ mod tests {
                 branches: vec![ConditionBranch {
                     label: "bad".to_string(),
                     predicate: ConditionPredicate::StringIn(invalid_items),
+                }],
+            };
+            assert!(matches!(validate_condition_config(&config), Err(ControlFlowError::InvalidPredicate(_))));
+        }
+    }
+
+    #[test]
+    fn json_equals_matches_json_and_json_strings_and_resists_string_forgery() {
+        let config = ConditionNodeConfig {
+            branches: vec![
+                ConditionBranch {
+                    label: "has_bugs".to_string(),
+                    predicate: parse_condition_predicate("json_eq:/bugs_found=true").expect("json_eq true parses"),
+                },
+                ConditionBranch {
+                    label: "clean".to_string(),
+                    predicate: parse_condition_predicate("json_eq:/bugs_found=false").expect("json_eq false parses"),
+                },
+                ConditionBranch {
+                    label: "ok_code".to_string(),
+                    predicate: parse_condition_predicate("json_eq:/status/code=200").expect("json_eq nested parses"),
+                },
+                ConditionBranch {
+                    label: "verdict_pass".to_string(),
+                    predicate: parse_condition_predicate("json_eq:/verdict=\"PASS\"").expect("json_eq string parses"),
+                },
+            ],
+        };
+        assert_eq!(validate_condition_config(&config), Ok(()));
+
+        // Forgery resistance: a JSON string field embeds `"bugs_found":true`, while `/bugs_found`
+        // is actually `false`. Substring predicates would be fooled; `json_eq:` must route only to
+        // `clean`.
+        let forged_stdout = Value::from_string(
+            "{\"bugs_found\":false,\"path\":\"/tmp/\\\"bugs_found\\\":true/report.json\",\"note\":\"\\\"bugs_found\\\":true\"}\n"
+                .to_string(),
+        );
+        assert_eq!(evaluate_condition(&config, Some(&forged_stdout)), vec!["clean"]);
+
+        // Positive matches on both ValueData::Json and ValueData::String.
+        let json_val = Value::from_json(serde_json::json!({
+            "bugs_found": true,
+            "status": { "code": 200 },
+            "verdict": "PASS"
+        }));
+        assert_eq!(evaluate_condition(&config, Some(&json_val)), vec!["has_bugs", "ok_code", "verdict_pass"]);
+
+        let string_val = Value::from_string(
+            r#"  { "bugs_found": true, "status": { "code": 200 }, "verdict": "PASS" }  "#.to_string(),
+        );
+        assert_eq!(evaluate_condition(&config, Some(&string_val)), vec!["has_bugs", "ok_code", "verdict_pass"]);
+
+        // Type strictness: string "true" != bool true, string "200" != number 200.
+        let wrong_types = Value::from_json(serde_json::json!({
+            "bugs_found": "true",
+            "status": { "code": "200" },
+            "verdict": 1
+        }));
+        assert_eq!(evaluate_condition(&config, Some(&wrong_types)), Vec::<String>::new());
+
+        // Negative cases: missing pointer, non-JSON string, non-JSON ValueData, None.
+        let missing_field = Value::from_json(serde_json::json!({"other": true}));
+        let plain_string = Value::from_string("\"bugs_found\":true".to_string());
+        let exit_code = Value::from_exit_code(0);
+        let raw_bytes = Value::from_bytes(b"{\"bugs_found\":true}".to_vec());
+        assert_eq!(evaluate_condition(&config, Some(&missing_field)), Vec::<String>::new());
+        assert_eq!(evaluate_condition(&config, Some(&plain_string)), Vec::<String>::new());
+        assert_eq!(evaluate_condition(&config, Some(&exit_code)), Vec::<String>::new());
+        assert_eq!(evaluate_condition(&config, Some(&raw_bytes)), Vec::<String>::new());
+        assert_eq!(evaluate_condition(&config, None), Vec::<String>::new());
+    }
+
+    #[test]
+    fn json_equals_rejects_malformed_pointer_or_json_literal() {
+        for invalid in [
+            "json_eq:",
+            "json_eq:/bugs_found",
+            "json_eq:/bugs_found=",
+            "json_eq:/bugs_found=not_json",
+            "json_eq:/bugs_found=PASS",
+            "json_eq:relative=true",
+            "json_eq:/bad~2=true",
+            "json_eq:/bad~=true",
+            "json_eq: /bugs_found=true",
+        ] {
+            assert_eq!(
+                parse_condition_predicate(invalid),
+                Err(ControlFlowError::InvalidPredicate(invalid.to_string())),
+                "expected invalid predicate for {invalid:?}"
+            );
+        }
+
+        for invalid_pointer in ["relative", "/bad~2", "/bad~"] {
+            let config = ConditionNodeConfig {
+                branches: vec![ConditionBranch {
+                    label: "bad".to_string(),
+                    predicate: ConditionPredicate::JsonEquals {
+                        pointer: invalid_pointer.to_string(),
+                        expected: serde_json::json!(true),
+                    },
                 }],
             };
             assert!(matches!(validate_condition_config(&config), Err(ControlFlowError::InvalidPredicate(_))));

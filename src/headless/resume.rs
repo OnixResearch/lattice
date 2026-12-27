@@ -62,6 +62,9 @@ pub enum ResumeCheckpointError {
         node_label: String,
         input_hash: String,
     },
+    InputsMismatch {
+        run_id: RunId,
+    },
 }
 
 impl From<StoreError> for ResumeCheckpointError {
@@ -126,6 +129,11 @@ impl fmt::Display for ResumeCheckpointError {
                 "resume run {} completed node {} ('{node_label}') is missing cached outputs for input_hash {input_hash}",
                 run_id.0, node_id.0
             ),
+            Self::InputsMismatch { run_id } => write!(
+                f,
+                "resume run {} has different template inputs than the requested run",
+                run_id.0
+            ),
         }
     }
 }
@@ -142,7 +150,30 @@ pub fn load_resume_checkpoint(
     workflow: &Workflow,
     target: ResumeTarget,
 ) -> Result<(RunId, Vec<StepResult>), ResumeCheckpointError> {
+    load_resume_checkpoint_for_inputs(store, workflow, target, None)
+}
+
+/// Reconstruct completed-node checkpoint steps from a prior run in `store`, enforcing that the
+/// prior run's recorded template input identity matches `expected_inputs` (both absent for an
+/// inputless run, or identical bound/workflow/values identities for a parameterized run).
+pub fn load_resume_checkpoint_for_inputs(
+    store: &Store,
+    workflow: &Workflow,
+    target: ResumeTarget,
+    expected_inputs: Option<&crate::workflow_template::inputs::InputIdentity>,
+) -> Result<(RunId, Vec<StepResult>), ResumeCheckpointError> {
     let prior_run_id = resolve_prior_run_id(store, &workflow.meta.name, target)?;
+    let prior_inputs = store.load_run_inputs(prior_run_id)?;
+    match (expected_inputs, prior_inputs) {
+        (Some(expected), Some(prior))
+            if prior.inputs.bound == expected.bound
+                && prior.inputs.workflow == expected.workflow
+                && prior.inputs.values == expected.values => {}
+        (None, None) => {}
+        (Some(_), Some(_) | None) | (None, Some(_)) => {
+            return Err(ResumeCheckpointError::InputsMismatch { run_id: prior_run_id });
+        }
+    }
     let details = store
         .load_run_details(prior_run_id)?
         .ok_or(ResumeCheckpointError::MissingRunDetails(prior_run_id))?;

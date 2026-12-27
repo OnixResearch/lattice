@@ -19,8 +19,7 @@ use crate::workflow::gate::*;
 
 const OPTIONAL: &str = "Blank resets to absent; no source or credential is loaded.";
 const ROW: &str = "Edit this row; blank removes it. Use the + row to add.";
-const PREDICATE: &str =
-    "always, exists, eq:text, ne:text, contains:text, in:a,b, gt:finite-number, json_exists:/pointer, bool:true|false";
+const PREDICATE: &str = "always, exists, eq:text, ne:text, contains:text, in:a,b, gt:finite-number, json_exists:/pointer, json_eq:/pointer=json, bool:true|false";
 
 pub fn fields(workflow: &Workflow, node_id: u64) -> Vec<Field> {
     if workflow.graph.node(NodeId(node_id)).is_none() {

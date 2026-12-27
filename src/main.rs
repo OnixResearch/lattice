@@ -2242,6 +2242,62 @@ async fn finish_progress_stream(handle: Option<tokio::task::JoinHandle<()>>) {
     }
 }
 
+async fn execute_headless_snapshot_with_overrides(
+    store: &Store,
+    app_config: &config::AppConfig,
+    args: &RunCommandArgs,
+    workflow: lattice::engine::Workflow,
+    run_id: lattice::engine::RunId,
+    env_overrides: &[(String, String)],
+    root_bindings: &std::collections::BTreeMap<String, PathBuf>,
+    resume_checkpoint: &[lattice::engine::executor::StepResult],
+) -> Option<Result<lattice::headless::HeadlessRunSummary, headless::HeadlessRunError>> {
+    if args.allow_local_effects {
+        let provider = match headless::local_authority::LocalExactWorkflowAuthorityProvider::for_workflow_with_roots(
+            &workflow,
+            run_id,
+            root_bindings.clone(),
+        ) {
+            Ok(provider) => provider,
+            Err(error) => {
+                eprintln!("Run failed: local authority binding failed: {error}");
+                return None;
+            }
+        };
+        let (sender, handle) = spawn_progress_stream(&workflow, args.progress);
+        let result = run_headless_snapshot_with_app_config(
+            store,
+            app_config,
+            workflow,
+            run_id,
+            &provider,
+            Some(root_bindings),
+            env_overrides,
+            resume_checkpoint,
+            sender,
+        )
+        .await;
+        finish_progress_stream(handle).await;
+        return Some(result);
+    }
+    let provider = app_config.effect_authority_provider();
+    let (sender, handle) = spawn_progress_stream(&workflow, args.progress);
+    let result = run_headless_snapshot_with_app_config(
+        store,
+        app_config,
+        workflow,
+        run_id,
+        provider.as_ref(),
+        None,
+        env_overrides,
+        resume_checkpoint,
+        sender,
+    )
+    .await;
+    finish_progress_stream(handle).await;
+    Some(result)
+}
+
 /// Admit inputs when any were read, then reserve the run; without inputs, the run path and
 /// its records are unchanged. `None` means a failure was already reported.
 async fn execute_headless_run(
@@ -2253,18 +2309,62 @@ async fn execute_headless_run(
     root_bindings: &std::collections::BTreeMap<String, PathBuf>,
     resume_target: Option<headless::resume::ResumeTarget>,
 ) -> Option<Result<lattice::headless::HeadlessRunSummary, headless::HeadlessRunError>> {
+    let has_execution_overrides =
+        args.allow_local_effects || !env_overrides.is_empty() || !root_bindings.is_empty() || resume_target.is_some();
     if let Some(read) = inputs {
         // Every input check runs before a run id is reserved or any record is written.
         let admitted =
             lattice::workflow_template::admit_saved_inputs(store, &args.workflow, read.catalog_root, &read.raw)
                 .inspect_err(|error| eprintln!("Run failed: {error}"))
                 .ok()?;
-        let (sender, handle) = spawn_progress_stream(admitted.bundle().workflow(), args.progress);
-        let result = admitted.run_with_app_config_and_progress(store, app_config, sender).await;
-        finish_progress_stream(handle).await;
-        return Some(result);
+        if !has_execution_overrides {
+            let (sender, handle) = spawn_progress_stream(admitted.bundle().workflow(), args.progress);
+            let result = admitted.run_with_app_config_and_progress(store, app_config, sender).await;
+            finish_progress_stream(handle).await;
+            return Some(result);
+        }
+        let (mut workflow, identity) = admitted
+            .into_verified_run_parts()
+            .inspect_err(|error| eprintln!("Run failed: {error}"))
+            .ok()?;
+        let resume_checkpoint = match resume_target {
+            Some(target) => {
+                match headless::resume::load_resume_checkpoint_for_inputs(store, &workflow, target, Some(&identity)) {
+                    Ok((prior_run_id, checkpoint)) => {
+                        info!(
+                            workflow = %workflow.meta.name,
+                            prior_run_id = prior_run_id.0,
+                            restored_nodes = checkpoint.len(),
+                            "loaded durable resume checkpoint for bound inputs"
+                        );
+                        checkpoint
+                    }
+                    Err(error) => {
+                        eprintln!("Run failed: {error}");
+                        return None;
+                    }
+                }
+            }
+            None => Vec::new(),
+        };
+        apply_env_overrides(&mut workflow, env_overrides);
+        let run_id = store
+            .reserve_run_with_inputs(&identity)
+            .inspect_err(|error| eprintln!("Run failed: {error}"))
+            .ok()?;
+        return execute_headless_snapshot_with_overrides(
+            store,
+            app_config,
+            args,
+            workflow,
+            run_id,
+            env_overrides,
+            root_bindings,
+            &resume_checkpoint,
+        )
+        .await;
     }
-    if args.allow_local_effects || !env_overrides.is_empty() || resume_target.is_some() {
+    if has_execution_overrides {
         let mut workflow = match store.load_workflow(&args.workflow) {
             Ok(Some(workflow)) => workflow,
             Ok(None) => {
@@ -2277,7 +2377,7 @@ async fn execute_headless_run(
             }
         };
         let resume_checkpoint = match resume_target {
-            Some(target) => match headless::resume::load_resume_checkpoint(store, &workflow, target) {
+            Some(target) => match headless::resume::load_resume_checkpoint_for_inputs(store, &workflow, target, None) {
                 Ok((prior_run_id, checkpoint)) => {
                     info!(
                         workflow = %workflow.meta.name,
@@ -2296,50 +2396,17 @@ async fn execute_headless_run(
         };
         let run_id = store.next_run_id().inspect_err(|error| eprintln!("Run failed: {error}")).ok()?;
         apply_env_overrides(&mut workflow, env_overrides);
-        if args.allow_local_effects {
-            let provider = match headless::local_authority::LocalExactWorkflowAuthorityProvider::for_workflow_with_roots(
-                &workflow,
-                run_id,
-                root_bindings.clone(),
-            ) {
-                Ok(provider) => provider,
-                Err(error) => {
-                    eprintln!("Run failed: local authority binding failed: {error}");
-                    return None;
-                }
-            };
-            let (sender, handle) = spawn_progress_stream(&workflow, args.progress);
-            let result = run_headless_snapshot_with_app_config(
-                store,
-                app_config,
-                workflow,
-                run_id,
-                &provider,
-                Some(root_bindings),
-                env_overrides,
-                &resume_checkpoint,
-                sender,
-            )
-            .await;
-            finish_progress_stream(handle).await;
-            return Some(result);
-        }
-        let provider = lattice::engine::effect::execution::UnavailableRunContextSource;
-        let (sender, handle) = spawn_progress_stream(&workflow, args.progress);
-        let result = run_headless_snapshot_with_app_config(
+        return execute_headless_snapshot_with_overrides(
             store,
             app_config,
+            args,
             workflow,
             run_id,
-            &provider,
-            None,
             env_overrides,
+            root_bindings,
             &resume_checkpoint,
-            sender,
         )
         .await;
-        finish_progress_stream(handle).await;
-        return Some(result);
     }
     let run_id = store.next_run_id().inspect_err(|error| eprintln!("Run failed: {error}")).ok()?;
     if args.progress == RunProgressFormat::None {
@@ -2414,8 +2481,14 @@ fn prepare_headless_run<'a>(
     let search_attributes = parse_search_attributes(&args.attr)?;
     // Read inputs before opening the store, so a refused input file never holds its lock.
     let inputs = args.input.read(catalog_root).map_err(|error| error.to_string())?;
-    if resume_target.is_some() && inputs.is_some() {
-        return Err("--resume cannot be combined with template --input/--input-file".to_string());
+    if inputs.is_some()
+        && let Some((key, _)) = env_overrides
+            .iter()
+            .find(|(key, _)| key.starts_with(lattice::workflow_template::params::PARAM_ENV_PREFIX))
+    {
+        return Err(format!(
+            "--env cannot override bound template parameter `{key}`; pass it via --input or --input-file"
+        ));
     }
     let workflow_inputs_blake3 = compute_workflow_inputs_blake3(inputs.as_ref(), &env_overrides);
     let store = open_store(app_config).map_err(|error| error.to_string())?;

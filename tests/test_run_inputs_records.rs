@@ -278,3 +278,166 @@ async fn an_orphaned_input_record_is_never_listed_or_shown_as_a_run() {
     let shown = lattice::run::shell::inspect_path(&fixture.store_path(), orphan);
     assert!(matches!(shown, Err(lattice::run::shell::Error::NotFound(id)) if id == orphan));
 }
+
+#[test]
+fn bound_inputs_compose_with_allow_local_effects_env_root_and_resume_fail_closed() {
+    let fixture = Fixture::with_workflow(fixture::PARAMS, |marker| {
+        let mut workflow = fixture::template_workflow(marker);
+        // Add a second stage reading an --env override and a gated file node requiring --root.
+        let env_stage = workflow.add_shell_node(
+            "env-and-gate",
+            format!(
+                "test -f '{gate}' && printf 'extra=%s' \"$CLI_EXTRA\"",
+                gate = marker.with_extension("gate").display()
+            ),
+        );
+        let probe = workflow.graph.nodes().find(|node| node.label == fixture::PROBE).expect("probe").id;
+        let probe_stdout = workflow.graph.node(probe).expect("probe").output_ports[0].id;
+        let env_stdin = workflow.graph.node(env_stage).expect("env_stage").input_ports[0].id;
+        workflow.graph.add_edge(probe_stdout, env_stdin).expect("edge probe->env_stage");
+        workflow
+    });
+    let gate_file = fixture.marker.with_extension("gate");
+    let custom_root = fixture.dir.path().join("custom-root");
+    std::fs::create_dir_all(&custom_root).expect("custom root dir");
+    let root_arg = format!("workspace={}", custom_root.display());
+
+    // 1. Fail-closed: --input + --env without --allow-local-effects (and no authority profile)
+    //    must fail closed without executing effects.
+    let no_auth = fixture.cli(&[
+        "run",
+        fixture::BUNDLE,
+        "--input",
+        "format=json",
+        "--env",
+        "CLI_EXTRA=from-cli",
+        "--output",
+        "json",
+    ]);
+    assert!(!no_auth.status.success(), "must fail closed without --allow-local-effects");
+    assert!(!fixture.marker.exists(), "no local effect should execute without authority");
+
+    // 2. Fail-closed: --env cannot override bound LATTICE_PARAM_* keys when --input is supplied.
+    let runs_before = fixture.store().list_runs(32).unwrap().len();
+    let clobber = fixture.cli(&[
+        "run",
+        fixture::BUNDLE,
+        "--input",
+        "format=json",
+        "--allow-local-effects",
+        "--env",
+        "LATTICE_PARAM_FORMAT=text",
+    ]);
+    assert!(!clobber.status.success(), "--env LATTICE_PARAM_* must be refused");
+    assert!(
+        String::from_utf8_lossy(&clobber.stderr).contains("LATTICE_PARAM_FORMAT"),
+        "stderr={}",
+        String::from_utf8_lossy(&clobber.stderr)
+    );
+    assert_eq!(fixture.store().list_runs(32).unwrap().len(), runs_before, "refused env override must not record a run");
+
+    // 3. --input + --allow-local-effects + --root + --env runs probe & marker, then fails on
+    //    env-and-gate because gate_file does not exist yet.
+    let first = fixture.cli(&[
+        "run",
+        fixture::BUNDLE,
+        "--input",
+        "format=json",
+        "--input",
+        "count=3",
+        "--input",
+        &format!("target={DISTINCT_VALUE}"),
+        "--allow-local-effects",
+        "--root",
+        &root_arg,
+        "--env",
+        "CLI_EXTRA=from-cli",
+        "--output",
+        "json",
+    ]);
+    assert!(
+        !first.status.success(),
+        "first run should fail on gated stage; stdout={} stderr={}",
+        stdout_of(&first),
+        String::from_utf8_lossy(&first.stderr)
+    );
+    assert!(fixture.marker.exists(), "--allow-local-effects must execute probe & marker");
+    let first_summary: serde_json::Value = serde_json::from_slice(&first.stdout).expect("first summary json");
+    let first_run_id = first_summary["run_id"].as_u64().expect("first run id");
+    assert_eq!(first_summary["failures"].as_u64(), Some(1));
+    assert!(
+        fixture.store().load_run_inputs(lattice::engine::RunId(first_run_id)).unwrap().is_some(),
+        "bound run with --allow-local-effects must still record its RunInputRecord"
+    );
+
+    // 4. Fail-closed: --resume with DIFFERENT --input values must be refused before reserving a run.
+    let mismatched_resume = fixture.cli(&[
+        "run",
+        fixture::BUNDLE,
+        "--input",
+        "format=text",
+        "--input",
+        "count=3",
+        "--input",
+        &format!("target={DISTINCT_VALUE}"),
+        "--allow-local-effects",
+        "--env",
+        "CLI_EXTRA=from-cli",
+        "--resume",
+        &first_run_id.to_string(),
+    ]);
+    assert!(!mismatched_resume.status.success(), "mismatched --input on --resume must fail closed");
+    assert!(
+        String::from_utf8_lossy(&mismatched_resume.stderr).contains("different template inputs"),
+        "stderr={}",
+        String::from_utf8_lossy(&mismatched_resume.stderr)
+    );
+
+    // 5. Unblock gate_file and resume with the EXACT matching --input + --allow-local-effects +
+    //    --root + --env!
+    std::fs::write(&gate_file, "ready").expect("write gate file");
+    let resumed = fixture.cli(&[
+        "run",
+        fixture::BUNDLE,
+        "--input",
+        "format=json",
+        "--input",
+        "count=3",
+        "--input",
+        &format!("target={DISTINCT_VALUE}"),
+        "--allow-local-effects",
+        "--root",
+        &root_arg,
+        "--env",
+        "CLI_EXTRA=from-cli",
+        "--resume",
+        &first_run_id.to_string(),
+        "--output",
+        "json",
+    ]);
+    assert!(
+        resumed.status.success(),
+        "resumed bound run failed; stdout={} stderr={}",
+        stdout_of(&resumed),
+        String::from_utf8_lossy(&resumed.stderr)
+    );
+    let resumed_summary: serde_json::Value = serde_json::from_slice(&resumed.stdout).expect("resumed summary json");
+    let resumed_run_id = lattice::engine::RunId(resumed_summary["run_id"].as_u64().expect("resumed run id"));
+    assert_eq!(resumed_summary["failures"].as_u64(), Some(0));
+    assert!(
+        resumed_summary["cache_hits"].as_u64().unwrap_or(0) >= 2,
+        "probe and marker should be restored from resume checkpoint: {resumed_summary}"
+    );
+    let details = fixture.store().load_run_details(resumed_run_id).unwrap().expect("resumed details");
+    let saw_cli_env = details
+        .nodes
+        .iter()
+        .flat_map(|node| &node.outputs)
+        .any(|output| output.text.trim() == "extra=from-cli");
+    assert!(saw_cli_env, "--env override must be visible to resumed shell stage; details={details:?}");
+    let shown = fixture.cli(&["runs", "show", &resumed_run_id.0.to_string(), "--output", "json"]);
+    assert!(shown.status.success());
+    assert!(!stdout_of(&shown).contains("zzdistinctzz"), "input values remain omitted in runs show");
+    let shown_json: serde_json::Value = serde_json::from_slice(&shown.stdout).expect("runs show json");
+    assert!(shown_json["inputs"]["values"].as_str().is_some_and(|v| v.starts_with("b3:")));
+}

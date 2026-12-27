@@ -220,6 +220,16 @@ pub(crate) fn predicates_mutually_exclusive(left: &ConditionPredicate, right: &C
         | (ConditionPredicate::StringNotEquals(b), ConditionPredicate::StringIn(items)) => {
             items.len() == 1 && items[0] == *b
         }
+        (
+            ConditionPredicate::JsonEquals {
+                pointer: left_pointer,
+                expected: left_expected,
+            },
+            ConditionPredicate::JsonEquals {
+                pointer: right_pointer,
+                expected: right_expected,
+            },
+        ) => left_pointer == right_pointer && left_expected != right_expected,
         (ConditionPredicate::BoolEquals(flag), ConditionPredicate::StringEquals(value))
         | (ConditionPredicate::StringEquals(value), ConditionPredicate::BoolEquals(flag)) => {
             let expected = if *flag { "true" } else { "false" };
@@ -236,6 +246,8 @@ pub(crate) fn predicates_mutually_exclusive(left: &ConditionPredicate, right: &C
         | (ConditionPredicate::NumberGreaterThan(_), ConditionPredicate::StringNotEquals(_))
         | (ConditionPredicate::StringNotEquals(_), ConditionPredicate::JsonPointerExists(_))
         | (ConditionPredicate::JsonPointerExists(_), ConditionPredicate::StringNotEquals(_))
+        | (ConditionPredicate::StringNotEquals(_), ConditionPredicate::JsonEquals { .. })
+        | (ConditionPredicate::JsonEquals { .. }, ConditionPredicate::StringNotEquals(_))
         | (ConditionPredicate::StringNotEquals(_), ConditionPredicate::BoolEquals(_))
         | (ConditionPredicate::BoolEquals(_), ConditionPredicate::StringNotEquals(_))
         | (ConditionPredicate::StringContains(_), ConditionPredicate::StringContains(_))
@@ -243,26 +255,38 @@ pub(crate) fn predicates_mutually_exclusive(left: &ConditionPredicate, right: &C
         | (ConditionPredicate::NumberGreaterThan(_), ConditionPredicate::StringContains(_))
         | (ConditionPredicate::StringContains(_), ConditionPredicate::JsonPointerExists(_))
         | (ConditionPredicate::JsonPointerExists(_), ConditionPredicate::StringContains(_))
+        | (ConditionPredicate::StringContains(_), ConditionPredicate::JsonEquals { .. })
+        | (ConditionPredicate::JsonEquals { .. }, ConditionPredicate::StringContains(_))
         | (ConditionPredicate::StringContains(_), ConditionPredicate::BoolEquals(_))
         | (ConditionPredicate::BoolEquals(_), ConditionPredicate::StringContains(_))
         | (ConditionPredicate::StringEquals(_), ConditionPredicate::NumberGreaterThan(_))
         | (ConditionPredicate::NumberGreaterThan(_), ConditionPredicate::StringEquals(_))
         | (ConditionPredicate::StringEquals(_), ConditionPredicate::JsonPointerExists(_))
         | (ConditionPredicate::JsonPointerExists(_), ConditionPredicate::StringEquals(_))
+        | (ConditionPredicate::StringEquals(_), ConditionPredicate::JsonEquals { .. })
+        | (ConditionPredicate::JsonEquals { .. }, ConditionPredicate::StringEquals(_))
         | (ConditionPredicate::StringIn(_), ConditionPredicate::NumberGreaterThan(_))
         | (ConditionPredicate::NumberGreaterThan(_), ConditionPredicate::StringIn(_))
         | (ConditionPredicate::StringIn(_), ConditionPredicate::JsonPointerExists(_))
         | (ConditionPredicate::JsonPointerExists(_), ConditionPredicate::StringIn(_))
+        | (ConditionPredicate::StringIn(_), ConditionPredicate::JsonEquals { .. })
+        | (ConditionPredicate::JsonEquals { .. }, ConditionPredicate::StringIn(_))
         | (ConditionPredicate::StringIn(_), ConditionPredicate::BoolEquals(_))
         | (ConditionPredicate::BoolEquals(_), ConditionPredicate::StringIn(_))
         | (ConditionPredicate::NumberGreaterThan(_), ConditionPredicate::NumberGreaterThan(_))
         | (ConditionPredicate::NumberGreaterThan(_), ConditionPredicate::JsonPointerExists(_))
         | (ConditionPredicate::JsonPointerExists(_), ConditionPredicate::NumberGreaterThan(_))
+        | (ConditionPredicate::NumberGreaterThan(_), ConditionPredicate::JsonEquals { .. })
+        | (ConditionPredicate::JsonEquals { .. }, ConditionPredicate::NumberGreaterThan(_))
         | (ConditionPredicate::NumberGreaterThan(_), ConditionPredicate::BoolEquals(_))
         | (ConditionPredicate::BoolEquals(_), ConditionPredicate::NumberGreaterThan(_))
         | (ConditionPredicate::JsonPointerExists(_), ConditionPredicate::JsonPointerExists(_))
+        | (ConditionPredicate::JsonPointerExists(_), ConditionPredicate::JsonEquals { .. })
+        | (ConditionPredicate::JsonEquals { .. }, ConditionPredicate::JsonPointerExists(_))
         | (ConditionPredicate::JsonPointerExists(_), ConditionPredicate::BoolEquals(_))
-        | (ConditionPredicate::BoolEquals(_), ConditionPredicate::JsonPointerExists(_)) => false,
+        | (ConditionPredicate::BoolEquals(_), ConditionPredicate::JsonPointerExists(_))
+        | (ConditionPredicate::JsonEquals { .. }, ConditionPredicate::BoolEquals(_))
+        | (ConditionPredicate::BoolEquals(_), ConditionPredicate::JsonEquals { .. }) => false,
     }
 }
 
@@ -1132,6 +1156,36 @@ mod tests {
         assert!(predicates_mutually_exclusive(
             &ConditionPredicate::StringIn(vec!["A".to_string(), "B".to_string()]),
             &ConditionPredicate::StringIn(vec!["C".to_string(), "D".to_string()]),
+        ));
+        assert!(predicates_mutually_exclusive(
+            &ConditionPredicate::JsonEquals {
+                pointer: "/bugs_found".to_string(),
+                expected: serde_json::json!(true),
+            },
+            &ConditionPredicate::JsonEquals {
+                pointer: "/bugs_found".to_string(),
+                expected: serde_json::json!(false),
+            },
+        ));
+        assert!(!predicates_mutually_exclusive(
+            &ConditionPredicate::JsonEquals {
+                pointer: "/bugs_found".to_string(),
+                expected: serde_json::json!(true),
+            },
+            &ConditionPredicate::JsonEquals {
+                pointer: "/bugs_found".to_string(),
+                expected: serde_json::json!(true),
+            },
+        ));
+        assert!(!predicates_mutually_exclusive(
+            &ConditionPredicate::JsonEquals {
+                pointer: "/a".to_string(),
+                expected: serde_json::json!(true),
+            },
+            &ConditionPredicate::JsonEquals {
+                pointer: "/b".to_string(),
+                expected: serde_json::json!(false),
+            },
         ));
         assert!(!predicates_mutually_exclusive(&ConditionPredicate::Always, &ConditionPredicate::Always,));
         assert!(!predicates_mutually_exclusive(

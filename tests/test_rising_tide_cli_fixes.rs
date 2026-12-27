@@ -261,3 +261,143 @@ fn headless_run_progress_jsonl_and_text_stream_on_stderr_while_stdout_stays_pure
     assert!(quiet_run.status.success());
     assert!(String::from_utf8_lossy(&quiet_run.stderr).trim().is_empty());
 }
+
+#[test]
+fn canonical_workflow_contract_library_imports_with_json_eq_and_resists_string_forgery() {
+    let temp_dir = tempfile::tempdir().expect("tempdir");
+    let contract_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("contracts/workflow.ncl");
+    let contract_literal = serde_json::to_string(&contract_path.display().to_string()).expect("quote path");
+    let clean_marker = temp_dir.path().join("clean-branch.txt");
+    let forged_marker = temp_dir.path().join("forged-branch.txt");
+
+    // Author a workflow using `contracts/workflow.ncl` and `json_eq:/bugs_found=...` where the
+    // shell output contains a forged substring `"bugs_found":true` inside a JSON string field
+    // while the actual `/bugs_found` boolean is `false`.
+    let clean_cmd = format!("printf 'clean' > {}", serde_json::to_string(&clean_marker.display().to_string()).unwrap());
+    let forged_cmd =
+        format!("printf 'forged' > {}", serde_json::to_string(&forged_marker.display().to_string()).unwrap());
+    let workflow_ncl = format!(
+        r#"let W = import {contract_literal} in
+{{
+  meta = {{
+    name = "canonical-contract-json-eq",
+    description = "Exercises contracts/workflow.ncl and typed json_eq condition routing.",
+  }},
+  nodes = [
+    {{
+      id = 0,
+      label = "audit-emit",
+      input_ports = [{{ id = 0, label = "stdin", type_tag = "string" }}],
+      output_ports = [
+        {{ id = 1, label = "stdout", type_tag = "string" }},
+        {{ id = 2, label = "stderr", type_tag = "string" }},
+        {{ id = 3, label = "exit", type_tag = "exitcode" }},
+      ],
+    }},
+    {{
+      id = 1,
+      label = "verdict-gate",
+      input_ports = [{{ id = 4, label = "value", type_tag = "any" }}],
+      output_ports = [
+        {{ id = 5, label = "has_bugs", type_tag = "any" }},
+        {{ id = 6, label = "clean", type_tag = "any" }},
+      ],
+    }},
+    {{
+      id = 2,
+      label = "on-bugs",
+      input_ports = [{{ id = 7, label = "stdin", type_tag = "string" }}],
+      output_ports = [
+        {{ id = 8, label = "stdout", type_tag = "string" }},
+        {{ id = 9, label = "stderr", type_tag = "string" }},
+        {{ id = 10, label = "exit", type_tag = "exitcode" }},
+      ],
+    }},
+    {{
+      id = 3,
+      label = "on-clean",
+      input_ports = [{{ id = 11, label = "stdin", type_tag = "string" }}],
+      output_ports = [
+        {{ id = 12, label = "stdout", type_tag = "string" }},
+        {{ id = 13, label = "stderr", type_tag = "string" }},
+        {{ id = 14, label = "exit", type_tag = "exitcode" }},
+      ],
+    }},
+  ],
+  edges = [
+    {{ source = 1, target = 4 }},
+    {{ source = 5, target = 7 }},
+    {{ source = 6, target = 11 }},
+  ],
+  configs = [
+    W.shell_config 0 {emit_cmd},
+    W.condition_config 1 [
+      {{ label = "has_bugs", predicate = "json_eq:/bugs_found=true" }},
+      {{ label = "clean", predicate = "json_eq:/bugs_found=false" }},
+    ],
+    W.shell_config 2 {forged_cmd_lit},
+    W.shell_config 3 {clean_cmd_lit},
+  ],
+}} | W.Workflow
+"#,
+        emit_cmd = serde_json::to_string(
+            r#"printf '%s\n' '{"bugs_found":false,"path":"/tmp/\"bugs_found\":true/report.json"}'"#,
+        )
+        .unwrap(),
+        forged_cmd_lit = serde_json::to_string(&forged_cmd).unwrap(),
+        clean_cmd_lit = serde_json::to_string(&clean_cmd).unwrap(),
+    );
+
+    let wf_path = temp_dir.path().join("workflow.ncl");
+    std::fs::write(&wf_path, workflow_ncl).expect("write workflow.ncl");
+
+    // Negative contract check: missing required `meta.name` must fail Nickel contract checking.
+    let bad_wf_path = temp_dir.path().join("invalid.ncl");
+    std::fs::write(
+        &bad_wf_path,
+        format!(
+            "let W = import {contract_literal} in {{ meta = {{ description = \"missing name\" }}, nodes = [], edges = [], configs = [] }} | W.Workflow\n"
+        ),
+    )
+    .expect("write invalid.ncl");
+    assert!(
+        lattice::workflow_format::load_workflow_nickel_file(&bad_wf_path).is_err(),
+        "contracts/workflow.ncl must reject workflow missing required meta.name"
+    );
+
+    // Import and run via CLI to verify end-to-end Nickel contract + json_eq execution.
+    let config_path = temp_dir.path().join("config.ncl");
+    let data_dir = temp_dir.path().join("data");
+    let init = Command::new(env!("CARGO_BIN_EXE_lattice"))
+        .args(["--config", config_path.to_str().unwrap(), "--data-dir", data_dir.to_str().unwrap(), "--init"])
+        .output()
+        .expect("init");
+    assert!(init.status.success(), "init stderr: {}", String::from_utf8_lossy(&init.stderr));
+
+    let import = Command::new(env!("CARGO_BIN_EXE_lattice"))
+        .args(["--config", config_path.to_str().unwrap(), "import", wf_path.to_str().unwrap()])
+        .output()
+        .expect("import");
+    assert!(import.status.success(), "import stderr: {}", String::from_utf8_lossy(&import.stderr));
+
+    let run = Command::new(env!("CARGO_BIN_EXE_lattice"))
+        .args([
+            "--config",
+            config_path.to_str().unwrap(),
+            "run",
+            "canonical-contract-json-eq",
+            "--allow-local-effects",
+            "--output",
+            "json",
+        ])
+        .output()
+        .expect("run");
+    assert!(
+        run.status.success(),
+        "run failed; stdout={} stderr={}",
+        String::from_utf8_lossy(&run.stdout),
+        String::from_utf8_lossy(&run.stderr)
+    );
+    assert!(clean_marker.exists(), "json_eq:/bugs_found=false must execute clean branch");
+    assert!(!forged_marker.exists(), "json_eq:/bugs_found=true must resist forged substring in JSON string field");
+}

@@ -3056,6 +3056,20 @@ mod tests {
                     label: "retry_or_hold".to_string(),
                     predicate: ConditionPredicate::StringIn(vec!["RETRY".to_string(), "HOLD".to_string()]),
                 },
+                ConditionBranch {
+                    label: "bugs_found".to_string(),
+                    predicate: ConditionPredicate::JsonEquals {
+                        pointer: "/bugs_found".to_string(),
+                        expected: serde_json::json!(true),
+                    },
+                },
+                ConditionBranch {
+                    label: "verdict_pass".to_string(),
+                    predicate: ConditionPredicate::JsonEquals {
+                        pointer: "/verdict".to_string(),
+                        expected: serde_json::json!("PASS"),
+                    },
+                },
             ],
         });
 
@@ -3067,6 +3081,8 @@ mod tests {
             .expect("condition config exported");
         assert_eq!(config.condition_branches[0].predicate, "ne:PASS");
         assert_eq!(config.condition_branches[1].predicate, "in:RETRY,HOLD");
+        assert_eq!(config.condition_branches[2].predicate, "json_eq:/bugs_found=true");
+        assert_eq!(config.condition_branches[3].predicate, "json_eq:/verdict=\"PASS\"");
 
         let json_round_trip: PortableWorkflow =
             serde_json::from_str(&serde_json::to_string(&portable).expect("portable serializes"))

@@ -130,6 +130,13 @@ impl Admitted {
         &self.identity
     }
 
+    /// Re-verify the bound bundle and input identity, then release the workflow and identity for
+    /// execution. Refuses drifted bound content before the caller can reserve a run id.
+    pub fn into_verified_run_parts(self) -> Result<(crate::engine::Workflow, InputIdentity), InputError> {
+        reverify_admitted(&self)?;
+        Ok(self.into_run_parts())
+    }
+
     /// The bound workflow to run and the identity to record, without copying the workflow.
     pub(crate) fn into_run_parts(self) -> (crate::engine::Workflow, InputIdentity) {
         (self.bundle.workflow, self.identity)
