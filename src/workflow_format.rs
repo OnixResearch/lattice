@@ -1230,6 +1230,7 @@ fn merge_policy_label(policy: MergePolicy) -> &'static str {
         MergePolicy::First => "first",
         MergePolicy::Last => "last",
         MergePolicy::Collect => "collect",
+        MergePolicy::Settled => "settled",
     }
 }
 
@@ -2199,6 +2200,7 @@ fn parse_merge_policy(node_id: u64, policy: &str) -> Result<MergePolicy, Workflo
         "first" => Ok(MergePolicy::First),
         "last" => Ok(MergePolicy::Last),
         "collect" => Ok(MergePolicy::Collect),
+        "settled" => Ok(MergePolicy::Settled),
         _ => Err(WorkflowFormatError::InvalidControlFlowConfig {
             node_id,
             message: format!("invalid merge policy: {policy}"),

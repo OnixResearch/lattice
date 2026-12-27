@@ -112,6 +112,7 @@ fn merge_policy_from_draft(policy: &str) -> Result<MergePolicy, PropertyEditErro
         "first" => Ok(MergePolicy::First),
         "last" => Ok(MergePolicy::Last),
         "collect" => Ok(MergePolicy::Collect),
+        "settled" => Ok(MergePolicy::Settled),
         _ => Err(PropertyEditError::InvalidMergePolicy),
     }
 }

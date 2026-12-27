@@ -74,7 +74,7 @@ impl State {
         let config = match crate::tui::app::editing::parsing::merge_config_from_draft(&self.add_node_flow.command) {
             Ok(config) => config,
             Err(_) => {
-                self.output.push_line("Invalid merge policy; use all|first|last|collect:input_a,input_b");
+                self.output.push_line("Invalid merge policy; use all|first|last|collect|settled:input_a,input_b");
                 return;
             }
         };

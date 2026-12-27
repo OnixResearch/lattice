@@ -1222,6 +1222,7 @@ fn evaluate_node_admission(
                 !has_skipped
             }
             MergePolicy::First | MergePolicy::Last | MergePolicy::Collect => !has_failed && has_active,
+            MergePolicy::Settled => true,
         }
     } else {
         !has_failed && !has_skipped

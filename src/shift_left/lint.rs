@@ -397,15 +397,13 @@ fn forced_skips_when_port_disabled(
             }
         }
 
-        let allows_skipped = matches!(
-            workflow.node_config(node_id),
-            Some(NodeConfig::Merge(cfg)) if cfg.policy != MergePolicy::All
-        );
-
-        let node_is_skipped = if allows_skipped {
-            skipped_input_count == total_inputs
-        } else {
-            skipped_input_count > 0
+        let node_is_skipped = match workflow.node_config(node_id) {
+            Some(NodeConfig::Merge(cfg)) => match cfg.policy {
+                MergePolicy::All => skipped_input_count > 0,
+                MergePolicy::First | MergePolicy::Last | MergePolicy::Collect => skipped_input_count == total_inputs,
+                MergePolicy::Settled => false,
+            },
+            _ => skipped_input_count > 0,
         };
 
         if node_is_skipped {
@@ -1086,14 +1084,15 @@ fn check_dead_branches_and_orphans(
             if preds.is_empty() {
                 continue;
             }
-            let allows_skipped = matches!(
-                workflow.node_config(node_id),
-                Some(NodeConfig::Merge(cfg)) if cfg.policy != MergePolicy::All
-            );
-            let blocked = if allows_skipped {
-                preds.iter().all(|pred| unreachable.contains(pred))
-            } else {
-                preds.iter().any(|pred| unreachable.contains(pred))
+            let blocked = match workflow.node_config(node_id) {
+                Some(NodeConfig::Merge(cfg)) => match cfg.policy {
+                    MergePolicy::All => preds.iter().any(|pred| unreachable.contains(pred)),
+                    MergePolicy::First | MergePolicy::Last | MergePolicy::Collect => {
+                        preds.iter().all(|pred| unreachable.contains(pred))
+                    }
+                    MergePolicy::Settled => false,
+                },
+                _ => preds.iter().any(|pred| unreachable.contains(pred)),
             };
             if blocked {
                 unreachable.insert(node_id);

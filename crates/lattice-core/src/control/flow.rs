@@ -70,6 +70,7 @@ pub enum MergePolicy {
     First,
     Last,
     Collect,
+    Settled,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -79,6 +80,9 @@ pub enum MergeSkipBehavior {
     /// Skipped conditional branches are allowed when at least one upstream branch completes
     /// and no predecessor fails or remains incomplete.
     AllowSkippedBranches,
+    /// Every upstream branch must settle (`Completed`, `BranchSkipped`, or `Failed`),
+    /// and the merge fires even when some or all predecessors were skipped or failed.
+    AllowSettledBranches,
 }
 
 impl MergePolicy {
@@ -87,6 +91,7 @@ impl MergePolicy {
         match self {
             Self::All => MergeSkipBehavior::RequireAllBranches,
             Self::First | Self::Last | Self::Collect => MergeSkipBehavior::AllowSkippedBranches,
+            Self::Settled => MergeSkipBehavior::AllowSettledBranches,
         }
     }
 }
@@ -377,11 +382,15 @@ pub fn merge_decision(
     available.sort_by_key(|input| input.sequence);
     let selected = match config.policy {
         MergePolicy::All | MergePolicy::Collect => available,
-        MergePolicy::First => available.into_iter().take(1).collect(),
+        MergePolicy::First | MergePolicy::Settled => available.into_iter().take(1).collect(),
         MergePolicy::Last => available.into_iter().rev().take(1).collect(),
     };
+    let ready = match config.policy {
+        MergePolicy::Settled => true,
+        MergePolicy::All | MergePolicy::First | MergePolicy::Last | MergePolicy::Collect => !selected.is_empty(),
+    };
     Ok(MergeDecision {
-        ready: !selected.is_empty(),
+        ready,
         selected,
         missing_inputs,
     })
@@ -395,6 +404,7 @@ pub fn evaluate_merge_predecessors(
 ) -> MergePredecessorAdmission {
     let mut completed_count = 0usize;
     let mut branch_skipped_count = 0usize;
+    let mut failed_count = 0usize;
     for state in predecessors {
         match state {
             MergePredecessorState::Completed => {
@@ -403,26 +413,34 @@ pub fn evaluate_merge_predecessors(
             MergePredecessorState::BranchSkipped => {
                 branch_skipped_count = branch_skipped_count.saturating_add(1);
             }
-            MergePredecessorState::Failed | MergePredecessorState::Incomplete => {
+            MergePredecessorState::Failed => {
+                failed_count = failed_count.saturating_add(1);
+            }
+            MergePredecessorState::Incomplete => {
                 return MergePredecessorAdmission::BlockedByFailureOrIncomplete;
             }
         }
     }
     match policy.skip_behavior() {
         MergeSkipBehavior::RequireAllBranches => {
-            if branch_skipped_count == 0 {
+            if failed_count > 0 {
+                MergePredecessorAdmission::BlockedByFailureOrIncomplete
+            } else if branch_skipped_count == 0 {
                 MergePredecessorAdmission::Ready
             } else {
                 MergePredecessorAdmission::BlockedBySkippedBranches
             }
         }
         MergeSkipBehavior::AllowSkippedBranches => {
-            if branch_skipped_count == 0 || completed_count > 0 {
+            if failed_count > 0 {
+                MergePredecessorAdmission::BlockedByFailureOrIncomplete
+            } else if branch_skipped_count == 0 || completed_count > 0 {
                 MergePredecessorAdmission::Ready
             } else {
                 MergePredecessorAdmission::BlockedBySkippedBranches
             }
         }
+        MergeSkipBehavior::AllowSettledBranches => MergePredecessorAdmission::Ready,
     }
 }
 
@@ -568,6 +586,60 @@ mod tests {
             ]),
             MergePredecessorAdmission::BlockedByFailureOrIncomplete
         );
+    }
+
+    #[test]
+    fn merge_settled_fires_once_all_predecessors_settle_and_blocks_on_incomplete() {
+        assert_eq!(MergePolicy::Settled.skip_behavior(), MergeSkipBehavior::AllowSettledBranches);
+        for settled_cases in [
+            vec![MergePredecessorState::Completed, MergePredecessorState::Completed],
+            vec![MergePredecessorState::Completed, MergePredecessorState::Failed],
+            vec![MergePredecessorState::Failed, MergePredecessorState::BranchSkipped],
+            vec![MergePredecessorState::Failed, MergePredecessorState::Failed],
+            vec![MergePredecessorState::BranchSkipped, MergePredecessorState::BranchSkipped],
+            vec![MergePredecessorState::Failed],
+        ] {
+            assert_eq!(
+                evaluate_merge_predecessors(MergePolicy::Settled, &settled_cases),
+                MergePredecessorAdmission::Ready,
+                "expected MergePolicy::Settled ready for {settled_cases:?}"
+            );
+        }
+        for incomplete_cases in [
+            vec![MergePredecessorState::Completed, MergePredecessorState::Incomplete],
+            vec![MergePredecessorState::Failed, MergePredecessorState::Incomplete],
+            vec![MergePredecessorState::BranchSkipped, MergePredecessorState::Incomplete],
+            vec![MergePredecessorState::Incomplete],
+        ] {
+            assert_eq!(
+                evaluate_merge_predecessors(MergePolicy::Settled, &incomplete_cases),
+                MergePredecessorAdmission::BlockedByFailureOrIncomplete,
+                "expected MergePolicy::Settled blocked for {incomplete_cases:?}"
+            );
+        }
+
+        let cfg = MergeNodeConfig {
+            policy: MergePolicy::Settled,
+            required_inputs: vec!["left".to_string(), "right".to_string()],
+        };
+        let empty = merge_decision(&cfg, Vec::new()).expect("settled empty decision");
+        assert!(empty.ready);
+        assert!(empty.selected.is_empty());
+
+        let one = merge_decision(&cfg, vec![MergeInputValue {
+            label: "right".to_string(),
+            sequence: 1,
+            value: Value::from_string("ACTIVE".to_string()),
+        }])
+        .expect("settled single active decision");
+        assert!(one.ready);
+        assert_eq!(one.selected.len(), 1);
+        assert_eq!(one.selected[0].label, "right");
+
+        let serialized = serde_json::to_string(&MergePolicy::Settled).expect("serialize settled");
+        assert_eq!(serialized, "\"settled\"");
+        let parsed: MergePolicy = serde_json::from_str(&serialized).expect("deserialize settled");
+        assert_eq!(parsed, MergePolicy::Settled);
     }
 
     #[test]

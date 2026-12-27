@@ -182,11 +182,12 @@ pub fn fields(workflow: &Workflow, node_id: u64) -> Vec<Field> {
             scalar(&mut out, &prefix, "branches.add", "+ branch", "label=predicate; split at first =", "");
         }
         NodeConfig::Merge(config) => {
-            scalar(&mut out, &prefix, "policy", "Merge policy", "all, first, last, collect", match config.policy {
+            scalar(&mut out, &prefix, "policy", "Merge policy", "all, first, last, collect, settled", match config.policy {
                 MergePolicy::All => "all",
                 MergePolicy::First => "first",
                 MergePolicy::Last => "last",
                 MergePolicy::Collect => "collect",
+                MergePolicy::Settled => "settled",
             });
             list_fields(
                 &mut out,
@@ -581,7 +582,8 @@ fn edit_config(config: &mut NodeConfig, key: &str, value: &str) -> Result<(), St
                     "first" => MergePolicy::First,
                     "last" => MergePolicy::Last,
                     "collect" => MergePolicy::Collect,
-                    _ => return Err("Expected all, first, last or collect".into()),
+                    "settled" => MergePolicy::Settled,
+                    _ => return Err("Expected all, first, last, collect or settled".into()),
                 }
             }
             _ => edit_list(

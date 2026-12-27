@@ -80,7 +80,7 @@ impl State {
                 false
             }
             Err(PropertyEditError::InvalidMergePolicy) => {
-                self.output.push_line("Invalid merge policy; use all|first|last|collect");
+                self.output.push_line("Invalid merge policy; use all|first|last|collect|settled");
                 false
             }
             Err(PropertyEditError::Typed(message)) => {

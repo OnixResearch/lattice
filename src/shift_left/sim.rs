@@ -413,6 +413,13 @@ fn evaluate_node_readiness(ctx: &SimContext<'_>, node_id: NodeId, state: &SimSta
                     Some(SimNodeOutcome::Skipped)
                 }
             }
+            MergePolicy::Settled => {
+                if deadlocked_count > 0 {
+                    Some(SimNodeOutcome::Deadlocked)
+                } else {
+                    None
+                }
+            }
         };
     }
 

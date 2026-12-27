@@ -151,6 +151,26 @@ impl Session {
         Ok(())
     }
 
+    /// Waive incoming edges from settled (`Cancelled` or, under `AllowSettledBranches`,
+    /// `Failed`) predecessors into a `Merge` node whose policy permits them.
+    pub fn waive_merge_predecessors(
+        &mut self,
+        merge_node: crate::engine::workflow::NodeId,
+        skip_behavior: crate::control_flow::MergeSkipBehavior,
+        waived_predecessors: &std::collections::BTreeSet<crate::engine::workflow::NodeId>,
+    ) -> Result<(), Error> {
+        if let Some(pruned) = branch_join::waive_merge_predecessors(
+            &self.machine,
+            &self.state,
+            merge_node,
+            skip_behavior,
+            waived_predecessors,
+        )? {
+            self.machine = pruned;
+        }
+        Ok(())
+    }
+
     /// Waive incoming edges from branch-skipped (`Cancelled`) predecessors into
     /// a `Merge` node whose policy permits skipped conditional branches.
     pub fn waive_skipped_merge_predecessors(
@@ -158,12 +178,11 @@ impl Session {
         merge_node: crate::engine::workflow::NodeId,
         skipped_predecessors: &std::collections::BTreeSet<crate::engine::workflow::NodeId>,
     ) -> Result<(), Error> {
-        if let Some(pruned) =
-            branch_join::waive_skipped_merge_predecessors(&self.machine, &self.state, merge_node, skipped_predecessors)?
-        {
-            self.machine = pruned;
-        }
-        Ok(())
+        self.waive_merge_predecessors(
+            merge_node,
+            crate::control_flow::MergeSkipBehavior::AllowSkippedBranches,
+            skipped_predecessors,
+        )
     }
 
     pub fn start_pure(&mut self, node_id: crate::engine::workflow::NodeId) -> Result<(), Error> {

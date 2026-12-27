@@ -337,7 +337,7 @@ fn merge_and_subworkflow_rows_reconcile_inputs_outputs_without_identity_retarget
         required_inputs: vec!["keep".into()],
     });
     let keep = w.graph.node(merge).unwrap().input_ports[0].id;
-    for policy in ["all", "first", "last", "collect"] {
+    for policy in ["all", "first", "last", "settled", "collect"] {
         edit(&mut w, merge, "config.merge.policy", policy);
     }
     edit(&mut w, merge, "config.merge.required_inputs.add", "added");

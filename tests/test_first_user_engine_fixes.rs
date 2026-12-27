@@ -873,3 +873,264 @@ async fn authorized_checkpoint_resume_downstream_of_conditional_merge_first() {
     assert_eq!(std::fs::read_to_string(temp.path().join("controls_in.txt")).expect("controls_in"), "G2_PROMOTED");
     assert_eq!(std::fs::read_to_string(temp.path().join("summary.txt")).expect("summary"), "LOCKBOX_HELD");
 }
+
+#[tokio::test]
+async fn merge_settled_parses_from_nickel_and_json_runs_cleanup_on_failure_and_preserves_run_status() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let marker_fail = temp.path().join("restore_on_fail.marker");
+    let stdin_fail = temp.path().join("restore_on_fail_stdin.txt");
+
+    // 1. Parse MergePolicy::Settled from JSON -> export to Nickel -> re-import from Nickel.
+    //    Linear pipeline without Condition: experiment (exit 1) -> join (settled) -> restore_fleet.
+    let portable_json = serde_json::json!({
+        "meta": {
+            "name": "settled-cleanup-pipeline",
+            "description": "Cleanup node always runs after Merge(Settled) even on upstream exit_nonzero",
+            "created": "2026-12-27T00:00:00Z",
+            "modified": "2026-12-27T00:00:00Z"
+        },
+        "nodes": [
+            {
+                "id": 1,
+                "label": "experiment",
+                "x": 0,
+                "y": 0,
+                "input_ports": [{ "id": 10, "label": "stdin", "type_tag": "string" }],
+                "output_ports": [
+                    { "id": 11, "label": "stdout", "type_tag": "string" },
+                    { "id": 12, "label": "stderr", "type_tag": "string" },
+                    { "id": 13, "label": "exit", "type_tag": "exitcode" }
+                ]
+            },
+            {
+                "id": 2,
+                "label": "join-settled",
+                "x": 100,
+                "y": 0,
+                "input_ports": [{ "id": 20, "label": "exp", "type_tag": "any" }],
+                "output_ports": [{ "id": 21, "label": "merged", "type_tag": "any" }]
+            },
+            {
+                "id": 3,
+                "label": "restore-fleet",
+                "x": 200,
+                "y": 0,
+                "input_ports": [{ "id": 30, "label": "stdin", "type_tag": "string" }],
+                "output_ports": [
+                    { "id": 31, "label": "stdout", "type_tag": "string" },
+                    { "id": 32, "label": "stderr", "type_tag": "string" },
+                    { "id": 33, "label": "exit", "type_tag": "exitcode" }
+                ]
+            }
+        ],
+        "edges": [
+            { "source": 11, "target": 20 },
+            { "source": 21, "target": 30 }
+        ],
+        "configs": [
+            {
+                "node_id": 1,
+                "kind": "shell",
+                "command": "echo failing >&2; exit 1"
+            },
+            {
+                "node_id": 2,
+                "kind": "merge",
+                "merge_policy": "settled",
+                "merge_required_inputs": ["exp"]
+            },
+            {
+                "node_id": 3,
+                "kind": "shell",
+                "command": format!(
+                    "cat > '{}' && printf RESTORED > '{}' && printf RESTORED",
+                    stdin_fail.display(),
+                    marker_fail.display()
+                ),
+                "pipe_stdin": true
+            }
+        ]
+    });
+
+    let portable: PortableWorkflow = serde_json::from_value(portable_json).expect("parse settled JSON");
+    let from_json = portable_to_workflow(portable).expect("portable_to_workflow settled");
+    let nickel_source = lattice::workflow_format::workflow_to_nickel(&from_json);
+    assert!(
+        nickel_source.contains("merge_policy = \"settled\""),
+        "exported Nickel must serialize MergePolicy::Settled as \"settled\": {nickel_source}"
+    );
+    let ncl_path = temp.path().join("settled-cleanup.ncl");
+    std::fs::write(&ncl_path, &nickel_source).expect("write settled Nickel");
+    let workflow = lattice::workflow_format::load_workflow_nickel_file(&ncl_path).expect("parse settled Nickel");
+
+    let exp_id = workflow.graph.nodes().find(|n| n.label == "experiment").expect("experiment").id;
+    let join_id = workflow.graph.nodes().find(|n| n.label == "join-settled").expect("join-settled").id;
+    let restore_id = workflow.graph.nodes().find(|n| n.label == "restore-fleet").expect("restore-fleet").id;
+    assert!(matches!(
+        workflow.node_config(join_id),
+        Some(NodeConfig::Merge(cfg)) if cfg.policy == MergePolicy::Settled
+    ));
+
+    let ctx = authorized_context(&workflow, lattice::engine::executor::RunId(1), temp.path());
+    let mut executor = Executor::new().with_required_shell_success();
+    let (run_id, results) = executor.run_authorized(&workflow, &HashMap::new(), &ctx).await;
+
+    assert!(
+        matches!(step_status(&results, exp_id), NodeStatus::Failed { .. }),
+        "experiment should fail on exit 1, got {:?}",
+        step_status(&results, exp_id)
+    );
+    assert!(
+        matches!(step_status(&results, join_id), NodeStatus::Completed { .. }),
+        "Merge(Settled) must complete after upstream failure, got {:?}",
+        step_status(&results, join_id)
+    );
+    assert!(
+        matches!(step_status(&results, restore_id), NodeStatus::Completed { .. }),
+        "restore-fleet must execute after Merge(Settled), got {:?}",
+        step_status(&results, restore_id)
+    );
+    assert_eq!(std::fs::read_to_string(&marker_fail).expect("marker"), "RESTORED");
+    assert_eq!(
+        std::fs::read_to_string(&stdin_fail).expect("stdin"),
+        "",
+        "Merge(Settled) with all failed inputs must emit empty string"
+    );
+
+    let summary = lattice::headless::summarize_run(run_id, &workflow, &results);
+    assert_eq!(
+        summary.status,
+        lattice::headless::HeadlessRunStatus::Failed,
+        "overall run MUST remain Failed when upstream node failed"
+    );
+    assert_eq!(summary.failures, 1);
+    assert_eq!(
+        lattice::headless::process_result_for_summary(&summary),
+        lattice::headless::HeadlessProcessResult::Failure
+    );
+
+    // 2. Checkpoint resume downstream of Merge(Settled) after upstream failure still executes restore-fleet
+    //    and preserves overall Failed status.
+    let join_pos = results.iter().position(|step| step.node_id == join_id).expect("join step");
+    let checkpoint = results[..=join_pos].to_vec();
+    let _ = std::fs::remove_file(&marker_fail);
+    let resume_ctx = authorized_context(&workflow, lattice::engine::executor::RunId(2), temp.path());
+    let mut resume_executor = Executor::new().with_required_shell_success();
+    let resumed =
+        resume_executor.run_authorized_from_checkpoint(&workflow, &HashMap::new(), &resume_ctx, &checkpoint).await;
+    assert!(matches!(step_status(&resumed.results, restore_id), NodeStatus::Completed { .. }));
+    assert_eq!(std::fs::read_to_string(&marker_fail).expect("resumed marker"), "RESTORED");
+    let resumed_summary = lattice::headless::summarize_run(resumed.run_id, &workflow, &resumed.results);
+    assert_eq!(resumed_summary.status, lattice::headless::HeadlessRunStatus::Failed);
+    assert_eq!(resumed_summary.failures, 1);
+
+    // 3. Multi-hop failure + parallel active branch: active payload flows through Merge(Settled),
+    //    blocked node stays skipped, cleanup runs, and overall run still reports Failed.
+    let mut parallel_wf = Workflow::new("settled-mixed-branches", WorkflowTimestamp::epoch());
+    let fail_node = parallel_wf.add_shell_node("fail_arm", "exit 1");
+    let blocked_node = parallel_wf.add_shell_node("blocked_after_fail", "printf NEVER");
+    let ok_node = parallel_wf.add_shell_node("ok_arm", "printf ACTIVE_PAYLOAD");
+    let settled_join = parallel_wf.add_merge_node("join", MergeNodeConfig {
+        policy: MergePolicy::Settled,
+        required_inputs: vec!["left".to_string(), "right".to_string()],
+    });
+    let cleanup_node = parallel_wf.add_shell_node("cleanup", "cat");
+
+    let fail_out = parallel_wf.graph.node(fail_node).expect("fail").output_ports[0].id;
+    let blocked_in = parallel_wf.graph.node(blocked_node).expect("blocked").input_ports[0].id;
+    let blocked_out = parallel_wf.graph.node(blocked_node).expect("blocked").output_ports[0].id;
+    let ok_out = parallel_wf.graph.node(ok_node).expect("ok").output_ports[0].id;
+    let join_left = parallel_wf.graph.node(settled_join).expect("join").input_ports[0].id;
+    let join_right = parallel_wf.graph.node(settled_join).expect("join").input_ports[1].id;
+    let join_out = parallel_wf.graph.node(settled_join).expect("join").output_ports[0].id;
+    let cleanup_in = parallel_wf.graph.node(cleanup_node).expect("cleanup").input_ports[0].id;
+    let cleanup_out = parallel_wf.graph.node(cleanup_node).expect("cleanup").output_ports[0].id;
+
+    parallel_wf.graph.add_edge(fail_out, blocked_in).expect("fail->blocked");
+    parallel_wf.graph.add_edge(blocked_out, join_left).expect("blocked->join.left");
+    parallel_wf.graph.add_edge(ok_out, join_right).expect("ok->join.right");
+    parallel_wf.graph.add_edge(join_out, cleanup_in).expect("join->cleanup");
+
+    let parallel_ctx = authorized_context(&parallel_wf, lattice::engine::executor::RunId(3), temp.path());
+    let mut parallel_exec = Executor::new().with_required_shell_success();
+    let (parallel_run_id, parallel_results) =
+        parallel_exec.run_authorized(&parallel_wf, &HashMap::new(), &parallel_ctx).await;
+
+    assert!(matches!(step_status(&parallel_results, fail_node), NodeStatus::Failed { .. }));
+    assert!(matches!(step_status(&parallel_results, blocked_node), NodeStatus::Skipped));
+    assert!(matches!(step_status(&parallel_results, ok_node), NodeStatus::Completed { .. }));
+    assert!(matches!(step_status(&parallel_results, settled_join), NodeStatus::Completed { .. }));
+    let NodeStatus::Completed { outputs, .. } = step_status(&parallel_results, cleanup_node) else {
+        panic!("cleanup should complete, got {:?}", step_status(&parallel_results, cleanup_node));
+    };
+    assert_eq!(outputs.get(&cleanup_out).expect("cleanup stdout").as_display_string(), "ACTIVE_PAYLOAD");
+    let parallel_summary = lattice::headless::summarize_run(parallel_run_id, &parallel_wf, &parallel_results);
+    assert_eq!(parallel_summary.status, lattice::headless::HeadlessRunStatus::Failed);
+    assert_eq!(parallel_summary.failures, 1);
+
+    // 4. Conditional branches with Merge(Settled):
+    //    (a) one active + one skipped -> cleanup runs with active payload, run SUCCEEDS
+    //    (b) all skipped (no condition match) -> cleanup runs with empty string, run SUCCEEDS
+    //    (c) active branch fails + other skipped -> cleanup runs with empty string, run FAILS
+    for (src_val, fail_branch_a, expected_payload, expected_status) in [
+        ("PROMOTE", false, "FROM_A", lattice::headless::HeadlessRunStatus::Succeeded),
+        ("NEITHER", false, "", lattice::headless::HeadlessRunStatus::Succeeded),
+        ("PROMOTE", true, "", lattice::headless::HeadlessRunStatus::Failed),
+    ] {
+        let mut cond_wf = Workflow::new("settled-condition", WorkflowTimestamp::epoch());
+        let src = cond_wf.add_shell_node("src", format!("printf {src_val}"));
+        let cond = cond_wf.add_condition_node("gate", ConditionNodeConfig {
+            branches: vec![
+                ConditionBranch {
+                    label: "promote".to_string(),
+                    predicate: ConditionPredicate::StringEquals("PROMOTE".to_string()),
+                },
+                ConditionBranch {
+                    label: "hold".to_string(),
+                    predicate: ConditionPredicate::StringEquals("HOLD".to_string()),
+                },
+            ],
+        });
+        let branch_a = cond_wf.add_shell_node("branch_a", if fail_branch_a { "exit 1" } else { "printf FROM_A" });
+        let branch_b = cond_wf.add_shell_node("branch_b", "printf FROM_B");
+        let merge = cond_wf.add_merge_node("join", MergeNodeConfig {
+            policy: MergePolicy::Settled,
+            required_inputs: vec!["left".to_string(), "right".to_string()],
+        });
+        let after = cond_wf.add_shell_node("after", "cat");
+
+        let src_out = cond_wf.graph.node(src).expect("src").output_ports[0].id;
+        let cond_in = cond_wf.graph.node(cond).expect("cond").input_ports[0].id;
+        let cond_promote = cond_wf.graph.node(cond).expect("cond").output_ports[0].id;
+        let cond_hold = cond_wf.graph.node(cond).expect("cond").output_ports[1].id;
+        let a_in = cond_wf.graph.node(branch_a).expect("a").input_ports[0].id;
+        let a_out = cond_wf.graph.node(branch_a).expect("a").output_ports[0].id;
+        let b_in = cond_wf.graph.node(branch_b).expect("b").input_ports[0].id;
+        let b_out = cond_wf.graph.node(branch_b).expect("b").output_ports[0].id;
+        let merge_left = cond_wf.graph.node(merge).expect("merge").input_ports[0].id;
+        let merge_right = cond_wf.graph.node(merge).expect("merge").input_ports[1].id;
+        let merge_out = cond_wf.graph.node(merge).expect("merge").output_ports[0].id;
+        let after_in = cond_wf.graph.node(after).expect("after").input_ports[0].id;
+        let after_out = cond_wf.graph.node(after).expect("after").output_ports[0].id;
+
+        cond_wf.graph.add_edge(src_out, cond_in).expect("src->cond");
+        cond_wf.graph.add_edge(cond_promote, a_in).expect("promote->a");
+        cond_wf.graph.add_edge(cond_hold, b_in).expect("hold->b");
+        cond_wf.graph.add_edge(a_out, merge_left).expect("a->merge.left");
+        cond_wf.graph.add_edge(b_out, merge_right).expect("b->merge.right");
+        cond_wf.graph.add_edge(merge_out, after_in).expect("merge->after");
+
+        let store_dir = tempfile::tempdir().expect("store tempdir");
+        let cond_ctx = authorized_context(&cond_wf, lattice::engine::executor::RunId(1), store_dir.path());
+        let mut cond_exec = Executor::new().with_required_shell_success();
+        let (cond_run_id, cond_results) = cond_exec.run_authorized(&cond_wf, &HashMap::new(), &cond_ctx).await;
+
+        assert!(matches!(step_status(&cond_results, merge), NodeStatus::Completed { .. }));
+        let NodeStatus::Completed { outputs, .. } = step_status(&cond_results, after) else {
+            panic!("after should complete for ({src_val}, {fail_branch_a}), got {:?}", step_status(&cond_results, after));
+        };
+        assert_eq!(outputs.get(&after_out).expect("after stdout").as_display_string(), expected_payload);
+        let cond_summary = lattice::headless::summarize_run(cond_run_id, &cond_wf, &cond_results);
+        assert_eq!(cond_summary.status, expected_status, "unexpected status for ({src_val}, {fail_branch_a})");
+    }
+}

@@ -1,10 +1,11 @@
-//! Controlled Choregraph edge waiver for conditional `Merge` joins whose
-//! policy permits skipped mutually-exclusive branches (`First`, `Last`, `Collect`).
+//! Controlled Choregraph edge waiver for `Merge` joins whose policy permits
+//! skipped conditional branches (`First`, `Last`, `Collect`) or settled
+//! failed/skipped branches (`Settled`).
 //!
-//! Skipped upstream nodes remain terminally `Cancelled` in machine state and
-//! never bind effect intents. The canonical workflow `MachineIdentity` stored in
-//! the session's `TransitionContext` is preserved unchanged so downstream effect
-//! bindings stay bound to the admitted workflow graph.
+//! Skipped and failed upstream nodes remain terminally `Cancelled` or `Failed`
+//! in machine state and never mask upstream run failures. The canonical workflow
+//! `MachineIdentity` stored in the session's `TransitionContext` is preserved
+//! unchanged so downstream effect bindings stay bound to the admitted workflow graph.
 
 use std::collections::BTreeSet;
 
@@ -34,15 +35,21 @@ use crate::engine::workflow::NodeConfig;
 use crate::engine::workflow::NodeId;
 use crate::engine::workflow::Workflow;
 
-pub(super) fn waive_skipped_merge_predecessors(
+pub(super) fn waive_merge_predecessors(
     machine: &AdmittedMachine,
     state: &MachineState,
     merge_node: NodeId,
-    skipped_predecessors: &BTreeSet<NodeId>,
+    skip_behavior: MergeSkipBehavior,
+    waived_predecessors: &BTreeSet<NodeId>,
 ) -> Result<Option<AdmittedMachine>, super::Error> {
-    if skipped_predecessors.is_empty() {
+    if waived_predecessors.is_empty() {
         return Ok(None);
     }
+    let allow_failed = match skip_behavior {
+        MergeSkipBehavior::RequireAllBranches => return Err(super::Error::TransitionDenied),
+        MergeSkipBehavior::AllowSkippedBranches => false,
+        MergeSkipBehavior::AllowSettledBranches => true,
+    };
     let merge_ref = super::node_reference(merge_node);
     let merge_id = machine
         .node_ids()
@@ -52,8 +59,8 @@ pub(super) fn waive_skipped_merge_predecessors(
     if state.state(merge_id) != Some(LocalState::Pending) {
         return Err(super::Error::TransitionDenied);
     }
-    let skipped_refs =
-        skipped_predecessors.iter().map(|node_id| super::node_reference(*node_id)).collect::<BTreeSet<_>>();
+    let waived_refs =
+        waived_predecessors.iter().map(|node_id| super::node_reference(*node_id)).collect::<BTreeSet<_>>();
     let dependencies = machine.dependencies(merge_id).ok_or(super::Error::TransitionDenied)?;
     let mut completed_count = 0usize;
     let mut waived_edges = BTreeSet::new();
@@ -62,7 +69,10 @@ pub(super) fn waive_skipped_merge_predecessors(
             Some(LocalState::Completed) => {
                 completed_count = completed_count.saturating_add(1);
             }
-            Some(LocalState::Cancelled) if skipped_refs.contains(dependency.as_str()) => {
+            Some(LocalState::Cancelled) if waived_refs.contains(dependency.as_str()) => {
+                waived_edges.insert((dependency.as_str().to_owned(), merge_ref.clone()));
+            }
+            Some(LocalState::Failed) if allow_failed && waived_refs.contains(dependency.as_str()) => {
                 waived_edges.insert((dependency.as_str().to_owned(), merge_ref.clone()));
             }
             Some(
@@ -79,7 +89,7 @@ pub(super) fn waive_skipped_merge_predecessors(
     if waived_edges.is_empty() {
         return Ok(None);
     }
-    if completed_count == 0 {
+    if !allow_failed && completed_count == 0 {
         return Err(super::Error::TransitionDenied);
     }
     let pruned = prune_waived_edges(machine, &waived_edges)?;
@@ -99,9 +109,11 @@ pub(super) fn prune_restored_merge_edges(
         let Some(NodeConfig::Merge(config)) = workflow.node_config(node.id) else {
             continue;
         };
-        if config.policy.skip_behavior() != MergeSkipBehavior::AllowSkippedBranches {
-            continue;
-        }
+        let allow_failed = match config.policy.skip_behavior() {
+            MergeSkipBehavior::RequireAllBranches => continue,
+            MergeSkipBehavior::AllowSkippedBranches => false,
+            MergeSkipBehavior::AllowSettledBranches => true,
+        };
         let merge_ref = super::node_reference(node.id);
         let Some(merge_id) = machine.node_ids().iter().find(|candidate| candidate.as_str() == merge_ref) else {
             continue;
@@ -122,6 +134,9 @@ pub(super) fn prune_restored_merge_edges(
                 Some(LocalState::Cancelled) => {
                     merge_waivers.push((dependency.as_str().to_owned(), merge_ref.clone()));
                 }
+                Some(LocalState::Failed) if allow_failed => {
+                    merge_waivers.push((dependency.as_str().to_owned(), merge_ref.clone()));
+                }
                 Some(
                     LocalState::Pending
                     | LocalState::Ready
@@ -133,7 +148,7 @@ pub(super) fn prune_restored_merge_edges(
             }
         }
         if !merge_waivers.is_empty() {
-            if completed_count == 0 {
+            if !allow_failed && completed_count == 0 {
                 return Err(super::Error::InvalidCheckpoint);
             }
             waived_edges.extend(merge_waivers);

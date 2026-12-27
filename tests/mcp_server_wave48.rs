@@ -380,6 +380,84 @@ fn branching_deadlock_vs_valid_diamond_and_strict_lint() {
     assert_eq!(sim_ok["total_branches"], json!(2));
     assert_eq!(sim_ok["branch_coverage_pct"], json!(100.0));
 
+    // Settled diamond: Condition -> Merge(Settled) -> cleanup executes even on fail_at_node
+    // while preserving overall failed scenario status.
+    let mut settled_wf = Workflow::new("settled-diamond-test", WorkflowTimestamp::epoch());
+    let src_id = settled_wf.add_shell_node("source", "printf 'PASS'");
+    let cond_id = settled_wf.add_condition_node(
+        "gate",
+        ConditionNodeConfig {
+            branches: vec![
+                ConditionBranch {
+                    label: "pass".to_owned(),
+                    predicate: ConditionPredicate::StringEquals("PASS".to_owned()),
+                },
+                ConditionBranch {
+                    label: "fail".to_owned(),
+                    predicate: ConditionPredicate::Always,
+                },
+            ],
+        },
+    );
+    let left_id = settled_wf.add_shell_node("on-pass", "printf 'good'");
+    let right_id = settled_wf.add_shell_node("on-fail", "printf 'bad'");
+    let merge_id = settled_wf.add_merge_node(
+        "join",
+        MergeNodeConfig {
+            policy: MergePolicy::Settled,
+            required_inputs: vec!["in_a".to_owned(), "in_b".to_owned()],
+        },
+    );
+    let cleanup_id = settled_wf.add_shell_node("restore-fleet", "printf 'restored'");
+    let src_out = settled_wf.graph.node(src_id).expect("src").output_ports[0].id;
+    let cond_in = settled_wf.graph.node(cond_id).expect("cond").input_ports[0].id;
+    let cond_pass = settled_wf.graph.node(cond_id).expect("cond").output_ports[0].id;
+    let cond_fail = settled_wf.graph.node(cond_id).expect("cond").output_ports[1].id;
+    let left_in = settled_wf.graph.node(left_id).expect("left").input_ports[0].id;
+    let left_out = settled_wf.graph.node(left_id).expect("left").output_ports[0].id;
+    let right_in = settled_wf.graph.node(right_id).expect("right").input_ports[0].id;
+    let right_out = settled_wf.graph.node(right_id).expect("right").output_ports[0].id;
+    let merge_in_a = settled_wf.graph.node(merge_id).expect("merge").input_ports[0].id;
+    let merge_in_b = settled_wf.graph.node(merge_id).expect("merge").input_ports[1].id;
+    let merge_out = settled_wf.graph.node(merge_id).expect("merge").output_ports[0].id;
+    let cleanup_in = settled_wf.graph.node(cleanup_id).expect("cleanup").input_ports[0].id;
+    settled_wf.graph.add_edge(src_out, cond_in).expect("src->cond");
+    settled_wf.graph.add_edge(cond_pass, left_in).expect("cond->left");
+    settled_wf.graph.add_edge(cond_fail, right_in).expect("cond->right");
+    settled_wf.graph.add_edge(left_out, merge_in_a).expect("left->merge");
+    settled_wf.graph.add_edge(right_out, merge_in_b).expect("right->merge");
+    settled_wf.graph.add_edge(merge_out, cleanup_in).expect("merge->cleanup");
+    let settled_ncl = workflow_format::workflow_to_nickel(&settled_wf);
+
+    let (_, lint_settled, lint_settled_err) =
+        call_tool(&ctx, 23, TOOL_LINT_WORKFLOW, json!({ "source": settled_ncl }));
+    assert!(!lint_settled_err);
+    assert_eq!(lint_settled["ok"], json!(true));
+
+    let (_, sim_settled, sim_settled_err) = call_tool(
+        &ctx,
+        24,
+        TOOL_SIMULATE_BRANCHES,
+        json!({ "source": settled_ncl, "mode": "fail_at", "fail_node_id": "on-pass" }),
+    );
+    assert!(!sim_settled_err);
+    assert_eq!(sim_settled["scenarios_run"], json!(2));
+    assert_eq!(sim_settled["failed_scenarios"], json!(1));
+    assert_eq!(sim_settled["completed_scenarios"], json!(1));
+    assert_eq!(sim_settled["deadlocked_scenarios"], json!(0));
+    let scenarios = sim_settled["traces"].as_array().expect("traces");
+    let failed_scenario =
+        scenarios.iter().find(|scenario| scenario["status"] == json!("failed")).expect("failed scenario");
+    let executed = failed_scenario["executed_nodes"].as_array().expect("executed_nodes");
+    assert!(
+        executed.iter().any(|node| node.as_str().is_some_and(|name| name.contains("join"))),
+        "Merge(Settled) join must run on failed scenario: {failed_scenario}"
+    );
+    assert!(
+        executed.iter().any(|node| node.as_str().is_some_and(|name| name.contains("restore-fleet"))),
+        "downstream restore-fleet must run after Merge(Settled) on failed scenario: {failed_scenario}"
+    );
+
     // Strict lint promotes shell_injection_hazard and unbounded_execution warnings to fatal.
     let hazard_ncl = r#"
 {

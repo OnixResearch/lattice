@@ -453,6 +453,43 @@ fn fail_at_node_simulation_marks_impacted_scenarios_failed_and_skips_downstream(
 }
 
 #[test]
+fn fail_at_node_simulation_executes_merge_settled_cleanup_while_reporting_failed_scenario() {
+    let workflow = build_condition_diamond("fail-injection-settled", MergePolicy::Settled);
+    let lint = lint_workflow(&workflow);
+    assert!(lint.passed, "Merge(Settled) diamond should pass lint: {:?}", lint.diagnostics);
+
+    let sim = simulate_workflow(&workflow, SimulationMode::FailAtNode {
+        node_id: "arm_true".to_string(),
+    });
+
+    assert_eq!(sim.scenarios_run, 2);
+    assert_eq!(sim.failed_scenarios, 1);
+    assert_eq!(sim.completed_scenarios, 1);
+    assert_eq!(sim.deadlocked_scenarios, 0);
+
+    let failed_trace =
+        sim.scenarios.iter().find(|trace| trace.status == ScenarioStatus::Failed).expect("one failed trace");
+    assert_eq!(failed_trace.failed_nodes, vec!["arm_true".to_string()]);
+    assert!(
+        failed_trace.executed_nodes.contains(&"join".to_string()),
+        "Merge(Settled) join must execute after upstream failure: {failed_trace:?}"
+    );
+    assert!(
+        failed_trace.executed_nodes.contains(&"finish".to_string()),
+        "downstream cleanup after Merge(Settled) must execute after upstream failure: {failed_trace:?}"
+    );
+
+    let ok_trace = sim
+        .scenarios
+        .iter()
+        .find(|trace| trace.status == ScenarioStatus::Completed)
+        .expect("one completed trace");
+    assert!(ok_trace.executed_nodes.contains(&"arm_false".to_string()));
+    assert!(ok_trace.executed_nodes.contains(&"join".to_string()));
+    assert!(ok_trace.executed_nodes.contains(&"finish".to_string()));
+}
+
+#[test]
 fn explain_workflow_plan_computes_waves_critical_path_and_authorities() {
     let mut workflow = Workflow::new("plan-audit", WorkflowTimestamp::epoch());
 
