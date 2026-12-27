@@ -275,12 +275,24 @@ pub(super) fn plan_identity(domain: &[u8], fields: &[String]) -> String {
 
 pub struct ConfiguredRoots {
     roots: std::collections::BTreeMap<String, cap_std::fs::Dir>,
+    paths: std::collections::BTreeMap<String, std::path::PathBuf>,
 }
 
 impl ConfiguredRoots {
     #[must_use]
     pub fn new(roots: std::collections::BTreeMap<String, cap_std::fs::Dir>) -> Self {
-        Self { roots }
+        Self {
+            roots,
+            paths: std::collections::BTreeMap::new(),
+        }
+    }
+
+    #[must_use]
+    pub fn new_with_paths(
+        roots: std::collections::BTreeMap<String, cap_std::fs::Dir>,
+        paths: std::collections::BTreeMap<String, std::path::PathBuf>,
+    ) -> Self {
+        Self { roots, paths }
     }
 }
 
@@ -296,5 +308,9 @@ impl super::dispatch::ConfiguredRootRegistry for ConfiguredRoots {
     ) -> Result<(), super::dispatch::Error> {
         let root = self.roots.get(root_id).ok_or(super::dispatch::Error::UnknownRoot)?;
         operation(root)
+    }
+
+    fn root_path(&self, root_id: &str) -> Option<&std::path::Path> {
+        self.paths.get(root_id).map(std::path::PathBuf::as_path)
     }
 }

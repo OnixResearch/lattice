@@ -80,6 +80,7 @@ pub struct RepositorySubworkflowRunnerShell<R> {
     repository: Arc<R>,
     product_authority_required: bool,
     local_effect_authority: Option<LocalEffectAuthorityConfig>,
+    root_bindings: OrderedMap<String, std::path::PathBuf>,
     env_overrides: Vec<(String, String)>,
     require_shell_success: bool,
 }
@@ -90,6 +91,7 @@ impl<R> Clone for RepositorySubworkflowRunnerShell<R> {
             repository: Arc::clone(&self.repository),
             product_authority_required: self.product_authority_required,
             local_effect_authority: self.local_effect_authority.clone(),
+            root_bindings: self.root_bindings.clone(),
             env_overrides: self.env_overrides.clone(),
             require_shell_success: self.require_shell_success,
         }
@@ -102,6 +104,7 @@ impl<R> RepositorySubworkflowRunnerShell<R> {
             repository,
             product_authority_required: false,
             local_effect_authority: None,
+            root_bindings: OrderedMap::new(),
             env_overrides: Vec::new(),
             require_shell_success: false,
         }
@@ -112,6 +115,7 @@ impl<R> RepositorySubworkflowRunnerShell<R> {
             repository,
             product_authority_required: true,
             local_effect_authority: None,
+            root_bindings: OrderedMap::new(),
             env_overrides: Vec::new(),
             require_shell_success: false,
         }
@@ -126,7 +130,15 @@ impl<R> RepositorySubworkflowRunnerShell<R> {
         store: crate::store::Store,
         roots: OrderedMap<String, std::path::PathBuf>,
     ) -> Self {
+        self.root_bindings = roots.clone();
         self.local_effect_authority = Some(LocalEffectAuthorityConfig { store, roots });
+        self
+    }
+
+    /// Supply explicit `root_id -> physical path` bindings for child workflow cache hashing
+    /// (for example from a standalone `effect_authority` profile).
+    pub fn with_root_bindings(mut self, roots: OrderedMap<String, std::path::PathBuf>) -> Self {
+        self.root_bindings = roots;
         self
     }
 
@@ -185,10 +197,106 @@ fn apply_child_env_overrides(workflow: &mut Workflow, overrides: &[(String, Stri
     }
 }
 
+const HASH_TAG_SUBWORKFLOW_EFFECTIVE_REVISION: &[u8] = b"lattice.subworkflow-effective-revision.v1";
+const HASH_TAG_SUBWORKFLOW_CHILD_NODE: &[u8] = b"child-subworkflow-node";
+const HASH_TAG_SUBWORKFLOW_CHILD_ROOT: &[u8] = b"child-root-binding";
+
+fn hash_bytes_with_len(hasher: &mut blake3::Hasher, bytes: &[u8]) {
+    let encoded_len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+    hasher.update(&encoded_len.to_le_bytes());
+    hasher.update(bytes);
+}
+
+/// Compute a deterministic content hash of the effective resolved child workflow (recursively),
+/// after applying `env_overrides` to child `Shell` nodes and folding any active `root_bindings`
+/// referenced by child `File`/`ImageInput` nodes.
+///
+/// Guards against cyclic subworkflow definitions via an active-ancestor set so recursion always
+/// terminates.
+pub fn effective_subworkflow_hash<R: WorkflowRepository + ?Sized>(
+    repository: &R,
+    workflow_name: &str,
+    env_overrides: &[(String, String)],
+    root_bindings: &OrderedMap<String, std::path::PathBuf>,
+) -> Option<crate::engine::ContentHash> {
+    let mut visiting = std::collections::BTreeSet::new();
+    effective_subworkflow_hash_inner(repository, workflow_name, env_overrides, root_bindings, &mut visiting)
+}
+
+fn effective_subworkflow_hash_inner<R: WorkflowRepository + ?Sized>(
+    repository: &R,
+    workflow_name: &str,
+    env_overrides: &[(String, String)],
+    root_bindings: &OrderedMap<String, std::path::PathBuf>,
+    visiting: &mut std::collections::BTreeSet<String>,
+) -> Option<crate::engine::ContentHash> {
+    if !visiting.insert(workflow_name.to_string()) {
+        return None;
+    }
+    let result = (|| {
+        let mut workflow = repository.load_workflow(workflow_name).ok()??;
+        apply_child_env_overrides(&mut workflow, env_overrides);
+        let revision = crate::orchestration::workflow_revision(&workflow).ok()?;
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(HASH_TAG_SUBWORKFLOW_EFFECTIVE_REVISION);
+        hash_bytes_with_len(&mut hasher, revision.content_hash.as_str().as_bytes());
+
+        let mut child_nodes = Vec::new();
+        let mut child_roots: OrderedMap<String, std::path::PathBuf> = OrderedMap::new();
+        for node in workflow.graph.nodes() {
+            match workflow.node_config(node.id) {
+                Some(crate::engine::workflow::NodeConfig::Subworkflow(config)) => {
+                    child_nodes.push((node.id.0, config.workflow_name.clone()));
+                }
+                Some(
+                    crate::engine::workflow::NodeConfig::File { allowed_roots, .. }
+                    | crate::engine::workflow::NodeConfig::ImageInput { allowed_roots, .. },
+                ) => {
+                    for root_id in allowed_roots {
+                        if let Some(path) = root_bindings.get(root_id)
+                            && path.as_path() != std::path::Path::new(root_id)
+                        {
+                            child_roots.insert(root_id.clone(), path.clone());
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        for (root_id, path) in &child_roots {
+            hasher.update(HASH_TAG_SUBWORKFLOW_CHILD_ROOT);
+            hash_bytes_with_len(&mut hasher, root_id.as_bytes());
+            hash_bytes_with_len(&mut hasher, path.as_os_str().as_encoded_bytes());
+        }
+        child_nodes.sort_by_key(|(node_id, _)| *node_id);
+        for (node_id, child_name) in child_nodes {
+            hasher.update(HASH_TAG_SUBWORKFLOW_CHILD_NODE);
+            hasher.update(&node_id.to_le_bytes());
+            hash_bytes_with_len(&mut hasher, child_name.as_bytes());
+            match effective_subworkflow_hash_inner(repository, &child_name, env_overrides, root_bindings, visiting) {
+                Some(nested_hash) => {
+                    hasher.update(b"some");
+                    hasher.update(&nested_hash.0);
+                }
+                None => {
+                    hasher.update(b"none");
+                }
+            }
+        }
+        Some(crate::engine::ContentHash(*hasher.finalize().as_bytes()))
+    })();
+    visiting.remove(workflow_name);
+    result
+}
+
 #[async_trait::async_trait]
 impl<R> SubworkflowRunnerShell for RepositorySubworkflowRunnerShell<R>
 where R: WorkflowRepository + Send + Sync + 'static
 {
+    fn effective_child_hash(&self, workflow_name: &str) -> Option<crate::engine::ContentHash> {
+        effective_subworkflow_hash(self.repository.as_ref(), workflow_name, &self.env_overrides, &self.root_bindings)
+    }
+
     // r[impl n8nclone.workflow_execution.subworkflows.events]
     async fn execute(
         &self,

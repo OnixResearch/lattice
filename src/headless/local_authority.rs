@@ -90,6 +90,10 @@ impl dispatch::ConfiguredRootRegistry for LazyLocalRoots {
             .map_err(|_| dispatch::Error::UnknownRoot)?;
         operation(&dir)
     }
+
+    fn root_path(&self, root_id: &str) -> Option<&std::path::Path> {
+        self.roots.get(root_id).map(PathBuf::as_path)
+    }
 }
 
 impl execution::RunContextProvider for LocalExactWorkflowAuthorityProvider {

@@ -16,6 +16,7 @@ mod runtime;
 
 pub use runtime::RepositorySubworkflowRunnerShell;
 pub use runtime::WorkflowCatalogRepository;
+pub use runtime::effective_subworkflow_hash;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SubworkflowCorrelation {
@@ -89,6 +90,12 @@ pub trait SubworkflowRunnerShell: Send + Sync {
         &self,
         invocation: &SubworkflowInvocation,
     ) -> Result<SubworkflowExecution, SubworkflowExecutionError>;
+
+    /// Deterministic content hash of the effective resolved child workflow (recursively, after
+    /// applying active `--env` overrides and root bindings), if available.
+    fn effective_child_hash(&self, _workflow_name: &str) -> Option<crate::engine::ContentHash> {
+        None
+    }
 }
 
 #[derive(Debug, Default)]

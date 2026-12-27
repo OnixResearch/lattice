@@ -2145,6 +2145,10 @@ async fn run_headless_snapshot_with_app_config(
         .with_required_shell_success();
     if let Some(roots) = local_effect_roots {
         subworkflow_shell = subworkflow_shell.with_local_effect_authority(store.clone(), roots.clone());
+    } else if let Some(profile_path) = app_config.effect_authority.as_deref()
+        && let Some(profile_roots) = lattice::engine::effect::standalone::load_profile_roots(profile_path)
+    {
+        subworkflow_shell = subworkflow_shell.with_root_bindings(profile_roots);
     }
     let executor = build_headless_snapshot_executor(app_config, &workflow, cancellation)?
         .with_subworkflow_runner_shell(Box::new(subworkflow_shell));
@@ -2377,6 +2381,22 @@ fn preflight_headless_snapshot_run(
     Ok(())
 }
 
+fn effective_resume_root_bindings(
+    args: &RunCommandArgs,
+    app_config: &config::AppConfig,
+    root_bindings: &std::collections::BTreeMap<String, PathBuf>,
+) -> std::collections::BTreeMap<String, PathBuf> {
+    if args.allow_local_effects {
+        return root_bindings.clone();
+    }
+    if let Some(profile_path) = app_config.effect_authority.as_deref()
+        && let Some(profile_roots) = lattice::engine::effect::standalone::load_profile_roots(profile_path)
+    {
+        return profile_roots;
+    }
+    std::collections::BTreeMap::new()
+}
+
 /// Admit inputs when any were read, then reserve the run; without inputs, the run path and
 /// its records are unchanged. `None` means a failure was already reported.
 async fn execute_headless_run(
@@ -2420,9 +2440,20 @@ async fn execute_headless_run(
             .into_verified_run_parts()
             .inspect_err(|error| eprintln!("Run failed: {error}"))
             .ok()?;
+        let effective_roots = effective_resume_root_bindings(args, app_config, root_bindings);
+        let resume_context = headless::resume::ResumeVerificationContext {
+            env_overrides,
+            root_bindings: &effective_roots,
+        };
         let resume_checkpoint = match resume_target {
             Some(target) => {
-                match headless::resume::load_resume_checkpoint_for_inputs(store, &workflow, target, Some(&identity)) {
+                match headless::resume::load_resume_checkpoint_for_inputs_with_context(
+                    store,
+                    &workflow,
+                    target,
+                    Some(&identity),
+                    &resume_context,
+                ) {
                     Ok((prior_run_id, checkpoint)) => {
                         info!(
                             workflow = %workflow.meta.name,
@@ -2474,8 +2505,19 @@ async fn execute_headless_run(
             }
         };
         apply_env_overrides(&mut workflow, env_overrides);
+        let effective_roots = effective_resume_root_bindings(args, app_config, root_bindings);
+        let resume_context = headless::resume::ResumeVerificationContext {
+            env_overrides,
+            root_bindings: &effective_roots,
+        };
         let resume_checkpoint = match resume_target {
-            Some(target) => match headless::resume::load_resume_checkpoint_for_inputs(store, &workflow, target, None) {
+            Some(target) => match headless::resume::load_resume_checkpoint_for_inputs_with_context(
+                store,
+                &workflow,
+                target,
+                None,
+                &resume_context,
+            ) {
                 Ok((prior_run_id, checkpoint)) => {
                     info!(
                         workflow = %workflow.meta.name,

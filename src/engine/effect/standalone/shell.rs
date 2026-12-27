@@ -28,10 +28,12 @@ impl crate::engine::effect::execution::RunContextProvider for OperatorRunContext
         let (admitted, _) =
             load_profile(&self.profile_path).map_err(|_| crate::engine::effect::execution::Error::AuthoritySource)?;
         let mut roots = BTreeMap::new();
+        let mut root_paths = BTreeMap::new();
         for (id, path) in admitted.profile.roots {
-            let root = cap_std::fs::Dir::open_ambient_dir(path, cap_std::ambient_authority())
+            let root = cap_std::fs::Dir::open_ambient_dir(&path, cap_std::ambient_authority())
                 .map_err(|_| crate::engine::effect::execution::Error::AuthoritySource)?;
-            roots.insert(id, root);
+            roots.insert(id.clone(), root);
+            root_paths.insert(id, path);
         }
         let run_number = run_id.0.to_string();
         let run_reference = crate::engine::effect::authority::blake3_reference(RUN_IDENTITY_DOMAIN, &[
@@ -50,7 +52,7 @@ impl crate::engine::effect::execution::RunContextProvider for OperatorRunContext
             }),
             Box::new(UnscopedSnapshot),
             attempts,
-            Box::new(crate::engine::effect::runtime::ConfiguredRoots::new(roots)),
+            Box::new(crate::engine::effect::runtime::ConfiguredRoots::new_with_paths(roots, root_paths)),
         );
         Ok(crate::engine::effect::execution::RunContext::new(
             crate::engine::effect::authority::RunIdentity::new(run_reference)?,
@@ -184,6 +186,11 @@ fn load_profile(
 /// Explicitly observe current Unix epoch time in milliseconds at the authority shell boundary.
 pub fn current_unix_millis() -> Result<u64, crate::engine::effect::dispatch::Error> {
     observe_unix_millis()
+}
+
+/// Evaluate an operator standalone authority profile and return its admitted root bindings.
+pub fn load_profile_roots(path: &std::path::Path) -> Option<BTreeMap<String, std::path::PathBuf>> {
+    load_profile(path).ok().map(|(admitted, _)| admitted.profile.roots)
 }
 
 #[allow(

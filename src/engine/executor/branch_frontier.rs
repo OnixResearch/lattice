@@ -260,7 +260,7 @@ impl<'a> BranchState<'a> {
 
     fn record_skipped(&mut self, node_id: NodeId, is_branch_deactivated: bool) {
         let inputs = gather_node_inputs(self.workflow, node_id, &self.port_values, self.bound_inputs);
-        let base_input_hash = compute_base_input_hash(self.workflow, node_id, &inputs);
+        let base_input_hash = self.compute_base_input_hash(node_id, &inputs);
         if is_branch_deactivated {
             self.branch_skipped_nodes.insert(node_id);
         }
@@ -287,7 +287,7 @@ impl<'a> BranchState<'a> {
 
     fn complete_resumed_approval_gate(&mut self, node_id: NodeId) {
         let inputs = gather_node_inputs(self.workflow, node_id, &self.port_values, self.bound_inputs);
-        let base_input_hash = compute_base_input_hash(self.workflow, node_id, &inputs);
+        let base_input_hash = self.compute_base_input_hash(node_id, &inputs);
         let expression_values = match expression_values_for_consumer(self.runner_plan, node_id, &self.port_values) {
             Ok(values) => values,
             Err(error) => {
@@ -296,8 +296,9 @@ impl<'a> BranchState<'a> {
                 return;
             }
         };
+        let expression_context = expression_context_from_admitted_values(&expression_values);
         let input_hash =
-            compute_full_input_hash(self.executor, self.workflow, node_id, &inputs, &expression_values, base_input_hash);
+            self.compute_full_input_hash(node_id, &inputs, &expression_values, &expression_context, base_input_hash);
         let Some(node) = self.workflow.graph.node(node_id) else {
             let step = failed_product_step(node_id, input_hash, "approval node is missing from workflow graph");
             self.record_terminal_without_session(step, None);
@@ -330,7 +331,7 @@ impl<'a> BranchState<'a> {
     fn prepare_selected_node(&mut self, ready: ReadyNode) -> DispatchOutcome {
         let node_id = ready.node_id;
         let inputs = gather_node_inputs(self.workflow, node_id, &self.port_values, self.bound_inputs);
-        let base_input_hash = compute_base_input_hash(self.workflow, node_id, &inputs);
+        let base_input_hash = self.compute_base_input_hash(node_id, &inputs);
         let expression_values = match expression_values_for_consumer(self.runner_plan, node_id, &self.port_values) {
             Ok(values) => values,
             Err(error) => {
@@ -339,9 +340,9 @@ impl<'a> BranchState<'a> {
                 return DispatchOutcome::SettledSynchronously;
             }
         };
-        let input_hash =
-            compute_full_input_hash(self.executor, self.workflow, node_id, &inputs, &expression_values, base_input_hash);
         let expression_context = expression_context_from_admitted_values(&expression_values);
+        let input_hash =
+            self.compute_full_input_hash(node_id, &inputs, &expression_values, &expression_context, base_input_hash);
 
         if !ready.waived_merge_predecessors.is_empty() {
             self.has_waived_merge_edges = true;
@@ -464,6 +465,52 @@ impl<'a> BranchState<'a> {
                 candidate
             })
             .collect()
+    }
+
+    fn compute_base_input_hash(&self, node_id: NodeId, inputs: &HashMap<PortId, Value>) -> ContentHash {
+        match self.workflow.node_config(node_id) {
+            Some(config) => {
+                let key = node_execution_cache_key_with_credentials(
+                    node_id,
+                    config,
+                    self.workflow.node_credentials(node_id),
+                    inputs,
+                );
+                self.executor
+                    .runtime_node_cache_key(self.workflow, node_id, key, None, self.product_session.as_ref())
+            }
+            None => input_values_hash(inputs),
+        }
+    }
+
+    fn compute_full_input_hash(
+        &self,
+        node_id: NodeId,
+        inputs: &HashMap<PortId, Value>,
+        expression_values: &BTreeMap<(u64, crate::expressions::ExpressionPortId), Value>,
+        expression_context: &crate::expressions::ExpressionContext,
+        base_input_hash: ContentHash,
+    ) -> ContentHash {
+        let raw_hash = match self.workflow.node_config(node_id) {
+            Some(config) => {
+                let key = node_execution_cache_key_with_expression_values(
+                    node_id,
+                    config,
+                    self.workflow.node_credentials(node_id),
+                    inputs,
+                    expression_values,
+                );
+                self.executor.runtime_node_cache_key(
+                    self.workflow,
+                    node_id,
+                    key,
+                    Some(expression_context),
+                    self.product_session.as_ref(),
+                )
+            }
+            None => base_input_hash,
+        };
+        self.executor.policy_cache_key(self.workflow, node_id, raw_hash)
     }
 
     fn into_results(mut self, run_id: RunId, suspension: Option<ApprovalSuspensionPoint>) -> BranchFrontierOutcome {
@@ -637,34 +684,4 @@ fn gather_node_inputs(
         }
     }
     inputs
-}
-
-fn compute_base_input_hash(workflow: &Workflow, node_id: NodeId, inputs: &HashMap<PortId, Value>) -> ContentHash {
-    match workflow.node_config(node_id) {
-        Some(config) => {
-            node_execution_cache_key_with_credentials(node_id, config, workflow.node_credentials(node_id), inputs)
-        }
-        None => input_values_hash(inputs),
-    }
-}
-
-fn compute_full_input_hash(
-    executor: &Executor,
-    workflow: &Workflow,
-    node_id: NodeId,
-    inputs: &HashMap<PortId, Value>,
-    expression_values: &BTreeMap<(u64, crate::expressions::ExpressionPortId), Value>,
-    base_input_hash: ContentHash,
-) -> ContentHash {
-    let raw_hash = match workflow.node_config(node_id) {
-        Some(config) => node_execution_cache_key_with_expression_values(
-            node_id,
-            config,
-            workflow.node_credentials(node_id),
-            inputs,
-            expression_values,
-        ),
-        None => base_input_hash,
-    };
-    executor.policy_cache_key(workflow, node_id, raw_hash)
 }

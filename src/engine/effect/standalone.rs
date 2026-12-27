@@ -8,6 +8,7 @@ pub use shell::OperatorRunContextSource;
 pub use shell::SubjectRefusal;
 pub use shell::check_subjects;
 pub use shell::current_unix_millis;
+pub use shell::load_profile_roots;
 
 /// Read-only requirements for authoring a profile, not an admitted grant or receipt.
 #[derive(Debug, Clone, serde::Serialize)]

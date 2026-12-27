@@ -158,6 +158,12 @@ const HASH_TAG_BRANCH: &[u8] = b"branch";
 const HASH_TAG_PREDICATE: &[u8] = b"predicate";
 const HASH_TAG_MERGE_POLICY: &[u8] = b"merge-policy";
 const HASH_TAG_SUBWORKFLOW_NAME: &[u8] = b"subworkflow-name";
+const HASH_TAG_SUBWORKFLOW_INPUT_MAPPINGS: &[u8] = b"subworkflow-input-mappings";
+const HASH_TAG_SUBWORKFLOW_OUTPUT_MAPPINGS: &[u8] = b"subworkflow-output-mappings";
+const HASH_TAG_SUBWORKFLOW_CHILD_REVISION: &[u8] = b"subworkflow-child-revision";
+const HASH_TAG_RESOLVED_ROOT_PATHS: &[u8] = b"resolved-root-paths";
+const HASH_TAG_RESOLVED_ROOT_ID: &[u8] = b"resolved-root-id";
+const HASH_TAG_RESOLVED_ROOT_PATH: &[u8] = b"resolved-root-path";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct ShellOutputPortIds {
@@ -250,6 +256,64 @@ pub(super) fn input_values_hash(inputs: &HashMap<PortId, crate::engine::value::V
     ContentHash(*hasher.finalize().as_bytes())
 }
 
+pub(crate) fn fold_runtime_node_input_hash<FSub, FRoot>(
+    config: &NodeConfig,
+    base_key: ContentHash,
+    expression_context: Option<&ExpressionContext>,
+    subworkflow_hash: FSub,
+    root_path: FRoot,
+) -> ContentHash
+where
+    FSub: Fn(&str) -> Option<ContentHash>,
+    FRoot: Fn(&str) -> Option<std::path::PathBuf>,
+{
+    match config {
+        NodeConfig::Subworkflow(sub_config) => {
+            let Some(child_hash) = subworkflow_hash(&sub_config.workflow_name) else {
+                return base_key;
+            };
+            let mut hasher = blake3::Hasher::new();
+            hasher.update(HASH_TAG_SUBWORKFLOW_CHILD_REVISION);
+            hasher.update(&base_key.0);
+            hasher.update(&child_hash.0);
+            ContentHash(*hasher.finalize().as_bytes())
+        }
+        NodeConfig::File { allowed_roots, .. } | NodeConfig::ImageInput { allowed_roots, .. } => {
+            let resolved_root_ids: Vec<String> = match expression_context {
+                Some(ctx) => allowed_roots
+                    .iter()
+                    .map(|root| resolve_config_string(root, ctx).map_or_else(|_| root.clone(), |r| r.value))
+                    .collect(),
+                None => allowed_roots.clone(),
+            };
+            let mut resolved_bindings: BTreeMap<String, std::path::PathBuf> = BTreeMap::new();
+            for root_id in resolved_root_ids {
+                if let Some(path) = root_path(&root_id)
+                    && path.as_path() != std::path::Path::new(&root_id)
+                {
+                    resolved_bindings.insert(root_id, path);
+                }
+            }
+            if resolved_bindings.is_empty() {
+                return base_key;
+            }
+            let mut hasher = blake3::Hasher::new();
+            hasher.update(HASH_TAG_RESOLVED_ROOT_PATHS);
+            hasher.update(&base_key.0);
+            update_len(&mut hasher, resolved_bindings.len());
+            for (root_id, path) in resolved_bindings {
+                update_str(&mut hasher, HASH_TAG_RESOLVED_ROOT_ID, &root_id);
+                hasher.update(HASH_TAG_RESOLVED_ROOT_PATH);
+                let bytes = path.as_os_str().as_encoded_bytes();
+                update_len(&mut hasher, bytes.len());
+                hasher.update(bytes);
+            }
+            ContentHash(*hasher.finalize().as_bytes())
+        }
+        _ => base_key,
+    }
+}
+
 fn update_node_config_hash(hasher: &mut blake3::Hasher, config: &NodeConfig) {
     match config {
         NodeConfig::Shell {
@@ -327,6 +391,18 @@ fn update_node_config_hash(hasher: &mut blake3::Hasher, config: &NodeConfig) {
         NodeConfig::Subworkflow(config) => {
             hasher.update(HASH_TAG_SUBWORKFLOW_CONFIG);
             update_str(hasher, HASH_TAG_SUBWORKFLOW_NAME, &config.workflow_name);
+            hasher.update(HASH_TAG_SUBWORKFLOW_INPUT_MAPPINGS);
+            update_len(hasher, config.input_mappings.len());
+            for mapping in &config.input_mappings {
+                update_str(hasher, HASH_TAG_SUBWORKFLOW_INPUT_MAPPINGS, &mapping.parent_input);
+                update_str(hasher, HASH_TAG_SUBWORKFLOW_INPUT_MAPPINGS, &mapping.child_input);
+            }
+            hasher.update(HASH_TAG_SUBWORKFLOW_OUTPUT_MAPPINGS);
+            update_len(hasher, config.output_mappings.len());
+            for mapping in &config.output_mappings {
+                update_str(hasher, HASH_TAG_SUBWORKFLOW_OUTPUT_MAPPINGS, &mapping.child_output);
+                update_str(hasher, HASH_TAG_SUBWORKFLOW_OUTPUT_MAPPINGS, &mapping.parent_output);
+            }
         }
         NodeConfig::Approval(config) => {
             hasher.update(HASH_TAG_APPROVAL_CONFIG);
@@ -1652,8 +1728,26 @@ impl Executor {
             );
         };
         let node_credentials = workflow.node_credentials(node_id);
-        let input_hash = precomputed_input_hash
-            .unwrap_or_else(|| node_execution_cache_key_with_credentials(node_id, config, node_credentials, inputs));
+        let input_hash = precomputed_input_hash.unwrap_or_else(|| {
+            let key = node_execution_cache_key_with_credentials(node_id, config, node_credentials, inputs);
+            let dispatch = match &effect {
+                EffectExecution::Product(session) => Some(session.lock().dispatch_handle()),
+                EffectExecution::Exact { .. } | EffectExecution::Compatibility => None,
+            };
+            fold_runtime_node_input_hash(
+                config,
+                key,
+                Some(expression_context),
+                |child_name| self.subworkflow_runner_shell.effective_child_hash(child_name),
+                |root_id| match &effect {
+                    EffectExecution::Exact { dispatch, .. } => dispatch.root_path(root_id).map(std::path::Path::to_path_buf),
+                    EffectExecution::Product(_) => {
+                        dispatch.as_ref().and_then(|d| d.root_path(root_id)).map(std::path::Path::to_path_buf)
+                    }
+                    EffectExecution::Compatibility => None,
+                },
+            )
+        });
         // r[impl lattice.graph_construction.authority]
         if matches!(&effect, EffectExecution::Compatibility)
             && (workflow.construction_profile
@@ -2307,6 +2401,27 @@ impl Executor {
         Ok(self.run_with_bound_inputs(workflow, cache, &bound_inputs, None).await)
     }
 
+    pub(crate) fn runtime_node_cache_key(
+        &self,
+        workflow: &Workflow,
+        node_id: crate::engine::workflow::NodeId,
+        key: ContentHash,
+        expression_context: Option<&ExpressionContext>,
+        product_session: Option<&std::sync::Arc<parking_lot::Mutex<crate::engine::effect::execution::Session>>>,
+    ) -> ContentHash {
+        let Some(config) = workflow.node_config(node_id) else {
+            return key;
+        };
+        let dispatch = product_session.map(|session| session.lock().dispatch_handle());
+        fold_runtime_node_input_hash(
+            config,
+            key,
+            expression_context,
+            |child_name| self.subworkflow_runner_shell.effective_child_hash(child_name),
+            |root_id| dispatch.as_ref().and_then(|d| d.root_path(root_id)).map(std::path::Path::to_path_buf),
+        )
+    }
+
     pub async fn run_authorized_with_named_inputs(
         &mut self,
         workflow: &Workflow,
@@ -2893,7 +3008,7 @@ pub(super) fn runner_step_state(status: &NodeStatus) -> runner::RunnerStepState 
 // r[impl n8nclone.workflow_execution.runner_core.compatibility]
 // r[impl n8nclone.workflow_execution.trait_boundaries.compatibility]
 // r[impl n8nclone.workflow_execution.seaglass_graph_core]
-fn admitted_runner_execution(
+pub(crate) fn admitted_runner_execution(
     workflow: &Workflow,
 ) -> Option<(runner::RunnerWorkflow, Vec<crate::engine::workflow::NodeId>)> {
     let plan = runner::build_runner_plan(workflow).plan?;
@@ -2906,10 +3021,14 @@ fn admitted_runner_execution(
 }
 
 /// Failure modes when verifying that a restored checkpoint matches the current workflow's
-/// effective node configurations, credentials, and upstream input hashes.
+/// effective node configurations, credentials, topology, and upstream input hashes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum CheckpointInputVerificationError {
     WorkflowNotAdmitted,
+    InvalidPredecessorClosure {
+        node_id: crate::engine::workflow::NodeId,
+        detail: String,
+    },
     MissingExpressionInputs {
         node_id: crate::engine::workflow::NodeId,
         message: String,
@@ -2921,15 +3040,132 @@ pub(crate) enum CheckpointInputVerificationError {
     },
 }
 
-/// Recompute the canonical executor `input_hash` for every completed node in `checkpoint` in
+/// Runtime context needed to reproduce effective node `input_hash` values during checkpoint
+/// verification (child subworkflow revisions under `--env` and resolved `--root` / authority
+/// root paths).
+pub(crate) struct CheckpointVerificationContext<'a> {
+    pub env_overrides: &'a [(String, String)],
+    pub root_bindings: &'a BTreeMap<String, std::path::PathBuf>,
+    pub workflow_repository: Option<&'a dyn crate::store::WorkflowRepository>,
+}
+
+fn direct_predecessors(
+    runner_plan: &runner::RunnerWorkflow,
+    node_id: crate::engine::workflow::NodeId,
+) -> std::collections::BTreeSet<crate::engine::workflow::NodeId> {
+    let mut predecessors = std::collections::BTreeSet::new();
+    for edge in &runner_plan.edges {
+        if edge.target_node == node_id.0 {
+            predecessors.insert(crate::engine::workflow::NodeId(edge.source_node));
+        }
+    }
+    for &(source, target) in &runner_plan.control_dependencies {
+        if target == node_id.0 {
+            predecessors.insert(crate::engine::workflow::NodeId(source));
+        }
+    }
+    for dependency in &runner_plan.expression_dependencies {
+        if dependency.consumer_node == node_id.0 {
+            predecessors.insert(crate::engine::workflow::NodeId(dependency.producer_node));
+        }
+    }
+    predecessors
+}
+
+fn verify_checkpoint_predecessor_closure(
+    workflow: &Workflow,
+    runner_plan: &runner::RunnerWorkflow,
+    checkpoint_by_node: &HashMap<crate::engine::workflow::NodeId, &StepResult>,
+    node_id: crate::engine::workflow::NodeId,
+    step: &StepResult,
+) -> Result<(), CheckpointInputVerificationError> {
+    let predecessors = direct_predecessors(runner_plan, node_id);
+    match &step.status {
+        NodeStatus::Completed { .. } => {
+            let allows_skipped_branches = matches!(
+                workflow.node_config(node_id),
+                Some(NodeConfig::Merge(config))
+                    if config.policy.skip_behavior() == control_flow::MergeSkipBehavior::AllowSkippedBranches
+            );
+            if allows_skipped_branches {
+                let mut completed_count = 0usize;
+                let mut skipped_count = 0usize;
+                for pred_id in predecessors {
+                    match checkpoint_by_node.get(&pred_id).map(|pred| &pred.status) {
+                        Some(NodeStatus::Completed { .. }) => {
+                            completed_count = completed_count.saturating_add(1);
+                        }
+                        Some(NodeStatus::Skipped) => {
+                            skipped_count = skipped_count.saturating_add(1);
+                        }
+                        _ => {
+                            return Err(CheckpointInputVerificationError::InvalidPredecessorClosure {
+                                node_id,
+                                detail: format!(
+                                    "upstream predecessor node {} is neither completed nor branch-skipped in checkpoint",
+                                    pred_id.0
+                                ),
+                            });
+                        }
+                    }
+                }
+                if skipped_count > 0 && completed_count == 0 {
+                    return Err(CheckpointInputVerificationError::InvalidPredecessorClosure {
+                        node_id,
+                        detail: "merge node has no completed upstream predecessor in checkpoint".to_string(),
+                    });
+                }
+            } else {
+                for pred_id in predecessors {
+                    if !matches!(
+                        checkpoint_by_node.get(&pred_id).map(|pred| &pred.status),
+                        Some(NodeStatus::Completed { .. })
+                    ) {
+                        return Err(CheckpointInputVerificationError::InvalidPredecessorClosure {
+                            node_id,
+                            detail: format!("upstream predecessor node {} is not completed in checkpoint", pred_id.0),
+                        });
+                    }
+                }
+            }
+            Ok(())
+        }
+        NodeStatus::Skipped => {
+            for pred_id in predecessors {
+                if !matches!(
+                    checkpoint_by_node.get(&pred_id).map(|pred| &pred.status),
+                    Some(NodeStatus::Completed { .. } | NodeStatus::Skipped)
+                ) {
+                    return Err(CheckpointInputVerificationError::InvalidPredecessorClosure {
+                        node_id,
+                        detail: format!(
+                            "upstream predecessor node {} is neither completed nor branch-skipped in checkpoint",
+                            pred_id.0
+                        ),
+                    });
+                }
+            }
+            Ok(())
+        }
+        NodeStatus::Failed { .. } | NodeStatus::Pending | NodeStatus::Running => {
+            Err(CheckpointInputVerificationError::InvalidPredecessorClosure {
+                node_id,
+                detail: "checkpoint contains non-restorable node status".to_string(),
+            })
+        }
+    }
+}
+
+/// Recompute the canonical executor `input_hash` for every restored node in `checkpoint` in
 /// topological order against `workflow` (after any `--env` overrides have been applied).
 ///
-/// Fails closed if any restored node's persisted `input_hash` differs from the current workflow's
-/// recomputed hash, preventing stale cached outputs from being silently replayed across `--env`
-/// or node configuration changes.
+/// Fails closed if any restored node violates predecessor closure or its persisted `input_hash`
+/// differs from the current workflow's recomputed hash, preventing stale cached outputs from being
+/// silently replayed across `--env`, `--root`, child workflow, topology, or node config changes.
 pub(crate) fn verify_checkpoint_input_hashes(
     workflow: &Workflow,
     checkpoint: &[StepResult],
+    context: &CheckpointVerificationContext<'_>,
 ) -> Result<(), CheckpointInputVerificationError> {
     if checkpoint.is_empty() {
         return Ok(());
@@ -2937,34 +3173,79 @@ pub(crate) fn verify_checkpoint_input_hashes(
     let Some((runner_plan, topo)) = admitted_runner_execution(workflow) else {
         return Err(CheckpointInputVerificationError::WorkflowNotAdmitted);
     };
-    let checkpoint_by_node: HashMap<crate::engine::workflow::NodeId, &StepResult> =
-        checkpoint.iter().map(|step| (step.node_id, step)).collect();
+    let topo_set: std::collections::HashSet<crate::engine::workflow::NodeId> = topo.iter().copied().collect();
+    let mut checkpoint_by_node: HashMap<crate::engine::workflow::NodeId, &StepResult> =
+        HashMap::with_capacity(checkpoint.len());
+    for step in checkpoint {
+        if !topo_set.contains(&step.node_id) {
+            return Err(CheckpointInputVerificationError::InvalidPredecessorClosure {
+                node_id: step.node_id,
+                detail: "checkpointed node is absent from admitted workflow topology".to_string(),
+            });
+        }
+        if checkpoint_by_node.insert(step.node_id, step).is_some() {
+            return Err(CheckpointInputVerificationError::InvalidPredecessorClosure {
+                node_id: step.node_id,
+                detail: "duplicate node entry in checkpoint".to_string(),
+            });
+        }
+    }
     let mut port_values: HashMap<PortId, crate::engine::value::Value> = HashMap::new();
+    let subworkflow_hash = |child_name: &str| {
+        context.workflow_repository.and_then(|repo| {
+            crate::engine::child::effective_subworkflow_hash(
+                repo,
+                child_name,
+                context.env_overrides,
+                context.root_bindings,
+            )
+        })
+    };
+    let root_path = |root_id: &str| context.root_bindings.get(root_id).cloned();
 
     for node_id in topo {
-        let Some(step) = checkpoint_by_node.get(&node_id) else {
+        let Some(step) = checkpoint_by_node.get(&node_id).copied() else {
             continue;
         };
+        verify_checkpoint_predecessor_closure(workflow, &runner_plan, &checkpoint_by_node, node_id, step)?;
+
         let inputs = gather_inputs(workflow, node_id, &port_values);
         let base_input_hash = match workflow.node_config(node_id) {
-            Some(config) => node_execution_cache_key_with_credentials(
-                node_id,
-                config,
-                workflow.node_credentials(node_id),
-                &inputs,
-            ),
+            Some(config) => {
+                let key = node_execution_cache_key_with_credentials(
+                    node_id,
+                    config,
+                    workflow.node_credentials(node_id),
+                    &inputs,
+                );
+                fold_runtime_node_input_hash(config, key, None, subworkflow_hash, root_path)
+            }
             None => input_values_hash(&inputs),
         };
+        if matches!(step.status, NodeStatus::Skipped) {
+            if base_input_hash != step.input_hash {
+                return Err(CheckpointInputVerificationError::InputHashMismatch {
+                    node_id,
+                    expected: base_input_hash,
+                    persisted: step.input_hash,
+                });
+            }
+            continue;
+        }
         let expression_values = expression_values_for_consumer(&runner_plan, node_id, &port_values)
             .map_err(|message| CheckpointInputVerificationError::MissingExpressionInputs { node_id, message })?;
+        let expression_context = expression_context_from_admitted_values(&expression_values);
         let expected = match workflow.node_config(node_id) {
-            Some(config) => node_execution_cache_key_with_expression_values(
-                node_id,
-                config,
-                workflow.node_credentials(node_id),
-                &inputs,
-                &expression_values,
-            ),
+            Some(config) => {
+                let key = node_execution_cache_key_with_expression_values(
+                    node_id,
+                    config,
+                    workflow.node_credentials(node_id),
+                    &inputs,
+                    &expression_values,
+                );
+                fold_runtime_node_input_hash(config, key, Some(&expression_context), subworkflow_hash, root_path)
+            }
             None => base_input_hash,
         };
         if expected != step.input_hash {

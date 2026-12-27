@@ -119,6 +119,13 @@ pub(crate) async fn run(request: RunRequest<'_>) -> RunOutcome {
                     continue;
                 }
             };
+            prepared.input_hash = executor.runtime_node_cache_key(
+                workflow,
+                node_id,
+                prepared.input_hash,
+                Some(&prepared.expression_context),
+                product_session.as_ref(),
+            );
             prepared.input_hash = executor.policy_cache_key(workflow, node_id, prepared.input_hash);
             if let Some(conflict) = executor.effective_frontier_conflict(workflow, node_id) {
                 prepared.reservation.conflict = conflict;

@@ -28,6 +28,9 @@ pub trait ConfiguredRootRegistry: Send + Sync {
         root_id: &str,
         operation: &mut dyn FnMut(&cap_std::fs::Dir) -> Result<(), Error>,
     ) -> Result<(), Error>;
+    fn root_path(&self, _root_id: &str) -> Option<&std::path::Path> {
+        None
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -156,6 +159,10 @@ impl Shell {
             return Err(Error::AuthorityDenied);
         }
         self.roots.with_root(root_id, operation)
+    }
+
+    pub fn root_path(&self, root_id: &str) -> Option<&std::path::Path> {
+        self.roots.root_path(root_id)
     }
 
     pub fn record_outcome(
