@@ -7,7 +7,6 @@
 use std::collections::BTreeMap;
 use std::collections::HashMap;
 
-use tracing::debug;
 use tracing::error;
 use tracing::info;
 
@@ -81,6 +80,7 @@ const AUTHORIZED_WORKFLOW_CONTEXT_REQUIRED: &str =
 const CHOREGRAPH_EXECUTION_FAILURE: &str = "Choregraph product execution failed";
 const APPROVAL_REQUIRES_DURABLE_SHELL: &str = "approval nodes require the durable workflow approval shell";
 
+mod branch_frontier;
 mod choice;
 mod operation;
 pub mod progress;
@@ -1526,11 +1526,21 @@ impl Executor {
         self.cancellation_observed.load(std::sync::atomic::Ordering::Acquire)
     }
 
-    pub(super) fn frontier_conflict(
+    pub(super) fn effective_frontier_conflict(
         &self,
+        workflow: &Workflow,
         node_id: crate::engine::workflow::NodeId,
-    ) -> Option<&lattice_core::scheduling::ConflictState> {
-        self.frontier_conflicts.get(&node_id.0)
+    ) -> Option<lattice_core::scheduling::ConflictState> {
+        if let Some(explicit) = self.frontier_conflicts.get(&node_id.0) {
+            return Some(explicit.clone());
+        }
+        if matches!(workflow.node_config(node_id), Some(NodeConfig::Shell { .. })) {
+            return Some(lattice_core::scheduling::ConflictState::Resolved(format!(
+                "shell:node:{}",
+                node_id.0
+            )));
+        }
+        None
     }
 
     pub fn new_with_clients(
@@ -2408,341 +2418,20 @@ impl Executor {
             };
         }
 
-        let maximum_step_count = topo.len();
-        let mut results = Vec::with_capacity(maximum_step_count);
-        let mut port_values: HashMap<PortId, crate::engine::value::Value> = HashMap::new();
-        assert!(
-            control.checkpoint.len() <= maximum_step_count,
-            "approval checkpoint cannot contain more nodes than the admitted workflow"
-        );
-        let mut runner_states = control
-            .checkpoint
-            .iter()
-            .map(|step| (step.node_id.0, runner_step_state(&step.status)))
-            .collect::<BTreeMap<_, _>>();
-        let mut checkpoint_nodes = std::collections::HashSet::with_capacity(control.checkpoint.len());
-        let mut branch_skipped_nodes = std::collections::HashSet::new();
-        for step in control.checkpoint {
-            checkpoint_nodes.insert(step.node_id);
-            if let NodeStatus::Completed { outputs, .. } = &step.status {
-                for (port_id, value) in outputs {
-                    port_values.insert(*port_id, value.clone());
-                }
-            }
-            results.push(step.clone());
-        }
-        restore_branch_skipped_nodes(&topo, &checkpoint_nodes, &runner_plan, &runner_states, &mut branch_skipped_nodes);
-        let mut has_waived_merge_edges =
-            checkpoint_has_waived_merge_edges(workflow, &checkpoint_nodes, &runner_plan, &runner_states);
-
-        let progress = self.progress_sender();
-        for node_id in topo {
-            if checkpoint_nodes.contains(&node_id) {
-                continue;
-            }
-            assert!(
-                runner_states.len() < maximum_step_count,
-                "runner state count must remain bounded by admitted nodes"
-            );
-
-            // Gather inputs from upstream edges and admitted workflow-bound inputs.
-            let mut inputs = gather_inputs(workflow, node_id, &port_values);
-            if let Some(node) = workflow.graph.node(node_id) {
-                for port in &node.input_ports {
-                    if let Some(value) = bound_inputs.get(&port.id) {
-                        inputs.insert(port.id, value.clone());
-                    }
-                }
-            }
-
-            let base_input_hash = match workflow.node_config(node_id) {
-                Some(config) => node_execution_cache_key_with_credentials(
-                    node_id,
-                    config,
-                    workflow.node_credentials(node_id),
-                    &inputs,
-                ),
-                None => input_values_hash(&inputs),
-            };
-
-            let decision = runner::durable_runner_decision(&runner_plan, &runner_states, node_id.0);
-            let branch_ctx = BranchAdmissionContext {
-                workflow,
-                runner_plan: &runner_plan,
-                runner_states: &runner_states,
-                port_values: &port_values,
-                branch_skipped_nodes: &branch_skipped_nodes,
-                has_waived_merge_edges,
-            };
-            let (waived_merge_predecessors, waive_behavior) =
-                match evaluate_branch_admission(&branch_ctx, node_id, decision) {
-                BranchAdmission::Execute {
-                    waived_merge_predecessors,
-                    waive_behavior,
-                } => {
-                    if !waived_merge_predecessors.is_empty() {
-                        has_waived_merge_edges = true;
-                    }
-                    (waived_merge_predecessors, waive_behavior)
-                }
-                BranchAdmission::SkipBranchDeactivated => {
-                    debug!(
-                        node = ?node_id,
-                        ?decision,
-                        "unselected condition branch deactivated node execution"
-                    );
-                    branch_skipped_nodes.insert(node_id);
-                    runner_states.insert(node_id.0, runner::RunnerStepState::Cancelled);
-                    let step = match product_session.as_ref() {
-                        Some(session) => match session.lock().cancel(node_id) {
-                            Ok(()) => StepResult {
-                                node_id,
-                                status: NodeStatus::Skipped,
-                                input_hash: base_input_hash,
-                            },
-                            Err(error) => failed_product_step(
-                                node_id,
-                                base_input_hash,
-                                &choregraph_execution_error(error),
-                            ),
-                        },
-                        None => StepResult {
-                            node_id,
-                            status: NodeStatus::Skipped,
-                            input_hash: base_input_hash,
-                        },
-                    };
-                    emit_finished_progress(progress.as_ref(), &step, None);
-                    results.push(step);
-                    continue;
-                }
-                BranchAdmission::SkipBlocked => {
-                    debug!(node = ?node_id, ?decision, "shared graph lifecycle blocked node execution");
-                    runner_states.insert(node_id.0, runner::RunnerStepState::Cancelled);
-                    let step = match product_session.as_ref() {
-                        Some(session) => match session.lock().cancel(node_id) {
-                            Ok(()) => StepResult {
-                                node_id,
-                                status: NodeStatus::Skipped,
-                                input_hash: base_input_hash,
-                            },
-                            Err(error) => failed_product_step(
-                                node_id,
-                                base_input_hash,
-                                &choregraph_execution_error(error),
-                            ),
-                        },
-                        None => StepResult {
-                            node_id,
-                            status: NodeStatus::Skipped,
-                            input_hash: base_input_hash,
-                        },
-                    };
-                    emit_finished_progress(progress.as_ref(), &step, None);
-                    results.push(step);
-                    continue;
-                }
-            };
-
-            let expression_values = match expression_values_for_consumer(&runner_plan, node_id, &port_values) {
-                Ok(values) => values,
-                Err(error) => {
-                    let step = failed_product_step(node_id, base_input_hash, &error);
-                    runner_states.insert(node_id.0, runner_step_state(&step.status));
-                    emit_finished_progress(progress.as_ref(), &step, None);
-                    results.push(step);
-                    continue;
-                }
-            };
-            let input_hash = match workflow.node_config(node_id) {
-                Some(config) => node_execution_cache_key_with_expression_values(
-                    node_id,
-                    config,
-                    workflow.node_credentials(node_id),
-                    &inputs,
-                    &expression_values,
-                ),
-                None => base_input_hash,
-            };
-            let input_hash = self.policy_cache_key(workflow, node_id, input_hash);
-            let expression_context = expression_context_from_admitted_values(&expression_values);
-
-            if matches!(workflow.node_config(node_id), Some(NodeConfig::Approval(_))) && control.stop_at_approval {
-                if control.resumed_gate == Some(node_id) {
-                    let Some(node) = workflow.graph.node(node_id) else {
-                        let step = failed_product_step(
-                            node_id,
-                            input_hash,
-                            "approval node is missing from workflow graph",
-                        );
-                        emit_finished_progress(progress.as_ref(), &step, None);
-                        results.push(step);
-                        continue;
-                    };
-                    let Some(outputs) = control.resumed_gate_outputs else {
-                        let step = failed_product_step(node_id, input_hash, "approved resume inputs are missing");
-                        emit_finished_progress(progress.as_ref(), &step, None);
-                        results.push(step);
-                        continue;
-                    };
-                    if !approval_gate_outputs_valid(node, outputs) {
-                        let step = failed_product_step(
-                            node_id,
-                            input_hash,
-                            "approved resume outputs do not match the gate schema",
-                        );
-                        emit_finished_progress(progress.as_ref(), &step, None);
-                        results.push(step);
-                        continue;
-                    }
-                    if let Some(session) = product_session.as_ref()
-                        && {
-                            let mut session = session.lock();
-                            session.mark_ready(node_id).is_err() || session.start_pure(node_id).is_err()
-                        }
-                    {
-                        let step = failed_product_step(node_id, input_hash, CHOREGRAPH_EXECUTION_FAILURE);
-                        runner_states.insert(node_id.0, runner_step_state(&step.status));
-                        emit_finished_progress(progress.as_ref(), &step, None);
-                        results.push(step);
-                        continue;
-                    }
-                    let step = completed_step_result(node_id, input_hash, node, outputs.clone(), false);
-                    let step = match product_session.as_ref() {
-                        Some(session) => match session.lock().finish(node_id, &step.status) {
-                            Ok(()) => step,
-                            Err(error) => failed_product_step(node_id, input_hash, &choregraph_execution_error(error)),
-                        },
-                        None => step,
-                    };
-                    if let NodeStatus::Completed { outputs, .. } = &step.status {
-                        for (port_id, value) in outputs {
-                            port_values.insert(*port_id, value.clone());
-                        }
-                    }
-                    runner_states.insert(node_id.0, runner_step_state(&step.status));
-                    emit_finished_progress(progress.as_ref(), &step, None);
-                    results.push(step);
-                    continue;
-                }
-                return ApprovalRunOutcome {
-                    run_id,
-                    results,
-                    suspension: Some(ApprovalSuspensionPoint { node_id, inputs }),
-                };
-            }
-
-            if let Some(session) = product_session.as_ref() {
-                let mut locked = session.lock();
-                if let Err(error) = locked
-                    .waive_merge_predecessors(node_id, waive_behavior, &waived_merge_predecessors)
-                    .and_then(|()| locked.mark_ready(node_id))
-                {
-                    let step = failed_product_step(node_id, input_hash, &choregraph_execution_error(error));
-                    runner_states.insert(node_id.0, runner_step_state(&step.status));
-                    emit_finished_progress(progress.as_ref(), &step, None);
-                    results.push(step);
-                    continue;
-                }
-            }
-
-            if let Some(cached_outputs) = cache.get(&input_hash) {
-                debug!(node = ?node_id, "cache hit, skipping execution");
-                let Some(node) = workflow.graph.node(node_id) else {
-                    continue;
-                };
-                if let Some(session) = product_session.as_ref()
-                    && let Err(error) = session.lock().start_pure(node_id)
-                {
-                    let step = failed_product_step(node_id, input_hash, &choregraph_execution_error(error));
-                    runner_states.insert(node_id.0, runner_step_state(&step.status));
-                    emit_finished_progress(progress.as_ref(), &step, None);
-                    results.push(step);
-                    continue;
-                }
-                let step = completed_step_result(node_id, input_hash, node, cached_outputs.clone(), true);
-                if let Some(session) = product_session.as_ref()
-                    && let Err(error) = session.lock().finish(node_id, &step.status)
-                {
-                    let step = failed_product_step(node_id, input_hash, &choregraph_execution_error(error));
-                    runner_states.insert(node_id.0, runner_step_state(&step.status));
-                    emit_finished_progress(progress.as_ref(), &step, None);
-                    results.push(step);
-                    continue;
-                }
-                if let NodeStatus::Completed { ref outputs, .. } = step.status {
-                    for (port_id, value) in outputs {
-                        port_values.insert(*port_id, value.clone());
-                    }
-                }
-                runner_states.insert(node_id.0, runner_step_state(&step.status));
-                emit_finished_progress(progress.as_ref(), &step, None);
-                results.push(step);
-                continue;
-            }
-
-            let has_effectful_config = workflow.node_config(node_id).and_then(effect_operation).is_some();
-            if !has_effectful_config
-                && let Some(session) = product_session.as_ref()
-                && let Err(error) = session.lock().start_pure(node_id)
-            {
-                let step = failed_product_step(node_id, input_hash, &choregraph_execution_error(error));
-                runner_states.insert(node_id.0, runner_step_state(&step.status));
-                emit_finished_progress(progress.as_ref(), &step, None);
-                results.push(step);
-                continue;
-            }
-            let effect = match product_session.as_ref() {
-                Some(session) => EffectExecution::Product(session),
-                None => EffectExecution::Compatibility,
-            };
-            if let Some(sender) = progress.as_ref()
-                && let Err(fault) = sender.send(NodeProgress::Started { node_id })
-            {
-                error!(?node_id, ?fault, "executor start observation incomplete");
-            }
-            let started = std::time::Instant::now();
-            let step = self
-                .execute_node_with_expression_context(NodeExecution {
-                    workflow,
-                    node_id,
-                    inputs: &inputs,
-                    expression_context: &expression_context,
-                    input_hash: Some(input_hash),
-                    parent_run_id: Some(run_id),
-                    effect,
-                })
-                .await;
-            let step = match product_session.as_ref() {
-                Some(session) => match session.lock().finish(node_id, &step.status) {
-                    Ok(()) => step,
-                    Err(error) => failed_product_step(node_id, input_hash, &choregraph_execution_error(error)),
-                },
-                None => step,
-            };
-            emit_finished_progress(progress.as_ref(), &step, u64::try_from(started.elapsed().as_millis()).ok());
-
-            // Store outputs for downstream nodes.
-            if let NodeStatus::Completed { ref outputs, .. } = step.status {
-                for (port_id, value) in outputs {
-                    port_values.insert(*port_id, value.clone());
-                }
-            }
-
-            if matches!(step.status, NodeStatus::Skipped) {
-                branch_skipped_nodes.insert(node_id);
-            }
-            runner_states.insert(node_id.0, runner_step_state(&step.status));
-            results.push(step);
-        }
-
-        info!(run = %run_id, steps = results.len(), "workflow execution complete");
-        self.observed_completion_order = results.iter().map(|step| step.node_id).collect();
-        ApprovalRunOutcome {
+        let branch_outcome = branch_frontier::run(branch_frontier::BranchFrontierRequest {
+            executor: self,
+            workflow,
+            cache,
+            bound_inputs,
             run_id,
-            results,
-            suspension: None,
-        }
+            runner_plan: &runner_plan,
+            topo: &topo,
+            product_session,
+            control,
+        })
+        .await;
+        self.observed_completion_order = branch_outcome.observed_completion_order;
+        branch_outcome.outcome
     }
 }
 

@@ -28,7 +28,7 @@ pub(super) const FRONTIER_MISMATCH: &str = "Choregraph and compatibility readine
 pub(super) const FRONTIER_STALLED: &str = "ready-frontier dispatch cannot make progress";
 
 /// The diagnostic every unfinished node records when the frontier stalls on `blocker`.
-pub(super) fn stall_diagnostic(blocker: lattice_core::scheduling::Blocker) -> String {
+pub(in crate::engine) fn stall_diagnostic(blocker: lattice_core::scheduling::Blocker) -> String {
     format!("{FRONTIER_STALLED}: {blocker:?}")
 }
 

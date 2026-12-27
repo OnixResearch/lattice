@@ -1134,3 +1134,242 @@ async fn merge_settled_parses_from_nickel_and_json_runs_cleanup_on_failure_and_p
         assert_eq!(cond_summary.status, expected_status, "unexpected status for ({src_val}, {fail_branch_a})");
     }
 }
+
+#[tokio::test]
+async fn branch_aware_settled_workflow_executes_sibling_shells_concurrently() {
+    use std::time::Duration;
+    use std::time::Instant;
+
+    fn build_branch_settled_fanout(delay_a: &str, delay_b: &str) -> (
+        Workflow,
+        lattice::engine::workflow::NodeId,
+        lattice::engine::workflow::NodeId,
+        lattice::engine::workflow::NodeId,
+        lattice::engine::workflow::PortId,
+    ) {
+        let mut wf = Workflow::new("branch-settled-parallel-fanout", WorkflowTimestamp::epoch());
+        let start = wf.add_shell_node("start", "printf PASS");
+        let gate = wf.add_condition_node("gate", ConditionNodeConfig {
+            branches: vec![
+                ConditionBranch {
+                    label: "pass".to_string(),
+                    predicate: ConditionPredicate::StringEquals("PASS".to_string()),
+                },
+                ConditionBranch {
+                    label: "stop".to_string(),
+                    predicate: ConditionPredicate::StringNotEquals("PASS".to_string()),
+                },
+            ],
+        });
+        let arm_a = wf.add_shell_node("arm_a", format!("sleep {delay_a}; printf ARM_A"));
+        let arm_b = wf.add_shell_node("arm_b", format!("sleep {delay_b}; printf ARM_B"));
+        let join_all = wf.add_merge_node("join_all", MergeNodeConfig {
+            policy: MergePolicy::All,
+            required_inputs: vec!["a".to_string(), "b".to_string()],
+        });
+        let join_settled = wf.add_merge_node("join_settled", MergeNodeConfig {
+            policy: MergePolicy::Settled,
+            required_inputs: vec!["done".to_string(), "stopped".to_string()],
+        });
+        let cleanup = wf.add_shell_node("cleanup", "cat");
+
+        let start_out = wf.graph.node(start).expect("start").output_ports[0].id;
+        let gate_in = wf.graph.node(gate).expect("gate").input_ports[0].id;
+        let gate_pass = wf.graph.node(gate).expect("gate").output_ports[0].id;
+        let gate_stop = wf.graph.node(gate).expect("gate").output_ports[1].id;
+        let a_in = wf.graph.node(arm_a).expect("arm_a").input_ports[0].id;
+        let a_out = wf.graph.node(arm_a).expect("arm_a").output_ports[0].id;
+        let b_in = wf.graph.node(arm_b).expect("arm_b").input_ports[0].id;
+        let b_out = wf.graph.node(arm_b).expect("arm_b").output_ports[0].id;
+        let join_all_a = wf.graph.node(join_all).expect("join_all").input_ports[0].id;
+        let join_all_b = wf.graph.node(join_all).expect("join_all").input_ports[1].id;
+        let join_all_out = wf.graph.node(join_all).expect("join_all").output_ports[0].id;
+        let join_settled_done = wf.graph.node(join_settled).expect("join_settled").input_ports[0].id;
+        let join_settled_stopped = wf.graph.node(join_settled).expect("join_settled").input_ports[1].id;
+        let join_settled_out = wf.graph.node(join_settled).expect("join_settled").output_ports[0].id;
+        let cleanup_in = wf.graph.node(cleanup).expect("cleanup").input_ports[0].id;
+        let cleanup_out = wf.graph.node(cleanup).expect("cleanup").output_ports[0].id;
+
+        wf.graph.add_edge(start_out, gate_in).expect("start->gate");
+        wf.graph.add_edge(gate_pass, a_in).expect("gate.pass->arm_a");
+        wf.graph.add_edge(gate_pass, b_in).expect("gate.pass->arm_b");
+        wf.graph.add_edge(a_out, join_all_a).expect("arm_a->join_all.a");
+        wf.graph.add_edge(b_out, join_all_b).expect("arm_b->join_all.b");
+        wf.graph.add_edge(join_all_out, join_settled_done).expect("join_all->join_settled.done");
+        wf.graph.add_edge(gate_stop, join_settled_stopped).expect("gate.stop->join_settled.stopped");
+        wf.graph.add_edge(join_settled_out, cleanup_in).expect("join_settled->cleanup");
+
+        (wf, arm_a, arm_b, cleanup, cleanup_out)
+    }
+
+    // 1. Two 0.4s sibling shells behind Condition + Merge("all") + Merge("settled") run concurrently (< 0.65s vs >= 0.8s serial).
+    let temp = tempfile::tempdir().expect("tempdir");
+    let (wf, arm_a, arm_b, cleanup, cleanup_out) = build_branch_settled_fanout("0.4", "0.4");
+    let policy = lattice::engine::frontier::capacity_policy(4, &lattice::engine::frontier::uniform_lane_limits(4))
+        .expect("4-slot frontier policy");
+    let ctx = authorized_context(&wf, lattice::engine::executor::RunId(1), temp.path());
+    let mut parallel_exec = Executor::new()
+        .with_frontier_policy(policy.clone())
+        .expect("parallel frontier policy")
+        .with_required_shell_success();
+    let started = Instant::now();
+    let (_run_id, results) = parallel_exec.run_authorized(&wf, &HashMap::new(), &ctx).await;
+    let parallel_elapsed = started.elapsed();
+
+    assert!(
+        parallel_elapsed < Duration::from_millis(650),
+        "sibling 0.4s shells must run concurrently in < 650ms, took {parallel_elapsed:?}"
+    );
+    assert!(matches!(step_status(&results, arm_a), NodeStatus::Completed { .. }));
+    assert!(matches!(step_status(&results, arm_b), NodeStatus::Completed { .. }));
+    let NodeStatus::Completed { outputs, .. } = step_status(&results, cleanup) else {
+        panic!("cleanup must complete, got {:?}", step_status(&results, cleanup));
+    };
+    let cleanup_stdout = outputs.get(&cleanup_out).expect("cleanup stdout").as_display_string();
+    assert!(
+        cleanup_stdout.contains("ARM_A") && cleanup_stdout.contains("ARM_B"),
+        "cleanup output must contain both merged branch payloads: {cleanup_stdout}"
+    );
+
+    // 2. Asymmetric delays verify reverse completion order is observed while canonical result order stays stable.
+    let (asym_wf, slow_a, fast_b, asym_cleanup, asym_cleanup_out) = build_branch_settled_fanout("0.35", "0.05");
+    let asym_ctx = authorized_context(&asym_wf, lattice::engine::executor::RunId(2), temp.path());
+    let mut asym_exec = Executor::new()
+        .with_frontier_policy(policy)
+        .expect("parallel frontier policy")
+        .with_required_shell_success();
+    let (_asym_run_id, asym_results) = asym_exec.run_authorized(&asym_wf, &HashMap::new(), &asym_ctx).await;
+
+    let observed = asym_exec.observed_completion_order();
+    let observed_slow = observed.iter().position(|id| *id == slow_a).expect("slow_a observed");
+    let observed_fast = observed.iter().position(|id| *id == fast_b).expect("fast_b observed");
+    assert!(
+        observed_fast < observed_slow,
+        "faster sibling must finish before slower sibling: observed={observed:?}"
+    );
+    let canonical_slow = asym_results.iter().position(|step| step.node_id == slow_a).expect("slow_a result");
+    let canonical_fast = asym_results.iter().position(|step| step.node_id == fast_b).expect("fast_b result");
+    assert!(
+        canonical_slow < canonical_fast,
+        "canonical result order must remain deterministic regardless of completion order"
+    );
+    let NodeStatus::Completed { outputs, .. } = step_status(&asym_results, asym_cleanup) else {
+        panic!("asym cleanup must complete");
+    };
+    let asym_stdout = outputs.get(&asym_cleanup_out).expect("asym stdout").as_display_string();
+    let pos_a = asym_stdout.find("ARM_A").expect("ARM_A in merged payload");
+    let pos_b = asym_stdout.find("ARM_B").expect("ARM_B in merged payload");
+    assert!(pos_a < pos_b, "Merge(All) output order must follow port order, not completion order: {asym_stdout}");
+
+    // 3. Capacity-1 serial policy still enforces strict serial execution (>= 0.75s for two 0.4s shells).
+    let serial_ctx = authorized_context(&wf, lattice::engine::executor::RunId(3), temp.path());
+    let mut serial_exec = Executor::new().with_required_shell_success();
+    let serial_started = Instant::now();
+    let (_serial_run_id, serial_results) = serial_exec.run_authorized(&wf, &HashMap::new(), &serial_ctx).await;
+    let serial_elapsed = serial_started.elapsed();
+    assert!(matches!(step_status(&serial_results, cleanup), NodeStatus::Completed { .. }));
+    assert!(
+        serial_elapsed >= Duration::from_millis(750),
+        "capacity-1 serial policy must execute sequentially (>= 750ms), took {serial_elapsed:?}"
+    );
+}
+
+#[test]
+fn headless_cli_allow_local_effects_executes_branch_settled_siblings_concurrently() {
+    use std::process::Command;
+    use std::time::Duration;
+    use std::time::Instant;
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let data_dir = temp.path().join("data");
+    std::fs::create_dir_all(&data_dir).expect("create data dir");
+    let config_path = temp.path().join("config.ncl");
+    std::fs::write(&config_path, lattice::config::render_default_ncl(Some(&data_dir))).expect("write default config");
+    let cassette_dir = temp.path().join("cassette");
+
+    let mut wf = Workflow::new("cli-parallel-branch-settled", WorkflowTimestamp::epoch());
+    let start = wf.add_shell_node("start", "printf GO");
+    let gate = wf.add_condition_node("gate", ConditionNodeConfig {
+        branches: vec![
+            ConditionBranch {
+                label: "go".to_string(),
+                predicate: ConditionPredicate::StringEquals("GO".to_string()),
+            },
+            ConditionBranch {
+                label: "halt".to_string(),
+                predicate: ConditionPredicate::StringNotEquals("GO".to_string()),
+            },
+        ],
+    });
+    let s1 = wf.add_shell_node("spark1", "sleep 0.45; printf S1");
+    let s2 = wf.add_shell_node("spark2", "sleep 0.45; printf S2");
+    let join_all = wf.add_merge_node("join_all", MergeNodeConfig {
+        policy: MergePolicy::All,
+        required_inputs: vec!["s1".to_string(), "s2".to_string()],
+    });
+    let join_settled = wf.add_merge_node("join_settled", MergeNodeConfig {
+        policy: MergePolicy::Settled,
+        required_inputs: vec!["done".to_string(), "halted".to_string()],
+    });
+    let restore = wf.add_shell_node("restore", "cat");
+
+    let start_out = wf.graph.node(start).expect("start").output_ports[0].id;
+    let gate_in = wf.graph.node(gate).expect("gate").input_ports[0].id;
+    let gate_go = wf.graph.node(gate).expect("gate").output_ports[0].id;
+    let gate_halt = wf.graph.node(gate).expect("gate").output_ports[1].id;
+    let s1_in = wf.graph.node(s1).expect("s1").input_ports[0].id;
+    let s1_out = wf.graph.node(s1).expect("s1").output_ports[0].id;
+    let s2_in = wf.graph.node(s2).expect("s2").input_ports[0].id;
+    let s2_out = wf.graph.node(s2).expect("s2").output_ports[0].id;
+    let join_all_s1 = wf.graph.node(join_all).expect("join_all").input_ports[0].id;
+    let join_all_s2 = wf.graph.node(join_all).expect("join_all").input_ports[1].id;
+    let join_all_out = wf.graph.node(join_all).expect("join_all").output_ports[0].id;
+    let join_settled_done = wf.graph.node(join_settled).expect("join_settled").input_ports[0].id;
+    let join_settled_halted = wf.graph.node(join_settled).expect("join_settled").input_ports[1].id;
+    let join_settled_out = wf.graph.node(join_settled).expect("join_settled").output_ports[0].id;
+    let restore_in = wf.graph.node(restore).expect("restore").input_ports[0].id;
+
+    wf.graph.add_edge(start_out, gate_in).expect("start->gate");
+    wf.graph.add_edge(gate_go, s1_in).expect("gate.go->s1");
+    wf.graph.add_edge(gate_go, s2_in).expect("gate.go->s2");
+    wf.graph.add_edge(s1_out, join_all_s1).expect("s1->join_all.s1");
+    wf.graph.add_edge(s2_out, join_all_s2).expect("s2->join_all.s2");
+    wf.graph.add_edge(join_all_out, join_settled_done).expect("join_all->join_settled.done");
+    wf.graph.add_edge(gate_halt, join_settled_halted).expect("gate.halt->join_settled.halted");
+    wf.graph.add_edge(join_settled_out, restore_in).expect("join_settled->restore");
+
+    let store = lattice::store::Store::new(data_dir.join("lattice.redb")).expect("open store");
+    store.save_workflow(&wf).expect("save workflow");
+    drop(store);
+
+    let started = Instant::now();
+    let output = Command::new(env!("CARGO_BIN_EXE_lattice"))
+        .arg("--config")
+        .arg(&config_path)
+        .arg("run")
+        .arg("cli-parallel-branch-settled")
+        .arg("--allow-local-effects")
+        .arg("--record-cassette")
+        .arg(&cassette_dir)
+        .arg("--output")
+        .arg("json")
+        .output()
+        .expect("run lattice CLI");
+    let elapsed = started.elapsed();
+
+    assert!(
+        output.status.success(),
+        "lattice run --allow-local-effects failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
+    );
+    let summary: lattice::headless::HeadlessRunSummary =
+        serde_json::from_slice(&output.stdout).expect("parse headless summary");
+    assert_eq!(summary.status, lattice::headless::HeadlessRunStatus::Succeeded);
+    assert_eq!(summary.failures, 0);
+    assert!(
+        elapsed < Duration::from_millis(800),
+        "CLI run of two 0.45s parallel sibling shells must finish well under 0.9s serial sum, took {elapsed:?}"
+    );
+    assert!(cassette_dir.join("cassette.json").exists(), "cassette recording must still succeed");
+}

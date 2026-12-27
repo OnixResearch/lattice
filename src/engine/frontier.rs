@@ -18,6 +18,7 @@ use lattice_core::scheduling::CapacityPolicy;
 use lattice_core::scheduling::ConflictState;
 use lattice_core::scheduling::PolicyError;
 pub(crate) use runtime::is_cancellation_stall;
+pub(in crate::engine) use runtime::stall_diagnostic;
 
 use super::workflow::NodeConfig;
 

@@ -15,6 +15,7 @@ use std::collections::HashMap;
 use futures::StreamExt;
 pub(crate) use support::RunRequest;
 pub(crate) use support::is_cancellation_stall;
+pub(in crate::engine) use support::stall_diagnostic;
 use support::*;
 
 use crate::engine::executor::EffectExecution;
@@ -74,8 +75,8 @@ pub(crate) async fn run(request: RunRequest<'_>) -> RunOutcome {
                     is_suspended: false,
                     is_cancelled: executor.cancellation_requested(),
                 });
-                if let Some(conflict) = executor.frontier_conflict(*node_id) {
-                    candidate.conflict = conflict.clone();
+                if let Some(conflict) = executor.effective_frontier_conflict(workflow, *node_id) {
+                    candidate.conflict = conflict;
                 }
                 candidate
             })
@@ -119,8 +120,8 @@ pub(crate) async fn run(request: RunRequest<'_>) -> RunOutcome {
                 }
             };
             prepared.input_hash = executor.policy_cache_key(workflow, node_id, prepared.input_hash);
-            if let Some(conflict) = executor.frontier_conflict(node_id) {
-                prepared.reservation.conflict = conflict.clone();
+            if let Some(conflict) = executor.effective_frontier_conflict(workflow, node_id) {
+                prepared.reservation.conflict = conflict;
             }
             if let Err(error) = mark_ready(product_session.as_ref(), node_id) {
                 let step = crate::engine::executor::failed_product_step(

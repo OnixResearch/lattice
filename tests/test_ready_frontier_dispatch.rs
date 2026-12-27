@@ -348,6 +348,38 @@ async fn dependent_child_starts_without_waiting_for_an_unrelated_slow_sibling() 
     assert_eq!(steps.iter().map(|step| step.node_id).collect::<Vec<_>>(), vec![source, slow, fast, child]);
 }
 
+#[tokio::test]
+async fn unaliased_sibling_shells_execute_concurrently_into_merge_all() {
+    use std::time::Duration;
+    use std::time::Instant;
+
+    let mut workflow = Workflow::new("unaliased-parallel-shells", lattice::engine::workflow::WorkflowTimestamp::epoch());
+    let left = workflow.add_shell_node("left", "sleep 0.4; printf left");
+    let right = workflow.add_shell_node("right", "sleep 0.4; printf right");
+    let join = workflow.add_merge_node("join", lattice::control_flow::MergeNodeConfig {
+        policy: lattice::control_flow::MergePolicy::All,
+        required_inputs: vec!["left".to_string(), "right".to_string()],
+    });
+    let left_out = workflow.graph.node(left).expect("left").output_ports[0].id;
+    let right_out = workflow.graph.node(right).expect("right").output_ports[0].id;
+    let join_left = workflow.graph.node(join).expect("join").input_ports[0].id;
+    let join_right = workflow.graph.node(join).expect("join").input_ports[1].id;
+    workflow.graph.add_edge(left_out, join_left).expect("left->join");
+    workflow.graph.add_edge(right_out, join_right).expect("right->join");
+
+    let mut executor = parallel_executor();
+    let started = Instant::now();
+    let (_, steps) = executor.run(&workflow, &HashMap::new()).await;
+    let elapsed = started.elapsed();
+
+    assert_completed(&steps);
+    assert!(
+        elapsed < Duration::from_millis(650),
+        "unaliased 0.4s sibling shells must overlap in < 650ms, took {elapsed:?}"
+    );
+    assert_eq!(steps.iter().map(|step| step.node_id).collect::<Vec<_>>(), vec![left, right, join]);
+}
+
 fn connect(workflow: &mut Workflow, source: NodeId, target: NodeId) {
     let source_port = workflow.graph.node(source).expect("source node").output_ports[0].id;
     let target_port = workflow.graph.node(target).expect("target node").input_ports[0].id;
