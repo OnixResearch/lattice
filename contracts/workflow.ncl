@@ -42,7 +42,7 @@
     name | String,
     provider | String,
     key | String,
-    field | Array String,
+    field | Array String | default = [],
     value | optional | Dyn,
   },
 
@@ -209,6 +209,59 @@
     required_non_claims | Array String,
   },
 
+  RetryPolicy = {
+    max_attempts | Number,
+    initial_interval_ms | Number,
+    backoff_coefficient | Number,
+    max_interval_ms | Number,
+    jitter | Bool,
+    non_retryable_error_codes | Array String | default = [],
+  },
+
+  ScatterPolicy = {
+    max_parallel | Number,
+    max_items | Number,
+    require_disjoint_scopes | Bool,
+  },
+
+  LifecycleHookSpec = {
+    name | String,
+    event | String,
+    command | String,
+    timeout_secs | Number,
+    allow_on_replay | Bool | default = false,
+  },
+
+  MatrixItem = {
+    key | String,
+    value | String,
+    env | Array EnvVar | default = [],
+  },
+
+  MatrixFanout = {
+    name | String,
+    items | Array MatrixItem,
+    command | String,
+    item_env_var | String | default = "MATRIX_ITEM",
+    item_key_env_var | String | default = "MATRIX_KEY",
+    cwd | Array String | default = [],
+    env | Array EnvVar | default = [],
+    secret_env | Array SecretEnvVar | default = [],
+    timeout_secs | Number | default = 60,
+    pipe_stdin | Bool | default = false,
+    cache_policy | String | default = "",
+    upstream_source_port | optional | Number,
+    downstream_target_port | optional | Number,
+    join_label | optional | String,
+  },
+
+  ConstructionRuntimeBinding = {
+    runtime_artifact | String,
+    shell_path | String,
+    shell_artifact | String,
+    shell_implementation | String,
+  },
+
   NodeConfig = {
     node_id | Number,
     kind | String,
@@ -251,8 +304,13 @@
     subworkflow_output_mappings | Array SubworkflowOutputMapping | default = [],
     approval | Array ApprovalNodeConfig | default = [],
     operation_plan | Array OperationPlan | default = [],
-    timeout_secs | Number | default = 0,
-    pipe_stdin | Bool | default = false,
+    timeout_secs | Number | default = 60,
+    pipe_stdin | Bool | default = true,
+    retry | optional | RetryPolicy,
+    heartbeat_timeout_secs | optional | Number,
+    task_queue | optional | String,
+    compensate_command | optional | String,
+    scatter | optional | ScatterPolicy,
   },
 
   TriggerInputBinding = {
@@ -274,7 +332,7 @@
     auth_kind | String,
     auth_provider | String,
     auth_key | String,
-    auth_field | Array String,
+    auth_field | Array String | default = [],
     auth_header | String,
     schedule_interval_secs | Number,
     schedule_next_run_epoch_ms | Number,
@@ -298,12 +356,14 @@
     edges | Array Edge,
     configs | Array NodeConfig,
     triggers | Array Trigger | default = [],
+    hooks | Array LifecycleHookSpec | default = [],
+    matrix_fanouts | Array MatrixFanout | default = [],
   },
 
   WorkflowWithControls = Workflow & {
     control_dependencies | Array Edge | default = [],
     construction_profile | Bool | default = false,
-    construction_runtime | optional | Dyn,
+    construction_runtime | optional | ConstructionRuntimeBinding,
   },
 
   SignalSpec = {

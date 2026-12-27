@@ -241,3 +241,150 @@ fn resume_fails_closed_on_missing_run_invalid_target_or_workflow_mismatch() {
     assert!(!missing.status.success());
     assert!(String::from_utf8_lossy(&missing.stderr).contains("not found in store"));
 }
+
+#[test]
+fn resume_fails_closed_when_env_override_changes_between_runs_preventing_stale_cache_replay() {
+    let temp_dir = tempfile::tempdir().expect("tempdir");
+    let (config_path, data_dir) = init_store(temp_dir.path());
+    let gate_file = temp_dir.path().join("stage1.gate");
+    let out_file = temp_dir.path().join("stage1.out");
+
+    let store = Store::new(data_dir.join(STORE_FILE_NAME)).expect("open store");
+    let mut workflow = Workflow::new("resume-env-drift-demo", WorkflowTimestamp::epoch());
+    let n0 = workflow.add_shell_node("emit-mode", "printf '%s' \"$MODE\"");
+    let n1 = workflow.add_shell_node(
+        "consume-mode",
+        format!(
+            "val=$(cat); test -f {:?} || exit 7; printf '%s:%s' \"$val\" \"$MODE\" > {:?}; printf 'ok'",
+            gate_file.display().to_string(),
+            out_file.display().to_string(),
+        ),
+    );
+    let n0_out = workflow.graph.node(n0).expect("n0").output_ports[0].id;
+    let n1_in = workflow.graph.node(n1).expect("n1").input_ports[0].id;
+    workflow.graph.add_edge(n0_out, n1_in).expect("edge n0->n1");
+    store.save_workflow(&workflow).expect("save workflow");
+    drop(store);
+
+    // Run 1: --env MODE=dry_run -> stage0 completes ("dry_run"), stage1 fails on missing gate.
+    let run1 = Command::new(env!("CARGO_BIN_EXE_lattice"))
+        .args([
+            "--config",
+            config_path.to_str().unwrap(),
+            "run",
+            "resume-env-drift-demo",
+            "--allow-local-effects",
+            "--env",
+            "MODE=dry_run",
+            "--output",
+            "json",
+        ])
+        .output()
+        .expect("run 1");
+    assert!(!run1.status.success(), "run 1 must fail at stage1");
+    let summary1: HeadlessRunSummary = serde_json::from_slice(&run1.stdout).expect("parse run1 summary");
+    assert_eq!(summary1.completed, 1);
+    assert_eq!(summary1.failures, 1);
+
+    // Unblock stage1, then attempt to resume with DIFFERENT --env MODE=prod -> MUST FAIL CLOSED!
+    std::fs::write(&gate_file, "ok").expect("write gate");
+    let run2_drift = Command::new(env!("CARGO_BIN_EXE_lattice"))
+        .args([
+            "--config",
+            config_path.to_str().unwrap(),
+            "run",
+            "resume-env-drift-demo",
+            "--allow-local-effects",
+            "--env",
+            "MODE=prod",
+            "--resume",
+            &summary1.run_id.0.to_string(),
+            "--output",
+            "json",
+        ])
+        .output()
+        .expect("run 2 with env drift");
+    assert!(
+        !run2_drift.status.success(),
+        "resume with changed --env MUST fail closed; stdout={} stderr={}",
+        String::from_utf8_lossy(&run2_drift.stdout),
+        String::from_utf8_lossy(&run2_drift.stderr),
+    );
+    assert!(
+        String::from_utf8_lossy(&run2_drift.stderr).contains("stale resume checkpoint"),
+        "expected stale checkpoint diagnostic, got stderr={}",
+        String::from_utf8_lossy(&run2_drift.stderr)
+    );
+    assert!(
+        !out_file.exists(),
+        "stale cached output from MODE=dry_run MUST NOT be replayed into stage1 under MODE=prod"
+    );
+
+    // Resume with MATCHING --env MODE=dry_run -> succeeds cleanly and restores stage0 from checkpoint.
+    let run3_matching = Command::new(env!("CARGO_BIN_EXE_lattice"))
+        .args([
+            "--config",
+            config_path.to_str().unwrap(),
+            "run",
+            "resume-env-drift-demo",
+            "--allow-local-effects",
+            "--env",
+            "MODE=dry_run",
+            "--resume",
+            &summary1.run_id.0.to_string(),
+            "--output",
+            "json",
+        ])
+        .output()
+        .expect("run 3 with matching env");
+    assert!(
+        run3_matching.status.success(),
+        "resume with matching --env failed; stdout={} stderr={}",
+        String::from_utf8_lossy(&run3_matching.stdout),
+        String::from_utf8_lossy(&run3_matching.stderr),
+    );
+    let summary3: HeadlessRunSummary = serde_json::from_slice(&run3_matching.stdout).expect("parse run3 summary");
+    assert_eq!(summary3.status, HeadlessRunStatus::Succeeded);
+    assert_eq!(summary3.cache_hits, 1);
+    assert_eq!(std::fs::read_to_string(&out_file).expect("read out_file"), "dry_run:dry_run");
+}
+
+#[test]
+fn replay_cassette_and_resume_are_rejected_together() {
+    let temp_dir = tempfile::tempdir().expect("tempdir");
+    let (config_path, data_dir) = init_store(temp_dir.path());
+    let cassette_dir = temp_dir.path().join("cassette");
+    std::fs::create_dir_all(&cassette_dir).expect("create cassette dir");
+
+    let store = Store::new(data_dir.join(STORE_FILE_NAME)).expect("open store");
+    let mut wf = Workflow::new("replay-resume-conflict", WorkflowTimestamp::epoch());
+    wf.add_shell_node("ok", "printf 'ok'");
+    store.save_workflow(&wf).expect("save workflow");
+    drop(store);
+
+    for resume_target in ["latest", "0"] {
+        let output = Command::new(env!("CARGO_BIN_EXE_lattice"))
+            .args([
+                "--config",
+                config_path.to_str().unwrap(),
+                "run",
+                "replay-resume-conflict",
+                "--replay-cassette",
+                cassette_dir.to_str().unwrap(),
+                "--resume",
+                resume_target,
+            ])
+            .output()
+            .expect("run --replay-cassette --resume");
+        assert!(
+            !output.status.success(),
+            "--replay-cassette with --resume {resume_target} must fail closed"
+        );
+        assert!(
+            String::from_utf8_lossy(&output.stderr)
+                .contains("--resume and --replay-cassette cannot be used together"),
+            "stderr={}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+}

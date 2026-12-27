@@ -2904,3 +2904,81 @@ fn admitted_runner_execution(
         runner::RunnerAdmission::Rejected { .. } => None,
     }
 }
+
+/// Failure modes when verifying that a restored checkpoint matches the current workflow's
+/// effective node configurations, credentials, and upstream input hashes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum CheckpointInputVerificationError {
+    WorkflowNotAdmitted,
+    MissingExpressionInputs {
+        node_id: crate::engine::workflow::NodeId,
+        message: String,
+    },
+    InputHashMismatch {
+        node_id: crate::engine::workflow::NodeId,
+        expected: ContentHash,
+        persisted: ContentHash,
+    },
+}
+
+/// Recompute the canonical executor `input_hash` for every completed node in `checkpoint` in
+/// topological order against `workflow` (after any `--env` overrides have been applied).
+///
+/// Fails closed if any restored node's persisted `input_hash` differs from the current workflow's
+/// recomputed hash, preventing stale cached outputs from being silently replayed across `--env`
+/// or node configuration changes.
+pub(crate) fn verify_checkpoint_input_hashes(
+    workflow: &Workflow,
+    checkpoint: &[StepResult],
+) -> Result<(), CheckpointInputVerificationError> {
+    if checkpoint.is_empty() {
+        return Ok(());
+    }
+    let Some((runner_plan, topo)) = admitted_runner_execution(workflow) else {
+        return Err(CheckpointInputVerificationError::WorkflowNotAdmitted);
+    };
+    let checkpoint_by_node: HashMap<crate::engine::workflow::NodeId, &StepResult> =
+        checkpoint.iter().map(|step| (step.node_id, step)).collect();
+    let mut port_values: HashMap<PortId, crate::engine::value::Value> = HashMap::new();
+
+    for node_id in topo {
+        let Some(step) = checkpoint_by_node.get(&node_id) else {
+            continue;
+        };
+        let inputs = gather_inputs(workflow, node_id, &port_values);
+        let base_input_hash = match workflow.node_config(node_id) {
+            Some(config) => node_execution_cache_key_with_credentials(
+                node_id,
+                config,
+                workflow.node_credentials(node_id),
+                &inputs,
+            ),
+            None => input_values_hash(&inputs),
+        };
+        let expression_values = expression_values_for_consumer(&runner_plan, node_id, &port_values)
+            .map_err(|message| CheckpointInputVerificationError::MissingExpressionInputs { node_id, message })?;
+        let expected = match workflow.node_config(node_id) {
+            Some(config) => node_execution_cache_key_with_expression_values(
+                node_id,
+                config,
+                workflow.node_credentials(node_id),
+                &inputs,
+                &expression_values,
+            ),
+            None => base_input_hash,
+        };
+        if expected != step.input_hash {
+            return Err(CheckpointInputVerificationError::InputHashMismatch {
+                node_id,
+                expected,
+                persisted: step.input_hash,
+            });
+        }
+        if let NodeStatus::Completed { outputs, .. } = &step.status {
+            for (port_id, value) in outputs {
+                port_values.insert(*port_id, value.clone());
+            }
+        }
+    }
+    Ok(())
+}

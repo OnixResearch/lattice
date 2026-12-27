@@ -377,10 +377,16 @@ pub fn validate_condition_config(config: &ConditionNodeConfig) -> Result<(), Con
                     return Err(ControlFlowError::InvalidPredicate("numeric threshold must be finite".to_string()));
                 }
             }
-            ConditionPredicate::JsonPointerExists(pointer)
-            | ConditionPredicate::JsonEquals { pointer, expected: _ } => {
+            ConditionPredicate::JsonPointerExists(pointer) => {
                 if !valid_json_pointer(pointer) {
                     return Err(ControlFlowError::InvalidPredicate(format!("invalid JSON pointer: {pointer}")));
+                }
+            }
+            ConditionPredicate::JsonEquals { pointer, expected: _ } => {
+                if !valid_json_pointer(pointer) || pointer.contains('=') {
+                    return Err(ControlFlowError::InvalidPredicate(format!(
+                        "invalid JSON pointer for json_eq (must be valid RFC 6901 pointer without '='): {pointer}"
+                    )));
                 }
             }
         }
@@ -911,7 +917,7 @@ mod tests {
             );
         }
 
-        for invalid_pointer in ["relative", "/bad~2", "/bad~"] {
+        for invalid_pointer in ["relative", "/bad~2", "/bad~", "/a=b", "/foo/bar=1"] {
             let config = ConditionNodeConfig {
                 branches: vec![ConditionBranch {
                     label: "bad".to_string(),
@@ -922,6 +928,40 @@ mod tests {
                 }],
             };
             assert!(matches!(validate_condition_config(&config), Err(ControlFlowError::InvalidPredicate(_))));
+        }
+
+        // `JsonPointerExists` does not use `=` as a delimiter, so `/a=b` stays valid there.
+        let exists_config = ConditionNodeConfig {
+            branches: vec![ConditionBranch {
+                label: "exists_eq_key".to_string(),
+                predicate: ConditionPredicate::JsonPointerExists("/a=b".to_string()),
+            }],
+        };
+        assert_eq!(validate_condition_config(&exists_config), Ok(()));
+
+        // Valid `JsonEquals` pointers guarantee exact `canonical_text` -> `parse_condition_predicate` roundtrip.
+        for valid in [
+            ConditionPredicate::JsonEquals {
+                pointer: "/bugs_found".to_string(),
+                expected: serde_json::json!(false),
+            },
+            ConditionPredicate::JsonEquals {
+                pointer: "/status/msg".to_string(),
+                expected: serde_json::json!("a=b"),
+            },
+            ConditionPredicate::JsonEquals {
+                pointer: String::new(),
+                expected: serde_json::json!({"ok": true}),
+            },
+        ] {
+            let config = ConditionNodeConfig {
+                branches: vec![ConditionBranch {
+                    label: "ok".to_string(),
+                    predicate: valid.clone(),
+                }],
+            };
+            assert_eq!(validate_condition_config(&config), Ok(()));
+            assert_eq!(parse_condition_predicate(&valid.canonical_text()), Ok(valid));
         }
     }
 }

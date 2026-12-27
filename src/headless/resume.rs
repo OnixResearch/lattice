@@ -65,6 +65,16 @@ pub enum ResumeCheckpointError {
     InputsMismatch {
         run_id: RunId,
     },
+    WorkflowNotAdmitted {
+        run_id: RunId,
+    },
+    InputHashMismatch {
+        run_id: RunId,
+        node_id: NodeId,
+        node_label: String,
+        expected: String,
+        persisted: String,
+    },
 }
 
 impl From<StoreError> for ResumeCheckpointError {
@@ -133,6 +143,22 @@ impl fmt::Display for ResumeCheckpointError {
                 f,
                 "resume run {} has different template inputs than the requested run",
                 run_id.0
+            ),
+            Self::WorkflowNotAdmitted { run_id } => write!(
+                f,
+                "cannot verify resume checkpoint from run {}: current workflow failed graph admission",
+                run_id.0
+            ),
+            Self::InputHashMismatch {
+                run_id,
+                node_id,
+                node_label,
+                expected,
+                persisted,
+            } => write!(
+                f,
+                "stale resume checkpoint from run {}: node {} ('{node_label}') input hash changed (expected {expected}, persisted {persisted}); --env or node configuration differs from prior run",
+                run_id.0, node_id.0
             ),
         }
     }
@@ -218,6 +244,40 @@ pub fn load_resume_checkpoint_for_inputs(
             | RunNodeDetailStatus::Failed
             | RunNodeDetailStatus::Skipped => {}
         }
+    }
+    if !checkpoint.is_empty() {
+        crate::engine::executor::verify_checkpoint_input_hashes(workflow, &checkpoint).map_err(|error| match error {
+            crate::engine::executor::CheckpointInputVerificationError::WorkflowNotAdmitted => {
+                ResumeCheckpointError::WorkflowNotAdmitted { run_id: prior_run_id }
+            }
+            crate::engine::executor::CheckpointInputVerificationError::MissingExpressionInputs {
+                node_id,
+                message,
+            } => {
+                let node_label = workflow.graph.node(node_id).map(|node| node.label.clone()).unwrap_or_default();
+                ResumeCheckpointError::InputHashMismatch {
+                    run_id: prior_run_id,
+                    node_id,
+                    node_label,
+                    expected: message,
+                    persisted: "unavailable".to_string(),
+                }
+            }
+            crate::engine::executor::CheckpointInputVerificationError::InputHashMismatch {
+                node_id,
+                expected,
+                persisted,
+            } => {
+                let node_label = workflow.graph.node(node_id).map(|node| node.label.clone()).unwrap_or_default();
+                ResumeCheckpointError::InputHashMismatch {
+                    run_id: prior_run_id,
+                    node_id,
+                    node_label,
+                    expected: expected.to_hex(),
+                    persisted: persisted.to_hex(),
+                }
+            }
+        })?;
     }
     Ok((prior_run_id, checkpoint))
 }

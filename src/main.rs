@@ -1961,6 +1961,11 @@ fn parse_env_overrides(entries: &[String]) -> Result<Vec<(String, String)>, Stri
         if key.is_empty() || key.contains('\0') {
             return Err("invalid --env argument: key must be non-empty".to_string());
         }
+        if key.starts_with(lattice::workflow_template::params::PARAM_ENV_PREFIX) {
+            return Err(format!(
+                "--env cannot override reserved template parameter `{key}`; pass it via --input or --input-file"
+            ));
+        }
         parsed.push((key.to_string(), value.to_string()));
     }
     Ok(parsed)
@@ -2298,6 +2303,80 @@ async fn execute_headless_snapshot_with_overrides(
     Some(result)
 }
 
+fn workflow_requires_effect_authority(workflow: &lattice::engine::Workflow) -> bool {
+    workflow.graph.nodes().any(|node| {
+        matches!(
+            workflow.node_config(node.id),
+            Some(
+                lattice::engine::workflow::NodeConfig::Shell { .. }
+                    | lattice::engine::workflow::NodeConfig::Http { .. }
+                    | lattice::engine::workflow::NodeConfig::File { .. }
+                    | lattice::engine::workflow::NodeConfig::Operation(_)
+                    | lattice::engine::workflow::NodeConfig::Agent(_)
+            )
+        )
+    })
+}
+
+fn preflight_headless_snapshot_run(
+    store: &Store,
+    app_config: &config::AppConfig,
+    args: &RunCommandArgs,
+    workflow: &lattice::engine::Workflow,
+    root_bindings: &std::collections::BTreeMap<String, PathBuf>,
+    require_effect_authority: bool,
+) -> Result<(), headless::HeadlessRunError> {
+    let diagnostics = workflow_validation::validate_workflow(workflow);
+    if workflow_validation::has_fatal_diagnostics(&diagnostics) {
+        return Err(headless::HeadlessRunError::Validation(workflow_validation::fatal_diagnostics(&diagnostics)));
+    }
+    let _ = lattice::engine::WorkflowCatalogRepository::from_repository(store)?;
+    let cancellation = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let _ = build_headless_snapshot_executor(app_config, workflow, cancellation)?;
+    if args.allow_local_effects {
+        headless::local_authority::LocalExactWorkflowAuthorityProvider::for_workflow_with_roots(
+            workflow,
+            lattice::engine::RunId(0),
+            root_bindings.clone(),
+        )
+        .map_err(|error| {
+            headless::HeadlessRunError::Validation(vec![workflow_validation::WorkflowDiagnostic {
+                code: workflow_validation::WorkflowDiagnosticCode::RunnerRuntimeFailure,
+                severity: workflow_validation::DiagnosticSeverity::Fatal,
+                node_id: None,
+                port_id: None,
+                message: format!("local authority binding failed: {error}"),
+            }])
+        })?;
+    } else if app_config.effect_authority.is_some() {
+        app_config
+            .effect_authority_provider()
+            .load(lattice::engine::RunId(0), None)
+            .map_err(|error| {
+                headless::HeadlessRunError::Validation(vec![workflow_validation::WorkflowDiagnostic {
+                    code: workflow_validation::WorkflowDiagnosticCode::RunnerRuntimeFailure,
+                    severity: workflow_validation::DiagnosticSeverity::Fatal,
+                    node_id: None,
+                    port_id: None,
+                    message: error.to_string(),
+                }])
+            })?;
+    } else if require_effect_authority && workflow_requires_effect_authority(workflow) {
+        return Err(headless::HeadlessRunError::Validation(vec![
+            workflow_validation::WorkflowDiagnostic {
+                code: workflow_validation::WorkflowDiagnosticCode::RunnerRuntimeFailure,
+                severity: workflow_validation::DiagnosticSeverity::Fatal,
+                node_id: None,
+                port_id: None,
+                message:
+                    "effectful workflow requires --allow-local-effects or a configured effect_authority profile"
+                        .to_string(),
+            },
+        ]));
+    }
+    Ok(())
+}
+
 /// Admit inputs when any were read, then reserve the run; without inputs, the run path and
 /// its records are unchanged. `None` means a failure was already reported.
 async fn execute_headless_run(
@@ -2312,18 +2391,32 @@ async fn execute_headless_run(
     let has_execution_overrides =
         args.allow_local_effects || !env_overrides.is_empty() || !root_bindings.is_empty() || resume_target.is_some();
     if let Some(read) = inputs {
+        debug_assert!(
+            env_overrides.is_empty(),
+            "--env overrides must be rejected alongside --input in prepare_headless_run"
+        );
         // Every input check runs before a run id is reserved or any record is written.
         let admitted =
             lattice::workflow_template::admit_saved_inputs(store, &args.workflow, read.catalog_root, &read.raw)
                 .inspect_err(|error| eprintln!("Run failed: {error}"))
                 .ok()?;
         if !has_execution_overrides {
+            if let Err(error) = preflight_headless_snapshot_run(
+                store,
+                app_config,
+                args,
+                admitted.bundle().workflow(),
+                root_bindings,
+                true,
+            ) {
+                return Some(Err(error));
+            }
             let (sender, handle) = spawn_progress_stream(admitted.bundle().workflow(), args.progress);
             let result = admitted.run_with_app_config_and_progress(store, app_config, sender).await;
             finish_progress_stream(handle).await;
             return Some(result);
         }
-        let (mut workflow, identity) = admitted
+        let (workflow, identity) = admitted
             .into_verified_run_parts()
             .inspect_err(|error| eprintln!("Run failed: {error}"))
             .ok()?;
@@ -2347,7 +2440,11 @@ async fn execute_headless_run(
             }
             None => Vec::new(),
         };
-        apply_env_overrides(&mut workflow, env_overrides);
+        if let Err(error) =
+            preflight_headless_snapshot_run(store, app_config, args, &workflow, root_bindings, true)
+        {
+            return Some(Err(error));
+        }
         let run_id = store
             .reserve_run_with_inputs(&identity)
             .inspect_err(|error| eprintln!("Run failed: {error}"))
@@ -2376,6 +2473,7 @@ async fn execute_headless_run(
                 return None;
             }
         };
+        apply_env_overrides(&mut workflow, env_overrides);
         let resume_checkpoint = match resume_target {
             Some(target) => match headless::resume::load_resume_checkpoint_for_inputs(store, &workflow, target, None) {
                 Ok((prior_run_id, checkpoint)) => {
@@ -2394,8 +2492,12 @@ async fn execute_headless_run(
             },
             None => Vec::new(),
         };
+        if let Err(error) =
+            preflight_headless_snapshot_run(store, app_config, args, &workflow, root_bindings, false)
+        {
+            return Some(Err(error));
+        }
         let run_id = store.next_run_id().inspect_err(|error| eprintln!("Run failed: {error}")).ok()?;
-        apply_env_overrides(&mut workflow, env_overrides);
         return execute_headless_snapshot_with_overrides(
             store,
             app_config,
@@ -2481,14 +2583,11 @@ fn prepare_headless_run<'a>(
     let search_attributes = parse_search_attributes(&args.attr)?;
     // Read inputs before opening the store, so a refused input file never holds its lock.
     let inputs = args.input.read(catalog_root).map_err(|error| error.to_string())?;
-    if inputs.is_some()
-        && let Some((key, _)) = env_overrides
-            .iter()
-            .find(|(key, _)| key.starts_with(lattice::workflow_template::params::PARAM_ENV_PREFIX))
-    {
-        return Err(format!(
-            "--env cannot override bound template parameter `{key}`; pass it via --input or --input-file"
-        ));
+    if inputs.is_some() && !env_overrides.is_empty() {
+        return Err(
+            "--env cannot be combined with --input or --input-file: mutating shell environment after template admission causes bound workflow revision drift; declare workflow parameters in the template manifest instead"
+                .to_string(),
+        );
     }
     let workflow_inputs_blake3 = compute_workflow_inputs_blake3(inputs.as_ref(), &env_overrides);
     let store = open_store(app_config).map_err(|error| error.to_string())?;
@@ -3949,6 +4048,10 @@ fn run_cassette_replay_command(
         eprintln!("Replay failed: --record-cassette and --replay-cassette cannot be used together");
         return ExitCode::FAILURE;
     }
+    if args.resume.is_some() {
+        eprintln!("Replay failed: --resume and --replay-cassette cannot be used together");
+        return ExitCode::FAILURE;
+    }
     let Some(cassette_dir) = args.replay_cassette.as_deref() else {
         return ExitCode::FAILURE;
     };
@@ -3966,6 +4069,12 @@ fn run_cassette_replay_command(
             return ExitCode::FAILURE;
         }
     };
+    if inputs.is_some() && !env_overrides.is_empty() {
+        eprintln!(
+            "Replay failed: --env cannot be combined with --input or --input-file: mutating shell environment after template admission causes bound workflow revision drift"
+        );
+        return ExitCode::FAILURE;
+    }
     let expected_inputs_blake3 = compute_workflow_inputs_blake3(inputs.as_ref(), &env_overrides);
 
     // Strictly read-only workflow load: never opens a writer, creates tables, or calls fence_pending.

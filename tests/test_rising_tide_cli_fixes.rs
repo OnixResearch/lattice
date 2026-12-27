@@ -401,3 +401,224 @@ fn canonical_workflow_contract_library_imports_with_json_eq_and_resists_string_f
     assert!(clean_marker.exists(), "json_eq:/bugs_found=false must execute clean branch");
     assert!(!forged_marker.exists(), "json_eq:/bugs_found=true must resist forged substring in JSON string field");
 }
+
+#[test]
+fn workflow_contract_library_matches_portable_defaults_and_optional_schema_fields() {
+    let temp_dir = tempfile::tempdir().expect("tempdir");
+    let contract_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("contracts/workflow.ncl");
+    let contract_literal = serde_json::to_string(&contract_path.display().to_string()).expect("quote path");
+
+    // 1. Hand-authored NodeConfig omitting timeout_secs/pipe_stdin must receive PortableNodeConfig
+    //    defaults (60, true), expand `matrix_fanouts`, accept `SecretEnvVar` without explicit
+    //    `field`, and pass both `lattice import --check` and `lattice lint --strict`.
+    let importable_wf_ncl = format!(
+        r#"let W = import {contract_literal} in
+{{
+  meta = {{
+    name = "contract-full-parity",
+    description = "Verifies defaults (60, true), matrix_fanouts, signals, continue_as_new, and SecretEnvVar.field default.",
+  }},
+  nodes = [
+    {{
+      id = 0,
+      label = "defaulted-shell",
+      input_ports = [{{ id = 0, label = "stdin", type_tag = "string" }}],
+      output_ports = [
+        {{ id = 1, label = "stdout", type_tag = "string" }},
+        {{ id = 2, label = "stderr", type_tag = "string" }},
+        {{ id = 3, label = "exit", type_tag = "exitcode" }},
+      ],
+    }},
+  ],
+  edges = [],
+  configs = [
+    {{
+      node_id = 0,
+      kind = "shell",
+      command = "printf 'ok'",
+      secret_env = [
+        {{
+          name = "API_TOKEN",
+          provider = "env",
+          key = "MY_API_TOKEN",
+        }},
+      ],
+    }},
+  ],
+  matrix_fanouts = [
+    {{
+      name = "targets",
+      items = [
+        {{ key = "alpha", value = "a" }},
+        {{ key = "beta", value = "b" }},
+      ],
+      command = "printf '%s' \"$MATRIX_ITEM\"",
+    }},
+  ],
+  signals = [
+    {{
+      name = "operator_resume",
+      required_keys = ["reason"],
+      max_payload_bytes = 1024,
+    }},
+  ],
+  continue_as_new = {{
+    max_generations = 5,
+    require_operator_approval = true,
+  }},
+}} | W.WorkflowWithTemporal
+"#
+    );
+    let importable_wf_path = temp_dir.path().join("importable-workflow.ncl");
+    std::fs::write(&importable_wf_path, &importable_wf_ncl).expect("write importable-workflow.ncl");
+
+    let loaded = lattice::workflow_format::load_workflow_nickel_file(&importable_wf_path)
+        .expect("contracted workflow using contracts/workflow.ncl must load cleanly");
+    match loaded.node_config(lattice::engine::workflow::NodeId(0)) {
+        Some(lattice::engine::workflow::NodeConfig::Shell {
+            timeout_secs,
+            pipe_stdin,
+            ..
+        }) => {
+            assert_eq!(*timeout_secs, 60, "NodeConfig default timeout_secs must match PortableNodeConfig (60)");
+            assert!(*pipe_stdin, "NodeConfig default pipe_stdin must match PortableNodeConfig (true)");
+        }
+        other => panic!("expected Shell config for node 0, got {other:?}"),
+    }
+    // 1 base shell node + 2 matrix item nodes + 1 matrix join merge node = 4 nodes.
+    assert_eq!(loaded.graph.node_count(), 4, "matrix_fanouts must expand cleanly via contracts/workflow.ncl");
+    assert_eq!(loaded.signals.len(), 1);
+    assert!(loaded.continue_as_new.is_some());
+
+    // Verify `lattice import --check` and `lattice lint --strict` both pass on the contracted workflow.
+    let config_path = temp_dir.path().join("config.ncl");
+    let data_dir = temp_dir.path().join("data");
+    let init = Command::new(env!("CARGO_BIN_EXE_lattice"))
+        .args(["--config", config_path.to_str().unwrap(), "--data-dir", data_dir.to_str().unwrap(), "--init"])
+        .output()
+        .expect("init");
+    assert!(init.status.success(), "init stderr: {}", String::from_utf8_lossy(&init.stderr));
+
+    let import_check = Command::new(env!("CARGO_BIN_EXE_lattice"))
+        .args([
+            "--config",
+            config_path.to_str().unwrap(),
+            "import",
+            "--check",
+            importable_wf_path.to_str().unwrap(),
+        ])
+        .output()
+        .expect("import --check");
+    assert!(
+        import_check.status.success(),
+        "import --check failed; stdout={} stderr={}",
+        String::from_utf8_lossy(&import_check.stdout),
+        String::from_utf8_lossy(&import_check.stderr)
+    );
+
+    let lint_strict = Command::new(env!("CARGO_BIN_EXE_lattice"))
+        .args([
+            "--config",
+            config_path.to_str().unwrap(),
+            "lint",
+            "--strict",
+            importable_wf_path.to_str().unwrap(),
+        ])
+        .output()
+        .expect("lint --strict");
+    assert!(
+        lint_strict.status.success(),
+        "lint --strict failed; stdout={} stderr={}",
+        String::from_utf8_lossy(&lint_strict.stdout),
+        String::from_utf8_lossy(&lint_strict.stderr)
+    );
+
+    // 2. Verify all 5 optional NodeConfig temporal fields + top-level `hooks` pass Nickel contract
+    //    checking and deserialize cleanly into `PortableWorkflow` (reaching Lattice's own
+    //    `UnsupportedTemporalConfig` gate rather than Nickel or serde schema rejection).
+    let temporal_fields_wf_ncl = format!(
+        r#"let W = import {contract_literal} in
+{{
+  meta = {{
+    name = "contract-temporal-fields",
+    description = "Verifies optional retry, heartbeat_timeout_secs, task_queue, compensate_command, scatter, and hooks.",
+  }},
+  nodes = [
+    {{
+      id = 0,
+      label = "temporal-shell",
+      input_ports = [{{ id = 0, label = "stdin", type_tag = "string" }}],
+      output_ports = [
+        {{ id = 1, label = "stdout", type_tag = "string" }},
+        {{ id = 2, label = "stderr", type_tag = "string" }},
+        {{ id = 3, label = "exit", type_tag = "exitcode" }},
+      ],
+    }},
+  ],
+  edges = [],
+  configs = [
+    {{
+      node_id = 0,
+      kind = "shell",
+      command = "printf 'ok'",
+      retry = {{
+        max_attempts = 3,
+        initial_interval_ms = 500,
+        backoff_coefficient = 2.0,
+        max_interval_ms = 5000,
+        jitter = true,
+      }},
+      heartbeat_timeout_secs = 30,
+      task_queue = "default-workers",
+      compensate_command = "printf 'rollback'",
+      scatter = {{
+        max_parallel = 4,
+        max_items = 16,
+        require_disjoint_scopes = true,
+      }},
+    }},
+  ],
+  hooks = [
+    {{
+      name = "on-finish",
+      event = "on_run_finally",
+      command = "printf 'cleaned'",
+      timeout_secs = 15,
+    }},
+  ],
+}} | W.Workflow
+"#
+    );
+    let temporal_fields_path = temp_dir.path().join("temporal-fields.ncl");
+    std::fs::write(&temporal_fields_path, &temporal_fields_wf_ncl).expect("write temporal-fields.ncl");
+    match lattice::workflow_format::load_workflow_nickel_file(&temporal_fields_path) {
+        Err(lattice::workflow_format::WorkflowFormatError::UnsupportedTemporalConfig(_)) => {}
+        other => panic!(
+            "expected Nickel + PortableWorkflow decode to succeed and reach UnsupportedTemporalConfig, got {other:?}"
+        ),
+    }
+
+    // 3. Negative contract check: `construction_runtime` on `WorkflowWithControls` must reject malformed objects
+    //    (previously `Dyn` accepted arbitrary records).
+    let bad_runtime_path = temp_dir.path().join("bad-construction-runtime.ncl");
+    std::fs::write(
+        &bad_runtime_path,
+        format!(
+            r#"let W = import {contract_literal} in
+{{
+  meta = {{ name = "bad-runtime", description = "bad construction_runtime" }},
+  nodes = [],
+  edges = [],
+  configs = [],
+  construction_profile = true,
+  construction_runtime = {{ bogus = 123 }},
+}} | W.WorkflowWithControls
+"#
+        ),
+    )
+    .expect("write bad-construction-runtime.ncl");
+    assert!(
+        lattice::workflow_format::load_workflow_nickel_file(&bad_runtime_path).is_err(),
+        "WorkflowWithControls.construction_runtime must enforce 4-field ConstructionRuntimeBinding contract"
+    );
+}
