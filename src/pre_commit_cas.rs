@@ -1442,6 +1442,12 @@ mod tests {
             passed_nodes: vec!["gate-a".to_owned()],
             skipped_nodes: Vec::new(),
             timestamp_epoch_secs: 1_760_000_000,
+            signature_alg: None,
+            signer_pubkey_hex: None,
+            ed25519_signature_hex: None,
+            bao_root_blake3: None,
+            signed_at_epoch_secs: None,
+            aspen_signed_path: None,
         };
         let other_receipt = PreCommitReceipt {
             workflow_path: "workflows/other.ncl".to_owned(),
@@ -1507,6 +1513,12 @@ mod tests {
             passed_nodes: vec!["unit".to_owned()],
             skipped_nodes: Vec::new(),
             timestamp_epoch_secs: 1_760_000_000,
+            signature_alg: None,
+            signer_pubkey_hex: None,
+            ed25519_signature_hex: None,
+            bao_root_blake3: None,
+            signed_at_epoch_secs: None,
+            aspen_signed_path: None,
         };
         cas.put_keyed_receipt(oid, "workflows/pre-commit.ncl", "rev-99", &receipt)
             .expect("put receipt");

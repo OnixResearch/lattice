@@ -593,6 +593,12 @@ fn commit_msg_trailer_attests_valid_receipts_supports_shared_cas_and_skips_inval
         passed_nodes: vec!["hygiene-shield".to_owned()],
         skipped_nodes: Vec::new(),
         timestamp_epoch_secs: 1_760_000_000,
+        signature_alg: None,
+        signer_pubkey_hex: None,
+        ed25519_signature_hex: None,
+        bao_root_blake3: None,
+        signed_at_epoch_secs: None,
+        aspen_signed_path: None,
     };
     write_file(
         &cache_dir.join("receipts").join(format!("{tree_oid}.json")),

@@ -42,15 +42,30 @@ use crate::engine::workflow::PortId;
 use crate::engine::workflow::Workflow;
 use crate::headless::local_authority::LocalExactWorkflowAuthorityProvider;
 use crate::orchestration::workflow_revision;
+use crate::pre_commit_cas::CasImportReport;
 use crate::pre_commit_cas::PRE_COMMIT_CAS_ENV;
 use crate::pre_commit_cas::PreCommitCasExportArgs;
 use crate::pre_commit_cas::PreCommitCasImportArgs;
 use crate::pre_commit_cas::SharedPreCommitCas;
+use crate::pre_commit_cas::export_shared_cas_bundle;
+use crate::pre_commit_cas::import_shared_cas_bundle;
 use crate::pre_commit_cas::resolve_repo_identity;
 use crate::pre_commit_cas::resolve_shared_cas_dir;
 use crate::pre_commit_cas::resolve_shared_cas_dir_with_env;
 use crate::pre_commit_cas::run_cas_export;
 use crate::pre_commit_cas::run_cas_import;
+use crate::pre_commit_mesh::CasPullVerification;
+use crate::pre_commit_mesh::FailureBaoEvidence;
+use crate::pre_commit_mesh::PRE_COMMIT_CAS_PULL_SCHEMA;
+use crate::pre_commit_mesh::PRE_COMMIT_SIGNED_PROOF_SCHEMA;
+use crate::pre_commit_mesh::PreCommitCasPullArgs;
+use crate::pre_commit_mesh::PreCommitCasShareArgs;
+use crate::pre_commit_mesh::SignedProofEnvelope;
+use crate::pre_commit_mesh::pull_cas_bundle;
+use crate::pre_commit_mesh::run_cas_share_with_bundle;
+use crate::pre_commit_mesh::sign_proof_payload;
+use crate::pre_commit_mesh::verify_signed_proof_envelope;
+use crate::pre_commit_mesh::write_bao_evidence_for_file;
 use crate::pre_commit_daemon::CachedEvaluatedWorkflow;
 use crate::pre_commit_daemon::DaemonCache;
 use crate::pre_commit_daemon::DaemonPreCommitRequest;
@@ -172,6 +187,10 @@ pub enum PreCommitSubcommand {
     CasExport(PreCommitCasExportArgs),
     /// Verify and atomically import a BLAKE3 CAS bundle into the local shared CAS.
     CasImport(PreCommitCasImportArgs),
+    /// Build 16 KiB Bao manifest, optionally sign (Ed25519/Aspen), ingest into Mantle CA store / Aspen lease-pin, and share CAS bundle over Iroh P2P QUIC.
+    CasShare(PreCommitCasShareArgs),
+    /// Pull a CAS bundle over live Iroh P2P QUIC (`mantle pull`) or from disk, verify Bao + Ed25519 signatures fail-closed, and import into local shared CAS.
+    CasPull(PreCommitCasPullArgs),
     /// Verify a tree receipt and emit a canonical BLAKE3 proof attestation (`lattice.pre-commit-proof-attest.v1`) for Kiln/CI.
     ProofAttest(PreCommitProofAttestArgs),
 }
@@ -277,6 +296,18 @@ pub struct PreCommitVerifyReceiptArgs {
     #[arg(long)]
     pub no_shared_cas: bool,
 
+    /// Fail closed unless the receipt carries a valid cryptographic Ed25519 signature.
+    #[arg(long)]
+    pub require_signed: bool,
+
+    /// Trusted Ed25519 signer public key hex (repeatable; fail closed if signer not in allowlist).
+    #[arg(long = "trusted-pubkey", value_name = "HEX")]
+    pub trusted_pubkeys: Vec<String>,
+
+    /// Also verify the embedded Aspen signed receipt via `aspen receipts verify-signed`.
+    #[arg(long)]
+    pub verify_aspen: bool,
+
     /// Emit machine-readable JSON (`lattice.pre-commit-verify-receipt.v1`).
     #[arg(long)]
     pub json: bool,
@@ -341,6 +372,30 @@ pub struct PreCommitProofAttestArgs {
     /// Disable shared cross-worktree proof CAS lookup for this attestation.
     #[arg(long)]
     pub no_shared_cas: bool,
+
+    /// Sign the proof attestation with the local Ed25519 host signing key (`lattice.pre-commit-signed-proof.v1`).
+    #[arg(long)]
+    pub sign: bool,
+
+    /// Also co-sign the proof attestation with Aspen (`aspen receipts sign --purpose pre-commit-proof`).
+    #[arg(long)]
+    pub aspen_sign: bool,
+
+    /// Optional explicit path to the Ed25519 signing key (defaults to `$XDG_STATE_HOME/lattice/precommit-signing-key.ed25519`).
+    #[arg(long, value_name = "PATH")]
+    pub key: Option<PathBuf>,
+
+    /// Fail closed unless the underlying receipt carries a valid cryptographic Ed25519 signature.
+    #[arg(long)]
+    pub require_signed: bool,
+
+    /// Trusted Ed25519 signer public key hex for receipt verification (repeatable).
+    #[arg(long = "trusted-pubkey", value_name = "HEX")]
+    pub trusted_pubkeys: Vec<String>,
+
+    /// Also verify the underlying receipt's Aspen signed envelope.
+    #[arg(long)]
+    pub verify_aspen: bool,
 
     /// Emit machine-readable JSON (`lattice.pre-commit-proof-attest.v1`).
     #[arg(long)]
@@ -477,6 +532,18 @@ pub struct PreCommitReceipt {
     pub passed_nodes: Vec<String>,
     pub skipped_nodes: Vec<String>,
     pub timestamp_epoch_secs: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signature_alg: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signer_pubkey_hex: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ed25519_signature_hex: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bao_root_blake3: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signed_at_epoch_secs: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub aspen_signed_path: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -493,6 +560,8 @@ struct PreCommitIncidentReport {
     violations: Vec<RemediationViolation>,
     #[serde(skip_serializing_if = "Option::is_none")]
     mneme_bundle_path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    bao_evidence: Option<FailureBaoEvidence>,
     replay_hint: String,
 }
 
@@ -570,6 +639,12 @@ struct PreCommitVerifyReceiptReport {
     reason: Option<String>,
     passed_nodes: Vec<String>,
     skipped_nodes: Vec<String>,
+    signed: bool,
+    signature_verified: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    signer_pubkey_hex: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    bao_root_blake3: Option<String>,
 }
 
 /// Machine-readable attestation emitted by `lattice pre-commit proof-attest --json`.
@@ -589,6 +664,17 @@ pub struct PreCommitProofAttestReport {
     pub age_secs: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signed_envelope: Option<SignedProofEnvelope>,
+}
+
+#[derive(Debug, Serialize)]
+struct PreCommitCasPullReport {
+    schema: &'static str,
+    cas_dir: String,
+    verification: CasPullVerification,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    import: Option<CasImportReport>,
 }
 
 #[derive(Debug, Serialize)]
@@ -910,6 +996,12 @@ async fn run_pre_commit_inner(args: &PreCommitCommandArgs) -> Result<bool, Strin
             }
             PreCommitSubcommand::CasImport(sub) => {
                 run_cas_import(sub, args.shared_cas.as_deref(), args.json)
+            }
+            PreCommitSubcommand::CasShare(sub) => {
+                run_cas_share_command(sub, args.shared_cas.as_deref(), args.json)
+            }
+            PreCommitSubcommand::CasPull(sub) => {
+                run_cas_pull_command(sub, args.shared_cas.as_deref(), args.json)
             }
             PreCommitSubcommand::ProofAttest(sub) => run_proof_attest(
                 sub,
@@ -1259,6 +1351,7 @@ async fn run_pre_commit_pass(ctx: &PreCommitExecContext<'_>) -> Result<PreCommit
                     run_id: 0,
                     failed_nodes,
                     violations: Vec::new(),
+                    raw_logs: None,
                     replay_hint: "lattice pre-commit --no-run-workflow --json".to_owned(),
                 },
             );
@@ -2057,15 +2150,13 @@ fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> Result<(), String>
     write_json_atomic_with_mode(path, value, None)
 }
 
-fn write_json_atomic_with_mode<T: Serialize>(path: &Path, value: &T, unix_mode: Option<u32>) -> Result<(), String> {
+fn write_bytes_atomic_with_mode(path: &Path, bytes: &[u8], unix_mode: Option<u32>) -> Result<(), String> {
     use std::io::Write as _;
 
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)
             .map_err(|error| format!("failed to create directory {}: {error}", parent.display()))?;
     }
-    let bytes = serde_json::to_vec_pretty(value)
-        .map_err(|error| format!("failed to serialize JSON for {}: {error}", path.display()))?;
     static ATOMIC_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let seq = ATOMIC_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let tmp_name = format!(
@@ -2085,7 +2176,7 @@ fn write_json_atomic_with_mode<T: Serialize>(path: &Path, value: &T, unix_mode: 
     let mut file = open_opts
         .open(&tmp_path)
         .map_err(|error| format!("failed to create {}: {error}", tmp_path.display()))?;
-    file.write_all(&bytes)
+    file.write_all(bytes)
         .map_err(|error| format!("failed to write {}: {error}", tmp_path.display()))?;
     drop(file);
     #[cfg(unix)]
@@ -2099,6 +2190,12 @@ fn write_json_atomic_with_mode<T: Serialize>(path: &Path, value: &T, unix_mode: 
     fs::rename(&tmp_path, path)
         .map_err(|error| format!("failed to rename {} to {}: {error}", tmp_path.display(), path.display()))?;
     Ok(())
+}
+
+fn write_json_atomic_with_mode<T: Serialize>(path: &Path, value: &T, unix_mode: Option<u32>) -> Result<(), String> {
+    let bytes = serde_json::to_vec_pretty(value)
+        .map_err(|error| format!("failed to serialize JSON for {}: {error}", path.display()))?;
+    write_bytes_atomic_with_mode(path, &bytes, unix_mode)
 }
 
 fn remove_stale_receipt(
@@ -2124,6 +2221,7 @@ struct FailureIncidentInput {
     run_id: u64,
     failed_nodes: Vec<PreCommitFailedNodeJson>,
     violations: Vec<RemediationViolation>,
+    raw_logs: Option<String>,
     replay_hint: String,
 }
 
@@ -2148,7 +2246,33 @@ fn write_failure_incident(
     } else {
         input.violations
     };
-    let incident_path = cache_dir.join("incidents").join("last-failure.json");
+    let incidents_dir = cache_dir.join("incidents");
+    let incident_path = incidents_dir.join("last-failure.json");
+
+    // Materialize a scrubbed 0600 failure log artifact and attach 16 KiB Bao-tree evidence
+    // so agents/peers can verify and range-stream failure output via `mantle pull --range`.
+    let log_body = match input.raw_logs.filter(|s| !s.trim().is_empty()) {
+        Some(raw) => scrub_secret_markers(&raw),
+        None => {
+            let mut summary = String::new();
+            for node in &scrubbed_nodes {
+                use std::fmt::Write as _;
+                let _ = writeln!(summary, "[node {} {}] {}", node.node_id, node.label, node.error);
+            }
+            summary
+        }
+    };
+    let bao_evidence = if !log_body.is_empty() {
+        let log_path = incidents_dir.join("last-failure.log");
+        if write_bytes_atomic_with_mode(&log_path, log_body.as_bytes(), Some(0o600)).is_ok() {
+            write_bao_evidence_for_file(cache_dir, &log_path, 4_096).ok()
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
     let mut incident = PreCommitIncidentReport {
         schema: PRE_COMMIT_INCIDENT_SCHEMA,
         tree_oid: input.tree_oid,
@@ -2161,6 +2285,7 @@ fn write_failure_incident(
         failed_nodes: scrubbed_nodes,
         violations,
         mneme_bundle_path: None,
+        bao_evidence,
         replay_hint: input.replay_hint,
     };
     let mut mneme_bundle_path_str = None;
@@ -2352,6 +2477,7 @@ async fn execute_pre_commit_workflow(
                             error: error.clone(),
                         }],
                         violations: Vec::new(),
+                        raw_logs: None,
                         replay_hint,
                     },
                 );
@@ -2404,6 +2530,7 @@ async fn execute_pre_commit_workflow(
                     error: msg.clone(),
                 }],
                 violations: Vec::new(),
+                raw_logs: None,
                 replay_hint,
             },
         );
@@ -2653,6 +2780,40 @@ async fn execute_pre_commit_workflow(
             .join("receipts")
             .join(format!("{}.json", staged_identity.tree_oid));
         let tree_oid = staged_identity.tree_oid;
+        let want_aspen_sign = caller_env
+            .get("LATTICE_ASPEN_SIGN")
+            .is_some_and(|v| env_str_truthy(v));
+        let proof_blake3 =
+            compute_proof_attest_blake3(&tree_oid, &rel_display, &raw_workflow_revision, &passed_nodes);
+        let signed_env = sign_proof_payload(
+            &tree_oid,
+            &rel_display,
+            &raw_workflow_revision,
+            &passed_nodes,
+            &proof_blake3,
+            None,
+            want_aspen_sign,
+            Some(&cache_dir.join("aspen-receipts")),
+        )
+        .ok();
+        let (
+            signature_alg,
+            signer_pubkey_hex,
+            ed25519_signature_hex,
+            bao_root_blake3,
+            signed_at_epoch_secs,
+            aspen_signed_path,
+        ) = match signed_env {
+            Some(env) => (
+                Some(env.signature_alg),
+                Some(env.signer_pubkey_hex),
+                Some(env.ed25519_signature_hex),
+                Some(env.bao_root_blake3),
+                Some(env.signed_at_epoch_secs),
+                env.aspen_signed_path,
+            ),
+            None => (None, None, None, None, None, None),
+        };
         let receipt = PreCommitReceipt {
             schema: PRE_COMMIT_RECEIPT_SCHEMA.to_owned(),
             tree_oid: tree_oid.clone(),
@@ -2665,6 +2826,12 @@ async fn execute_pre_commit_workflow(
             passed_nodes,
             skipped_nodes,
             timestamp_epoch_secs: now_secs,
+            signature_alg,
+            signer_pubkey_hex,
+            ed25519_signature_hex,
+            bao_root_blake3,
+            signed_at_epoch_secs,
+            aspen_signed_path,
         };
         write_json_atomic(&receipt_path, &receipt)?;
         if strict && run_sim && worktree_clean
@@ -2682,11 +2849,22 @@ async fn execute_pre_commit_workflow(
             Some(&raw_workflow_revision),
         );
         let mut parsed_violations = Vec::new();
+        let mut combined_logs = String::new();
         for failed in &failed_nodes {
             let (stdout, stderr) = failed_shell_outputs
                 .get(&NodeId(failed.node_id))
                 .map(|(out, err)| (out.as_str(), err.as_str()))
                 .unwrap_or(("", ""));
+            if !stdout.is_empty() || !stderr.is_empty() {
+                use std::fmt::Write as _;
+                let _ = writeln!(combined_logs, "=== node {} ({}) ===", failed.node_id, failed.label);
+                if !stdout.is_empty() {
+                    let _ = writeln!(combined_logs, "--- stdout ---\n{stdout}");
+                }
+                if !stderr.is_empty() {
+                    let _ = writeln!(combined_logs, "--- stderr ---\n{stderr}");
+                }
+            }
             parsed_violations.extend(parse_node_violations(
                 &failed.label,
                 stdout,
@@ -2706,6 +2884,7 @@ async fn execute_pre_commit_workflow(
                 run_id: run_id.0,
                 failed_nodes: failed_nodes.clone(),
                 violations: parsed_violations,
+                raw_logs: (!combined_logs.is_empty()).then_some(combined_logs),
                 replay_hint,
             },
         )?;
@@ -4099,6 +4278,9 @@ fn verify_receipt_failure(
     age_secs: Option<u64>,
     passed_nodes: Vec<String>,
     skipped_nodes: Vec<String>,
+    signed: bool,
+    signer_pubkey_hex: Option<String>,
+    bao_root_blake3: Option<String>,
     reason: String,
 ) -> Result<bool, String> {
     let report = PreCommitVerifyReceiptReport {
@@ -4110,6 +4292,10 @@ fn verify_receipt_failure(
         reason: Some(reason),
         passed_nodes,
         skipped_nodes,
+        signed,
+        signature_verified: false,
+        signer_pubkey_hex,
+        bao_root_blake3,
     };
     emit_verify_receipt_report(as_json, &report)?;
     Ok(false)
@@ -4124,6 +4310,9 @@ struct VerifyReceiptInput<'a> {
     workflow: Option<&'a Path>,
     shared_cas: Option<&'a Path>,
     no_shared_cas: bool,
+    require_signed: bool,
+    trusted_pubkeys: &'a [String],
+    verify_aspen: bool,
 }
 
 struct VerifiedReceiptOutcome {
@@ -4136,6 +4325,10 @@ struct VerifiedReceiptOutcome {
     reason: Option<String>,
     passed_nodes: Vec<String>,
     skipped_nodes: Vec<String>,
+    signed: bool,
+    signature_verified: bool,
+    signer_pubkey_hex: Option<String>,
+    bao_root_blake3: Option<String>,
 }
 
 /// Compute canonical `blake3:<64hex>` proof attestation over
@@ -4230,6 +4423,10 @@ fn verify_receipt_core(input: &VerifyReceiptInput<'_>) -> Result<VerifiedReceipt
             reason: Some(reason),
             passed_nodes,
             skipped_nodes,
+            signed: false,
+            signature_verified: false,
+            signer_pubkey_hex: None,
+            bao_root_blake3: None,
         })
     };
 
@@ -4392,6 +4589,106 @@ fn verify_receipt_core(input: &VerifyReceiptInput<'_>) -> Result<VerifiedReceipt
         }
     }
 
+    // Cryptographic signature verification: ALWAYS verify fail-closed whenever signature metadata
+    // is present on the receipt, and fail closed on unsigned receipts when `--require-signed`,
+    // `--trusted-pubkey`, or `--verify-aspen` is requested.
+    let has_any_sig = receipt.signature_alg.is_some()
+        || receipt.signer_pubkey_hex.is_some()
+        || receipt.ed25519_signature_hex.is_some()
+        || receipt.bao_root_blake3.is_some()
+        || receipt.aspen_signed_path.is_some();
+    let must_be_signed =
+        input.require_signed || !input.trusted_pubkeys.is_empty() || input.verify_aspen;
+
+    let (signed, signature_verified, signer_pubkey_hex, bao_root_blake3) = if has_any_sig {
+        let (Some(sig_alg), Some(pubkey_hex), Some(sig_hex), Some(bao_root)) = (
+            receipt.signature_alg.clone(),
+            receipt.signer_pubkey_hex.clone(),
+            receipt.ed25519_signature_hex.clone(),
+            receipt.bao_root_blake3.clone(),
+        ) else {
+            return fail_with(
+                Some(age_secs),
+                receipt.passed_nodes,
+                receipt.skipped_nodes,
+                receipt.workflow_revision,
+                "receipt contains incomplete cryptographic signature metadata".to_owned(),
+            );
+        };
+        let proof_blake3 = compute_proof_attest_blake3(
+            &receipt.tree_oid,
+            &receipt.workflow_path,
+            &receipt.workflow_revision,
+            &receipt.passed_nodes,
+        );
+        let envelope = SignedProofEnvelope {
+            schema: PRE_COMMIT_SIGNED_PROOF_SCHEMA.to_owned(),
+            tree_oid: receipt.tree_oid.clone(),
+            workflow_path: receipt.workflow_path.clone(),
+            workflow_revision: receipt.workflow_revision.clone(),
+            passed_nodes: receipt.passed_nodes.clone(),
+            proof_blake3,
+            bao_root_blake3: bao_root.clone(),
+            signature_alg: sig_alg,
+            signer_pubkey_hex: pubkey_hex.clone(),
+            ed25519_signature_hex: sig_hex,
+            aspen_signed_path: receipt.aspen_signed_path.clone(),
+            signed_at_epoch_secs: receipt
+                .signed_at_epoch_secs
+                .unwrap_or(receipt.timestamp_epoch_secs),
+        };
+        match verify_signed_proof_envelope(&envelope, input.trusted_pubkeys, input.verify_aspen) {
+            Ok(true) => (true, true, Some(pubkey_hex), Some(bao_root)),
+            Ok(false) => {
+                return Ok(VerifiedReceiptOutcome {
+                    verified: false,
+                    tree_oid,
+                    workflow_path: expected_workflow_path,
+                    workflow_revision: receipt.workflow_revision,
+                    receipt_path,
+                    age_secs: Some(age_secs),
+                    reason: Some(
+                        "receipt Ed25519/Aspen cryptographic signature verification failed"
+                            .to_owned(),
+                    ),
+                    passed_nodes: receipt.passed_nodes,
+                    skipped_nodes: receipt.skipped_nodes,
+                    signed: true,
+                    signature_verified: false,
+                    signer_pubkey_hex: Some(pubkey_hex),
+                    bao_root_blake3: Some(bao_root),
+                });
+            }
+            Err(error) => {
+                return Ok(VerifiedReceiptOutcome {
+                    verified: false,
+                    tree_oid,
+                    workflow_path: expected_workflow_path,
+                    workflow_revision: receipt.workflow_revision,
+                    receipt_path,
+                    age_secs: Some(age_secs),
+                    reason: Some(format!("receipt cryptographic verification error: {error}")),
+                    passed_nodes: receipt.passed_nodes,
+                    skipped_nodes: receipt.skipped_nodes,
+                    signed: true,
+                    signature_verified: false,
+                    signer_pubkey_hex: Some(pubkey_hex),
+                    bao_root_blake3: Some(bao_root),
+                });
+            }
+        }
+    } else if must_be_signed {
+        return fail_with(
+            Some(age_secs),
+            receipt.passed_nodes,
+            receipt.skipped_nodes,
+            receipt.workflow_revision,
+            "receipt is unsigned but cryptographic signature verification was required".to_owned(),
+        );
+    } else {
+        (false, false, None, None)
+    };
+
     Ok(VerifiedReceiptOutcome {
         verified: true,
         tree_oid,
@@ -4402,6 +4699,10 @@ fn verify_receipt_core(input: &VerifyReceiptInput<'_>) -> Result<VerifiedReceipt
         reason: None,
         passed_nodes: receipt.passed_nodes,
         skipped_nodes: receipt.skipped_nodes,
+        signed,
+        signature_verified,
+        signer_pubkey_hex,
+        bao_root_blake3,
     })
 }
 
@@ -4424,6 +4725,9 @@ fn run_verify_receipt(
         workflow: args.workflow.as_deref().or(fallback_workflow),
         shared_cas: args.shared_cas.as_deref().or(fallback_shared_cas),
         no_shared_cas: args.no_shared_cas || parent_no_shared_cas,
+        require_signed: args.require_signed,
+        trusted_pubkeys: &args.trusted_pubkeys,
+        verify_aspen: args.verify_aspen,
     })?;
 
     if !outcome.verified {
@@ -4434,6 +4738,9 @@ fn run_verify_receipt(
             outcome.age_secs,
             outcome.passed_nodes,
             outcome.skipped_nodes,
+            outcome.signed,
+            outcome.signer_pubkey_hex,
+            outcome.bao_root_blake3,
             outcome
                 .reason
                 .unwrap_or_else(|| "receipt verification failed".to_owned()),
@@ -4449,6 +4756,10 @@ fn run_verify_receipt(
         reason: None,
         passed_nodes: outcome.passed_nodes,
         skipped_nodes: outcome.skipped_nodes,
+        signed: outcome.signed,
+        signature_verified: outcome.signature_verified,
+        signer_pubkey_hex: outcome.signer_pubkey_hex,
+        bao_root_blake3: outcome.bao_root_blake3,
     };
     emit_verify_receipt_report(as_json, &report)?;
     Ok(true)
@@ -4473,6 +4784,9 @@ fn run_proof_attest(
         workflow: args.workflow.as_deref().or(fallback_workflow),
         shared_cas: args.shared_cas.as_deref().or(fallback_shared_cas),
         no_shared_cas: args.no_shared_cas || parent_no_shared_cas,
+        require_signed: args.require_signed,
+        trusted_pubkeys: &args.trusted_pubkeys,
+        verify_aspen: args.verify_aspen,
     })?;
 
     let proof_blake3 = outcome.verified.then(|| {
@@ -4483,6 +4797,37 @@ fn run_proof_attest(
             &outcome.passed_nodes,
         )
     });
+
+    let want_aspen_sign = args.aspen_sign
+        || std::env::var("LATTICE_ASPEN_SIGN").is_ok_and(|v| env_str_truthy(&v));
+    let want_sign = args.sign
+        || want_aspen_sign
+        || args.key.is_some()
+        || std::env::var("LATTICE_SIGN_RECEIPTS").is_ok_and(|v| env_str_truthy(&v));
+
+    let signed_envelope = if let Some(proof_hash) = proof_blake3.as_deref()
+        && want_sign
+    {
+        let aspen_out_dir = outcome
+            .receipt_path
+            .parent()
+            .and_then(Path::parent)
+            .map(|store_dir| store_dir.join("aspen-receipts"));
+        let env = sign_proof_payload(
+            &outcome.tree_oid,
+            &outcome.workflow_path,
+            &outcome.workflow_revision,
+            &outcome.passed_nodes,
+            proof_hash,
+            args.key.as_deref(),
+            want_aspen_sign,
+            aspen_out_dir.as_deref(),
+        )
+        .map_err(|error| format!("failed to sign proof attestation: {error}"))?;
+        Some(env)
+    } else {
+        None
+    };
 
     let report = PreCommitProofAttestReport {
         schema: PRE_COMMIT_PROOF_ATTEST_SCHEMA.to_owned(),
@@ -4496,6 +4841,7 @@ fn run_proof_attest(
         receipt_path: outcome.receipt_path.display().to_string(),
         age_secs: outcome.age_secs,
         reason: outcome.reason,
+        signed_envelope,
     };
 
     if as_json {
@@ -4503,8 +4849,16 @@ fn run_proof_attest(
             .map_err(|error| format!("failed to serialize proof-attest JSON: {error}"))?;
         println!("{text}");
     } else if report.verified {
+        let sig_note = match &report.signed_envelope {
+            Some(env) => format!(
+                ", signed={} ({})",
+                env.signature_alg,
+                &env.signer_pubkey_hex[..env.signer_pubkey_hex.len().min(12)]
+            ),
+            None => String::new(),
+        };
         println!(
-            "lattice pre-commit proof-attest: PASS (tree={}, proof={}, passed_nodes={})",
+            "lattice pre-commit proof-attest: PASS (tree={}, proof={}, passed_nodes={}{sig_note})",
             report.tree_oid,
             report.proof_blake3.as_deref().unwrap_or(""),
             report.passed_nodes.len()
@@ -4518,6 +4872,102 @@ fn run_proof_attest(
     }
 
     Ok(report.verified)
+}
+
+fn run_cas_share_command(
+    args: &PreCommitCasShareArgs,
+    fallback_shared_cas: Option<&Path>,
+    parent_json: bool,
+) -> Result<bool, String> {
+    let mut forwarded = args.clone();
+    forwarded.json = forwarded.json || parent_json;
+
+    let resolved_cas = resolve_shared_cas_dir(
+        args.cas_dir.as_deref().or(fallback_shared_cas),
+        false,
+        None,
+    );
+    if forwarded.cas_dir.is_none() {
+        forwarded.cas_dir = resolved_cas.clone();
+    }
+
+    let bundle_path = match &args.bundle {
+        Some(existing) => existing.clone(),
+        None => {
+            let cas_dir = resolved_cas.ok_or_else(|| {
+                "unable to resolve shared CAS directory (pass --cas-dir or --bundle)".to_owned()
+            })?;
+            let out_path = args
+                .out
+                .clone()
+                .unwrap_or_else(|| cas_dir.join("bundles").join("shared-cas-bundle.json"));
+            export_shared_cas_bundle(&cas_dir, &out_path)?;
+            out_path
+        }
+    };
+
+    run_cas_share_with_bundle(&forwarded, &bundle_path)
+        .map(|code| code == 0)
+        .map_err(|error| error.to_string())
+}
+
+fn run_cas_pull_command(
+    args: &PreCommitCasPullArgs,
+    fallback_shared_cas: Option<&Path>,
+    parent_json: bool,
+) -> Result<bool, String> {
+    let as_json = args.json || parent_json;
+    let cas_dir = resolve_shared_cas_dir(
+        args.cas_dir.as_deref().or(fallback_shared_cas),
+        false,
+        None,
+    )
+    .ok_or_else(|| "unable to resolve shared CAS directory (pass --cas-dir)".to_owned())?;
+
+    let mut forwarded = args.clone();
+    forwarded.json = as_json;
+    if forwarded.cas_dir.is_none() {
+        forwarded.cas_dir = Some(cas_dir.clone());
+    }
+
+    let (bundle_path, verification) =
+        pull_cas_bundle(&forwarded).map_err(|error| error.to_string())?;
+
+    let import = if args.range.is_none() {
+        Some(import_shared_cas_bundle(&cas_dir, &bundle_path)?)
+    } else {
+        None
+    };
+
+    if as_json {
+        let report = PreCommitCasPullReport {
+            schema: PRE_COMMIT_CAS_PULL_SCHEMA,
+            cas_dir: cas_dir.display().to_string(),
+            verification,
+            import,
+        };
+        let text = serde_json::to_string_pretty(&report)
+            .map_err(|error| format!("failed to serialize cas-pull JSON: {error}"))?;
+        println!("{text}");
+    } else if let Some(imp) = import {
+        println!(
+            "lattice pre-commit cas-pull: PASS (bao={}, signed={}, imported {} node(s), {} receipt(s) into {})",
+            &verification.bao_root_blake3[..verification.bao_root_blake3.len().min(16)],
+            verification.signed,
+            imp.imported_nodes,
+            imp.imported_receipts,
+            imp.cas_dir
+        );
+    } else {
+        println!(
+            "lattice pre-commit cas-pull: PASS (range slice {} bytes, bao={}, signed={})",
+            verification.total_bytes,
+            &verification.bao_root_blake3[..verification.bao_root_blake3.len().min(16)],
+            verification.signed
+        );
+    }
+
+    Ok(true)
 }
 
 fn normalize_repo_rel_path(raw: &str, flag_name: &str) -> Result<String, String> {

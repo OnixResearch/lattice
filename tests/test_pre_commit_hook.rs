@@ -3503,3 +3503,242 @@ fn pre_commit_lazy_shadow_worktree_skips_sync_when_skipped_or_cached_and_syncs_o
         "cache-hit LATTICE_STAGED_WORKTREE=1 node must NEVER recreate shadow worktree"
     );
 }
+
+#[test]
+fn pre_commit_v5_signed_receipts_proof_attest_cas_share_pull_and_failure_bao_evidence() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let repo = temp.path().join("repo");
+    let state_home = temp.path().join("xdg-state");
+    let cas_a = temp.path().join("cas-a");
+    let cas_b = temp.path().join("cas-b");
+    fs::create_dir_all(repo.join("workflows")).unwrap();
+    fs::create_dir_all(repo.join("src")).unwrap();
+    git(&repo, &["init", "-q"]);
+
+    let wf = VALID_WORKFLOW.replace(
+        "      command = \"echo ok\",",
+        "      command = \"if [ -f .git/fail-v5 ]; then echo 'V5_FAIL_LOG_LINE' >&2; exit 1; fi; echo v5-ok\",",
+    );
+    fs::write(repo.join("workflows/pre-commit.ncl"), wf).unwrap();
+    fs::write(repo.join("src/lib.rs"), "pub fn v5() -> u32 { 5 }\n").unwrap();
+    git(&repo, &["add", "workflows/pre-commit.ncl", "src/lib.rs"]);
+    git(&repo, &["commit", "-q", "-m", "v5 init"]);
+
+    // 1. Passing run auto-signs receipt in-process with Ed25519 + Bao root!
+    let pass_out = lattice_cmd()
+        .env("XDG_STATE_HOME", &state_home)
+        .args(["pre-commit", "--repo"])
+        .arg(&repo)
+        .args(["--shared-cas"])
+        .arg(&cas_a)
+        .arg("--json")
+        .output()
+        .expect("v5 pass run");
+    assert!(
+        pass_out.status.success(),
+        "v5 pass run failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&pass_out.stdout),
+        String::from_utf8_lossy(&pass_out.stderr),
+    );
+    let pass_json: serde_json::Value = serde_json::from_slice(&pass_out.stdout).unwrap();
+    let receipt_path = std::path::PathBuf::from(
+        pass_json["workflow_run"]["receipt_path"]
+            .as_str()
+            .expect("receipt_path"),
+    );
+    let receipt_json: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&receipt_path).unwrap()).unwrap();
+    assert_eq!(receipt_json["signature_alg"], "ed25519-blake3-v1");
+    let pubkey_hex = receipt_json["signer_pubkey_hex"]
+        .as_str()
+        .expect("signer_pubkey_hex")
+        .to_owned();
+    assert_eq!(pubkey_hex.len(), 64);
+    assert_eq!(
+        receipt_json["ed25519_signature_hex"].as_str().unwrap().len(),
+        128
+    );
+    assert_eq!(receipt_json["bao_root_blake3"].as_str().unwrap().len(), 64);
+
+    // 2. `verify-receipt --require-signed --trusted-pubkey <pubkey>` passes; wrong pubkey fails closed!
+    let verify_ok = lattice_cmd()
+        .env("XDG_STATE_HOME", &state_home)
+        .args(["pre-commit", "verify-receipt", "--repo"])
+        .arg(&repo)
+        .args([
+            "--require-signed",
+            "--trusted-pubkey",
+            &pubkey_hex,
+            "--json",
+        ])
+        .output()
+        .expect("verify-receipt signed");
+    assert!(
+        verify_ok.status.success(),
+        "verify-receipt --require-signed failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&verify_ok.stdout),
+        String::from_utf8_lossy(&verify_ok.stderr),
+    );
+    let verify_json: serde_json::Value = serde_json::from_slice(&verify_ok.stdout).unwrap();
+    assert_eq!(verify_json["verified"], true);
+    assert_eq!(verify_json["signed"], true);
+    assert_eq!(verify_json["signature_verified"], true);
+    assert_eq!(verify_json["signer_pubkey_hex"], pubkey_hex);
+
+    let wrong_pubkey = "0".repeat(64);
+    let verify_untrusted = lattice_cmd()
+        .env("XDG_STATE_HOME", &state_home)
+        .args(["pre-commit", "verify-receipt", "--repo"])
+        .arg(&repo)
+        .args([
+            "--require-signed",
+            "--trusted-pubkey",
+            &wrong_pubkey,
+            "--json",
+        ])
+        .output()
+        .expect("verify-receipt untrusted");
+    assert!(
+        !verify_untrusted.status.success(),
+        "verify-receipt must fail closed on untrusted pubkey"
+    );
+
+    // 3. `proof-attest --sign --require-signed --json` emits signed_envelope!
+    let attest_out = lattice_cmd()
+        .env("XDG_STATE_HOME", &state_home)
+        .args(["pre-commit", "proof-attest", "--repo"])
+        .arg(&repo)
+        .args(["--sign", "--require-signed", "--json"])
+        .output()
+        .expect("proof-attest --sign");
+    assert!(
+        attest_out.status.success(),
+        "proof-attest --sign failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&attest_out.stdout),
+        String::from_utf8_lossy(&attest_out.stderr),
+    );
+    let attest_json: serde_json::Value = serde_json::from_slice(&attest_out.stdout).unwrap();
+    assert_eq!(attest_json["verified"], true);
+    assert_eq!(
+        attest_json["signed_envelope"]["schema"],
+        "lattice.pre-commit-signed-proof.v1"
+    );
+    assert_eq!(
+        attest_json["signed_envelope"]["signer_pubkey_hex"],
+        pubkey_hex
+    );
+
+    // 4. `cas-share --no-serve --sign` -> `cas-pull --require-signed --trusted-pubkey` into fresh CAS B!
+    let bundle_out = temp.path().join("shared-v5.bundle.json");
+    let share_out = lattice_cmd()
+        .env("XDG_STATE_HOME", &state_home)
+        .args(["pre-commit", "cas-share", "--cas-dir"])
+        .arg(&cas_a)
+        .args(["--out"])
+        .arg(&bundle_out)
+        .args(["--no-serve", "--sign", "--json"])
+        .output()
+        .expect("cas-share");
+    assert!(
+        share_out.status.success(),
+        "cas-share failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&share_out.stdout),
+        String::from_utf8_lossy(&share_out.stderr),
+    );
+    let share_json: serde_json::Value = serde_json::from_slice(&share_out.stdout).unwrap();
+    assert_eq!(share_json["schema"], "lattice.pre-commit-cas-share.v1");
+    assert_eq!(share_json["signed"], true);
+    let bao_root = share_json["bao_root_blake3"].as_str().expect("bao_root");
+
+    let pull_out = lattice_cmd()
+        .env("XDG_STATE_HOME", &state_home)
+        .args(["pre-commit", "cas-pull"])
+        .arg(&bundle_out)
+        .args(["--cas-dir"])
+        .arg(&cas_b)
+        .args([
+            "--require-signed",
+            "--trusted-pubkey",
+            &pubkey_hex,
+            "--expected-bao-root",
+            bao_root,
+            "--json",
+        ])
+        .output()
+        .expect("cas-pull");
+    assert!(
+        pull_out.status.success(),
+        "cas-pull failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&pull_out.stdout),
+        String::from_utf8_lossy(&pull_out.stderr),
+    );
+    let pull_json: serde_json::Value = serde_json::from_slice(&pull_out.stdout).unwrap();
+    assert_eq!(pull_json["schema"], "lattice.pre-commit-cas-pull.v1");
+    assert_eq!(pull_json["verification"]["bao_verified"], true);
+    assert_eq!(pull_json["verification"]["signature_verified"], true);
+    assert!(
+        pull_json["import"]["imported_receipts"].as_u64().unwrap_or(0) >= 1,
+        "cas-pull must import verified receipts into cas_b: {pull_json}"
+    );
+
+    // 5. Tampering with a signed receipt on disk MUST cause `verify-receipt` to fail closed!
+    let mut tampered_receipt = receipt_json.clone();
+    tampered_receipt["passed_nodes"] = serde_json::json!(["forged-gate"]);
+    fs::write(
+        &receipt_path,
+        serde_json::to_string_pretty(&tampered_receipt).unwrap(),
+    )
+    .unwrap();
+    let verify_tampered = lattice_cmd()
+        .env("XDG_STATE_HOME", &state_home)
+        .args(["pre-commit", "verify-receipt", "--repo"])
+        .arg(&repo)
+        .arg("--json")
+        .output()
+        .expect("verify tampered receipt");
+    assert!(
+        !verify_tampered.status.success(),
+        "tampered signed receipt must fail closed even without --require-signed"
+    );
+
+    // 6. Trigger Step 2 failure -> `incidents/last-failure.json` attaches `bao_evidence` over `0600` log!
+    fs::write(repo.join(".git/fail-v5"), "1").unwrap();
+    let fail_out = lattice_cmd()
+        .env("XDG_STATE_HOME", &state_home)
+        .env("LATTICE_NO_MANTLE_CAS", "1")
+        .args(["pre-commit", "--repo"])
+        .arg(&repo)
+        .args(["--no-cache", "--no-shared-cas", "--json"])
+        .output()
+        .expect("trigger v5 failure");
+    assert!(!fail_out.status.success());
+    let fail_json: serde_json::Value = serde_json::from_slice(&fail_out.stdout).unwrap();
+    let incident_path = fail_json["workflow_run"]["incident_path"]
+        .as_str()
+        .expect("incident_path");
+    let incident: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(incident_path).unwrap()).unwrap();
+    let bao = &incident["bao_evidence"];
+    assert_eq!(bao["schema"], "lattice.pre-commit-failure-bao-evidence.v1");
+    let log_artifact = Path::new(bao["artifact_path"].as_str().expect("artifact_path"));
+    let manifest_file = Path::new(bao["manifest_path"].as_str().expect("manifest_path"));
+    assert!(log_artifact.is_file(), "failure log artifact must exist");
+    assert!(manifest_file.is_file(), "Bao manifest file must exist");
+    assert!(
+        fs::read_to_string(log_artifact)
+            .unwrap()
+            .contains("V5_FAIL_LOG_LINE")
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        assert_eq!(
+            fs::metadata(log_artifact).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert_eq!(
+            fs::metadata(manifest_file).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+    }
+}
