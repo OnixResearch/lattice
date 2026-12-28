@@ -16,8 +16,13 @@ use std::path::PathBuf;
 use std::process::Command;
 use std::process::ExitCode;
 use std::time::Instant;
+use std::time::SystemTime;
+use std::time::UNIX_EPOCH;
 
 use clap::Args;
+use clap::Subcommand;
+use regex::Regex;
+use serde::Deserialize;
 use serde::Serialize;
 
 use crate::engine::effect::execution::RunContextProvider as _;
@@ -27,10 +32,14 @@ use crate::engine::workflow::NodeConfig;
 use crate::engine::workflow::Workflow;
 use crate::headless::local_authority::LocalExactWorkflowAuthorityProvider;
 use crate::orchestration::workflow_revision;
+use crate::shift_left::DEFAULT_MAX_SCENARIOS;
 use crate::shift_left::LintOptions;
+use crate::shift_left::SimulationMode;
+use crate::shift_left::explain_workflow_plan;
 use crate::shift_left::lint_workflow_with_options;
 use crate::shift_left::load_workflow_from_nickel_file;
 use crate::shift_left::load_workflow_from_nickel_source;
+use crate::shift_left::simulate_workflow;
 use crate::store::Store;
 use crate::workflow_validation::DiagnosticSeverity;
 use crate::workflow_validation::validate_workflow;
@@ -38,17 +47,140 @@ use crate::workflow_validation::validate_workflow;
 /// Wire schema identifier for `lattice pre-commit --json`.
 pub const PRE_COMMIT_SCHEMA: &str = "lattice.pre-commit.v1";
 
+/// Wire schema identifier for tree-attested pre-commit receipts.
+pub const PRE_COMMIT_RECEIPT_SCHEMA: &str = "lattice.pre-commit-receipt.v1";
+
+/// Wire schema identifier for pre-commit failure incident exports.
+pub const PRE_COMMIT_INCIDENT_SCHEMA: &str = "lattice.pre-commit-incident.v1";
+
+/// Wire schema identifier for `lattice pre-commit hygiene --json`.
+pub const PRE_COMMIT_HYGIENE_SCHEMA: &str = "lattice.pre-commit-hygiene.v1";
+
+/// Wire schema identifier for `lattice pre-commit verify-receipt --json`.
+pub const PRE_COMMIT_VERIFY_RECEIPT_SCHEMA: &str = "lattice.pre-commit-verify-receipt.v1";
+
 const HOOK_BEGIN_MARKER: &str = "# BEGIN LATTICE-PRE-COMMIT-HOOK";
 const HOOK_END_MARKER: &str = "# END LATTICE-PRE-COMMIT-HOOK";
 const DEFAULT_PRE_COMMIT_WORKFLOW: &str = "workflows/pre-commit.ncl";
 const PRE_COMMIT_ACTIVE_ENV: &str = "LATTICE_PRE_COMMIT_ACTIVE";
 const PRE_COMMIT_REPO_ENV: &str = "LATTICE_PRE_COMMIT_REPO";
 const PRE_COMMIT_STAGED_KEY_ENV: &str = "LATTICE_STAGED_KEY";
+const PRE_COMMIT_CACHE_SCOPE_ENV: &str = "LATTICE_CACHE_SCOPE";
+const PRE_COMMIT_FIX_ENV: &str = "LATTICE_PRE_COMMIT_FIX";
 const MAX_PRE_COMMIT_CACHE_ENTRIES: usize = 4_096;
+const DEFAULT_RECEIPT_MAX_AGE_SECS: u64 = 900;
+const RECEIPT_FUTURE_SKEW_SECS: u64 = 60;
+
+/// Native zero-Python helper subcommands under `lattice pre-commit`.
+#[derive(Subcommand, Debug, Clone)]
+pub enum PreCommitSubcommand {
+    /// Classify staged files against rule patterns and compute deterministic subtree BLAKE3 digests.
+    Classify(PreCommitClassifyArgs),
+    /// Scan exact staged blobs and added diff lines for secrets, host path leaks, lockfile SSH URLs, custom regexes, and ratchets.
+    Hygiene(PreCommitHygieneArgs),
+    /// Verify a tree-attested pre-commit receipt (`HEAD^{tree}` or `--tree`) for commit-to-push handoff.
+    VerifyReceipt(PreCommitVerifyReceiptArgs),
+}
+
+/// CLI arguments for `lattice pre-commit classify`.
+#[derive(Args, Debug, Clone)]
+pub struct PreCommitClassifyArgs {
+    /// Repository directory (defaults to enclosing git worktree root or `.`).
+    #[arg(long, value_name = "DIR")]
+    pub repo: Option<PathBuf>,
+
+    /// Classification rule `NAME=SPEC` (repeatable; SPEC supports comma-separated prefixes, `*suffix`, or `prefix:suffix`).
+    #[arg(long = "rule", value_name = "NAME=SPEC")]
+    pub rules: Vec<String>,
+
+    /// Subtree digest `NAME=DIR[,DIR...]` computed deterministically from `git ls-files --stage -z` (repeatable).
+    #[arg(long = "subtree", value_name = "NAME=DIR")]
+    pub subtrees: Vec<String>,
+
+    /// Emit compact machine-readable JSON (always emitted by `classify`).
+    #[arg(long)]
+    pub json: bool,
+}
+
+/// CLI arguments for `lattice pre-commit hygiene`.
+#[derive(Args, Debug, Clone)]
+pub struct PreCommitHygieneArgs {
+    /// Repository directory (defaults to enclosing git worktree root or `.`).
+    #[arg(long, value_name = "DIR")]
+    pub repo: Option<PathBuf>,
+
+    /// Reject staged text blobs containing host user-directory path literals.
+    #[arg(long)]
+    pub ban_host_paths: bool,
+
+    /// Reject `ssh://` or `git@` dependency URLs in staged `Cargo.lock` files.
+    #[arg(long)]
+    pub ban_lock_ssh: bool,
+
+    /// Reject PEM private key markers and AWS AKIA access key markers in staged text blobs.
+    #[arg(long)]
+    pub ban_secrets: bool,
+
+    /// Custom forbidden regex rule `LABEL=REGEX` applied to staged text blobs (repeatable).
+    #[arg(long = "ban-regex", value_name = "LABEL=REGEX")]
+    pub ban_regex: Vec<String>,
+
+    /// Reject newly added `#[allow(clippy::...)]` lines in staged diff under PREFIX (repeatable).
+    #[arg(long = "ratchet-allow-clippy", value_name = "PREFIX")]
+    pub ratchet_allow_clippy: Vec<String>,
+
+    /// Reject newly added `unsafe {` / `unsafe fn` / `unsafe impl` lines in staged diff under PREFIX (repeatable).
+    #[arg(long = "ratchet-unsafe", value_name = "PREFIX")]
+    pub ratchet_unsafe: Vec<String>,
+
+    /// Repository-relative path prefix excluded from hygiene checks (repeatable).
+    #[arg(long = "exclude-path", value_name = "PREFIX")]
+    pub exclude_paths: Vec<String>,
+
+    /// Emit machine-readable JSON (`lattice.pre-commit-hygiene.v1`).
+    #[arg(long)]
+    pub json: bool,
+}
+
+/// CLI arguments for `lattice pre-commit verify-receipt`.
+#[derive(Args, Debug, Clone)]
+pub struct PreCommitVerifyReceiptArgs {
+    /// Repository directory (defaults to enclosing git worktree root or `.`).
+    #[arg(long, value_name = "DIR")]
+    pub repo: Option<PathBuf>,
+
+    /// Git tree OID to verify (defaults to `git rev-parse HEAD^{tree}`).
+    #[arg(long, value_name = "OID")]
+    pub tree: Option<String>,
+
+    /// Required gate node label that must appear in the receipt's `passed_nodes` (repeatable).
+    #[arg(long = "gate", value_name = "LABEL")]
+    pub gates: Vec<String>,
+
+    /// Maximum allowed receipt age in seconds (default: 900).
+    #[arg(long, default_value_t = DEFAULT_RECEIPT_MAX_AGE_SECS, value_name = "N")]
+    pub max_age_secs: u64,
+
+    /// Persistent store directory containing `receipts/<tree_oid>.json` (defaults to `<git-dir>/lattice-precommit-store`).
+    #[arg(long, value_name = "DIR")]
+    pub cache_dir: Option<PathBuf>,
+
+    /// Explicit on-disk pre-commit workflow path to verify `workflow_revision` against (defaults to receipt's `workflow_path`).
+    #[arg(long, value_name = "PATH")]
+    pub workflow: Option<PathBuf>,
+
+    /// Emit machine-readable JSON (`lattice.pre-commit-verify-receipt.v1`).
+    #[arg(long)]
+    pub json: bool,
+}
 
 /// CLI arguments for `lattice pre-commit`.
 #[derive(Args, Debug, Clone)]
 pub struct PreCommitCommandArgs {
+    /// Optional native helper subcommand (`classify`, `hygiene`, `verify-receipt`).
+    #[command(subcommand)]
+    pub subcommand: Option<PreCommitSubcommand>,
+
     /// Repository directory (defaults to enclosing git worktree root or `.`).
     #[arg(long, value_name = "DIR")]
     pub repo: Option<PathBuf>,
@@ -65,6 +197,14 @@ pub struct PreCommitCommandArgs {
     /// Skip executing `workflows/pre-commit.ncl` (run static staged-workflow validation only).
     #[arg(long)]
     pub no_run_workflow: bool,
+
+    /// Skip in-process exhaustive branch simulation (`--sim`) and execution plan verification during Step 1.
+    #[arg(long)]
+    pub no_sim: bool,
+
+    /// Enable auto-heal mode in pre-commit workflow shell nodes (`LATTICE_PRE_COMMIT_FIX=1`).
+    #[arg(long)]
+    pub fix: bool,
 
     /// Persistent store directory for content-addressed pre-commit caching
     /// (defaults to `<git-dir>/lattice-precommit-store`).
@@ -110,13 +250,46 @@ struct PreCommitFileReport {
     warning_count: usize,
     error: Option<String>,
     diagnostics: Vec<PreCommitDiagnosticJson>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    sim_scenarios_run: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    sim_deadlocked_scenarios: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    plan_waves: Option<usize>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 struct PreCommitFailedNodeJson {
     node_id: u64,
     label: String,
     error: String,
+}
+
+/// Tree-attested pre-commit receipt written to `<git-dir>/lattice-precommit-store/receipts/<tree_oid>.json`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PreCommitReceipt {
+    pub schema: String,
+    pub tree_oid: String,
+    pub workflow_path: String,
+    pub workflow_revision: String,
+    pub succeeded: bool,
+    pub passed_nodes: Vec<String>,
+    pub skipped_nodes: Vec<String>,
+    pub timestamp_epoch_secs: u64,
+}
+
+#[derive(Debug, Serialize)]
+struct PreCommitIncidentReport {
+    schema: &'static str,
+    tree_oid: String,
+    staged_key: String,
+    workflow_path: String,
+    workflow_name: String,
+    workflow_revision: String,
+    run_id: u64,
+    timestamp_epoch_secs: u64,
+    failed_nodes: Vec<PreCommitFailedNodeJson>,
+    replay_hint: String,
 }
 
 #[derive(Debug, Serialize)]
@@ -131,6 +304,10 @@ struct PreCommitWorkflowRunReport {
     cache_hits: usize,
     elapsed_ms: u64,
     failed_nodes: Vec<PreCommitFailedNodeJson>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    receipt_path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    incident_path: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -156,6 +333,36 @@ struct PreCommitInstallReport {
     installed: bool,
 }
 
+#[derive(Debug, Serialize)]
+struct HygieneViolationJson {
+    rule: String,
+    path: String,
+    line: usize,
+    message: String,
+}
+
+#[derive(Debug, Serialize)]
+struct PreCommitHygieneReport {
+    schema: &'static str,
+    status: &'static str,
+    staged_count: usize,
+    violations: Vec<HygieneViolationJson>,
+}
+
+#[derive(Debug, Serialize)]
+struct PreCommitVerifyReceiptReport {
+    schema: &'static str,
+    verified: bool,
+    tree_oid: String,
+    receipt_path: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    age_secs: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reason: Option<String>,
+    passed_nodes: Vec<String>,
+    skipped_nodes: Vec<String>,
+}
+
 /// Execute `lattice pre-commit`.
 #[must_use]
 pub async fn run_pre_commit(args: &PreCommitCommandArgs) -> ExitCode {
@@ -175,6 +382,16 @@ pub async fn run_pre_commit(args: &PreCommitCommandArgs) -> ExitCode {
 }
 
 async fn run_pre_commit_inner(args: &PreCommitCommandArgs) -> Result<bool, String> {
+    if let Some(subcommand) = &args.subcommand {
+        return match subcommand {
+            PreCommitSubcommand::Classify(sub) => run_classify(sub, args.repo.as_deref()),
+            PreCommitSubcommand::Hygiene(sub) => run_hygiene(sub, args.repo.as_deref(), args.json),
+            PreCommitSubcommand::VerifyReceipt(sub) => {
+                run_verify_receipt(sub, args.repo.as_deref(), args.cache_dir.as_deref(), args.json)
+            }
+        };
+    }
+
     let started = Instant::now();
     let repo_root = resolve_repo_root(args.repo.as_deref())?;
 
@@ -185,6 +402,7 @@ async fn run_pre_commit_inner(args: &PreCommitCommandArgs) -> Result<bool, Strin
 
     let workflow_dirs = normalized_workflow_dirs(&args.workflow_dirs);
     let strict = !args.no_strict;
+    let run_sim = !args.no_sim;
     let staged_files = list_staged_files(&repo_root)?;
 
     let mut target_workflows: BTreeSet<String> = BTreeSet::new();
@@ -266,6 +484,9 @@ async fn run_pre_commit_inner(args: &PreCommitCommandArgs) -> Result<bool, Strin
                     warning_count: 0,
                     error: Some(format!("helper Nickel evaluation failed: {err}")),
                     diagnostics: Vec::new(),
+                    sim_scenarios_run: None,
+                    sim_deadlocked_scenarios: None,
+                    plan_waves: None,
                 });
             }
         }
@@ -278,7 +499,7 @@ async fn run_pre_commit_inner(args: &PreCommitCommandArgs) -> Result<bool, Strin
                 _ => load_workflow_from_nickel_source(src),
             };
             let report = match workflow_result {
-                Ok(workflow) => evaluate_loaded_workflow(rel, &workflow, strict),
+                Ok(workflow) => evaluate_loaded_workflow(rel, &workflow, strict, run_sim),
                 Err(error) => PreCommitFileReport {
                     rel_path: rel.clone(),
                     workflow_name: None,
@@ -288,6 +509,9 @@ async fn run_pre_commit_inner(args: &PreCommitCommandArgs) -> Result<bool, Strin
                     warning_count: 0,
                     error: Some(error),
                     diagnostics: Vec::new(),
+                    sim_scenarios_run: None,
+                    sim_deadlocked_scenarios: None,
+                    plan_waves: None,
                 },
             };
             file_reports.push(report);
@@ -305,7 +529,7 @@ async fn run_pre_commit_inner(args: &PreCommitCommandArgs) -> Result<bool, Strin
         && !recursion_active
         && let Some(wf_path) = resolve_pre_commit_workflow_path(&repo_root, args.workflow.as_deref())?
     {
-        Some(execute_pre_commit_workflow(&repo_root, &wf_path, &staged_files, args, strict).await?)
+        Some(execute_pre_commit_workflow(&repo_root, &wf_path, &staged_files, args, strict, run_sim).await?)
     } else {
         None
     };
@@ -374,7 +598,12 @@ fn resolve_pre_commit_cache_dir(repo_root: &Path, explicit: Option<&Path>) -> Re
     Ok(if path.is_absolute() { path } else { repo_root.join(path) })
 }
 
-fn compute_staged_index_key(repo_root: &Path) -> Result<String, String> {
+struct StagedIndexIdentity {
+    tree_oid: String,
+    staged_key: String,
+}
+
+fn compute_staged_index_identity(repo_root: &Path) -> Result<StagedIndexIdentity, String> {
     let head_out = Command::new("git")
         .arg("-C")
         .arg(repo_root)
@@ -398,13 +627,57 @@ fn compute_staged_index_key(repo_root: &Path) -> Result<String, String> {
             String::from_utf8_lossy(&tree_out.stderr).trim()
         ));
     }
-    let tree = String::from_utf8_lossy(&tree_out.stdout).trim().to_owned();
-    Ok(format!("{head}:{tree}"))
+    let tree_oid = String::from_utf8_lossy(&tree_out.stdout).trim().to_owned();
+    let staged_key = format!("{head}:{tree_oid}");
+    Ok(StagedIndexIdentity { tree_oid, staged_key })
 }
 
-fn inject_pre_commit_shell_context(workflow: &mut Workflow, repo_root: &Path, staged_key: &str) {
+fn split_scope_paths(scope: &str) -> Vec<String> {
+    let mut paths: BTreeSet<String> = BTreeSet::new();
+    for raw in scope.split(',') {
+        let trimmed = raw.trim().trim_start_matches("./").trim_end_matches('/');
+        if !trimmed.is_empty() {
+            paths.insert(trimmed.to_owned());
+        }
+    }
+    paths.into_iter().collect()
+}
+
+fn compute_subtree_digest(repo_root: &Path, paths: &[String]) -> Result<String, String> {
+    let mut cmd = Command::new("git");
+    cmd.arg("-C").arg(repo_root).args(["ls-files", "--stage", "-z", "--"]);
+    for path in paths {
+        cmd.arg(path);
+    }
+    let out = cmd
+        .output()
+        .map_err(|error| format!("failed to run git ls-files --stage -z: {error}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "git ls-files --stage -z failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"lattice.pre-commit.subtree.v1\0");
+    for path in paths {
+        hasher.update(path.as_bytes());
+        hasher.update(b"\0");
+    }
+    hasher.update(b"\x1f");
+    hasher.update(&out.stdout);
+    Ok(hasher.finalize().to_hex().to_string())
+}
+
+fn inject_pre_commit_shell_context(
+    workflow: &mut Workflow,
+    repo_root: &Path,
+    staged_key: &str,
+    fix_mode: bool,
+) -> Result<(), String> {
     let repo_str = repo_root.display().to_string();
     let node_ids: Vec<_> = workflow.graph.nodes().map(|n| n.id).collect();
+    let mut subtree_cache: HashMap<String, String> = HashMap::new();
     for node_id in node_ids {
         if let Some(NodeConfig::Shell {
             command,
@@ -414,9 +687,32 @@ fn inject_pre_commit_shell_context(workflow: &mut Workflow, repo_root: &Path, st
             pipe_stdin,
         }) = workflow.node_config(node_id).cloned()
         {
+            let node_staged_key = match env.get(PRE_COMMIT_CACHE_SCOPE_ENV).cloned() {
+                Some(scope) if !scope.trim().is_empty() => {
+                    let scope_paths = split_scope_paths(&scope);
+                    if scope_paths.is_empty() {
+                        staged_key.to_owned()
+                    } else {
+                        let canonical_scope = scope_paths.join(",");
+                        let digest = match subtree_cache.get(&canonical_scope) {
+                            Some(cached) => cached.clone(),
+                            None => {
+                                let computed = compute_subtree_digest(repo_root, &scope_paths)?;
+                                subtree_cache.insert(canonical_scope, computed.clone());
+                                computed
+                            }
+                        };
+                        format!("subtree:{digest}")
+                    }
+                }
+                _ => staged_key.to_owned(),
+            };
             env.insert(PRE_COMMIT_ACTIVE_ENV.to_owned(), "1".to_owned());
             env.insert(PRE_COMMIT_REPO_ENV.to_owned(), repo_str.clone());
-            env.insert(PRE_COMMIT_STAGED_KEY_ENV.to_owned(), staged_key.to_owned());
+            env.insert(PRE_COMMIT_STAGED_KEY_ENV.to_owned(), node_staged_key);
+            if fix_mode {
+                env.insert(PRE_COMMIT_FIX_ENV.to_owned(), "1".to_owned());
+            }
             let effective_cwd = cwd.or_else(|| Some(repo_str.clone()));
             workflow.set_node_config(node_id, NodeConfig::Shell {
                 command,
@@ -427,6 +723,37 @@ fn inject_pre_commit_shell_context(workflow: &mut Workflow, repo_root: &Path, st
             });
         }
     }
+    Ok(())
+}
+
+fn current_epoch_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_secs())
+        .unwrap_or(0)
+}
+
+fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|error| format!("failed to create directory {}: {error}", parent.display()))?;
+    }
+    let bytes = serde_json::to_vec_pretty(value)
+        .map_err(|error| format!("failed to serialize JSON for {}: {error}", path.display()))?;
+    static ATOMIC_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = ATOMIC_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp_name = format!(
+        ".{}.tmp.{}.{}",
+        path.file_name().and_then(|n| n.to_str()).unwrap_or("file"),
+        std::process::id(),
+        seq
+    );
+    let tmp_path = path.with_file_name(tmp_name);
+    fs::write(&tmp_path, &bytes)
+        .map_err(|error| format!("failed to write {}: {error}", tmp_path.display()))?;
+    fs::rename(&tmp_path, path)
+        .map_err(|error| format!("failed to rename {} to {}: {error}", tmp_path.display(), path.display()))?;
+    Ok(())
 }
 
 async fn execute_pre_commit_workflow(
@@ -435,6 +762,7 @@ async fn execute_pre_commit_workflow(
     staged_files: &[String],
     args: &PreCommitCommandArgs,
     strict: bool,
+    run_sim: bool,
 ) -> Result<PreCommitWorkflowRunReport, String> {
     let started = Instant::now();
     let rel_display = workflow_path
@@ -458,7 +786,7 @@ async fn execute_pre_commit_workflow(
         load_workflow_from_nickel_file(workflow_path)?
     };
 
-    let check = evaluate_loaded_workflow(&rel_display, &workflow, strict);
+    let check = evaluate_loaded_workflow(&rel_display, &workflow, strict, run_sim);
     if !check.passed {
         let detail = check
             .diagnostics
@@ -469,8 +797,12 @@ async fn execute_pre_commit_workflow(
         return Err(format!("pre-commit workflow {rel_display} failed static validation: {detail}"));
     }
 
-    let staged_key = compute_staged_index_key(repo_root)?;
-    inject_pre_commit_shell_context(&mut workflow, repo_root, &staged_key);
+    // Compute workflow revision BEFORE injecting dynamic shell env so `verify-receipt` can
+    // deterministically compare against the unmodified on-disk workflow file.
+    let raw_workflow_revision = check.workflow_revision.unwrap_or_default();
+
+    let staged_identity = compute_staged_index_identity(repo_root)?;
+    inject_pre_commit_shell_context(&mut workflow, repo_root, &staged_identity.staged_key, args.fix)?;
 
     let cache_dir = resolve_pre_commit_cache_dir(repo_root, args.cache_dir.as_deref())?;
     fs::create_dir_all(&cache_dir)
@@ -483,7 +815,8 @@ async fn execute_pre_commit_workflow(
 
     let mut local_roots = BTreeMap::new();
     local_roots.insert("repo".to_owned(), repo_root.to_path_buf());
-    let authority_provider = LocalExactWorkflowAuthorityProvider::for_workflow_with_roots(&workflow, run_id, local_roots.clone())?;
+    let authority_provider =
+        LocalExactWorkflowAuthorityProvider::for_workflow_with_roots(&workflow, run_id, local_roots.clone())?;
     let authority = authority_provider
         .load(run_id, Some(store.clone()))
         .map_err(|error| format!("failed to load pre-commit local authority: {error}"))?;
@@ -519,12 +852,20 @@ async fn execute_pre_commit_workflow(
     let mut nodes_skipped = 0usize;
     let mut nodes_failed = 0usize;
     let mut cache_hits = 0usize;
+    let mut passed_nodes = Vec::new();
+    let mut skipped_nodes = Vec::new();
     let mut failed_nodes = Vec::new();
 
     for step in &outcome.results {
+        let label = workflow
+            .graph
+            .node(step.node_id)
+            .map(|n| n.label.clone())
+            .unwrap_or_else(|| format!("node-{}", step.node_id.0));
         match &step.status {
             NodeStatus::Completed { outputs, cached, .. } => {
                 nodes_completed += 1;
+                passed_nodes.push(label);
                 if *cached {
                     cache_hits += 1;
                 } else if !args.no_cache {
@@ -533,14 +874,10 @@ async fn execute_pre_commit_workflow(
             }
             NodeStatus::Skipped => {
                 nodes_skipped += 1;
+                skipped_nodes.push(label);
             }
             NodeStatus::Failed { error, .. } => {
                 nodes_failed += 1;
-                let label = workflow
-                    .graph
-                    .node(step.node_id)
-                    .map(|n| n.label.clone())
-                    .unwrap_or_else(|| format!("node-{}", step.node_id.0));
                 failed_nodes.push(PreCommitFailedNodeJson {
                     node_id: step.node_id.0,
                     label,
@@ -549,11 +886,6 @@ async fn execute_pre_commit_workflow(
             }
             NodeStatus::Pending | NodeStatus::Running => {
                 nodes_failed += 1;
-                let label = workflow
-                    .graph
-                    .node(step.node_id)
-                    .map(|n| n.label.clone())
-                    .unwrap_or_else(|| format!("node-{}", step.node_id.0));
                 failed_nodes.push(PreCommitFailedNodeJson {
                     node_id: step.node_id.0,
                     label,
@@ -564,6 +896,44 @@ async fn execute_pre_commit_workflow(
     }
 
     let succeeded = nodes_failed == 0 && outcome.suspension.is_none();
+    let now_secs = current_epoch_secs();
+    let mut receipt_path_str = None;
+    let mut incident_path_str = None;
+
+    if succeeded {
+        let receipt_path = cache_dir
+            .join("receipts")
+            .join(format!("{}.json", staged_identity.tree_oid));
+        let receipt = PreCommitReceipt {
+            schema: PRE_COMMIT_RECEIPT_SCHEMA.to_owned(),
+            tree_oid: staged_identity.tree_oid,
+            workflow_path: rel_display.clone(),
+            workflow_revision: raw_workflow_revision,
+            succeeded: true,
+            passed_nodes,
+            skipped_nodes,
+            timestamp_epoch_secs: now_secs,
+        };
+        write_json_atomic(&receipt_path, &receipt)?;
+        receipt_path_str = Some(receipt_path.display().to_string());
+    } else {
+        let incident_path = cache_dir.join("incidents").join("last-failure.json");
+        let incident = PreCommitIncidentReport {
+            schema: PRE_COMMIT_INCIDENT_SCHEMA,
+            tree_oid: staged_identity.tree_oid,
+            staged_key: staged_identity.staged_key,
+            workflow_path: rel_display.clone(),
+            workflow_name: workflow.meta.name.clone(),
+            workflow_revision: raw_workflow_revision,
+            run_id: run_id.0,
+            timestamp_epoch_secs: now_secs,
+            failed_nodes: failed_nodes.clone(),
+            replay_hint: format!("lattice pre-commit --no-cache --workflow {rel_display}"),
+        };
+        write_json_atomic(&incident_path, &incident)?;
+        incident_path_str = Some(incident_path.display().to_string());
+    }
+
     Ok(PreCommitWorkflowRunReport {
         path: rel_display,
         workflow_name: workflow.meta.name.clone(),
@@ -575,6 +945,8 @@ async fn execute_pre_commit_workflow(
         cache_hits,
         elapsed_ms: elapsed_millis(started),
         failed_nodes,
+        receipt_path: receipt_path_str,
+        incident_path: incident_path_str,
     })
 }
 
@@ -582,6 +954,7 @@ fn evaluate_loaded_workflow(
     rel_path: &str,
     workflow: &crate::engine::workflow::Workflow,
     strict: bool,
+    run_sim: bool,
 ) -> PreCommitFileReport {
     let validation_diags = validate_workflow(workflow);
     let lint_report = lint_workflow_with_options(workflow, LintOptions { strict });
@@ -622,6 +995,51 @@ fn evaluate_loaded_workflow(
         push_diag(diag.severity, format!("{:?}", diag.code), diag.message.clone());
     }
 
+    let mut sim_scenarios_run = None;
+    let mut sim_deadlocked_scenarios = None;
+    let mut plan_waves = None;
+
+    if run_sim {
+        let plan = explain_workflow_plan(workflow);
+        plan_waves = Some(plan.waves.len());
+        if plan.has_cycle {
+            push_diag(
+                DiagnosticSeverity::Fatal,
+                "PlanCycle".to_owned(),
+                "workflow execution plan detected a dependency cycle".to_owned(),
+            );
+        }
+
+        let sim = simulate_workflow(
+            workflow,
+            SimulationMode::AllBranches {
+                max_scenarios: DEFAULT_MAX_SCENARIOS,
+            },
+        );
+        sim_scenarios_run = Some(sim.scenarios_run);
+        sim_deadlocked_scenarios = Some(sim.deadlocked_scenarios);
+        if sim.deadlocked_scenarios > 0 {
+            let deadlocked_nodes: BTreeSet<String> = sim
+                .scenarios
+                .iter()
+                .flat_map(|scenario| scenario.deadlocked_nodes.iter().cloned())
+                .collect();
+            let node_summary = if deadlocked_nodes.is_empty() {
+                "unknown".to_owned()
+            } else {
+                deadlocked_nodes.into_iter().collect::<Vec<_>>().join(", ")
+            };
+            push_diag(
+                DiagnosticSeverity::Fatal,
+                "SimDeadlock".to_owned(),
+                format!(
+                    "exhaustive branch simulation found {} deadlocked scenario(s) out of {} (deadlocked nodes: {node_summary})",
+                    sim.deadlocked_scenarios, sim.scenarios_run
+                ),
+            );
+        }
+    }
+
     let passed = fatal_count == 0 && lint_report.passed;
     PreCommitFileReport {
         rel_path: rel_path.to_owned(),
@@ -632,7 +1050,671 @@ fn evaluate_loaded_workflow(
         warning_count,
         error: None,
         diagnostics,
+        sim_scenarios_run,
+        sim_deadlocked_scenarios,
+        plan_waves,
     }
+}
+
+fn parse_key_value_arg<'a>(raw: &'a str, flag_name: &str) -> Result<(&'a str, &'a str), String> {
+    let Some((key, value)) = raw.split_once('=') else {
+        return Err(format!("invalid {flag_name} '{raw}': expected NAME=VALUE"));
+    };
+    let key = key.trim();
+    if key.is_empty() {
+        return Err(format!("invalid {flag_name} '{raw}': name must not be empty"));
+    }
+    Ok((key, value))
+}
+
+fn path_matches_classify_clause(path: &str, clause: &str) -> bool {
+    let clause = clause.trim();
+    if clause.is_empty() {
+        return false;
+    }
+    if let Some((prefix, raw_suffix)) = clause.split_once(':') {
+        let suffix = raw_suffix.strip_prefix('*').unwrap_or(raw_suffix);
+        let prefix_ok = prefix.is_empty() || path.starts_with(prefix);
+        let suffix_ok = suffix.is_empty() || path.ends_with(suffix);
+        return prefix_ok && suffix_ok;
+    }
+    if let Some(suffix) = clause.strip_prefix('*') {
+        return path.ends_with(suffix);
+    }
+    if clause.ends_with('/') {
+        return path.starts_with(clause);
+    }
+    path == clause || path.starts_with(&format!("{clause}/"))
+}
+
+fn path_matches_classify_spec(path: &str, spec: &str) -> bool {
+    spec.split(',').any(|clause| path_matches_classify_clause(path, clause))
+}
+
+fn run_classify(args: &PreCommitClassifyArgs, fallback_repo: Option<&Path>) -> Result<bool, String> {
+    let repo_root = resolve_repo_root(args.repo.as_deref().or(fallback_repo))?;
+    let staged_files = list_staged_files(&repo_root)?;
+
+    let mut output = serde_json::Map::new();
+    output.insert(
+        "staged_count".to_owned(),
+        serde_json::Value::Number(serde_json::Number::from(staged_files.len())),
+    );
+
+    for raw_rule in &args.rules {
+        let (name, spec) = parse_key_value_arg(raw_rule, "--rule")?;
+        if spec.trim().is_empty() {
+            return Err(format!("invalid --rule '{raw_rule}': spec must not be empty"));
+        }
+        let key = match name.strip_prefix("has_") {
+            Some(stripped) if !stripped.is_empty() => format!("has_{stripped}"),
+            _ => format!("has_{name}"),
+        };
+        let matched = staged_files.iter().any(|path| path_matches_classify_spec(path, spec));
+        output.insert(key, serde_json::Value::Bool(matched));
+    }
+
+    let mut subtrees = serde_json::Map::new();
+    for raw_subtree in &args.subtrees {
+        let (name, dir_spec) = parse_key_value_arg(raw_subtree, "--subtree")?;
+        let scope_paths = split_scope_paths(dir_spec);
+        if scope_paths.is_empty() {
+            return Err(format!("invalid --subtree '{raw_subtree}': directory must not be empty"));
+        }
+        let digest = compute_subtree_digest(&repo_root, &scope_paths)?;
+        subtrees.insert(name.to_owned(), serde_json::Value::String(digest));
+    }
+    output.insert("subtrees".to_owned(), serde_json::Value::Object(subtrees));
+
+    let text = serde_json::to_string(&serde_json::Value::Object(output))
+        .map_err(|error| format!("failed to serialize classify JSON: {error}"))?;
+    println!("{text}");
+    Ok(true)
+}
+
+fn is_binary_extension(rel_path: &str) -> bool {
+    const BINARY_EXTS: &[&str] = &[
+        "png", "jpg", "jpeg", "webp", "gif", "ico", "pdf", "wasm", "gz", "zst", "zip", "xlsx",
+        "tar", "xz", "bz2", "7z", "woff", "woff2", "ttf", "otf", "mp4", "mov", "exe", "dll", "so",
+        "dylib", "a", "o", "rlib",
+    ];
+    Path::new(rel_path)
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| BINARY_EXTS.iter().any(|b| ext.eq_ignore_ascii_case(b)))
+}
+
+fn is_excluded_path(rel_path: &str, exclude_paths: &[String]) -> bool {
+    exclude_paths.iter().any(|raw| {
+        let prefix = raw.trim().trim_start_matches("./");
+        if prefix.is_empty() {
+            return false;
+        }
+        if prefix.ends_with('/') {
+            rel_path.starts_with(prefix)
+        } else {
+            rel_path == prefix || rel_path.starts_with(&format!("{prefix}/"))
+        }
+    })
+}
+
+fn read_staged_blob_bytes(repo_root: &Path, rel_path: &str) -> Result<Vec<u8>, String> {
+    let spec = format!(":{rel_path}");
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(repo_root)
+        .args(["show", &spec])
+        .output()
+        .map_err(|error| format!("failed to read staged blob {rel_path}: {error}"))?;
+    if !output.status.success() {
+        return Err(format!(
+            "git show {spec} failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    Ok(output.stdout)
+}
+
+fn compile_hygiene_regex(label: &str, pattern: &str) -> Result<Regex, String> {
+    Regex::new(pattern).map_err(|error| format!("invalid regex for '{label}': {error}"))
+}
+
+fn scan_hygiene_blob(
+    rel_path: &str,
+    text: &str,
+    host_path_re: Option<&Regex>,
+    pem_re: Option<&Regex>,
+    akia_re: Option<&Regex>,
+    ban_lock_ssh: bool,
+    custom_regexes: &[(String, Regex)],
+    violations: &mut Vec<HygieneViolationJson>,
+) {
+    let is_cargo_lock = rel_path == "Cargo.lock" || rel_path.ends_with("/Cargo.lock");
+    let mut custom_matched_on_line = vec![false; custom_regexes.len()];
+
+    for (idx, line) in text.lines().enumerate() {
+        let line_no = idx + 1;
+        if ban_lock_ssh && is_cargo_lock && (line.contains("ssh://") || line.contains("git@")) {
+            violations.push(HygieneViolationJson {
+                rule: "ban-lock-ssh".to_owned(),
+                path: rel_path.to_owned(),
+                line: line_no,
+                message: "forbidden ssh:// or git@ dependency URL in Cargo.lock".to_owned(),
+            });
+        }
+        if let Some(re) = pem_re
+            && re.is_match(line)
+        {
+            violations.push(HygieneViolationJson {
+                rule: "ban-secrets".to_owned(),
+                path: rel_path.to_owned(),
+                line: line_no,
+                message: "forbidden PEM private-key marker".to_owned(),
+            });
+        }
+        if let Some(re) = akia_re
+            && re.is_match(line)
+        {
+            violations.push(HygieneViolationJson {
+                rule: "ban-secrets".to_owned(),
+                path: rel_path.to_owned(),
+                line: line_no,
+                message: "forbidden AWS AKIA access key marker".to_owned(),
+            });
+        }
+        if let Some(re) = host_path_re
+            && re.is_match(line)
+        {
+            violations.push(HygieneViolationJson {
+                rule: "ban-host-paths".to_owned(),
+                path: rel_path.to_owned(),
+                line: line_no,
+                message: "forbidden host user-directory absolute path literal".to_owned(),
+            });
+        }
+        for (rule_idx, (label, re)) in custom_regexes.iter().enumerate() {
+            if re.is_match(line) {
+                custom_matched_on_line[rule_idx] = true;
+                violations.push(HygieneViolationJson {
+                    rule: format!("ban-regex:{label}"),
+                    path: rel_path.to_owned(),
+                    line: line_no,
+                    message: format!("matched forbidden pattern '{label}'"),
+                });
+            }
+        }
+    }
+
+    for (rule_idx, (label, re)) in custom_regexes.iter().enumerate() {
+        if !custom_matched_on_line[rule_idx] && re.is_match(text) {
+            violations.push(HygieneViolationJson {
+                rule: format!("ban-regex:{label}"),
+                path: rel_path.to_owned(),
+                line: 1,
+                message: format!("matched forbidden multiline pattern '{label}'"),
+            });
+        }
+    }
+}
+
+fn parse_hunk_new_start(header: &str) -> Option<usize> {
+    let plus_pos = header.find('+')?;
+    let after_plus = &header[plus_pos + 1..];
+    let num_end = after_plus
+        .find(|ch: char| !ch.is_ascii_digit())
+        .unwrap_or(after_plus.len());
+    after_plus[..num_end].parse::<usize>().ok()
+}
+
+fn scan_diff_ratchet(
+    repo_root: &Path,
+    prefix: &str,
+    check_clippy: bool,
+    check_unsafe: bool,
+    clippy_re: &Regex,
+    unsafe_re: &Regex,
+    exclude_paths: &[String],
+    violations: &mut Vec<HygieneViolationJson>,
+) -> Result<(), String> {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(repo_root)
+        .args(["diff", "--cached", "-U0", "--", prefix])
+        .output()
+        .map_err(|error| format!("failed to run git diff --cached for ratchet '{prefix}': {error}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "git diff --cached -- {prefix} failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    let diff = String::from_utf8_lossy(&out.stdout);
+    let mut current_file = String::new();
+    let mut current_line = 0usize;
+
+    for raw_line in diff.lines() {
+        if let Some(path) = raw_line.strip_prefix("+++ b/") {
+            current_file = path.to_owned();
+            current_line = 0;
+            continue;
+        }
+        if raw_line.starts_with("@@ ") {
+            current_line = parse_hunk_new_start(raw_line).unwrap_or(1);
+            continue;
+        }
+        if let Some(added) = raw_line.strip_prefix('+')
+            && !raw_line.starts_with("+++")
+        {
+            let line_no = current_line.max(1);
+            current_line = current_line.saturating_add(1);
+            if current_file.is_empty() || is_excluded_path(&current_file, exclude_paths) {
+                continue;
+            }
+            let trimmed = added.trim_start();
+            if trimmed.starts_with("//") {
+                continue;
+            }
+            if check_clippy && clippy_re.is_match(added) {
+                violations.push(HygieneViolationJson {
+                    rule: "ratchet-allow-clippy".to_owned(),
+                    path: current_file.clone(),
+                    line: line_no,
+                    message: format!("new clippy allow suppression: {trimmed}"),
+                });
+            }
+            if check_unsafe && unsafe_re.is_match(added) {
+                violations.push(HygieneViolationJson {
+                    rule: "ratchet-unsafe".to_owned(),
+                    path: current_file.clone(),
+                    line: line_no,
+                    message: format!("new unsafe block/item: {trimmed}"),
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
+fn run_hygiene(
+    args: &PreCommitHygieneArgs,
+    fallback_repo: Option<&Path>,
+    parent_json: bool,
+) -> Result<bool, String> {
+    let as_json = args.json || parent_json;
+    let repo_root = resolve_repo_root(args.repo.as_deref().or(fallback_repo))?;
+    let staged_files = list_staged_files(&repo_root)?;
+
+    let host_path_re = if args.ban_host_paths {
+        Some(compile_hygiene_regex(
+            "ban-host-paths",
+            concat!("/", "home", "/[A-Za-z0-9._-]+|/", "Users", "/[A-Za-z0-9._-]+"),
+        )?)
+    } else {
+        None
+    };
+    let pem_re = if args.ban_secrets {
+        Some(compile_hygiene_regex(
+            "ban-secrets:pem",
+            concat!("-----BEGIN [A-Z0-9 ]*", "PRIVATE KEY-----"),
+        )?)
+    } else {
+        None
+    };
+    let akia_re = if args.ban_secrets {
+        Some(compile_hygiene_regex(
+            "ban-secrets:akia",
+            concat!("(?:^|[^A-Za-z0-9])", "AKIA", "[0-9A-Z]{16}(?:[^A-Za-z0-9]|$)"),
+        )?)
+    } else {
+        None
+    };
+
+    let mut custom_regexes = Vec::with_capacity(args.ban_regex.len());
+    for raw in &args.ban_regex {
+        let (label, pattern) = parse_key_value_arg(raw, "--ban-regex")?;
+        if pattern.is_empty() {
+            return Err(format!("invalid --ban-regex '{raw}': regex pattern must not be empty"));
+        }
+        custom_regexes.push((label.to_owned(), compile_hygiene_regex(label, pattern)?));
+    }
+
+    let mut violations = Vec::new();
+    let needs_blob_scan =
+        args.ban_host_paths || args.ban_lock_ssh || args.ban_secrets || !custom_regexes.is_empty();
+
+    if needs_blob_scan {
+        for rel in &staged_files {
+            if is_excluded_path(rel, &args.exclude_paths) || is_binary_extension(rel) {
+                continue;
+            }
+            let bytes = read_staged_blob_bytes(&repo_root, rel)?;
+            if bytes.contains(&0) {
+                continue;
+            }
+            let text = String::from_utf8_lossy(&bytes);
+            scan_hygiene_blob(
+                rel,
+                &text,
+                host_path_re.as_ref(),
+                pem_re.as_ref(),
+                akia_re.as_ref(),
+                args.ban_lock_ssh,
+                &custom_regexes,
+                &mut violations,
+            );
+        }
+    }
+
+    let mut ratchet_prefixes: BTreeMap<String, (bool, bool)> = BTreeMap::new();
+    for prefix in &args.ratchet_allow_clippy {
+        let cleaned = prefix.trim().trim_start_matches("./").to_owned();
+        if !cleaned.is_empty() {
+            ratchet_prefixes.entry(cleaned).or_insert((false, false)).0 = true;
+        }
+    }
+    for prefix in &args.ratchet_unsafe {
+        let cleaned = prefix.trim().trim_start_matches("./").to_owned();
+        if !cleaned.is_empty() {
+            ratchet_prefixes.entry(cleaned).or_insert((false, false)).1 = true;
+        }
+    }
+
+    if !ratchet_prefixes.is_empty() {
+        let clippy_re = compile_hygiene_regex("ratchet-allow-clippy", r"#!?\[allow\s*\(\s*clippy::")?;
+        let unsafe_re = compile_hygiene_regex("ratchet-unsafe", r"\bunsafe\s*(\{|fn\b|impl\b)")?;
+        for (prefix, (check_clippy, check_unsafe)) in &ratchet_prefixes {
+            scan_diff_ratchet(
+                &repo_root,
+                prefix,
+                *check_clippy,
+                *check_unsafe,
+                &clippy_re,
+                &unsafe_re,
+                &args.exclude_paths,
+                &mut violations,
+            )?;
+        }
+    }
+
+    let passed = violations.is_empty();
+    for violation in &violations {
+        eprintln!(
+            "lattice pre-commit hygiene [FAIL] {}:{} [{}]: {}",
+            violation.path, violation.line, violation.rule, violation.message
+        );
+    }
+
+    if as_json {
+        let report = PreCommitHygieneReport {
+            schema: PRE_COMMIT_HYGIENE_SCHEMA,
+            status: if passed { "pass" } else { "fail" },
+            staged_count: staged_files.len(),
+            violations,
+        };
+        let text = serde_json::to_string_pretty(&report)
+            .map_err(|error| format!("failed to serialize hygiene JSON: {error}"))?;
+        println!("{text}");
+    } else if passed {
+        println!(
+            "lattice pre-commit hygiene: PASS ({} staged file(s))",
+            staged_files.len()
+        );
+    }
+
+    Ok(passed)
+}
+
+fn resolve_head_tree_oid(repo_root: &Path, explicit: Option<&str>) -> Result<String, String> {
+    if let Some(tree) = explicit {
+        let trimmed = tree.trim();
+        if trimmed.is_empty()
+            || trimmed.contains('/')
+            || trimmed.contains('\\')
+            || trimmed.contains("..")
+            || !trimmed.chars().all(|c| c.is_ascii_hexdigit())
+        {
+            return Err(format!("invalid --tree OID '{tree}'"));
+        }
+        return Ok(trimmed.to_owned());
+    }
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(repo_root)
+        .args(["rev-parse", "--verify", "HEAD^{tree}"])
+        .output()
+        .map_err(|error| format!("failed to resolve HEAD^{{tree}}: {error}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "git rev-parse HEAD^{{tree}} failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned())
+}
+
+fn emit_verify_receipt_report(as_json: bool, report: &PreCommitVerifyReceiptReport) -> Result<(), String> {
+    if as_json {
+        let text = serde_json::to_string_pretty(report)
+            .map_err(|error| format!("failed to serialize verify-receipt JSON: {error}"))?;
+        println!("{text}");
+        return Ok(());
+    }
+    if report.verified {
+        println!(
+            "lattice pre-commit verify-receipt: PASS (tree={}, age={}s, passed_nodes={})",
+            report.tree_oid,
+            report.age_secs.unwrap_or(0),
+            report.passed_nodes.len()
+        );
+    } else {
+        eprintln!(
+            "lattice pre-commit verify-receipt: FAIL (tree={}): {}",
+            report.tree_oid,
+            report.reason.as_deref().unwrap_or("receipt verification failed")
+        );
+    }
+    Ok(())
+}
+
+fn verify_receipt_failure(
+    as_json: bool,
+    tree_oid: String,
+    receipt_path: &Path,
+    age_secs: Option<u64>,
+    passed_nodes: Vec<String>,
+    skipped_nodes: Vec<String>,
+    reason: String,
+) -> Result<bool, String> {
+    let report = PreCommitVerifyReceiptReport {
+        schema: PRE_COMMIT_VERIFY_RECEIPT_SCHEMA,
+        verified: false,
+        tree_oid,
+        receipt_path: receipt_path.display().to_string(),
+        age_secs,
+        reason: Some(reason),
+        passed_nodes,
+        skipped_nodes,
+    };
+    emit_verify_receipt_report(as_json, &report)?;
+    Ok(false)
+}
+
+fn run_verify_receipt(
+    args: &PreCommitVerifyReceiptArgs,
+    fallback_repo: Option<&Path>,
+    fallback_cache_dir: Option<&Path>,
+    parent_json: bool,
+) -> Result<bool, String> {
+    let as_json = args.json || parent_json;
+    let repo_root = resolve_repo_root(args.repo.as_deref().or(fallback_repo))?;
+    let tree_oid = resolve_head_tree_oid(&repo_root, args.tree.as_deref())?;
+    let cache_dir = resolve_pre_commit_cache_dir(&repo_root, args.cache_dir.as_deref().or(fallback_cache_dir))?;
+    let receipt_path = cache_dir.join("receipts").join(format!("{tree_oid}.json"));
+
+    if !receipt_path.is_file() {
+        return verify_receipt_failure(
+            as_json,
+            tree_oid,
+            &receipt_path,
+            None,
+            Vec::new(),
+            Vec::new(),
+            format!("receipt not found at {}", receipt_path.display()),
+        );
+    }
+
+    let raw = match fs::read_to_string(&receipt_path) {
+        Ok(text) => text,
+        Err(error) => {
+            return verify_receipt_failure(
+                as_json,
+                tree_oid,
+                &receipt_path,
+                None,
+                Vec::new(),
+                Vec::new(),
+                format!("failed to read receipt: {error}"),
+            );
+        }
+    };
+    let receipt: PreCommitReceipt = match serde_json::from_str(&raw) {
+        Ok(parsed) => parsed,
+        Err(error) => {
+            return verify_receipt_failure(
+                as_json,
+                tree_oid,
+                &receipt_path,
+                None,
+                Vec::new(),
+                Vec::new(),
+                format!("invalid receipt JSON: {error}"),
+            );
+        }
+    };
+
+    if receipt.schema != PRE_COMMIT_RECEIPT_SCHEMA {
+        return verify_receipt_failure(
+            as_json,
+            tree_oid,
+            &receipt_path,
+            None,
+            receipt.passed_nodes,
+            receipt.skipped_nodes,
+            format!("unexpected receipt schema '{}'", receipt.schema),
+        );
+    }
+    if receipt.tree_oid != tree_oid {
+        return verify_receipt_failure(
+            as_json,
+            tree_oid,
+            &receipt_path,
+            None,
+            receipt.passed_nodes,
+            receipt.skipped_nodes,
+            format!("receipt tree_oid '{}' does not match requested tree", receipt.tree_oid),
+        );
+    }
+    if !receipt.succeeded {
+        return verify_receipt_failure(
+            as_json,
+            tree_oid,
+            &receipt_path,
+            None,
+            receipt.passed_nodes,
+            receipt.skipped_nodes,
+            "receipt indicates pre-commit workflow did not succeed".to_owned(),
+        );
+    }
+
+    let now_secs = current_epoch_secs();
+    if receipt.timestamp_epoch_secs > now_secs.saturating_add(RECEIPT_FUTURE_SKEW_SECS) {
+        return verify_receipt_failure(
+            as_json,
+            tree_oid,
+            &receipt_path,
+            None,
+            receipt.passed_nodes,
+            receipt.skipped_nodes,
+            "receipt timestamp is in the future".to_owned(),
+        );
+    }
+    let age_secs = now_secs.saturating_sub(receipt.timestamp_epoch_secs);
+    if age_secs > args.max_age_secs {
+        return verify_receipt_failure(
+            as_json,
+            tree_oid,
+            &receipt_path,
+            Some(age_secs),
+            receipt.passed_nodes,
+            receipt.skipped_nodes,
+            format!("receipt expired: age {}s exceeds max_age_secs {}s", age_secs, args.max_age_secs),
+        );
+    }
+
+    let wf_path = match &args.workflow {
+        Some(explicit) if explicit.is_absolute() => explicit.clone(),
+        Some(explicit) => repo_root.join(explicit),
+        None if !receipt.workflow_path.trim().is_empty() => repo_root.join(&receipt.workflow_path),
+        None => repo_root.join(DEFAULT_PRE_COMMIT_WORKFLOW),
+    };
+    let on_disk_wf = match load_workflow_from_nickel_file(&wf_path) {
+        Ok(wf) => wf,
+        Err(error) => {
+            return verify_receipt_failure(
+                as_json,
+                tree_oid,
+                &receipt_path,
+                Some(age_secs),
+                receipt.passed_nodes,
+                receipt.skipped_nodes,
+                format!("failed to load on-disk workflow {}: {error}", wf_path.display()),
+            );
+        }
+    };
+    let current_rev = workflow_revision(&on_disk_wf)
+        .map(|rev| rev.content_hash.as_str().to_owned())
+        .unwrap_or_default();
+    if current_rev.is_empty() || current_rev != receipt.workflow_revision {
+        return verify_receipt_failure(
+            as_json,
+            tree_oid,
+            &receipt_path,
+            Some(age_secs),
+            receipt.passed_nodes,
+            receipt.skipped_nodes,
+            format!(
+                "workflow_revision drift: receipt '{}' != on-disk '{}'",
+                receipt.workflow_revision, current_rev
+            ),
+        );
+    }
+
+    for gate in &args.gates {
+        if !receipt.passed_nodes.iter().any(|node| node == gate) {
+            return verify_receipt_failure(
+                as_json,
+                tree_oid,
+                &receipt_path,
+                Some(age_secs),
+                receipt.passed_nodes,
+                receipt.skipped_nodes,
+                format!("required gate '{gate}' not present in receipt passed_nodes"),
+            );
+        }
+    }
+
+    let report = PreCommitVerifyReceiptReport {
+        schema: PRE_COMMIT_VERIFY_RECEIPT_SCHEMA,
+        verified: true,
+        tree_oid,
+        receipt_path: receipt_path.display().to_string(),
+        age_secs: Some(age_secs),
+        reason: None,
+        passed_nodes: receipt.passed_nodes,
+        skipped_nodes: receipt.skipped_nodes,
+    };
+    emit_verify_receipt_report(as_json, &report)?;
+    Ok(true)
 }
 
 fn emit_report(as_json: bool, report: &PreCommitReport) -> Result<(), String> {
@@ -1149,5 +2231,50 @@ fi
             .expect("xtask exec preserved");
         assert!(vein_pos < lattice_pos && lattice_pos < exec_if_pos, "{first}");
         assert_eq!(first, merge_hook_content(Some(&first), block));
+    }
+
+    #[test]
+    fn classify_spec_supports_prefix_suffix_glob_and_comma_clauses() {
+        assert!(path_matches_classify_spec("workflows/pre-commit.ncl", "workflows/:.ncl"));
+        assert!(!path_matches_classify_spec("workflows/README.md", "workflows/:.ncl"));
+        assert!(path_matches_classify_spec("crates/core/src/lib.rs", "crates/core/src/:*.rs"));
+        assert!(path_matches_classify_spec("src/lib.rs", "*.rs"));
+        assert!(!path_matches_classify_spec("src/lib.toml", "*.rs"));
+        assert!(path_matches_classify_spec("tools/guest/src/main.rs", "tools/guest/"));
+        assert!(path_matches_classify_spec(
+            "crates/sec/src/a.rs",
+            "crates/core/src/sec:.rs,crates/sec/:.rs"
+        ));
+        assert!(path_matches_classify_spec(
+            "crates/core/src/sec.rs",
+            "crates/core/src/sec:.rs,crates/sec/:.rs"
+        ));
+        assert!(path_matches_classify_spec("src/pre_commit.rs", "src/pre_commit.rs"));
+        assert!(!path_matches_classify_spec("src/pre_commit.rs.bak", "src/pre_commit.rs"));
+    }
+
+    #[test]
+    fn split_scope_paths_normalizes_and_deduplicates() {
+        assert_eq!(
+            split_scope_paths(" ./crates/b/ , crates/a , crates/b "),
+            vec!["crates/a".to_owned(), "crates/b".to_owned()]
+        );
+    }
+
+    #[test]
+    fn excluded_path_matches_file_and_directory_prefixes() {
+        let excludes = vec!["tests/".to_owned(), "fixtures/legacy".to_owned()];
+        assert!(is_excluded_path("tests/unit.rs", &excludes));
+        assert!(is_excluded_path("fixtures/legacy", &excludes));
+        assert!(is_excluded_path("fixtures/legacy/a.rs", &excludes));
+        assert!(!is_excluded_path("fixtures/legacy_v2/a.rs", &excludes));
+        assert!(!is_excluded_path("src/lib.rs", &excludes));
+    }
+
+    #[test]
+    fn parse_hunk_new_start_handles_single_and_multi_line_hunks() {
+        assert_eq!(parse_hunk_new_start("@@ -10,0 +42,3 @@ fn foo()"), Some(42));
+        assert_eq!(parse_hunk_new_start("@@ -0,0 +1 @@"), Some(1));
+        assert_eq!(parse_hunk_new_start("invalid"), None);
     }
 }

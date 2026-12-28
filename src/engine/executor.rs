@@ -245,7 +245,17 @@ pub(super) fn node_execution_cache_key_with_expression_values(
     update_u64(&mut hasher, HASH_TAG_NODE_ID, node_id.0);
     update_node_config_hash(&mut hasher, config);
     update_secret_refs_hash(&mut hasher, credentials);
-    update_inputs_hash(&mut hasher, inputs);
+    let ignore_unpiped_trigger_inputs = matches!(
+        config,
+        NodeConfig::Shell {
+            pipe_stdin: false,
+            env,
+            ..
+        } if env.contains_key("LATTICE_CACHE_SCOPE")
+    );
+    if !ignore_unpiped_trigger_inputs {
+        update_inputs_hash(&mut hasher, inputs);
+    }
     update_expression_values_hash(&mut hasher, expression_values);
     ContentHash(*hasher.finalize().as_bytes())
 }

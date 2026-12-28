@@ -86,6 +86,7 @@ parking_lot = "0.12.5"
 reqwest = { version = "0.12.28", default-features = false, features = ["blocking", "json", "rustls-tls"] }
 
 redb = "3.1.1"
+regex = "1.13.1"
 content-identity-core = { git = "https://seed.radicle.garden/zA14jhTdwST4PxPBdsryc4zS7Kpq.git", rev = "17a083188d360e09d0eb03b170b72a27a0977d88" }
 secret-screen-core = { git = "https://github.com/OnixResearch/secret-screen-core.git", rev = "51a42ca3f0f5be5bf15802e2ebdbf6e941497bca" }
 transactional-reconciliation-core = { git = "https://seed.radicle.garden/z4Tky6zvC8w4Y6c4YBzNxVbq5n752.git", rev = "eb2bd3441753af97bfcb247cef7cc22d72675b62" }
