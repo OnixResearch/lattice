@@ -135,6 +135,8 @@ enum CliCommand {
     Queue(QueueCommandArgs),
     /// Statically lint a Nickel workflow for deadlocks, broken template refs, shell-injection, budgets, and typed edge contracts
     Lint(lattice::shift_left_cli::LintCommandArgs),
+    /// Validate and strictly lint staged Nickel workflows in git pre-commit hooks (or install the hook via --install)
+    PreCommit(lattice::pre_commit::PreCommitCommandArgs),
     /// Explain a workflow's topological execution waves, critical path, and required authorities
     Plan(lattice::shift_left_cli::PlanCommandArgs),
     /// Deterministically simulate all reachable workflow branches or inject node failures without executing subprocesses
@@ -836,6 +838,9 @@ async fn run_main() -> Result<ExitCode, lattice::error::Error> {
     if let Some(CliCommand::Lint(lint_args)) = &args.command {
         return Ok(lattice::shift_left_cli::run_lint(lint_args));
     }
+    if let Some(CliCommand::PreCommit(pre_commit_args)) = &args.command {
+        return Ok(lattice::pre_commit::run_pre_commit(pre_commit_args));
+    }
     if let Some(CliCommand::Plan(plan_args)) = &args.command {
         return Ok(lattice::shift_left_cli::run_plan(plan_args));
     }
@@ -979,6 +984,7 @@ async fn run_main() -> Result<ExitCode, lattice::error::Error> {
         }
         Some(
             CliCommand::Lint(_)
+            | CliCommand::PreCommit(_)
             | CliCommand::Plan(_)
             | CliCommand::Sim(_)
             | CliCommand::Mcp(_)

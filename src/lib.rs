@@ -157,6 +157,7 @@ pub mod operation;
 pub mod operation_data;
 pub mod operation_pack;
 pub mod orchestration;
+pub mod pre_commit;
 pub mod process;
 pub mod pure_inet_profile;
 mod reconciliation;
