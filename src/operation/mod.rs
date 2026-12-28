@@ -22,6 +22,7 @@ pub mod runtime;
 pub mod schema;
 pub mod shell;
 
+pub use model::AdmittedPackBinding;
 pub use model::Bounds;
 pub use model::CapabilityClass;
 pub use model::CapabilityPolicy;

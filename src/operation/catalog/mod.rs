@@ -32,6 +32,13 @@ const CAIRN_PILOT_PREFLIGHT: &[super::model::PreflightCheck] = &[
 const CAIRN_PILOT_CAPABILITIES: &[super::model::CapabilityClass] = &[super::model::CapabilityClass::ProcessRead];
 
 pub fn validate(catalog: super::model::Catalog) -> Result<super::model::ValidatedCatalog, super::Error> {
+    validate_with_pack_bindings(catalog, &[])
+}
+
+pub fn validate_with_pack_bindings(
+    catalog: super::model::Catalog,
+    pack_bindings: &[super::model::AdmittedPackBinding],
+) -> Result<super::model::ValidatedCatalog, super::Error> {
     let mut diagnostics = Vec::new();
     if catalog.schema != super::model::CATALOG_SCHEMA {
         diagnostics.push(super::diagnostic(
@@ -54,7 +61,7 @@ pub fn validate(catalog: super::model::Catalog) -> Result<super::model::Validate
     for definition in catalog.types.iter().take(super::model::MAXIMUM_CATALOG_TYPES) {
         let path = format!("catalog.types.{}", definition.id);
         let diagnostic_start = diagnostics.len();
-        validate_type_shape(definition, &path, &mut diagnostics);
+        validate_type_shape(definition, pack_bindings, &path, &mut diagnostics);
         if !type_ids.insert(definition.id.as_str()) {
             diagnostics.push(super::diagnostic(
                 super::model::DiagnosticCode::Duplicate,

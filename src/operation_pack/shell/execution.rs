@@ -64,6 +64,7 @@ pub struct Request<'a> {
     pub sequence: u64,
     pub prohibited_fragments: &'a [String],
     pub cancellation: Option<&'a std::sync::atomic::AtomicBool>,
+    pub mutation_approval_digest: Option<&'a str>,
 }
 
 // r[impl lattice.operation_packs.runtime.executable]
@@ -73,14 +74,23 @@ pub fn run(request: Request<'_>) -> Result<Report, super::super::Error> {
     let operation = select_operation(&request)?;
     let runtime = select_runtime(&request, operation)?;
     if runtime.kind == super::super::wasm::RUNTIME_KIND {
+        if request.mutation_approval_digest.is_some() {
+            return Err(super::super::Error::Invalid("component runtime does not accept mutation approval authority"));
+        }
         return super::component::run(&request, operation, runtime);
+    }
+    if let Some(approval_digest) = request.mutation_approval_digest
+        && !crate::operation::identity::validate(approval_digest)
+    {
+        return Err(super::super::Error::Invalid("mutation approval digest"));
     }
     let catalog_path =
         super::content_path(request.pack_root, &request.admitted.candidate, &operation.catalog_content_id)?;
     let executable_path = super::content_path(request.pack_root, &request.admitted.candidate, &runtime.content_id)?;
     validate_external_instances(request.instances_path)?;
+    let pack_bindings = admitted_pack_bindings(&request.admitted.candidate.manifest, &operation.catalog_content_id)?;
     let process = request.app_config.effective_agent_runtime().local_process;
-    let admitted_plan = crate::operation::cli::admit_for_pack_with_runtime(
+    let admitted_plan = crate::operation::cli::admit_for_pack_with_options(
         crate::operation::cli::PlanInput {
             catalog_path: &catalog_path,
             instances_path: request.instances_path,
@@ -89,24 +99,24 @@ pub fn run(request: Request<'_>) -> Result<Report, super::super::Error> {
             arguments_json: request.arguments_json,
             executable_path: &executable_path,
         },
-        &process,
+        &crate::operation::cli::PackAdmissionOptions {
+            process_runtime: &process,
+            pack_bindings: &pack_bindings,
+            allow_mutation: request.mutation_approval_digest.is_some(),
+        },
     )?;
     validate_plan_binding(&admitted_plan.plan, operation, runtime, request.method)?;
+    let authority = build_authority_provider(&admitted_plan, &pack_bindings, request.mutation_approval_digest)?;
     let data_root = absolute_data_root(&request.app_config.data_dir)?;
     std::fs::create_dir_all(&data_root).map_err(|_| super::super::Error::Io("operation pack data directory create"))?;
     let store_path = crate::config::store_path(&data_root);
     let store =
         crate::store::Store::new(&store_path).map_err(|error| super::super::Error::Diagnostic(error.to_string()))?;
     let credentials = crate::operation::shell::environment_provider_for_plan(&admitted_plan.plan);
-    let authority = crate::operation::shell::LocalReadOnlyAuthorityProvider::new(
-        &admitted_plan.catalog,
-        &admitted_plan.instance,
-        &admitted_plan.plan,
-    )?;
     let direct = crate::operation::shell::run_direct(crate::operation::shell::DirectRunRequest {
         store: &store,
         plan: &admitted_plan.plan,
-        authority_provider: &authority,
+        authority_provider: authority.as_ref(),
         process: &process,
         credentials: &credentials,
         clock: &crate::operation::shell::SystemClock,
@@ -169,6 +179,79 @@ pub fn run(request: Request<'_>) -> Result<Report, super::super::Error> {
         credentials_omitted: true,
         private_paths_omitted: true,
     })
+}
+
+fn admitted_pack_bindings(
+    manifest: &super::super::model::Manifest,
+    catalog_content_id: &str,
+) -> Result<Vec<crate::operation::AdmittedPackBinding>, super::super::Error> {
+    let mut bindings = Vec::new();
+    for binding in &manifest.operations {
+        if binding.catalog_content_id != catalog_content_id {
+            continue;
+        }
+        let runtime = manifest
+            .runtimes
+            .iter()
+            .find(|runtime| runtime.id == binding.runtime_id)
+            .ok_or(super::super::Error::Invalid("pack operation runtime"))?;
+        if runtime.kind != crate::operation::runtime::BOUNDED_PROCESS_RUNTIME_KIND || runtime.wasm.is_some() {
+            continue;
+        }
+        bindings.push(crate::operation::AdmittedPackBinding {
+            type_id: binding.type_id.clone(),
+            type_revision: binding.type_revision.clone(),
+            launch_label: binding.launch_label.clone(),
+            capabilities: runtime.capabilities.clone(),
+            timeout_secs: runtime.timeout_seconds,
+            input_bytes: runtime.input_bytes,
+            output_bytes: runtime.output_bytes,
+        });
+    }
+    Ok(bindings)
+}
+
+fn build_authority_provider(
+    admitted_plan: &crate::operation::cli::AdmittedPlan,
+    pack_bindings: &[crate::operation::AdmittedPackBinding],
+    mutation_approval_digest: Option<&str>,
+) -> Result<Box<dyn crate::engine::effect::execution::RunContextProvider>, super::super::Error> {
+    let operation_type = admitted_plan
+        .catalog
+        .types
+        .get(&admitted_plan.plan.type_id)
+        .ok_or(super::super::Error::Invalid("pack operation type"))?;
+    let method = operation_type
+        .definition
+        .methods
+        .iter()
+        .find(|method| method.name == admitted_plan.plan.method)
+        .ok_or(super::super::Error::Invalid("pack operation method"))?;
+    match (method.side_effect, mutation_approval_digest) {
+        (crate::operation::model::SideEffectClass::ReadOnly, None) => {
+            Ok(Box::new(crate::operation::shell::LocalReadOnlyAuthorityProvider::new_for_pack(
+                &admitted_plan.catalog,
+                &admitted_plan.instance,
+                &admitted_plan.plan,
+                pack_bindings,
+            )?))
+        }
+        (crate::operation::model::SideEffectClass::Mutation, Some(approval_digest)) => {
+            Ok(Box::new(crate::operation::shell::ApprovalBoundMutationAuthorityProvider::new(
+                &admitted_plan.catalog,
+                &admitted_plan.instance,
+                &admitted_plan.plan,
+                pack_bindings,
+                approval_digest,
+            )?))
+        }
+        (crate::operation::model::SideEffectClass::Mutation, None) => {
+            Err(super::super::Error::Invalid("mutating pack operation requires an explicit mutation approval digest"))
+        }
+        (crate::operation::model::SideEffectClass::ReadOnly, Some(_)) => Err(super::super::Error::Invalid(
+            "read-only pack operation does not accept a mutation approval digest",
+        )),
+    }
 }
 
 fn select_operation<'a>(

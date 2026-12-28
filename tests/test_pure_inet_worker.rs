@@ -144,6 +144,7 @@ fn execute_with(
         sequence: fixture.sequence.get(),
         prohibited_fragments: prohibited,
         cancellation,
+        mutation_approval_digest: None,
     })
 }
 

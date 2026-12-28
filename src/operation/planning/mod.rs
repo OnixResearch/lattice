@@ -151,21 +151,33 @@ pub fn validate_plan_identity(plan: &super::model::InvocationPlan) -> Result<(),
     Ok(())
 }
 
-#[allow(
-    unknown_lints,
-    function_length,
-    reason = "one exact comparator keeps all catalog and instance authority-bearing fields visible"
-)]
 pub fn validate_plan_admission(
     plan: &super::model::InvocationPlan,
     catalog: &super::model::ValidatedCatalog,
     instance: &super::model::ValidatedInstance,
 ) -> Result<(), super::Error> {
+    validate_plan_admission_with_pack_bindings(plan, catalog, instance, &[])
+}
+
+#[allow(
+    unknown_lints,
+    function_length,
+    reason = "one exact comparator keeps all catalog and instance authority-bearing fields visible"
+)]
+pub fn validate_plan_admission_with_pack_bindings(
+    plan: &super::model::InvocationPlan,
+    catalog: &super::model::ValidatedCatalog,
+    instance: &super::model::ValidatedInstance,
+    pack_bindings: &[super::model::AdmittedPackBinding],
+) -> Result<(), super::Error> {
     validate_plan_identity(plan)?;
-    let rebuilt_catalog = super::catalog::validate(super::model::Catalog {
-        schema: super::model::CATALOG_SCHEMA.to_string(),
-        types: catalog.types.values().map(|operation_type| operation_type.definition.clone()).collect(),
-    })?;
+    let rebuilt_catalog = super::catalog::validate_with_pack_bindings(
+        super::model::Catalog {
+            schema: super::model::CATALOG_SCHEMA.to_string(),
+            types: catalog.types.values().map(|operation_type| operation_type.definition.clone()).collect(),
+        },
+        pack_bindings,
+    )?;
     let rebuilt_instance = super::instance::validate(
         super::model::InstanceFile {
             schema: super::model::INSTANCE_SCHEMA.to_string(),

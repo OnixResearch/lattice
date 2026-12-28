@@ -6,6 +6,7 @@
 
 const LOCAL_AUTHORITY_RUN_DOMAIN: &[u8] = b"lattice.operation-local-run.v1";
 const LOCAL_AUTHORITY_DOMAIN: &[u8] = b"lattice.operation-local-read-only-authority.v1";
+const LOCAL_MUTATION_AUTHORITY_RUN_DOMAIN: &[u8] = b"lattice.operation-local-mutation-run.v1";
 const LOCAL_MUTATION_AUTHORITY_DOMAIN: &[u8] = b"lattice.operation-local-mutation-authority.v1";
 const LOCAL_AUTHORITY_CONTRACT: &str = "lattice-process";
 const TYPED_OPERATION_EFFECT: &str = "lattice/operation";
@@ -13,6 +14,13 @@ const PROCESS_EXECUTE_ABILITY: &str = "process/execute";
 const PROCESS_MUTATE_ABILITY: &str = "process/mutate";
 const PROCESS_RESOURCE_PREFIX: &str = "lattice://process/";
 const DIRECT_OPERATION_NODE_INDEX: u64 = 0;
+
+/// Argument keys recognized as binding an explicit mutation approval digest in plan arguments.
+pub const APPROVAL_DIGEST_ARGUMENT_KEYS: &[&str] = &[
+    "approval_token_digest",
+    "mutation_approval_digest",
+    "approval_digest",
+];
 
 pub trait Clock {
     fn observe_epoch_millis(&self) -> i64;
@@ -66,7 +74,16 @@ impl LocalReadOnlyAuthorityProvider {
         plan: &super::model::InvocationPlan,
         admitted_roots: std::collections::BTreeMap<String, std::path::PathBuf>,
     ) -> Result<Self, super::Error> {
-        admit_local_provider(catalog, instance, plan, false, admitted_roots)
+        admit_local_provider(catalog, instance, plan, false, &[], admitted_roots)
+    }
+
+    pub fn new_for_pack(
+        catalog: &super::model::ValidatedCatalog,
+        instance: &super::model::ValidatedInstance,
+        plan: &super::model::InvocationPlan,
+        pack_bindings: &[super::model::AdmittedPackBinding],
+    ) -> Result<Self, super::Error> {
+        admit_local_provider(catalog, instance, plan, false, pack_bindings, std::collections::BTreeMap::new())
     }
 }
 
@@ -93,7 +110,7 @@ impl LocalMutationAuthorityProvider {
         admitted_roots: std::collections::BTreeMap<String, std::path::PathBuf>,
     ) -> Result<Self, super::Error> {
         Ok(Self {
-            inner: admit_local_provider(catalog, instance, plan, true, admitted_roots)?,
+            inner: admit_local_provider(catalog, instance, plan, true, &[], admitted_roots)?,
         })
     }
 }
@@ -103,19 +120,16 @@ fn admit_local_provider(
     instance: &super::model::ValidatedInstance,
     plan: &super::model::InvocationPlan,
     allow_mutation: bool,
+    pack_bindings: &[super::model::AdmittedPackBinding],
     admitted_roots: std::collections::BTreeMap<String, std::path::PathBuf>,
 ) -> Result<LocalReadOnlyAuthorityProvider, super::Error> {
-    super::planning::validate_plan_admission(plan, catalog, instance)?;
+    super::planning::validate_plan_admission_with_pack_bindings(plan, catalog, instance, pack_bindings)?;
     if crate::render::operation::uses_runtime(plan) {
         return Err(super::Error::Invalid(
             "render mutations require the configured graph effect authority, not a local grant".to_string(),
         ));
     }
-    let is_catalog_mutation = catalog
-        .types
-        .get(&plan.type_id)
-        .and_then(|ty| ty.definition.methods.iter().find(|method| method.name == plan.method))
-        .is_some_and(|method| method.side_effect == super::model::SideEffectClass::Mutation);
+    let is_catalog_mutation = method_side_effect(catalog, plan)? == super::model::SideEffectClass::Mutation;
     let is_mutating = is_catalog_mutation || super::runtime::mantle::is_mutating_plan(plan);
     if !allow_mutation && is_mutating {
         return Err(super::Error::Invalid(
@@ -124,7 +138,7 @@ fn admit_local_provider(
     }
     let process = super::runtime::process_request_plan_with_roots(plan, &admitted_roots)
         .map_err(|observation| super::Error::Invalid(observation.diagnostic))?;
-    let expected_ability = if is_mutating {
+    let expected_ability = if super::runtime::mantle::is_mutating_plan(plan) {
         PROCESS_MUTATE_ABILITY
     } else {
         PROCESS_EXECUTE_ABILITY
@@ -144,8 +158,130 @@ impl crate::engine::effect::execution::RunContextProvider for LocalMutationAutho
         run_id: crate::engine::executor::RunId,
         store: Option<crate::store::Store>,
     ) -> Result<crate::engine::effect::execution::RunContext, crate::engine::effect::execution::Error> {
-        load_local_run_context(&self.inner, LOCAL_MUTATION_AUTHORITY_DOMAIN, run_id, store)
+        let run_number = run_id.0.to_string();
+        let run_reference = crate::engine::effect::authority::blake3_reference(LOCAL_AUTHORITY_RUN_DOMAIN, &[
+            run_number.as_str(),
+            self.inner.plan_identity.as_str(),
+        ]);
+        let authority_reference = crate::engine::effect::authority::blake3_reference(
+            LOCAL_MUTATION_AUTHORITY_DOMAIN,
+            &[self.inner.plan_identity.as_str()],
+        );
+        build_local_run_context(store, LocalRunContextSpec {
+            run_reference,
+            authority_reference,
+            expected_payload: self.inner.expected_payload.clone(),
+            expected_resource: self.inner.expected_resource.clone(),
+            expected_ability: self.inner.expected_ability,
+            admitted_roots: self.inner.admitted_roots.clone(),
+        })
     }
+}
+
+/// Explicit opt-in authority provider for an admitted mutating operation bound to
+/// a canonical BLAKE3 approval digest that matches the digest carried in the
+/// invocation plan's arguments.
+#[derive(Debug, Clone)]
+pub struct ApprovalBoundMutationAuthorityProvider {
+    plan_identity: String,
+    approval_digest: String,
+    expected_payload: String,
+    expected_resource: String,
+    expected_ability: &'static str,
+}
+
+impl ApprovalBoundMutationAuthorityProvider {
+    pub fn new(
+        catalog: &super::model::ValidatedCatalog,
+        instance: &super::model::ValidatedInstance,
+        plan: &super::model::InvocationPlan,
+        pack_bindings: &[super::model::AdmittedPackBinding],
+        approval_digest: &str,
+    ) -> Result<Self, super::Error> {
+        if !super::identity::validate(approval_digest) {
+            return Err(super::Error::Invalid(
+                "mutation approval digest must be a canonical BLAKE3 identity (b3:<64 lowercase hex>)".to_string(),
+            ));
+        }
+        super::planning::validate_plan_admission_with_pack_bindings(plan, catalog, instance, pack_bindings)?;
+        if crate::render::operation::uses_runtime(plan) {
+            return Err(super::Error::Invalid(
+                "render mutations require the configured graph effect authority, not a pack mutation grant".to_string(),
+            ));
+        }
+        let side_effect = method_side_effect(catalog, plan)?;
+        if side_effect != super::model::SideEffectClass::Mutation {
+            return Err(super::Error::Invalid(
+                "approval-bound mutation authority may only be granted to methods declaring side_effect = \"mutation\""
+                    .to_string(),
+            ));
+        }
+        verify_mutation_approval_binding(plan, approval_digest)?;
+        let process = super::runtime::process_request_plan(plan)
+            .map_err(|observation| super::Error::Invalid(observation.diagnostic))?;
+        let expected_ability = if super::runtime::mantle::is_mutating_plan(plan) {
+            PROCESS_MUTATE_ABILITY
+        } else {
+            PROCESS_EXECUTE_ABILITY
+        };
+        Ok(Self {
+            plan_identity: plan.identity.clone(),
+            approval_digest: approval_digest.to_string(),
+            expected_payload: crate::engine::effect::runtime::process_plan_identity(&process),
+            expected_resource: format!("{PROCESS_RESOURCE_PREFIX}{DIRECT_OPERATION_NODE_INDEX}"),
+            expected_ability,
+        })
+    }
+}
+
+pub fn verify_mutation_approval_binding(
+    plan: &super::model::InvocationPlan,
+    approval_digest: &str,
+) -> Result<(), super::Error> {
+    if !super::identity::validate(approval_digest) {
+        return Err(super::Error::Invalid(
+            "mutation approval digest must be a canonical BLAKE3 identity".to_string(),
+        ));
+    }
+    let mut matched_field_count = 0usize;
+    for key in APPROVAL_DIGEST_ARGUMENT_KEYS {
+        if let Some(value) = plan.arguments.get(*key) {
+            let Some(bound) = value.as_str() else {
+                return Err(super::Error::Invalid(
+                    "mutation approval digest bound in plan arguments must be a string".to_string(),
+                ));
+            };
+            if bound != approval_digest {
+                return Err(super::Error::Invalid(
+                    "mutation approval digest does not match the digest bound in plan arguments".to_string(),
+                ));
+            }
+            matched_field_count = matched_field_count.saturating_add(1);
+        }
+    }
+    if matched_field_count == 0 {
+        return Err(super::Error::Invalid(
+            "mutating operation plan arguments must bind the mutation approval digest".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+fn method_side_effect(
+    catalog: &super::model::ValidatedCatalog,
+    plan: &super::model::InvocationPlan,
+) -> Result<super::model::SideEffectClass, super::Error> {
+    let operation_type = catalog
+        .types
+        .get(&plan.type_id)
+        .ok_or_else(|| super::Error::Invalid("operation type is absent from catalog".to_string()))?;
+    let method = operation_type
+        .definition
+        .methods
+        .iter()
+        .find(|method| method.name == plan.method)
+        .ok_or_else(|| super::Error::Invalid("operation method is absent from catalog".to_string()))?;
+    Ok(method.side_effect)
 }
 
 impl crate::engine::effect::execution::RunContextProvider for LocalReadOnlyAuthorityProvider {
@@ -154,53 +290,93 @@ impl crate::engine::effect::execution::RunContextProvider for LocalReadOnlyAutho
         run_id: crate::engine::executor::RunId,
         store: Option<crate::store::Store>,
     ) -> Result<crate::engine::effect::execution::RunContext, crate::engine::effect::execution::Error> {
-        load_local_run_context(self, LOCAL_AUTHORITY_DOMAIN, run_id, store)
+        let run_number = run_id.0.to_string();
+        let run_reference = crate::engine::effect::authority::blake3_reference(LOCAL_AUTHORITY_RUN_DOMAIN, &[
+            run_number.as_str(),
+            self.plan_identity.as_str(),
+        ]);
+        let authority_reference =
+            crate::engine::effect::authority::blake3_reference(LOCAL_AUTHORITY_DOMAIN, &[self.plan_identity.as_str()]);
+        build_local_run_context(store, LocalRunContextSpec {
+            run_reference,
+            authority_reference,
+            expected_payload: self.expected_payload.clone(),
+            expected_resource: self.expected_resource.clone(),
+            expected_ability: self.expected_ability,
+            admitted_roots: self.admitted_roots.clone(),
+        })
     }
 }
 
-fn load_local_run_context(
-    provider: &LocalReadOnlyAuthorityProvider,
-    authority_domain: &'static [u8],
-    run_id: crate::engine::executor::RunId,
+impl crate::engine::effect::execution::RunContextProvider for ApprovalBoundMutationAuthorityProvider {
+    fn load(
+        &self,
+        run_id: crate::engine::executor::RunId,
+        store: Option<crate::store::Store>,
+    ) -> Result<crate::engine::effect::execution::RunContext, crate::engine::effect::execution::Error> {
+        let run_number = run_id.0.to_string();
+        let run_reference =
+            crate::engine::effect::authority::blake3_reference(LOCAL_MUTATION_AUTHORITY_RUN_DOMAIN, &[
+                run_number.as_str(),
+                self.plan_identity.as_str(),
+                self.approval_digest.as_str(),
+            ]);
+        let authority_reference = crate::engine::effect::authority::blake3_reference(
+            LOCAL_MUTATION_AUTHORITY_DOMAIN,
+            &[self.plan_identity.as_str(), self.approval_digest.as_str()],
+        );
+        build_local_run_context(store, LocalRunContextSpec {
+            run_reference,
+            authority_reference,
+            expected_payload: self.expected_payload.clone(),
+            expected_resource: self.expected_resource.clone(),
+            expected_ability: self.expected_ability,
+            admitted_roots: std::collections::BTreeMap::new(),
+        })
+    }
+}
+
+struct LocalRunContextSpec {
+    run_reference: String,
+    authority_reference: String,
+    expected_payload: String,
+    expected_resource: String,
+    expected_ability: &'static str,
+    admitted_roots: std::collections::BTreeMap<String, std::path::PathBuf>,
+}
+
+fn build_local_run_context(
     store: Option<crate::store::Store>,
+    spec: LocalRunContextSpec,
 ) -> Result<crate::engine::effect::execution::RunContext, crate::engine::effect::execution::Error> {
     let attempts: Box<dyn crate::engine::effect::dispatch::EffectAttemptStore> = match store {
         Some(store) => Box::new(crate::engine::effect::execution::StoreAttempts::new(store)),
         None => Box::new(crate::engine::effect::execution::UnavailableAttempts),
     };
-    let run_number = run_id.0.to_string();
-    let run_reference = crate::engine::effect::authority::blake3_reference(LOCAL_AUTHORITY_RUN_DOMAIN, &[
-        run_number.as_str(),
-        provider.plan_identity.as_str(),
-    ]);
-    let authority_reference =
-        crate::engine::effect::authority::blake3_reference(authority_domain, &[provider.plan_identity.as_str()]);
     let dispatch = crate::engine::effect::dispatch::Shell::new(
         Box::new(LocalAuthorityFacts {
-            authority_domain,
-            plan_identity: provider.plan_identity.clone(),
-            expected_payload: provider.expected_payload.clone(),
-            expected_resource: provider.expected_resource.clone(),
-            expected_ability: provider.expected_ability,
+            authority_ref: spec.authority_reference.clone(),
+            expected_payload: spec.expected_payload,
+            expected_resource: spec.expected_resource,
+            expected_ability: spec.expected_ability,
         }),
         Box::new(NoScopeSnapshot),
         attempts,
         Box::new(crate::engine::effect::runtime::ConfiguredRoots::new_with_paths(
             std::collections::BTreeMap::new(),
-            provider.admitted_roots.clone(),
+            spec.admitted_roots,
         )),
     );
     Ok(crate::engine::effect::execution::RunContext::new(
-        crate::engine::effect::authority::RunIdentity::new(run_reference)?,
-        crate::engine::effect::authority::AuthorityIdentity::new(authority_reference)?,
+        crate::engine::effect::authority::RunIdentity::new(spec.run_reference)?,
+        crate::engine::effect::authority::AuthorityIdentity::new(spec.authority_reference)?,
         crate::engine::effect::authority::CollaborationScopeBinding::Unscoped,
         std::sync::Arc::new(dispatch),
     ))
 }
 
 struct LocalAuthorityFacts {
-    authority_domain: &'static [u8],
-    plan_identity: String,
+    authority_ref: String,
     expected_payload: String,
     expected_resource: String,
     expected_ability: &'static str,
@@ -221,13 +397,11 @@ impl crate::engine::effect::dispatch::AuthorityFactsProvider for LocalAuthorityF
         if !is_binding_exact {
             return Err(crate::engine::effect::dispatch::Error::AuthorityDenied);
         }
-        let authority_ref =
-            crate::engine::effect::authority::blake3_reference(self.authority_domain, &[self.plan_identity.as_str()]);
         Ok(crate::engine::effect::authority::AuthorizationFacts {
             binding: binding.clone(),
             evidence: crate::engine::effect::authority::Evidence::LocalOperator(
                 crate::engine::effect::authority::LocalOperatorGrant {
-                    authority_ref,
+                    authority_ref: self.authority_ref.clone(),
                     operation: TYPED_OPERATION_EFFECT.to_string(),
                     request: basalt::authority_core::AuthorityRequest {
                         contract_id: LOCAL_AUTHORITY_CONTRACT.to_string(),

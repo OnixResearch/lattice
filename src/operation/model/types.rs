@@ -146,6 +146,19 @@ pub struct ValidatedCatalog {
     pub types: BTreeMap<String, ValidatedType>,
 }
 
+/// Admitted pack binding authorizing one third-party `bounded_process` operation type
+/// inside a lock-verified operation pack catalog.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AdmittedPackBinding {
+    pub type_id: String,
+    pub type_revision: String,
+    pub launch_label: String,
+    pub capabilities: Vec<CapabilityClass>,
+    pub timeout_secs: u64,
+    pub input_bytes: usize,
+    pub output_bytes: usize,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ValidatedType {
     pub definition: OperationType,

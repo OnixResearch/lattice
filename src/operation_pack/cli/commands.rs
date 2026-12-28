@@ -32,7 +32,10 @@ fn install_command(args: &InstallArgs) -> Result<bool, super::Error> {
 
 fn run_command(app_config: &crate::config::AppConfig, args: &RunArgs) -> Result<bool, super::Error> {
     let admitted = admitted_pack(&args.source.pack, &args.lock, &args.trust)?;
-    if !args.confirm_read_only {
+    if args.confirm_read_only && args.mutation_approval_digest.is_some() {
+        return Err(super::Error::Invalid("mutually exclusive read-only confirmation and mutation approval digest"));
+    }
+    if !args.confirm_read_only && args.mutation_approval_digest.is_none() {
         print_json(&serde_json::json!({
             "pack_identity": admitted.candidate.pack_identity,
             "lock_identity": admitted.lock.identity,
@@ -54,6 +57,7 @@ fn run_command(app_config: &crate::config::AppConfig, args: &RunArgs) -> Result<
         sequence: args.sequence,
         prohibited_fragments: &[],
         cancellation: None,
+        mutation_approval_digest: args.mutation_approval_digest.as_deref(),
     })?;
     let is_completed = report.status == super::shell::execution::Status::Completed;
     print_json(&report)?;

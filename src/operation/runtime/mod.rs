@@ -14,12 +14,15 @@ use serde::Serialize;
 pub mod component;
 pub mod mantle;
 pub mod mneme;
+pub mod pack;
 mod request;
 
 pub const CAIRN_RUNTIME_KIND: &str = "process";
 pub const CAIRN_RUNTIME_KEY: &str = "cairn-read-only-v1";
 pub const MANTLE_RUNTIME_KEY: &str = mantle::MANTLE_RUNTIME_KEY;
 pub const MNEME_RUNTIME_KEY: &str = mneme::MNEME_RUNTIME_KEY;
+pub const BOUNDED_PROCESS_RUNTIME_KIND: &str = pack::BOUNDED_PROCESS_RUNTIME_KIND;
+pub const PACK_INVOCATION_SCHEMA: &str = pack::PACK_INVOCATION_SCHEMA;
 pub const CAIRN_CHANGE_LIST_METHOD: &str = "change_list";
 pub const CAIRN_VALIDATE_METHOD: &str = "validate";
 pub const REPOSITORY_ROOT_TARGET: &str = "repository_root";
@@ -129,20 +132,23 @@ pub fn process_request_plan_with_roots(
     if mantle::uses_runtime(plan) {
         return mantle::process_request_with_roots(plan, admitted_roots);
     }
-    if plan.runtime.kind != CAIRN_RUNTIME_KIND || plan.runtime.key != CAIRN_RUNTIME_KEY {
-        return Err(deterministic("operation runtime binding is unsupported"));
+    if plan.runtime.kind == CAIRN_RUNTIME_KIND && plan.runtime.key == CAIRN_RUNTIME_KEY {
+        let repository_root = request::repository_root(plan)?;
+        let args = cairn_arguments(&plan.method, &repository_root)?;
+        return Ok(crate::agent_node::ProcessRequest {
+            program: plan.runtime.executable_path.clone(),
+            args,
+            cwd: Some(repository_root),
+            env: std::collections::BTreeMap::new(),
+            stdin: Vec::new(),
+            timeout_secs: plan.bounds.timeout_seconds,
+            output_limit_bytes: plan.bounds.output_bytes,
+        });
     }
-    let repository_root = request::repository_root(plan)?;
-    let args = cairn_arguments(&plan.method, &repository_root)?;
-    Ok(crate::agent_node::ProcessRequest {
-        program: plan.runtime.executable_path.clone(),
-        args,
-        cwd: Some(repository_root),
-        env: std::collections::BTreeMap::new(),
-        stdin: Vec::new(),
-        timeout_secs: plan.bounds.timeout_seconds,
-        output_limit_bytes: plan.bounds.output_bytes,
-    })
+    if pack::uses_runtime(plan) {
+        return pack::process_request(plan);
+    }
+    Err(deterministic("operation runtime binding is unsupported"))
 }
 
 fn validate_repository_root_observation(root: Option<&str>) -> Result<(), Observation> {

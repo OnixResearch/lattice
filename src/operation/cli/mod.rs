@@ -176,6 +176,12 @@ pub fn admit_chaoscontrol_plan(args: &PlanChaoscontrolArgs) -> Result<super::mod
     Ok(admitted.plan)
 }
 
+pub(crate) struct PackAdmissionOptions<'a> {
+    pub(crate) process_runtime: &'a crate::process::core::RuntimeConfig,
+    pub(crate) pack_bindings: &'a [super::model::AdmittedPackBinding],
+    pub(crate) allow_mutation: bool,
+}
+
 pub(crate) fn admit_for_pack(input: PlanInput<'_>) -> Result<AdmittedPlan, super::Error> {
     admit_for_pack_with_runtime(input, &crate::process::core::RuntimeConfig::default())
 }
@@ -184,7 +190,18 @@ pub(crate) fn admit_for_pack_with_runtime(
     input: PlanInput<'_>,
     process_runtime: &crate::process::core::RuntimeConfig,
 ) -> Result<AdmittedPlan, super::Error> {
-    let catalog = super::format::load_catalog(input.catalog_path)?;
+    admit_for_pack_with_options(input, &PackAdmissionOptions {
+        process_runtime,
+        pack_bindings: &[],
+        allow_mutation: false,
+    })
+}
+
+pub(crate) fn admit_for_pack_with_options(
+    input: PlanInput<'_>,
+    options: &PackAdmissionOptions<'_>,
+) -> Result<AdmittedPlan, super::Error> {
+    let catalog = super::format::load_catalog_for_pack(input.catalog_path, options.pack_bindings)?;
     let mut instances = super::format::load_instances(input.instances_path, &catalog)?;
     let instance = instances.remove(input.instance_id).ok_or_else(|| {
         super::Error::Diagnostics(vec![super::diagnostic(
@@ -193,7 +210,7 @@ pub(crate) fn admit_for_pack_with_runtime(
             "operation instance is not present",
         )])
     })?;
-    admit_validated_with_runtime(
+    admit_validated_with_options(
         ValidatedPlanInput {
             catalog,
             instance,
@@ -201,7 +218,7 @@ pub(crate) fn admit_for_pack_with_runtime(
             arguments_json: input.arguments_json,
             executable_path: input.executable_path,
         },
-        process_runtime,
+        options,
     )
 }
 
@@ -213,15 +230,27 @@ struct ValidatedPlanInput<'a> {
     executable_path: &'a std::path::Path,
 }
 
+fn admit_validated_with_runtime(
+    input: ValidatedPlanInput<'_>,
+    process_runtime: &crate::process::core::RuntimeConfig,
+) -> Result<AdmittedPlan, super::Error> {
+    admit_validated_with_options(input, &PackAdmissionOptions {
+        process_runtime,
+        pack_bindings: &[],
+        allow_mutation: false,
+    })
+}
+
 #[allow(
     unknown_lints,
     function_length,
     reason = "one admission function keeps the exact catalog, instance, executable, policy, and preflight sequence visible"
 )]
-fn admit_validated_with_runtime(
+fn admit_validated_with_options(
     input: ValidatedPlanInput<'_>,
-    process_runtime: &crate::process::core::RuntimeConfig,
+    options: &PackAdmissionOptions<'_>,
 ) -> Result<AdmittedPlan, super::Error> {
+    let process_runtime = options.process_runtime;
     let catalog = input.catalog;
     let instance = input.instance;
     let operation_type = catalog.types.get(&instance.definition.type_id).ok_or(super::Error::Encoding)?;
@@ -267,7 +296,7 @@ fn admit_validated_with_runtime(
     };
     let policy = super::model::CapabilityPolicy {
         allowed: operation_type.definition.capabilities.clone(),
-        allow_mutation: false,
+        allow_mutation: options.allow_mutation,
     };
     let expected_catalog_identity = catalog.identity.clone();
     let expected_instance_identity = instance.identity.clone();
@@ -286,7 +315,7 @@ fn admit_validated_with_runtime(
             credential_references_valid: is_credential_reference_set_valid,
         },
     })?;
-    super::planning::validate_plan_admission(&plan, &catalog, &instance)?;
+    super::planning::validate_plan_admission_with_pack_bindings(&plan, &catalog, &instance, options.pack_bindings)?;
     Ok(AdmittedPlan {
         catalog,
         instance,

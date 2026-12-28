@@ -137,6 +137,8 @@ fn validate_definition(
                 "import-free component instances cannot grant host target facts",
             ));
         }
+    } else if super::runtime::pack::is_generic_pack_runtime(&operation_type.definition.runtime) {
+        validate_generic_pack_target(instance, path, diagnostics);
     } else {
         validate_target(instance, path, diagnostics);
         if crate::render::operation::is_runtime(&operation_type.definition.runtime) {
@@ -176,6 +178,38 @@ fn validate_target(
             "operation target fact count is outside the admitted bounds",
         ));
     }
+    validate_target_entries(instance, path, diagnostics);
+}
+
+fn validate_generic_pack_target(
+    instance: &super::model::OperationInstance,
+    path: &str,
+    diagnostics: &mut Vec<super::model::Diagnostic>,
+) {
+    if instance.target.len() > super::model::MAXIMUM_TARGET_FACTS {
+        diagnostics.push(super::diagnostic(
+            super::model::DiagnosticCode::Limit,
+            format!("{path}.target"),
+            "operation target fact count is outside the admitted bounds",
+        ));
+    }
+    validate_target_entries(instance, path, diagnostics);
+    if let Some(root) = instance.target.get(super::runtime::REPOSITORY_ROOT_TARGET)
+        && root.as_str().is_none_or(|value| !std::path::Path::new(value).is_absolute())
+    {
+        diagnostics.push(super::diagnostic(
+            super::model::DiagnosticCode::InvalidValue,
+            format!("{path}.target.{}", super::runtime::REPOSITORY_ROOT_TARGET),
+            "operation repository_root target must be an absolute path string",
+        ));
+    }
+}
+
+fn validate_target_entries(
+    instance: &super::model::OperationInstance,
+    path: &str,
+    diagnostics: &mut Vec<super::model::Diagnostic>,
+) {
     for (key, value) in instance.target.iter().take(super::model::MAXIMUM_TARGET_FACTS) {
         let key_path = format!("{path}.target.{key}");
         let is_key_forbidden =

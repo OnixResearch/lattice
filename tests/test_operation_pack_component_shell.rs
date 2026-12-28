@@ -341,6 +341,7 @@ impl Fixture {
             sequence: 1,
             prohibited_fragments: &[],
             cancellation,
+            mutation_approval_digest: None,
         })
     }
 }

@@ -1,5 +1,6 @@
 fn validate_type_shape(
     definition: &super::model::OperationType,
+    pack_bindings: &[super::model::AdmittedPackBinding],
     path: &str,
     diagnostics: &mut Vec<super::model::Diagnostic>,
 ) {
@@ -33,10 +34,44 @@ fn validate_type_shape(
     }
     validate_ordered_identifiers(&definition.tags, super::model::MAXIMUM_TAGS, &format!("{path}.tags"), diagnostics);
     validate_methods(definition, path, diagnostics);
-    validate_runtime(&definition.runtime, path, diagnostics);
+    let pack_binding = find_admitted_pack_binding(definition, pack_bindings);
+    validate_runtime(&definition.runtime, pack_binding.is_some(), path, diagnostics);
     validate_execution_requirements(definition, path, diagnostics);
     validate_capabilities(&definition.capabilities, &format!("{path}.capabilities"), diagnostics);
     validate_credentials(&definition.credential_bindings, path, diagnostics);
+    validate_runtime_profile(definition, pack_binding, path, diagnostics);
+    validate_bounds(definition.bounds, path, diagnostics);
+    if definition.required_non_claims
+        != super::model::REQUIRED_NON_CLAIMS.iter().map(|claim| (*claim).to_string()).collect::<Vec<_>>()
+    {
+        diagnostics.push(super::diagnostic(
+            super::model::DiagnosticCode::InvalidValue,
+            format!("{path}.required_non_claims"),
+            "operation type does not contain the exact required non-claims",
+        ));
+    }
+}
+
+fn find_admitted_pack_binding<'a>(
+    definition: &super::model::OperationType,
+    pack_bindings: &'a [super::model::AdmittedPackBinding],
+) -> Option<&'a super::model::AdmittedPackBinding> {
+    if !super::runtime::pack::is_generic_pack_runtime(&definition.runtime) {
+        return None;
+    }
+    pack_bindings.iter().find(|binding| {
+        binding.type_id == definition.id
+            && binding.type_revision == definition.revision
+            && binding.launch_label == definition.runtime.key
+    })
+}
+
+fn validate_runtime_profile(
+    definition: &super::model::OperationType,
+    pack_binding: Option<&super::model::AdmittedPackBinding>,
+    path: &str,
+    diagnostics: &mut Vec<super::model::Diagnostic>,
+) {
     if super::runtime::component::runtime_is_component(&definition.runtime) {
         if !super::runtime::component::type_is_supported(definition) {
             diagnostics.push(super::diagnostic(
@@ -65,17 +100,39 @@ fn validate_type_shape(
                 "mantle operation differs from the closed mantle.workspace adapter profile",
             ));
         }
+    } else if let Some(binding) = pack_binding {
+        validate_admitted_pack_profile(definition, binding, path, diagnostics);
     } else {
         validate_cairn_profile(definition, path, diagnostics);
     }
-    validate_bounds(definition.bounds, path, diagnostics);
-    if definition.required_non_claims
-        != super::model::REQUIRED_NON_CLAIMS.iter().map(|claim| (*claim).to_string()).collect::<Vec<_>>()
-    {
+}
+
+fn validate_admitted_pack_profile(
+    definition: &super::model::OperationType,
+    binding: &super::model::AdmittedPackBinding,
+    path: &str,
+    diagnostics: &mut Vec<super::model::Diagnostic>,
+) {
+    use super::backend::ExecutionFormat;
+    use super::backend::IsolationClaim;
+    use super::backend::PeripheralNeed;
+    use super::backend::ProcessModel;
+    use super::backend::TerminalNeed;
+    let req = &definition.execution_requirements;
+    let execution_ok = req.format == ExecutionFormat::NativeBinary
+        && matches!(req.process, ProcessModel::SingleProcess | ProcessModel::ProcessTree)
+        && req.isolation == IsolationClaim::GuardedProcessIsolation
+        && req.terminal == TerminalNeed::NoTerminal
+        && req.peripheral == PeripheralNeed::NoPeripheral;
+    let capabilities_ok = definition.capabilities.iter().all(|cap| binding.capabilities.contains(cap));
+    let bounds_ok = definition.bounds.timeout_seconds <= binding.timeout_secs
+        && definition.bounds.input_bytes <= binding.input_bytes
+        && definition.bounds.output_bytes <= binding.output_bytes;
+    if !execution_ok || !capabilities_ok || !bounds_ok {
         diagnostics.push(super::diagnostic(
-            super::model::DiagnosticCode::InvalidValue,
-            format!("{path}.required_non_claims"),
-            "operation type does not contain the exact required non-claims",
+            super::model::DiagnosticCode::RuntimeUnavailable,
+            format!("{path}.runtime"),
+            "admitted pack operation exceeds bounded process execution, capability, or resource bounds",
         ));
     }
 }
@@ -146,6 +203,7 @@ fn validate_methods(
 
 fn validate_runtime(
     runtime: &super::model::RuntimeRequirement,
+    is_admitted_pack_runtime: bool,
     path: &str,
     diagnostics: &mut Vec<super::model::Diagnostic>,
 ) {
@@ -162,7 +220,11 @@ fn validate_runtime(
         || crate::inet::route::is_runtime(runtime)
         || crate::chaoscontrol::route::is_runtime(runtime)
         || super::runtime::mantle::is_runtime(runtime);
-    if !is_cairn && !super::runtime::component::runtime_is_component(runtime) && !is_profile_runtime {
+    if !is_cairn
+        && !super::runtime::component::runtime_is_component(runtime)
+        && !is_profile_runtime
+        && !is_admitted_pack_runtime
+    {
         diagnostics.push(super::diagnostic(
             super::model::DiagnosticCode::RuntimeUnavailable,
             format!("{path}.runtime"),

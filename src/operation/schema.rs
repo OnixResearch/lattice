@@ -78,8 +78,13 @@ pub fn validate_contract(contract: &super::model::RecordContract, path: &str) ->
     super::ordered(diagnostics)
 }
 
+const NON_SECRET_APPROVAL_DIGEST_KEYS: &[&str] = &["approval_token_digest"];
+
 pub(crate) fn key_is_secret_bearing(key: &str) -> bool {
     let normalized = key.to_ascii_lowercase();
+    if NON_SECRET_APPROVAL_DIGEST_KEYS.contains(&normalized.as_str()) {
+        return false;
+    }
     SECRET_FIELD_FRAGMENTS.iter().any(|fragment| normalized.contains(fragment))
 }
 

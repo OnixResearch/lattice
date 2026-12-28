@@ -67,6 +67,13 @@ pub fn load_catalog(path: &std::path::Path) -> Result<super::model::ValidatedCat
     super::catalog::validate(decode_catalog(path)?)
 }
 
+pub fn load_catalog_for_pack(
+    path: &std::path::Path,
+    pack_bindings: &[super::model::AdmittedPackBinding],
+) -> Result<super::model::ValidatedCatalog, super::Error> {
+    super::catalog::validate_with_pack_bindings(decode_catalog(path)?, pack_bindings)
+}
+
 pub fn load_instances(
     path: &std::path::Path,
     catalog: &super::model::ValidatedCatalog,
