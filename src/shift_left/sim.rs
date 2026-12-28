@@ -598,4 +598,39 @@ mod tests {
         let r2 = serde_json::to_string(&simulate_workflow(&workflow, SimulationMode::default())).expect("json");
         assert_eq!(r1, r2);
     }
+
+    #[test]
+    fn condition_with_else_branch_simulates_both_branches_without_deadlock() {
+        let mut workflow = Workflow::new("cond-else-sim", WorkflowTimestamp::epoch());
+        let src = workflow.add_shell_node("eval", "echo '{\"passed\":true}'");
+        let gate = workflow.add_condition_node("gate", ConditionNodeConfig {
+            branches: vec![
+                ConditionBranch {
+                    label: "pass".to_string(),
+                    predicate: ConditionPredicate::JsonEquals {
+                        pointer: "/passed".to_string(),
+                        expected: serde_json::json!(true),
+                    },
+                },
+                ConditionBranch {
+                    label: "fail".to_string(),
+                    predicate: ConditionPredicate::Else,
+                },
+            ],
+        });
+        let ok_sink = workflow.add_shell_node("ok_sink", "echo ok");
+        let fail_sink = workflow.add_shell_node("fail_sink", "exit 1");
+
+        wire(&mut workflow, src, "stdout", gate, "value");
+        wire(&mut workflow, gate, "pass", ok_sink, "stdin");
+        wire(&mut workflow, gate, "fail", fail_sink, "stdin");
+
+        let report = simulate_workflow(&workflow, SimulationMode::AllBranches { max_scenarios: 16 });
+        assert_eq!(report.scenarios_run, 2);
+        assert_eq!(report.completed_scenarios, 2);
+        assert_eq!(report.deadlocked_scenarios, 0);
+        assert_eq!(report.branches_covered, 2);
+        assert_eq!(report.total_branches, 2);
+        assert!((report.branch_coverage_pct - 100.0).abs() < f64::EPSILON);
+    }
 }

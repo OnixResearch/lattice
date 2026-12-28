@@ -3070,6 +3070,10 @@ mod tests {
                         expected: serde_json::json!("PASS"),
                     },
                 },
+                ConditionBranch {
+                    label: "fallback".to_string(),
+                    predicate: ConditionPredicate::Else,
+                },
             ],
         });
 
@@ -3083,6 +3087,7 @@ mod tests {
         assert_eq!(config.condition_branches[1].predicate, "in:RETRY,HOLD");
         assert_eq!(config.condition_branches[2].predicate, "json_eq:/bugs_found=true");
         assert_eq!(config.condition_branches[3].predicate, "json_eq:/verdict=\"PASS\"");
+        assert_eq!(config.condition_branches[4].predicate, "else");
 
         let json_round_trip: PortableWorkflow =
             serde_json::from_str(&serde_json::to_string(&portable).expect("portable serializes"))

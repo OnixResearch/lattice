@@ -12,6 +12,7 @@ use crate::value::Value;
 use crate::value::ValueData;
 
 const PREDICATE_ALWAYS: &str = "always";
+const PREDICATE_ELSE: &str = "else";
 const PREDICATE_EXISTS: &str = "exists";
 const PREDICATE_EQ_PREFIX: &str = "eq:";
 const PREDICATE_NE_PREFIX: &str = "ne:";
@@ -28,6 +29,7 @@ const SUBWORKFLOW_DEFAULT_OUTPUT_PORT_LABEL: &str = "result";
 #[serde(rename_all = "snake_case")]
 pub enum ConditionPredicate {
     Always,
+    Else,
     Exists,
     StringEquals(String),
     StringNotEquals(String),
@@ -47,6 +49,7 @@ impl ConditionPredicate {
     pub fn canonical_text(&self) -> String {
         match self {
             Self::Always => PREDICATE_ALWAYS.to_string(),
+            Self::Else => PREDICATE_ELSE.to_string(),
             Self::Exists => PREDICATE_EXISTS.to_string(),
             Self::StringEquals(value) => format!("{PREDICATE_EQ_PREFIX}{value}"),
             Self::StringNotEquals(value) => format!("{PREDICATE_NE_PREFIX}{value}"),
@@ -203,6 +206,9 @@ pub fn parse_condition_predicate(input: &str) -> Result<ConditionPredicate, Cont
     if trimmed == PREDICATE_ALWAYS {
         return Ok(ConditionPredicate::Always);
     }
+    if trimmed == PREDICATE_ELSE {
+        return Ok(ConditionPredicate::Else);
+    }
     if trimmed == PREDICATE_EXISTS {
         return Ok(ConditionPredicate::Exists);
     }
@@ -268,17 +274,29 @@ fn parse_json_equals_predicate(raw_body: &str, original_input: &str) -> Result<C
 
 // r[impl n8nclone.workflow_execution.control_flow.condition]
 pub fn evaluate_condition(config: &ConditionNodeConfig, value: Option<&Value>) -> Vec<String> {
-    config
-        .branches
-        .iter()
-        .filter(|branch| predicate_matches(&branch.predicate, value))
-        .map(|branch| branch.label.clone())
-        .collect()
+    let mut matched = Vec::new();
+    let mut else_label: Option<&str> = None;
+    for branch in &config.branches {
+        if matches!(branch.predicate, ConditionPredicate::Else) {
+            if else_label.is_none() {
+                else_label = Some(branch.label.as_str());
+            }
+        } else if predicate_matches(&branch.predicate, value) {
+            matched.push(branch.label.clone());
+        }
+    }
+    if matched.is_empty() {
+        if let Some(label) = else_label {
+            matched.push(label.to_string());
+        }
+    }
+    matched
 }
 
 fn predicate_matches(predicate: &ConditionPredicate, value: Option<&Value>) -> bool {
     match predicate {
         ConditionPredicate::Always => true,
+        ConditionPredicate::Else => false,
         ConditionPredicate::Exists => value.is_some(),
         ConditionPredicate::StringEquals(expected) => {
             value.and_then(value_as_string).is_some_and(|value| value == *expected)
@@ -351,7 +369,13 @@ fn value_as_bool(value: &Value) -> Option<bool> {
 // r[impl n8nclone.workflow_validation.control_flow]
 pub fn validate_condition_config(config: &ConditionNodeConfig) -> Result<(), ControlFlowError> {
     let mut seen = BTreeSet::new();
-    for branch in &config.branches {
+    let else_count =
+        config.branches.iter().filter(|branch| matches!(branch.predicate, ConditionPredicate::Else)).count();
+    if else_count > 1 {
+        return Err(ControlFlowError::InvalidPredicate("else predicate may appear at most once".to_string()));
+    }
+    let last_idx = config.branches.len().saturating_sub(1);
+    for (idx, branch) in config.branches.iter().enumerate() {
         if branch.label.trim().is_empty() {
             return Err(ControlFlowError::EmptyBranchLabel);
         }
@@ -359,6 +383,13 @@ pub fn validate_condition_config(config: &ConditionNodeConfig) -> Result<(), Con
             return Err(ControlFlowError::DuplicateBranchLabel(branch.label.clone()));
         }
         match &branch.predicate {
+            ConditionPredicate::Else => {
+                if idx != last_idx {
+                    return Err(ControlFlowError::InvalidPredicate(
+                        "else predicate must be the final condition branch".to_string(),
+                    ));
+                }
+            }
             ConditionPredicate::Always
             | ConditionPredicate::Exists
             | ConditionPredicate::StringEquals(_)
@@ -646,7 +677,10 @@ mod tests {
             vec![MergePredecessorState::Completed, MergePredecessorState::Failed],
             vec![MergePredecessorState::Failed, MergePredecessorState::BranchSkipped],
             vec![MergePredecessorState::Failed, MergePredecessorState::Failed],
-            vec![MergePredecessorState::BranchSkipped, MergePredecessorState::BranchSkipped],
+            vec![
+                MergePredecessorState::BranchSkipped,
+                MergePredecessorState::BranchSkipped,
+            ],
             vec![MergePredecessorState::Failed],
         ] {
             assert_eq!(
@@ -696,6 +730,7 @@ mod tests {
     fn condition_predicate_parse_and_canonical_text_round_trip() {
         let cases = [
             ("always", ConditionPredicate::Always, "always"),
+            ("else", ConditionPredicate::Else, "else"),
             ("exists", ConditionPredicate::Exists, "exists"),
             ("eq:PASS", ConditionPredicate::StringEquals("PASS".to_string()), "eq:PASS"),
             ("ne:PASS", ConditionPredicate::StringNotEquals("PASS".to_string()), "ne:PASS"),
@@ -939,7 +974,8 @@ mod tests {
         };
         assert_eq!(validate_condition_config(&exists_config), Ok(()));
 
-        // Valid `JsonEquals` pointers guarantee exact `canonical_text` -> `parse_condition_predicate` roundtrip.
+        // Valid `JsonEquals` pointers guarantee exact `canonical_text` -> `parse_condition_predicate`
+        // roundtrip.
         for valid in [
             ConditionPredicate::JsonEquals {
                 pointer: "/bugs_found".to_string(),
@@ -963,5 +999,77 @@ mod tests {
             assert_eq!(validate_condition_config(&config), Ok(()));
             assert_eq!(parse_condition_predicate(&valid.canonical_text()), Ok(valid));
         }
+    }
+
+    #[test]
+    fn else_predicate_matches_fail_closed_iff_no_earlier_branch_matched() {
+        let config = ConditionNodeConfig {
+            branches: vec![
+                ConditionBranch {
+                    label: "pass".to_string(),
+                    predicate: parse_condition_predicate("json_eq:/passed=true").expect("json_eq parses"),
+                },
+                ConditionBranch {
+                    label: "fail".to_string(),
+                    predicate: parse_condition_predicate("else").expect("else parses"),
+                },
+            ],
+        };
+        assert_eq!(validate_condition_config(&config), Ok(()));
+
+        // Explicit pass routes ONLY to `pass`, never `fail`.
+        let passed_true = Value::from_string("{\"passed\":true}\n".to_string());
+        assert_eq!(evaluate_condition(&config, Some(&passed_true)), vec!["pass"]);
+        let passed_true_json = Value::from_json(serde_json::json!({"passed": true}));
+        assert_eq!(evaluate_condition(&config, Some(&passed_true_json)), vec!["pass"]);
+
+        // Explicit false routes to `fail`.
+        let passed_false = Value::from_string("{\"passed\":false}\n".to_string());
+        assert_eq!(evaluate_condition(&config, Some(&passed_false)), vec!["fail"]);
+
+        // Malformed / non-JSON noise / empty / missing / None ALL fail closed to `fail`.
+        let noise = Value::from_string("WARNING: noise\n".to_string());
+        let empty = Value::from_string(String::new());
+        let missing_field = Value::from_json(serde_json::json!({"other": true}));
+        let wrong_type = Value::from_json(serde_json::json!({"passed": "true"}));
+        assert_eq!(evaluate_condition(&config, Some(&noise)), vec!["fail"]);
+        assert_eq!(evaluate_condition(&config, Some(&empty)), vec!["fail"]);
+        assert_eq!(evaluate_condition(&config, Some(&missing_field)), vec!["fail"]);
+        assert_eq!(evaluate_condition(&config, Some(&wrong_type)), vec!["fail"]);
+        assert_eq!(evaluate_condition(&config, None), vec!["fail"]);
+
+        // Non-final `else` must fail validation.
+        let non_final = ConditionNodeConfig {
+            branches: vec![
+                ConditionBranch {
+                    label: "fallback".to_string(),
+                    predicate: ConditionPredicate::Else,
+                },
+                ConditionBranch {
+                    label: "pass".to_string(),
+                    predicate: ConditionPredicate::BoolEquals(true),
+                },
+            ],
+        };
+        assert!(matches!(validate_condition_config(&non_final), Err(ControlFlowError::InvalidPredicate(_))));
+
+        // Duplicate `else` must fail validation.
+        let duplicate_else = ConditionNodeConfig {
+            branches: vec![
+                ConditionBranch {
+                    label: "pass".to_string(),
+                    predicate: ConditionPredicate::BoolEquals(true),
+                },
+                ConditionBranch {
+                    label: "fail_a".to_string(),
+                    predicate: ConditionPredicate::Else,
+                },
+                ConditionBranch {
+                    label: "fail_b".to_string(),
+                    predicate: ConditionPredicate::Else,
+                },
+            ],
+        };
+        assert!(matches!(validate_condition_config(&duplicate_else), Err(ControlFlowError::InvalidPredicate(_))));
     }
 }

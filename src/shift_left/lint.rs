@@ -235,6 +235,8 @@ pub(crate) fn predicates_mutually_exclusive(left: &ConditionPredicate, right: &C
             let expected = if *flag { "true" } else { "false" };
             value != expected
         }
+        (ConditionPredicate::Else, ConditionPredicate::Else) => false,
+        (ConditionPredicate::Else, _) | (_, ConditionPredicate::Else) => true,
         (ConditionPredicate::Always, _)
         | (_, ConditionPredicate::Always)
         | (ConditionPredicate::Exists, _)
@@ -1188,6 +1190,15 @@ mod tests {
             },
         ));
         assert!(!predicates_mutually_exclusive(&ConditionPredicate::Always, &ConditionPredicate::Always,));
+        assert!(predicates_mutually_exclusive(
+            &ConditionPredicate::JsonEquals {
+                pointer: "/passed".to_string(),
+                expected: serde_json::json!(true),
+            },
+            &ConditionPredicate::Else,
+        ));
+        assert!(predicates_mutually_exclusive(&ConditionPredicate::Else, &ConditionPredicate::Always));
+        assert!(!predicates_mutually_exclusive(&ConditionPredicate::Else, &ConditionPredicate::Else));
         assert!(!predicates_mutually_exclusive(
             &ConditionPredicate::StringIn(vec!["A".to_string(), "B".to_string()]),
             &ConditionPredicate::StringIn(vec!["B".to_string(), "C".to_string()]),
