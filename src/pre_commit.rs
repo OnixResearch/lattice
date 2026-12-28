@@ -737,7 +737,7 @@ fn matching_workflow_dir<'a>(rel_path: &str, dirs: &'a [String]) -> Option<&'a s
 }
 
 fn source_needs_filesystem_context(source: &str) -> bool {
-    source.contains("import ") || source.contains("import\"") || source.contains(".md")
+    source.contains("import \"") || source.contains("import\"") || source.contains("agent_prompt_file")
 }
 
 fn elapsed_millis(started: Instant) -> u64 {
@@ -1060,6 +1060,9 @@ impl Drop for StagedSnapshotDir {
 }
 
 fn materialize_staged_nickel_index(repo_root: &Path) -> Result<StagedSnapshotDir, String> {
+    use std::io::Write as _;
+    use std::process::Stdio;
+
     let tmp = StagedSnapshotDir::new()?;
     let list_out = Command::new("git")
         .arg("-C")
@@ -1073,26 +1076,33 @@ fn materialize_staged_nickel_index(repo_root: &Path) -> Result<StagedSnapshotDir
             String::from_utf8_lossy(&list_out.stderr).trim()
         ));
     }
-    let paths = parse_nul_paths(&list_out.stdout);
-    if paths.is_empty() {
+    if list_out.stdout.is_empty() {
         return Ok(tmp);
     }
     let mut prefix = tmp.path().as_os_str().to_os_string();
     prefix.push("/");
-    let mut cmd = Command::new("git");
-    cmd.arg("-C")
+    let mut child = Command::new("git")
+        .arg("-C")
         .arg(repo_root)
         .arg("checkout-index")
         .arg("-f")
         .arg("--prefix")
         .arg(&prefix)
-        .arg("--");
-    for path in &paths {
-        cmd.arg(path);
+        .arg("--stdin")
+        .arg("-z")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|error| format!("failed to spawn git checkout-index --stdin -z: {error}"))?;
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin
+            .write_all(&list_out.stdout)
+            .map_err(|error| format!("failed to stream staged index paths to git checkout-index: {error}"))?;
     }
-    let out = cmd
-        .output()
-        .map_err(|error| format!("failed to materialize staged index files: {error}"))?;
+    let out = child
+        .wait_with_output()
+        .map_err(|error| format!("failed to wait for git checkout-index: {error}"))?;
     if !out.status.success() {
         return Err(format!(
             "git checkout-index failed: {}",
