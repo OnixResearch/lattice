@@ -41,19 +41,24 @@ const MAX_BUNDLE_DIRECTORIES: usize = 256;
 /// Length of one lowercase hexadecimal BLAKE3 digest.
 pub(crate) const BLAKE3_DIGEST_HEX_LEN: usize = 64;
 
+/// Identity and policy inputs for publishing one content-addressed stage bundle.
+pub(crate) struct StageBundlePublishInput<'a> {
+    pub(crate) plan_digest_blake3: &'a str,
+    pub(crate) stage_id: &'a str,
+    pub(crate) source_authority_digest_blake3: &'a str,
+    pub(crate) producer_identity_digest_blake3: &'a str,
+    pub(crate) policies: &'a DevCachePolicies,
+    pub(crate) required_outputs: &'a [ResumeOutputReference],
+}
+
 /// Publish one completed stage as a content-addressed bundle.
 ///
 /// Publishing is idempotent: an existing bundle directory with the same
 /// content address is reused without rewriting the payload.
 pub(crate) fn publish_stage_bundle(
     bundles_root: &Path,
-    plan_digest_blake3: &str,
-    stage_id: &str,
-    source_authority_digest_blake3: &str,
-    producer_identity_digest_blake3: &str,
-    policies: &DevCachePolicies,
     payload_dir: &Path,
-    required_outputs: &[ResumeOutputReference],
+    input: &StageBundlePublishInput<'_>,
 ) -> Result<StageBundleReference, RunError> {
     if !payload_dir.is_dir() {
         return Err(RunError::Internal(format!(
@@ -72,14 +77,14 @@ pub(crate) fn publish_stage_bundle(
     }
     let reference = StageBundleReference {
         schema: RESUME_BUNDLE_SCHEMA.to_string(),
-        plan_digest_blake3: plan_digest_blake3.to_string(),
-        stage_id: stage_id.to_string(),
-        source_authority_digest_blake3: source_authority_digest_blake3.to_string(),
-        producer_identity_digest_blake3: producer_identity_digest_blake3.to_string(),
-        policy_cohort_digest_blake3: policy_cohort_digest(policies),
+        plan_digest_blake3: input.plan_digest_blake3.to_string(),
+        stage_id: input.stage_id.to_string(),
+        source_authority_digest_blake3: input.source_authority_digest_blake3.to_string(),
+        producer_identity_digest_blake3: input.producer_identity_digest_blake3.to_string(),
+        policy_cohort_digest_blake3: policy_cohort_digest(input.policies),
         bundle_digest_blake3: bundle_digest_blake3.clone(),
         recomputed_digest_blake3: bundle_digest_blake3,
-        required_outputs: required_outputs.to_vec(),
+        required_outputs: input.required_outputs.to_vec(),
         promoted_path: None,
     };
     write_reference(&bundle_dir, &reference)?;
@@ -241,16 +246,16 @@ mod tests {
     }
 
     fn publish(bundles_root: &Path, payload_dir: &Path) -> StageBundleReference {
-        publish_stage_bundle(
-            bundles_root,
-            DIGEST,
-            "stagex-transition",
-            DIGEST,
-            DIGEST,
-            &policies(),
-            payload_dir,
-            &outputs(),
-        )
+        let policies = policies();
+        let outputs = outputs();
+        publish_stage_bundle(bundles_root, payload_dir, &StageBundlePublishInput {
+            plan_digest_blake3: DIGEST,
+            stage_id: "stagex-transition",
+            source_authority_digest_blake3: DIGEST,
+            producer_identity_digest_blake3: DIGEST,
+            policies: &policies,
+            required_outputs: &outputs,
+        })
         .expect("publish succeeds")
     }
 
@@ -367,22 +372,23 @@ mod tests {
         let bundles_root = root.path().join("bundles");
         fs::create_dir_all(&bundles_root).expect("bundles root");
         let missing = root.path().join("absent");
+        let policies = policies();
+        let outputs = outputs();
         assert!(
-            publish_stage_bundle(
-                &bundles_root,
-                DIGEST,
-                "stagex-transition",
-                DIGEST,
-                DIGEST,
-                &policies(),
-                &missing,
-                &outputs()
-            )
+            publish_stage_bundle(&bundles_root, &missing, &StageBundlePublishInput {
+                plan_digest_blake3: DIGEST,
+                stage_id: "stagex-transition",
+                source_authority_digest_blake3: DIGEST,
+                producer_identity_digest_blake3: DIGEST,
+                policies: &policies,
+                required_outputs: &outputs,
+            })
             .is_err()
         );
     }
     #[test]
     fn published_bundle_plans_as_a_restored_stage() {
+        use crate::source_built_fixed_point_resume::StageResumeContext;
         use crate::source_built_fixed_point_resume::plan_stage_resume;
         let root = tempfile::tempdir().expect("tempdir");
         let payload_dir = root.path().join("source");
@@ -392,7 +398,14 @@ mod tests {
         let published = publish(&bundles_root, &payload_dir);
         let references = read_stage_bundles(&bundles_root).expect("read bundles");
         let stages = vec!["stagex-transition".to_string(), "native-construction".to_string()];
-        let plan = plan_stage_resume(DIGEST, DIGEST, &stages, DIGEST, &policies(), &references);
+        let current_policies = policies();
+        let context = StageResumeContext {
+            plan_digest_blake3: DIGEST,
+            source_authority_digest_blake3: DIGEST,
+            expected_producer_identity_digest_blake3: DIGEST,
+            policies: &current_policies,
+        };
+        let plan = plan_stage_resume(&context, &stages, &references);
         // A stage without a published bundle reports a blocker and still executes.
         assert_eq!(plan.blockers.len(), 1);
         assert_eq!(plan.blockers[0].code, "resume-missing-bundle");
@@ -408,6 +421,7 @@ mod tests {
 
     #[test]
     fn bundle_recorded_under_another_plan_is_executed_instead_of_restored() {
+        use crate::source_built_fixed_point_resume::StageResumeContext;
         use crate::source_built_fixed_point_resume::plan_stage_resume;
         let root = tempfile::tempdir().expect("tempdir");
         let payload_dir = root.path().join("source");
@@ -418,7 +432,14 @@ mod tests {
         let references = read_stage_bundles(&bundles_root).expect("read bundles");
         let stages = vec!["stagex-transition".to_string()];
         let other_plan_digest = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
-        let plan = plan_stage_resume(other_plan_digest, DIGEST, &stages, DIGEST, &policies(), &references);
+        let current_policies = policies();
+        let context = StageResumeContext {
+            plan_digest_blake3: other_plan_digest,
+            source_authority_digest_blake3: DIGEST,
+            expected_producer_identity_digest_blake3: DIGEST,
+            policies: &current_policies,
+        };
+        let plan = plan_stage_resume(&context, &stages, &references);
         assert!(plan.restored_stages.is_empty());
         assert_eq!(plan.executed_stages, stages);
         assert!(!plan.blockers.is_empty());

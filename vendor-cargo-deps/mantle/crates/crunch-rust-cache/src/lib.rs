@@ -5,7 +5,11 @@
 //! The shell owns bounded I/O, staging, locking, and atomic publication. The
 //! `crunch-rust-cache-core` crate owns canonical identity and admission logic.
 
+pub mod cas_iroh;
+pub mod cas_server;
 pub mod cc;
+pub mod early_cutoff;
+pub mod quorum;
 
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
@@ -52,6 +56,48 @@ use tempfile::Builder;
 use thiserror::Error;
 
 pub mod shared;
+
+pub use cas_server::MANTLE_CAS_UCAN_TOKEN_ENV;
+pub use cas_server::MANTLE_CAS_UCAN_TOKEN_FILE_ENV;
+pub use cas_server::MANTLE_CAS_UCAN_VERIFYING_KEY_ENV;
+pub use cas_server::MANTLE_CAS_UCAN_VERIFYING_KEY_FILE_ENV;
+pub use cas_server::load_ucan_token_from_env;
+pub use crunch_rust_cache_core::abi_cutoff;
+pub use crunch_rust_cache_core::bao_stream;
+pub use crunch_rust_cache_core::cas_http;
+pub use crunch_rust_cache_core::fleet_peers;
+pub use crunch_rust_cache_core::repro_diff;
+pub use crunch_rust_cache_core::ucan;
+
+/// Load and strictly validate a fleet Tailscale CAS peer manifest from disk.
+///
+/// Reads at most `MAX_FLEET_CAS_MANIFEST_BYTES` bytes and delegates all schema,
+/// store-prefix, Tailscale CGNAT address, and endpoint validation to
+/// `crunch_rust_cache_core::fleet_peers::parse_fleet_cas_peers_json`.
+pub fn load_fleet_cas_peers(path: &Path) -> Result<fleet_peers::FleetCasPeerManifest, Error> {
+    let file = File::open(path).map_err(|source| Error::Io {
+        context: format!("open-fleet-cas-peers:{}", path.display()),
+        source,
+    })?;
+    let max_bytes = u64::try_from(fleet_peers::MAX_FLEET_CAS_MANIFEST_BYTES)
+        .map_err(|_| Error::Bound("fleet-cas-peers-bound-unrepresentable".to_string()))?;
+    let mut bytes = Vec::new();
+    file.take(max_bytes.saturating_add(1)).read_to_end(&mut bytes).map_err(|source| Error::Io {
+        context: format!("read-fleet-cas-peers:{}", path.display()),
+        source,
+    })?;
+    if bytes.len() > fleet_peers::MAX_FLEET_CAS_MANIFEST_BYTES {
+        return Err(Error::Bound(format!(
+            "fleet-cas-peers-manifest-too-large:{}>{}",
+            bytes.len(),
+            fleet_peers::MAX_FLEET_CAS_MANIFEST_BYTES
+        )));
+    }
+    let manifest = fleet_peers::parse_fleet_cas_peers_json(&bytes).map_err(|error| Error::Core(error.to_string()))?;
+    assert!(!manifest.peers.is_empty());
+    assert!(manifest.peers.len() <= fleet_peers::MAX_FLEET_CAS_PEERS);
+    Ok(manifest)
+}
 
 pub const RUST_UNIT_EXECUTION_RECEIPT_FILE: &str = ".mantle-rust-unit-execution.json";
 pub const RUST_CACHE_RETENTION_SCHEMA: &str = "mantle-rust-unit-retention-v1";
@@ -1444,7 +1490,6 @@ struct CacheMutationLock {
 }
 
 impl CacheMutationLock {
-    #[allow(tigerstyle::ambient_clock, reason = "the lock shell owns bounded wall-clock waiting")]
     fn acquire(path: &Path) -> Result<Self, Error> {
         let file = OpenOptions::new()
             .read(true)
@@ -1457,9 +1502,7 @@ impl CacheMutationLock {
                 context: "open-cache-mutation-lock".to_string(),
                 source,
             })?;
-        let deadline = Instant::now()
-            .checked_add(LOCK_TIMEOUT)
-            .ok_or_else(|| Error::State("lock-deadline-overflow".to_string()))?;
+        let started = Instant::now();
         for _attempt in 0..LOCK_MAX_ATTEMPTS {
             match file.try_lock_exclusive() {
                 Ok(()) => {
@@ -1468,7 +1511,7 @@ impl CacheMutationLock {
                     return Ok(Self { file });
                 }
                 Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                    if Instant::now() >= deadline {
+                    if started.elapsed() >= LOCK_TIMEOUT {
                         return Err(Error::LockTimeout);
                     }
                     std::thread::sleep(LOCK_POLL_INTERVAL);
@@ -2141,5 +2184,67 @@ mod tests {
         assert_eq!(report.disposition, CACHE_DISPOSITION_REJECTED);
         assert_eq!(report.reason_codes, vec!["rust-local-cache-output-exists".to_string()]);
         assert_eq!(fs::read(output.join("libcrate.rlib")).unwrap(), TEST_OUTPUT);
+    }
+
+    #[test]
+    fn load_fleet_cas_peers_valid_and_fail_closed() {
+        let root = tempfile::tempdir().unwrap();
+        let valid_path = root.path().join("fleet-cas-peers.json");
+        fs::write(
+            &valid_path,
+            br#"{
+                "schema": "kiln.mantle-cas-peers.v1",
+                "store_prefix": "/mantle/store",
+                "transport": "tailscale-only",
+                "peers": [
+                    {
+                        "host": "britton-desktop",
+                        "address": "100.110.43.11",
+                        "cache_endpoint": "http://100.110.43.11:8788",
+                        "role": "coordinator",
+                        "capabilities": ["x86_64-linux", "cas-read"],
+                        "transport": "tailscale-only"
+                    },
+                    {
+                        "host": "aspen3",
+                        "address": "100.108.13.4",
+                        "cache_endpoint": "http://100.108.13.4:8788",
+                        "role": "builder",
+                        "capabilities": ["x86_64-linux", "gpu"],
+                        "transport": "tailscale-only"
+                    }
+                ]
+            }"#,
+        )
+        .unwrap();
+
+        let manifest = load_fleet_cas_peers(&valid_path).unwrap();
+        assert_eq!(manifest.peers.len(), 2);
+        let ranked = fleet_peers::rank_peers_for_host(&manifest, "britton-desktop", Some("gpu"));
+        assert_eq!(ranked.len(), 1);
+        assert_eq!(ranked[0].host, "aspen3");
+
+        let invalid_path = root.path().join("bad-peers.json");
+        fs::write(
+            &invalid_path,
+            br#"{
+                "schema": "kiln.mantle-cas-peers.v1",
+                "store_prefix": "/mantle/store",
+                "transport": "tailscale-only",
+                "peers": [
+                    {
+                        "host": "public-rogue",
+                        "address": "8.8.8.8",
+                        "cache_endpoint": "http://8.8.8.8:8788",
+                        "role": "builder",
+                        "capabilities": [],
+                        "transport": "tailscale-only"
+                    }
+                ]
+            }"#,
+        )
+        .unwrap();
+        let err = load_fleet_cas_peers(&invalid_path).unwrap_err();
+        assert!(err.to_string().contains("fleet-cas-peers-non-tailscale-address:8.8.8.8"));
     }
 }

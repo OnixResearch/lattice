@@ -65,8 +65,8 @@ compatibility surface, crate name, or historical decision.
 | [0056](0056-generate-mantlepkgs-from-concrete-package-graphs.md) | Generate Mantlepkgs from concrete package graphs | Proposed |
 | [0057](0057-keep-composition-plans-concrete-and-frontend-neutral.md) | Keep composition plans concrete and frontend-neutral | Accepted |
 | [0058](0058-limit-store-access-with-concrete-capability-views.md) | Limit store access with concrete capability views | Proposed |
-| [0059](0059-bind-source-observations-without-new-signature-authority.md) | Bind source observations without new signature authority | Proposed |
-| [0060](0060-verify-remote-admission-with-a-trellis-model.md) | Verify remote admission with a Trellis model | Proposed |
+| [0059](0059-bind-source-observations-without-new-signature-authority.md) | Bind source observations without new signature authority | Accepted |
+| [0060](0060-verify-remote-admission-with-a-trellis-model.md) | Verify remote admission with a Trellis model | Accepted |
 | [0061](0061-keep-remote-bearers-out-of-durable-state.md) | Keep remote bearers out of durable state | Accepted |
 | [0062](0062-adapt-ekala-package-maintenance-patterns-without-transferring-authority.md) | Adapt Ekala package-maintenance patterns without transferring authority | Proposed |
 | [0063](0063-keep-chaptered-release-archives-as-receipt-bound-transport.md) | Keep chaptered release archives as receipt-bound transport | Accepted |
@@ -100,7 +100,7 @@ compatibility surface, crate name, or historical decision.
 | [0091](0091-version-long-lived-service-readiness-states-and-restart-policy.md) | Version long-lived service readiness states and restart policy | Proposed |
 | [0092](0092-lock-driven-vendor-fetches.md) | Acquire Cargo vendor inputs from lock-driven fixed-output fetches | Proposed |
 | [0093](0093-diff-admitted-watch-goals-by-identity.md) | Diff admitted watch goals by identity and cancel retracted work | Proposed |
-| [0095](0095-version-derivation-finish-gates.md) | Version derivation finish gates with explicit adoption | Proposed |
+| [0095](0095-version-derivation-finish-gates.md) | Version derivation finish gates with explicit adoption | Accepted |
 | [0096](0096-keep-causal-build-traces-outside-evidence.md) | Keep causal build traces outside build evidence | Proposed |
 | [0098](0098-resolve-content-addressed-inputs-before-dispatch.md) | Resolve content-addressed inputs before dispatch under signed realisations | Proposed |
 | [0099](0099-reuse-local-daemon-for-depfile-validated-cc-cache.md) | Reuse local daemon for depfile-validated C/C++ compilation | Proposed |
@@ -132,3 +132,40 @@ compatibility surface, crate name, or historical decision.
 | [0132](0132-require-explicit-remote-resource-declarations.md) | Require explicit remote resource declarations | Proposed |
 | [0133](0133-keep-resume-bundles-under-explicit-dev-cache-authority.md) | Keep resume bundles under explicit development cache authority | Proposed |
 | [0134](0134-separate-cargo-oracle-roots-from-compiler-execution.md) | Separate Cargo oracle roots from compiler execution capabilities | Proposed |
+| [0135](0135-bind-component-profile-selection-to-toolchain-cohort.md) | Bind component artifact profile selection to the exact toolchain cohort | Proposed |
+| [0136](0136-materialize-consumer-hosted-effect-components.md) | Materialize consumer-hosted effect-world components | Accepted |
+| [0137](0137-validate-protected-executables-after-materialization.md) | Validate protected executables after sandbox input materialization | Accepted |
+| [0138](0138-distribute-compiler-units-through-native-build-goals.md) | Distribute completed compiler units through native build goals | Proposed |
+| [0139](0139-bound-minicargo-unification-with-dependency-directed-rollback.md) | Bound minicargo unification with dependency-directed rollback | Accepted |
+| [0140](0140-keep-macro-reservations-inside-compact-source-controllers.md) | Keep macro reservations inside compact source controllers | Accepted |
+| [0141](0141-bind-successor-resolution-to-consuming-workspace.md) | Bind successor resolution to the consuming workspace | Accepted |
+| [0142](0142-bind-native-cfg-classification-to-sealed-source-profiles.md) | Bind native cfg classification to sealed source profiles | Accepted |
+| [0143](0143-keep-source-identity-data-separate-from-recipe-labels.md) | Keep source identity data separate from recipe labels | Accepted |
+| [0144](0144-keep-native-script-reservations-inside-shared-source-controllers.md) | Keep native script reservations inside shared source controllers | Accepted |
+| [0145](0145-retain-source-qualified-consuming-lock-identities.md) | Retain source-qualified consuming-lock package identities | Accepted |
+| [0146](0146-resolve-git-packages-inside-captured-repository-trees.md) | Resolve git-sourced packages inside captured repository trees | Accepted |
+| [0147](0147-bound-recipe-documents-and-data-driven-operands.md) | Bound recipe documents separately and scope data-driven operands to their map | Accepted |
+| [0148](0148-bind-receipt-source-to-mantle-source-root.md) | Bind the receipt source to Mantle's declared source root | Accepted |
+| [0149](0149-keep-semantic-and-authenticated-products-in-execution-closure.md) | Keep semantic and authenticated products in the execution closure | Accepted |
+| [0150](0150-isolate-cargo-artifacts-when-qualifying-frozen-proof-runners.md) | Isolate Cargo artifacts when qualifying frozen proof runners | Accepted |
+| [0151](0151-declare-authored-helper-source-authority-in-mantle-stages.md) | Declare authored helper source authority in both Mantle stages | Accepted |
+| [0152](0152-keep-dependency-activation-selectors-out-of-compiler-features.md) | Keep dependency activation selectors out of compiler features | Accepted |
+| [0153](0153-retain-authenticated-gcc-request-input-ownership.md) | Retain authenticated GCC request input ownership | Accepted |
+| [0154](0154-rebind-captured-workspace-descendants-to-declared-root.md) | Rebind captured workspace descendants to their declared root | Accepted |
+| [0155](0155-bind-complete-inert-reviews-to-measured-frozen-subject.md) | Bind complete inert reviews to a measured frozen subject | Accepted |
+| [0156](0156-adopt-only-verified-cold-stagex-outputs-for-native-rows.md) | Adopt only verified cold StageX outputs for native rows | Accepted |
+| [0157](0157-retain-source-unit-plans-before-recipe-lowering.md) | Retain source-owned unit plans before recipe lowering | Accepted |
+| [0158](0158-keep-authored-programs-outside-compiler-source-identity.md) | Keep authored source programs outside compiler source identity | Accepted |
+| [0159](0159-canonicalize-primary-sources-before-recipe-lowering.md) | Canonicalize primary sources before recipe lowering | Accepted |
+| [0160](0160-classify-type-only-wasi-imports-outside-virtualization.md) | Classify type-only WASI imports outside deny-all virtualization | Accepted |
+| [0161](0161-admit-build-metadata-compiler-actions-through-their-authored-template.md) | Admit build-metadata compiler actions through their authored template | Accepted |
+| [0162](0162-keep-the-vendored-snix-data-layer-with-upstream-terms.md) | Keep the vendored Snix data layer with upstream terms | Proposed |
+| [0163](0163-bound-untrusted-acquisition-secrets-and-sandbox-diagnostics.md) | Bound untrusted acquisition, secrets, and sandbox diagnostics at their boundaries | Proposed |
+| [0164](0164-state-the-protected-exec-check-to-use-non-claim.md) | State the protected-exec check-to-use non-claim | Proposed |
+| [0165](0165-pin-the-primary-rust-compiler-cohort.md) | Pin the primary Rust compiler cohort to a dated nightly | Proposed |
+| [0166](0166-bound-foreign-import-graphs-by-the-producer-tool-graph-contract.md) | Bound foreign-import graphs by the producer tool-graph contract | Accepted |
+| [0167](0167-admit-octet-current-producer-layout-in-the-verification-bridge.md) | Admit Octet's current producer layout in the verification bridge | Accepted |
+| [0168](0168-admit-a-trellis-verus-producer-job-in-the-verification-bridge.md) | Admit a Trellis-owned Verus producer job in the verification bridge | Accepted |
+| [0169](0169-build-preserved-roots-from-cache-hydrated-inputs.md) | Build preserved roots from cache-hydrated inputs | Accepted |
+| [0170](0170-wake-castore-fuse-channels-before-joining.md) | Wake castore FUSE channels before joining the inputs daemon | Accepted |
+| [0171](0171-specify-scheduler-rebuilder-contract.md) | Specify and enforce the scheduler–rebuilder contract | Accepted |

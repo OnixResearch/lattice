@@ -27,15 +27,30 @@ pub enum BridgeError {
     StageArtifactCountBound,
     MissingArtifactIdentities,
     ArtifactIdentityCountBound,
+    MissingProviderProfileLocator,
+    AmbiguousProviderProfileLocator,
     MissingProviderTools,
     MissingExtractionOptions,
     MissingTrellisArtifacts,
+    MissingTrellisSourceBindings,
+    TrellisSourceBindingCountBound,
+    InvalidTrellisArtifactIdentity,
+    UnsupportedTrellisJobProfile,
+    UnsupportedVerusProofReceipt,
+    UnsupportedTrellisProducerReport,
+    MissingTrellisProducerReport,
     MissingProfileArtifacts,
     ProfileArtifactMismatch,
+    UnsupportedProducerJobSchema,
+    UnsupportedProducerOwner,
     ProducerJobRequiresVerification,
+    TrellisJobRequiresReport,
     ProducerNetworkNotDenied,
     ToolGraphByteBound,
     InvalidToolGraphShape,
+    UnsupportedToolGraphVersion,
+    MixedToolGraphShape,
+    NonEmptyDynamicToolOutputs,
     ToolGraphRootOrCountBound,
     InvalidProducerDerivation,
     MissingToolInputDerivations,
@@ -86,9 +101,33 @@ impl fmt::Display for BridgeError {
             Self::StageArtifactCountBound => formatter.write_str("invalid stage artifact count"),
             Self::MissingArtifactIdentities => formatter.write_str("missing artifact identities"),
             Self::ArtifactIdentityCountBound => formatter.write_str("artifact identity count exceeds bound"),
+            Self::MissingProviderProfileLocator => formatter.write_str("receipt names no provider-profile artifact"),
+            Self::AmbiguousProviderProfileLocator => {
+                formatter.write_str("receipt names more than one provider-profile artifact")
+            }
             Self::MissingProviderTools => formatter.write_str("missing provider tools"),
             Self::MissingExtractionOptions => formatter.write_str("missing extraction options"),
             Self::MissingTrellisArtifacts => formatter.write_str("missing Trellis artifacts"),
+            Self::MissingTrellisSourceBindings => {
+                formatter.write_str("missing Trellis producer receipt source bindings")
+            }
+            Self::TrellisSourceBindingCountBound => {
+                formatter.write_str("invalid Trellis producer receipt source binding count")
+            }
+            Self::InvalidTrellisArtifactIdentity => {
+                formatter.write_str("invalid Trellis producer receipt proof artifact identity")
+            }
+            Self::UnsupportedTrellisJobProfile => {
+                formatter.write_str("unsupported Trellis producer-job profile schema")
+            }
+            Self::UnsupportedVerusProofReceipt => formatter.write_str("unsupported Verus proof receipt schema"),
+            Self::UnsupportedTrellisProducerReport => formatter.write_str("unsupported Trellis producer report schema"),
+            Self::MissingTrellisProducerReport => formatter.write_str("missing Trellis producer report"),
+            Self::UnsupportedProducerJobSchema => formatter.write_str("unsupported producer job schema"),
+            Self::UnsupportedProducerOwner => formatter.write_str("unsupported producer job owner"),
+            Self::TrellisJobRequiresReport => {
+                formatter.write_str("Trellis producer job binding requires the exact producer report")
+            }
             Self::MissingProfileArtifacts => formatter.write_str("missing profile artifacts"),
             Self::ProfileArtifactMismatch => formatter.write_str("receipt artifacts differ from producer profile"),
             Self::ProducerJobRequiresVerification => {
@@ -99,6 +138,11 @@ impl fmt::Display for BridgeError {
             }
             Self::ToolGraphByteBound => formatter.write_str("tool graph byte bound exceeded or empty"),
             Self::InvalidToolGraphShape => formatter.write_str("tool graph must be Nix derivation-show JSON"),
+            Self::UnsupportedToolGraphVersion => formatter.write_str("unsupported producer tool graph schema version"),
+            Self::MixedToolGraphShape => formatter.write_str("mixed legacy and versioned producer tool graph shape"),
+            Self::NonEmptyDynamicToolOutputs => {
+                formatter.write_str("producer tool graph selects a dynamic derivation output")
+            }
             Self::ToolGraphRootOrCountBound => {
                 formatter.write_str("tool graph root absent or derivation bound exceeded")
             }

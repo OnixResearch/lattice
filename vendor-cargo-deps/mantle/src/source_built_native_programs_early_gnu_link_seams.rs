@@ -21,33 +21,14 @@ use crate::source_built_recipe::RecipeOperation;
 use crate::source_built_recipe::RecipeStep;
 use crate::source_built_recipe::RecipeWord;
 
-// Pending wiring in the source-only preparation path (Cairn prove-source-built-mantle-fixed-point
-// I3).
-#[allow(dead_code)]
 pub(crate) enum Gcc4LinkSeam {
-    /// gcc-4.0-native: indexed libc, dropped CRT/libgcc artifacts, real TCC
-    /// runtime supplement and the original compiled compatibility object.
-    Native,
-    /// gcc-4.0-musl-pass3's seed compiler, before its own libgcc exists.
-    SeedPass3,
-    /// Installed pass3/pass5/pass6/C++ and the pass4/5/6/C++ build compiler.
-    Standard,
-    /// Installed pass4 resolves other -l arguments against earlier -L options.
-    InstalledPass4,
     /// Generator bundle additionally rebases absolute libgcc and CRT paths.
     GeneratorBase,
-    /// The initial GCC4 assembler wrapper drops exactly the original -Qy.
-    NativeAssembler,
 }
 impl Gcc4LinkSeam {
     fn mode(&self) -> &'static str {
         match self {
-            Self::Native => "native",
-            Self::SeedPass3 => "seed-pass3",
-            Self::Standard => "standard",
-            Self::InstalledPass4 => "installed-pass4",
             Self::GeneratorBase => "generator-base",
-            Self::NativeAssembler => "native-as",
         }
     }
 }
@@ -83,11 +64,56 @@ pub(crate) struct Gcc4LinkSeamExpansion {
     /// Guarded: consumers must retain the invocation guard, then require the
     /// actual adaptation status zero before reading this query or invoking ld.
     pub query: ArtifactRef,
-    // Pending wiring in the source-only preparation path (Cairn prove-source-built-mantle-fixed-point I3).
-    #[allow(dead_code)]
-    pub status: ArtifactRef,
     /// Always available, including when the preceding compiler probe skipped.
     pub outcome: ArtifactRef,
+}
+
+fn ensure_helper(
+    request: &NativeNodeRequest<'_, '_>,
+    program: &mut NativeNodeProgram,
+) -> Result<ArtifactRef, RunError> {
+    const KEY: &str = "gcc4-link-seam";
+    const MEMBER: &str = "source-built/native/early-gnu-link-seams.c";
+    if let Some(reference) = program.phase_tools.get(KEY) {
+        return Ok(reference.clone());
+    }
+    let reference = c_helper(
+        request,
+        program,
+        MEMBER,
+        include_str!("source_built_native_programs_early_gnu_link_seams.c"),
+        "gcc4-link-seam-tool",
+    )?;
+    program.phase_tools.insert(KEY.into(), reference.clone());
+    Ok(reference)
+}
+
+fn append_outcome(
+    request: &NativeNodeRequest<'_, '_>,
+    program: &mut NativeNodeProgram,
+    id: &str,
+    is_guarded: bool,
+) -> ArtifactRef {
+    // An unguarded seam has no guarded-continuation authority to observe; its
+    // diagnostic stream remains the exact produced evidence for assertions.
+    if !is_guarded {
+        return produced(id, "stdout");
+    }
+    let observation = format!("{id}.observation");
+    program.steps.push(RecipeStep {
+        id: observation.clone(),
+        inputs: BTreeMap::new(),
+        outputs: BTreeMap::from([(
+            "outcome".into(),
+            bounded(ArtifactKind::Tree, request.request.proof.resource_bounds.disk_bytes_max),
+        )]),
+        operation: RecipeOperation::ObservePhase {
+            phase: id.to_string(),
+            output: "outcome".into(),
+            state: None,
+        },
+    });
+    produced(&observation, "outcome")
 }
 
 pub(crate) fn append_gcc4_link_seam(
@@ -95,21 +121,7 @@ pub(crate) fn append_gcc4_link_seam(
     program: &mut NativeNodeProgram,
     invocation: Gcc4LinkSeamInvocation,
 ) -> Result<Gcc4LinkSeamExpansion, RunError> {
-    const KEY: &str = "gcc4-link-seam";
-    const MEMBER: &str = "source-built/native/early-gnu-link-seams.c";
-    let helper = if let Some(reference) = program.phase_tools.get(KEY) {
-        reference.clone()
-    } else {
-        let reference = c_helper(
-            request,
-            program,
-            MEMBER,
-            include_str!("source_built_native_programs_early_gnu_link_seams.c"),
-            "gcc4-link-seam-tool",
-        )?;
-        program.phase_tools.insert(KEY.into(), reference.clone());
-        reference
-    };
+    let helper = ensure_helper(request, program)?;
     if !matches!(invocation.query, ArtifactRef::Produced { .. }) {
         return Err(error("GCC4 seam query must come from its actual original source phase"));
     }
@@ -118,6 +130,7 @@ pub(crate) fn append_gcc4_link_seam(
     {
         return Err(error("reserved GCC4 source seam input"));
     }
+    let is_guarded = invocation.guard.is_some();
     let id = invocation.id;
     let outputs = BTreeMap::from([
         ("result".into(), bounded(ArtifactKind::Text, FILE_MAX)),
@@ -159,23 +172,9 @@ pub(crate) fn append_gcc4_link_seam(
             command_state: None,
         },
     });
-    let observation = format!("{id}.observation");
-    program.steps.push(RecipeStep {
-        id: observation.clone(),
-        inputs: BTreeMap::new(),
-        outputs: BTreeMap::from([(
-            "outcome".into(),
-            bounded(ArtifactKind::Tree, request.request.proof.resource_bounds.disk_bytes_max),
-        )]),
-        operation: RecipeOperation::ObservePhase {
-            phase: id.clone(),
-            output: "outcome".into(),
-            state: None,
-        },
-    });
+    let outcome = append_outcome(request, program, &id, is_guarded);
     Ok(Gcc4LinkSeamExpansion {
         query: produced(&id, "result"),
-        status: produced(&id, "exit-status"),
-        outcome: produced(&observation, "outcome"),
+        outcome,
     })
 }

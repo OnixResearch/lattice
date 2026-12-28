@@ -26,6 +26,31 @@ Run the fast prerequisite check before starting expensive self-build proof work:
 ./scripts/prove-self-hosting.sh --check
 ```
 
+The self-hosting and real-release shell runners reject inherited
+`MANTLE_CC_CACHE_*` and `MANTLE_COMPILE_*` bindings before tool discovery,
+scratch creation, or release-output changes. Empty values are still bindings;
+remove them at the outer runner rather than setting them to empty strings.
+The guard reads raw NUL-delimited environment entries, including names Bash
+cannot import, and reports names without values. An admitted runner prints
+`compiler cache mode: excluded; cache receipts are not proof` to stderr.
+This records runner cache selection, not proof execution or successful rebuild
+evidence; subsequent prerequisites and receipt validation still apply.
+
+Direct Cargo-free fixed-point calls apply the cold-proof environment guard
+before preparing an output directory. Their `preflight.json`, `meta.json`,
+JSON summary, and human summary record `compiler_cache_mode: excluded`.
+Self-hosting bundles record that mode in `manifest.json` and `summary.txt`.
+Release and cold source-built deterministic receipts include
+`compiler-cache=excluded` in `normalized_execution_envelope`; cold source-built
+attempts also write `transcripts/compiler-cache-mode.txt`. Development attempts
+do not receive that cold-proof transcript.
+
+These fields describe cache selection, not proof authority. A cache receipt
+cannot replace a deterministic proof receipt or provider-stage execution
+receipt: the existing typed receipt, rebuild-authority, measured artifact, and
+strict eligibility checks still apply. Mode reporting on a blocked attempt is
+not a successful rebuild or an admitted proof.
+
 Use the checked-in guide drift checks after documentation, trust-model, or
 proof-surface edits:
 
@@ -274,10 +299,82 @@ Before launch, freeze the final Mantle source and matching lock/vendor cohort;
 export and verify the complete native, Rust host-tool, and StageX source
 closures from that source. The source-built profile must contain all seven
 authority roles, including the audited seed and lineage, not a built provider
-substituted for source. Keep Mantle and vendor trees disjoint. A retained
-profile that lacks `bootstrap/source-built-cold-route.json` requires explicit
-source-program preparation; it is not a ready cold-proof input. Refreshing only
-the Mantle record does not author that selector or the programs it names.
+substituted for source. Keep Mantle and vendor trees disjoint. A prepared
+profile must authenticate the v2 cold selector, both Mantle recipes and both
+unit plans in the `source-built-mantle-programs` record of its native
+source-authority manifest. The original compiler source record/tree must remain
+identical to the unexpanded input; authored instruction data cannot change its
+Cargo unit identities. A selector in the compiler source tree is not a ready
+cold-proof input. Refreshing only the Mantle record does not prepare the program
+record; regenerate old expanded cohorts instead of reusing their reviews.
+
+Primary target files must be canonicalized by the source-only planner before
+recipe lowering. Runtime still compares the independently planned primary
+source with its exact typed source-role/member input; parent-directory aliases
+are not normalized into acceptance. The inert selector report must account for
+every selected compiler in `primary_sources`, with zero invalid or uncovered
+obligations. Regenerate old noncanonical plans and repeat complete review;
+same-file resolution alone is not exact admission
+([ADR 0159](../adr/0159-canonicalize-primary-sources-before-recipe-lowering.md)).
+
+A compile whose environment depends on build-script metadata authors its words
+into a template instead of the compiler action. Authoring writes
+`<step>-invocation-template` plus a `metadata-helper --compiler-invocation`
+action and leaves the compiler action's own arguments empty. The helper copies
+the template's words one-for-one, and build-script flags reach the compiler
+through the typed `@metadata/compiler.rsp` input. Admission therefore resolves
+each compiler action's effective words — literal arguments for a direct action,
+the template's arguments for a templated one, and only after its helper,
+template identity, data name, and typed inputs, outputs and runtime mounts all
+match that compile action. A consumer that reads only the compiler action's own
+arguments rejects every templated unit
+([ADR 0161](../adr/0161-admit-build-metadata-compiler-actions-through-their-authored-template.md)).
+
+Rehearse that admission against a frozen stage recipe and unit-plan pair
+without preparing prior recipes or executing anything:
+
+```bash
+MANTLE_COLD_RECIPE_DIR=<cohort>/program-sources/source-built-mantle-programs/bootstrap/source-built \
+  cargo test -p mantle --bin mantle \
+  frozen_stage_recipes_admit_one_compiler_action_per_unit -- --ignored --nocapture
+```
+
+It asserts structural facts on the actual recipe bytes (every unit resolves
+exactly one compiler action, no action serves two units, both direct and
+templated paths are exercised) and reports observed counts; it never adopts a
+prior run's totals.
+
+The v2 core receipt's `source_blake3` identifies the declared Mantle source
+record, not the aggregate source-authority-set digest. The plan and receipt
+extension retain `source_authority_digest_blake3` for the complete seven-role
+set, and the rebuild descriptor retains every individual source identity.
+Regenerate plans carrying the old aggregate value; do not weaken source-closure
+membership or substitute another declared source
+([ADR 0148](../adr/0148-bind-receipt-source-to-mantle-source-root.md)).
+
+Freeze the complete Mantle input snapshot, including its declared original
+upstream source trees, before the runner build. A Git archive of tracked Mantle
+files alone is not complete when the recipe also requires external originals;
+follow the [original-source intake requirements](operator-workflows.md#source-built-fixed-point-source-authority).
+
+Bind the runner's build to the frozen source tree before launch: retain its
+source/archive identity, exact compiler and build command, and unchanged
+pre/post build source identities. A checksum after transfer or `--version`
+proves executable-byte identity or version output, not which source was built.
+Rebuild an unbound mutable-checkout artifact from the frozen tree rather than
+promoting it on version or transfer parity alone.
+
+Qualify a frozen runner with a distinct Cargo target directory that is absent
+before the build; run canonical CLI/contract gates in another fresh target.
+Normalized source timestamps can coexist with old warm-target artifacts, so
+successful Cargo commands plus unchanged source checksums are not enough to
+bind the installed regular binary. Disable `RUSTC_WRAPPER` and
+`RUSTC_WORKSPACE_WRAPPER` inside the checked-in development shell, retain the
+fresh-target precondition and full compiler/build output, and install the
+qualified runner at a distinct recorded path. Keep interrupted targets/cohorts
+as evidence, not replacement inputs. Ordinary developer cache behavior is
+unchanged; these checks remain bounded build observations, not a fixed point
+([ADR 0150](../adr/0150-isolate-cargo-artifacts-when-qualifying-frozen-proof-runners.md)).
 
 Run on Leviathan only, in a fresh absent output directory, with a verified
 current Mantle executable and explicit bubblewrap/static-shell paths. Keep
@@ -297,14 +394,190 @@ CRUNCH_NO_FUSE=1 "$MANTLE" --json self-build \
   --expected-native-provider-blake3 "$NATIVE_PROVIDER_BLAKE3" \
   --proof-bwrap "$BWRAP" --proof-sandbox-shell "$STATIC_BUSYBOX" \
   --proof-elapsed-seconds-max 86400 --proof-disk-bytes-max 536870912000 \
-  --proof-exec-events-max 262144 --proof-source-records-max 65536 \
+  --proof-exec-events-max 524288 --proof-source-records-max 65536 \
   --out "$PREPARED_COHORT"
 ```
+
+The mrustc package resolver uses dependency-directed rollback with finite work
+and decision limits ([ADR 0139](../adr/0139-bound-minicargo-unification-with-dependency-directed-rollback.md)).
+`original dependency resolver exceeded finite work bound` or `finite decision
+bound` is a failed preparation, never a partially resolved program. A version
+filtered by unification cannot be silently omitted as an absent optional crate.
+The successor cc helper consumes the canonical native overlay descriptors;
+changed original source boundaries reject rather than selecting an unpatched
+fallback. Retain the failing task log and private staging directory.
+
+Native source recipes bind the CRT library directory itself when no library
+filename is requested; an empty filename must not create a trailing slash in a
+relative member. This is path composition, not permission to trim original
+operands or relax lexical admission. Required original trailing separators
+remain explicit typed directory separators.
+
+Every authored source action is an execution obligation: recipe roots must cover
+the complete selected topology, not only the requested binary. Each declaration
+must lie in the dependency closure of genuine roots; unconsumed authentication
+or helper products cannot be hidden by omitting their actions or adding dummy roots.
+
+Shared Rust translation and native-link authoring bind every produced reference
+to the owning recipe's stage, including Mantle stage1 and stage2. A Rust-provider
+prefix is not a valid replacement for a Mantle-local producer. The published Rust
+provider itself declares the canonical `full-source-rust-provider` output ID;
+the prior-stage consumer rejects a generic `tree` output even when its export
+name is correct.
+This includes the shared LLVM/native-script helper's text and assembled-tree
+products: script, roots, environment, cwd and original-zero records must remain
+local to the recipe that declares them, not merely its final binary export.
+
+Mantle roots include every selected Rust-unit/build-script semantic product plus
+the binary and smoke observation. PerlAsm generators read the exact produced
+source file or member while preserving the original logical pathname separately
+for `$0` and basename-dependent behavior. Ring request authentication publishes
+the checked script bytes, not the binary request. AWS selects its produced Perl
+tree, preserving the existing assembler-probe cut. Authentication must remain a
+genuinely consumed dependency after unused-input pruning
+([ADR 0149](../adr/0149-keep-semantic-and-authenticated-products-in-execution-closure.md)).
+
+Both Mantle stages explicitly declare the native source bundle containing their
+authored helper source record. Global source availability and an already
+hydrated member do not grant stage-local permission; exact manifest-record and
+member checks and undeclared-role rejection remain in force
+([ADR 0151](../adr/0151-declare-authored-helper-source-authority-in-mantle-stages.md)).
+
+The pipe cut accepts exactly one original single-line `open OUT` statement or
+the complete two-line `open OUT` / `or die` form. It rejects changed or duplicate
+boundaries before evaluating the original script; it does not leave a dangling
+error-handler continuation or replace the generator's algorithm.
+
+An authored member larger than the bundle's single-file ceiling is transported
+as the same canonical full-size chunk sequence the bundle observer produces, and
+hydration concatenates it back to one file. The admitted payload byte bound and
+per-chunk validation are unchanged.
+
+A git-sourced lock package must resolve inside a captured repository tree at
+`<vendor root>/git-repositories/<host>/<path>`, so intra-repository path
+dependencies keep their real layout
+([ADR 0146](../adr/0146-resolve-git-packages-inside-captured-repository-trees.md)).
+`scripts/capture-git-repositories.py` materialises those trees from `Cargo.lock`
+at the locked revisions, and `mantle source bundle refresh-vendor-inputs`
+replaces only the `vendored-cargo-inputs` record of a verified profile. A missing
+member or revision is a named planning blocker, never a substituted source.
+
+Successor source topologies bind one consuming workspace's lockfile and local
+registry patches ([ADR 0141](../adr/0141-bind-successor-resolution-to-consuming-workspace.md)).
+Vendored dependencies' own lockfiles/workspaces cannot select their transitive
+registry identities. A missing consuming lock is not replaced by a dependency
+lock or a parent workspace's lock; mixed-workspace goal groups are rejected.
+Retain the exact source diagnostic rather than guessing a substitute version.
+Lock dependency source qualifiers remain part of identity
+([ADR 0145](../adr/0145-retain-source-qualified-consuming-lock-identities.md)).
+Same-name/version local and registry packages are not interchangeable. Version
+omission first requires a unique version; source omission then prefers a unique
+local/path record or requires a unique remaining identity. Explicit source must
+match exactly. Transitive children stay bound to that selected lock owner through
+feature revisits. Malformed qualifiers, unresolved ambiguity and conflicting
+owner identities remain errors, never table-order choices or source fallbacks.
+
+For the fixed `x86_64-unknown-linux-musl` target, successor dependency predicates
+classify atomic widths `8`, `16`, `32`, `64` and `ptr` from the original target's
+64-bit atomic ceiling. A 128-bit atomic dependency is not selected. Only target
+tables containing a selected dependency kind require predicate evaluation;
+dev-only tables are not interpreted for these builds. Unclassified predicates
+on selected kinds remain errors, never an implicit false result.
+Disabled optional edges likewise do not require classification until a selected
+feature activates them. The sealed native profiles leave the reviewed backend
+and instrumentation modes unset ([ADR 0142](../adr/0142-bind-native-cfg-classification-to-sealed-source-profiles.md)).
+Cargo features do not activate global cfg modes. Rustix therefore selects its
+original supported Linux raw backend, not an invented libc fallback.
+The same profiles supply no global `getrandom_backend` override. Its comparisons
+are false during dependency selection, allowing the original default backend
+clause to select its dependencies before per-crate build-script cfgs run.
+Package feature values likewise do not populate the global target context.
+Thus `cfg(feature = "alloc")` is false there even when the package enables
+Cargo feature `alloc`; ordinary feature expansion and per-crate cfgs are unchanged.
+Generated recipe labels encode source identity components losslessly
+([ADR 0143](../adr/0143-keep-source-identity-data-separate-from-recipe-labels.md)).
+SemVer build metadata and combined crate-type punctuation remain unchanged in
+Cargo data and compiler arguments; only the producer-label representation changes.
+
+Compiler-data operands such as source-selected feature cfg values and
+`-Clink-args=-Wl,-rpath,$ORIGIN/../lib` use `LiteralData`, not filesystem
+`Literal` words. Their bytes are preserved without granting path authority.
+Minicargo and successor compiler source filenames use the existing
+archive-relative manifest resolver before becoming normalized `Input` members
+of the authenticated package Tree; absolute and above-root paths remain errors.
+The original manifests are unchanged. Serializing a static command into a
+Produced invocation frame does not bypass typed-word admission: the executor
+decodes and validates that frame before launching the compiler.
+
+Dependency activation markers such as `dep:core` remain internal resolver state,
+not selected compiler features. Optional-edge selection and feature forwarding
+retain their markers while published cfg and `CARGO_FEATURE_*` operands contain
+only named features. Do not rename an invalid marker into a synthetic feature
+or weaken environment-name admission
+([ADR 0152](../adr/0152-keep-dependency-activation-selectors-out-of-compiler-features.md)).
+
+Macro reservations use the existing compact controller engine rather than
+expanding a recipe per reserved invocation ([ADR 0140](../adr/0140-keep-macro-reservations-inside-compact-source-controllers.md)).
+The source-owned slot reservation is unchanged; compiler and plugin invocations
+consume the checked controller command budget. Only an observed compiler exit
+zero can complete it. Exhaustion, failed commands, image drift or malformed
+observations remain failures, not reasons to lower a hint or raise a hard limit.
+
+The opt-in `compact_macro_protected_smoke` test requires explicit
+`MANTLE_MACRO_SMOKE_RUSTC` (with musl std), `MANTLE_MACRO_SMOKE_LINKER`,
+`MANTLE_PROTECTED_BWRAP`, and a fresh absolute `MANTLE_MACRO_SMOKE_ROOT`.
+Run it with `cargo test -p mantle --bin mantle compact_macro_protected_smoke --
+--ignored --nocapture --test-threads=1` inside the checked-in development shell.
+It compiles a static request-protocol fixture, then uses real protected commands
+and action reconciliation. It also compiles the native deferred-command decoder
+and checks direct/controller output namespaces, mismatched declarations and
+unknown namespaces. Its compiler/plugin fixture is not an original Rust compiler,
+a provider, or a bootstrap proof; missing prerequisites fail loudly.
+
+Native Rust build-script suspensions also use the shared compact source
+controller ([ADR 0144](../adr/0144-keep-native-script-reservations-inside-shared-source-controllers.md)).
+Source-owned request and per-request native reservations are unchanged; eleven
+fixed declarations replace the expanded request layout. Script and native images
+remain independently measured protected leaves. Native nonzero results are
+acknowledged to the original script; only its genuine final zero can complete.
+Readonly history inputs and comparison of their writable workspace duplicates
+prevent modified replay records from authorizing completion. Exhaustion, image
+drift, original script failure and malformed startup remain failures.
+
+Run `cargo test -p mantle --bin mantle compact_native_protected_smoke --
+--ignored --nocapture --test-threads=1` in the checked-in shell with explicit
+`MANTLE_NATIVE_SMOKE_CC` (a static C compiler), `MANTLE_PROTECTED_BWRAP`, and a
+fresh absolute `MANTLE_NATIVE_SMOKE_ROOT`. Its separate C script/native protocol
+fixtures exercise real protected execution and action reconciliation, not an
+original Rust compiler, provider construction or a fixed-point proof. Missing
+prerequisites fail loudly.
+
+Native driver rejection probes retain the pre-command admitted `OUT_DIR`
+alongside the real stdout, stderr, and exit status. A skipped assembler after
+a rejected compiler capability probe likewise observes the pre-compiler state,
+not the rejected compiler's optional output tree. Neither path grants file
+authority to a rejected command's ordinary outputs or invents a successful status.
 
 Preparation does not execute a provider or prove a fixed point. Review and
 freeze its `source-program-preparation.json` and `source-profile.json`. The
 report's `output_profile_blake3` binds the new cohort. Use that reviewed value
-as `PREPARED_PROFILE_BLAKE3`, never the original profile identity:
+as `PREPARED_PROFILE_BLAKE3`, never the original profile identity. An authored
+fetch record carries no store prefix; the bundle admits one only for
+provider-manifest and toolchain-source-root records. A dependency whose plan
+entry names no producer binds the planner's own first target-lib unit for that
+package, so the recipe and the plan agree on one producer.
+
+Preparation retains `bootstrap/source-built/mantle-stage1.unit-plan.json` and
+`mantle-stage2.unit-plan.json` beside the selected recipes. These authenticated
+Mantle source-role members preserve each source-only planner unit graph before
+recipe lowering, with its original source-root locators. Inert inspection binds
+their exact record/member bytes, maps locators lexically to current roles, and
+compares unit identity, compiler feature cfg and build-script feature environment
+against those source-owned derivations, not against a second copy of the recipe's
+observed selectors. The plans are proof-local inspection facts: they grant no
+execution authority and prove neither Cargo equivalence nor a fixed point. A
+cohort without them cannot satisfy complete selector inspection; changed Rust
+source requires a new qualified freeze, preparation and independent review.
 
 ```bash
 CRUNCH_NO_FUSE=1 "$MANTLE" --json self-build \
@@ -315,7 +588,7 @@ CRUNCH_NO_FUSE=1 "$MANTLE" --json self-build \
   --expected-native-provider-blake3 "$NATIVE_PROVIDER_BLAKE3" \
   --proof-bwrap "$BWRAP" --proof-sandbox-shell "$STATIC_BUSYBOX" \
   --proof-elapsed-seconds-max 86400 --proof-disk-bytes-max 536870912000 \
-  --proof-exec-events-max 262144 --proof-source-records-max 65536 \
+  --proof-exec-events-max 524288 --proof-source-records-max 65536 \
   --out "$FRESH_PROOF_ROOT"
 "$MANTLE" --json bootstrap trust-report --proof-root "$FRESH_PROOF_ROOT"
 "$MANTLE" --json bootstrap parity-report \
@@ -324,7 +597,7 @@ CRUNCH_NO_FUSE=1 "$MANTLE" --json self-build \
 
 The example declares a 500 GiB disk budget; confirm at least that much free
 space on the output filesystem before launch. Hard maxima are 86,400 seconds,
-1 TiB disk, 262,144 protected exec events, 65,536 source records, and 4,096 open
+1 TiB disk, 524,288 protected exec events, 65,536 source records, and 4,096 open
 file descriptors. Jobs must be within 1–16. Invalid bounds reject before
 source hydration. The launch environment must contain no inherited
 `MANTLE_CC_CACHE_*` or `MANTLE_COMPILE_*` authority; remove these at the outer

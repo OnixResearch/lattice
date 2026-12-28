@@ -96,30 +96,7 @@ pub(crate) struct StagexSourceMaterializationReport {
     pub non_claim: &'static str,
 }
 
-#[derive(Debug)]
-pub(crate) enum StagexSourceError {
-    Bundle(crate::RunError),
-    InvalidAuthority(String),
-    Materialization(String),
-}
-
-impl std::fmt::Display for StagexSourceError {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Bundle(error) => write!(formatter, "reading authenticated StageX source bundle: {error}"),
-            Self::InvalidAuthority(message) => write!(formatter, "invalid StageX source authority: {message}"),
-            Self::Materialization(message) => write!(formatter, "materializing StageX sources: {message}"),
-        }
-    }
-}
-
-impl std::error::Error for StagexSourceError {}
-
-impl From<crate::RunError> for StagexSourceError {
-    fn from(error: crate::RunError) -> Self {
-        Self::Bundle(error)
-    }
-}
+pub(crate) type StagexSourceError = crate::stagex_common::StagexBundleSourceError;
 
 pub(crate) fn materialize_authenticated_stagex_sources(
     bundle_path: &Path,
@@ -313,7 +290,7 @@ mod tests {
                 symlink_target: None,
                 chunk_index: None,
                 chunk_count: None,
-                blake3: TEST_BLAKE3.to_string(),
+                blake3: crunch_store::Blake3Hex::from_bytes(&[0xaa; 32]),
             }],
             store_path_attestation: None,
         }

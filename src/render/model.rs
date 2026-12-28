@@ -197,7 +197,7 @@ pub fn accept(
             "exact accepted content identity + producer strict same-profile pixels; no cross-backend equality claim"
                 .into(),
         measured_usage: None,
-        missing_usage_reason: "producer execution-result.v1 has no metered usage fields; reservation is not usage"
+        missing_usage_reason: "producer execution-result.v2 has no metered usage fields; reservation is not usage"
             .into(),
     })
 }

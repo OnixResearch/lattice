@@ -9,7 +9,9 @@ use serde::Serialize;
 
 use crate::ReleaseEvidenceError;
 use crate::manifest::BundledArtifact;
+use crate::manifest::DiagnosticField;
 use crate::manifest::ExternalEvidence;
+use crate::manifest::ProviderFixedPointReleaseArtifactBinding;
 use crate::manifest::u32_count;
 use crate::manifest::validate_blake3_hex;
 use crate::manifest::validate_relative_member_path;
@@ -127,17 +129,9 @@ pub struct OpaqueEvidenceUpstreamValidationLink {
     pub receipt_hash_blake3: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct OpaqueEvidenceSourceArtifactLink {
-    pub relative_path: String,
-    pub digest_blake3: String,
-}
+pub type OpaqueEvidenceSourceArtifactLink = ProviderFixedPointReleaseArtifactBinding;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct OpaqueEvidenceReleaseBinaryLink {
-    pub relative_path: String,
-    pub digest_blake3: String,
-}
+pub type OpaqueEvidenceReleaseBinaryLink = ProviderFixedPointReleaseArtifactBinding;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OpaqueEvidencePolicyHash {
@@ -187,17 +181,6 @@ pub struct OpaqueEvidenceSidecarBindingReceipt {
     pub schema: String,
     pub binding_digest_blake3: String,
     pub binding: OpaqueEvidenceSidecarBinding,
-}
-
-struct DiagnosticField<'a> {
-    value: &'a str,
-    field_name: &'a str,
-}
-
-struct LiteralDiagnosticField<'a> {
-    actual: &'a str,
-    expected: &'a str,
-    field_name: &'a str,
 }
 
 struct ExternalArtifactFields<'a> {
@@ -315,8 +298,8 @@ pub(crate) fn opaque_evidence_sidecar_binding_diagnostics(
 
 fn receipt_identity_diagnostics(receipt: &OpaqueEvidenceSidecarBindingReceipt) -> Vec<String> {
     let mut diagnostics = Vec::new();
-    push_literal_diagnostic(
-        LiteralDiagnosticField {
+    crate::push_literal_diagnostic(
+        crate::ExpectedLiteralField {
             actual: &receipt.schema,
             expected: OPAQUE_EVIDENCE_SIDECAR_BINDING_RECEIPT_SCHEMA,
             field_name: "receipt.schema",
@@ -352,8 +335,8 @@ fn receipt_identity_diagnostics(receipt: &OpaqueEvidenceSidecarBindingReceipt) -
 
 fn binding_metadata_diagnostics(binding: &OpaqueEvidenceSidecarBinding) -> Vec<String> {
     let mut diagnostics = Vec::new();
-    push_literal_diagnostic(
-        LiteralDiagnosticField {
+    crate::push_literal_diagnostic(
+        crate::ExpectedLiteralField {
             actual: &binding.schema,
             expected: OPAQUE_EVIDENCE_SIDECAR_BINDING_SCHEMA,
             field_name: "binding.schema",
@@ -399,8 +382,8 @@ fn validate_evidence_kind_and_profile(binding: &OpaqueEvidenceSidecarBinding, di
         return;
     }
     let expected_claim_scope = expected_claim_scope(binding);
-    push_literal_diagnostic(
-        LiteralDiagnosticField {
+    crate::push_literal_diagnostic(
+        crate::ExpectedLiteralField {
             actual: &binding.claim_scope,
             expected: expected_claim_scope,
             field_name: "binding.claim_scope",
@@ -444,8 +427,8 @@ fn validate_function_address_profile(binding: &OpaqueEvidenceSidecarBinding, dia
 // r[impl mantle.release_provenance.trellis_proof_sidecars.profile]
 // r[impl mantle.release_provenance.trellis_proof_sidecars.links]
 fn validate_trellis_proof_profile(binding: &OpaqueEvidenceSidecarBinding, diagnostics: &mut Vec<String>) {
-    push_literal_diagnostic(
-        LiteralDiagnosticField {
+    crate::push_literal_diagnostic(
+        crate::ExpectedLiteralField {
             actual: &binding.profile_version,
             expected: TRELLIS_PROOF_PROFILE_VERSION,
             field_name: "binding.profile_version",
@@ -497,16 +480,16 @@ fn validate_trellis_proof_artifacts(binding: &OpaqueEvidenceSidecarBinding, diag
 fn validate_expected_artifact(fields: ExpectedArtifactFields<'_>, diagnostics: &mut Vec<String>) {
     debug_assert!(!fields.expected.role.is_empty());
     debug_assert!(!fields.expected.schema.is_empty());
-    push_literal_diagnostic(
-        LiteralDiagnosticField {
+    crate::push_literal_diagnostic(
+        crate::ExpectedLiteralField {
             actual: fields.actual_role,
             expected: fields.expected.role,
             field_name: &format!("{}.role", fields.field_name),
         },
         diagnostics,
     );
-    push_literal_diagnostic(
-        LiteralDiagnosticField {
+    crate::push_literal_diagnostic(
+        crate::ExpectedLiteralField {
             actual: fields.actual_schema,
             expected: fields.expected.schema,
             field_name: &format!("{}.schema", fields.field_name),
@@ -648,32 +631,32 @@ fn validate_function_address_base_links(
 ) {
     debug_assert!(!expected.role.is_empty());
     debug_assert!(!expected.schema.is_empty());
-    push_literal_diagnostic(
-        LiteralDiagnosticField {
+    crate::push_literal_diagnostic(
+        crate::ExpectedLiteralField {
             actual: &binding.canonical_envelope.role,
             expected: expected.role,
             field_name: "binding.canonical_envelope.role",
         },
         diagnostics,
     );
-    push_literal_diagnostic(
-        LiteralDiagnosticField {
+    crate::push_literal_diagnostic(
+        crate::ExpectedLiteralField {
             actual: &binding.canonical_envelope.schema,
             expected: expected.schema,
             field_name: "binding.canonical_envelope.schema",
         },
         diagnostics,
     );
-    push_literal_diagnostic(
-        LiteralDiagnosticField {
+    crate::push_literal_diagnostic(
+        crate::ExpectedLiteralField {
             actual: &binding.upstream_validation.role,
             expected: VALENCE_FUNCTION_ADDRESS_RECEIPT_ROLE,
             field_name: "binding.upstream_validation.role",
         },
         diagnostics,
     );
-    push_literal_diagnostic(
-        LiteralDiagnosticField {
+    crate::push_literal_diagnostic(
+        crate::ExpectedLiteralField {
             actual: &binding.upstream_validation.schema,
             expected: VALENCE_FUNCTION_ADDRESS_RECEIPT_SCHEMA,
             field_name: "binding.upstream_validation.schema",
@@ -700,16 +683,16 @@ fn validate_function_address_projections(
     debug_assert!(!expected.role.is_empty());
     debug_assert!(!expected.schema.is_empty());
     for projection in projections {
-        push_literal_diagnostic(
-            LiteralDiagnosticField {
+        crate::push_literal_diagnostic(
+            crate::ExpectedLiteralField {
                 actual: &projection.role,
                 expected: expected.role,
                 field_name: "binding.compatibility_projections.role",
             },
             diagnostics,
         );
-        push_literal_diagnostic(
-            LiteralDiagnosticField {
+        crate::push_literal_diagnostic(
+            crate::ExpectedLiteralField {
                 actual: &projection.schema,
                 expected: expected.schema,
                 field_name: "binding.compatibility_projections.schema",
@@ -1210,12 +1193,6 @@ fn validate_external_evidence_link(
         expected.required_non_claims.iter().all(|required| external.non_claims.contains(required))
             || diagnostics.iter().any(|diagnostic| diagnostic.contains("non-claims are weaker"))
     );
-}
-
-fn push_literal_diagnostic(field: LiteralDiagnosticField<'_>, diagnostics: &mut Vec<String>) {
-    if field.actual != field.expected {
-        diagnostics.push(format!("{} must be {}, got {}", field.field_name, field.expected, field.actual));
-    }
 }
 
 fn push_relative_path_diagnostic(field: DiagnosticField<'_>, diagnostics: &mut Vec<String>) {

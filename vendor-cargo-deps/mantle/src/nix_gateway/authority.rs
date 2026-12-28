@@ -28,6 +28,9 @@ use serde::Deserialize;
 use zeroize::Zeroizing;
 
 const MAX_AUTHORITY_BYTES: u64 = 1024 * 1024;
+const MAX_HOLDER_AUDIENCE_BYTES: usize = 512;
+const MAX_HOLDER_RESOURCE_BYTES: usize = 4 * 1024;
+const MAX_HOLDER_ABILITY_BYTES: usize = 256;
 /// Both paths must already exist and be owner-private. Updating the authority
 /// file atomically updates policy, keys, proofs, revocation and generation.
 #[derive(Deserialize)]
@@ -144,6 +147,7 @@ fn project_value(value: &str, prefix: &str, kind: &str) -> bool {
 
 impl GatewaySession {
     /// Original signed declaration retained through the effect and revalidation.
+    #[cfg(test)]
     pub fn project_declaration(&self) -> Option<&str> {
         self.project_filter.as_ref().map(|filter| filter.original.as_str())
     }
@@ -165,6 +169,13 @@ impl GatewayVerifier {
             replay,
             observed: Mutex::new((0, [0; 32])),
         })
+    }
+
+    /// Parse and admit the current snapshot (version, window, policy hash, keys,
+    /// roots, proofs) without verifying any token. Used to fail a receiver start
+    /// closed on a provisioned but unusable authority file.
+    pub fn check_loadable(&self, now: u64) -> Result<(), Error> {
+        self.load(now).map(|_| ())
     }
 
     fn load(&self, now: u64) -> Result<Loaded, Error> {
@@ -221,7 +232,7 @@ impl GatewayVerifier {
     /// Produces the exact request/resource to be signed, using current operator
     /// policy. This discloses no token/proof material and grants no authority.
     // Pending wiring in the source-only preparation path (Cairn prove-source-built-mantle-fixed-point I3).
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn enforcement(&self, request: &OperationRequest, now: u64) -> Result<basalt::EnforcementRequest, Error> {
         self.load(now)?.verifier().enforcement(request)
     }
@@ -238,7 +249,7 @@ impl GatewayVerifier {
     /// Verify the original owner-bound declaration against its exact final goal.
     /// Capability, issuer, holder signature and replay checks remain canonical.
     // Pending wiring in the source-only preparation path (Cairn prove-source-built-mantle-fixed-point I3).
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn verify_project_declaration(
         &self,
         request: OperationRequest,
@@ -315,7 +326,7 @@ impl GatewayVerifier {
             return Err(Error);
         }
         let replay = self.replay_for(&request)?;
-        let boundaries = loaded.boundaries(now, &revocations, &policies, &replay);
+        let boundaries = loaded.boundaries(now, &revocations, &policies, &replay)?;
         let inner = loaded.verifier().verify(request, &invocation, &boundaries)?;
         Ok(GatewaySession { inner, project_filter })
     }
@@ -346,9 +357,31 @@ impl GatewayVerifier {
         // Constructing this replay adapter is non-consuming. Basalt revalidation
         // does NOT call it; only initial verify can spend the holder nonce.
         let replay = self.replay_for(request)?;
-        let boundaries = loaded.boundaries(now, &revocations, &policies, &replay);
+        let boundaries = loaded.boundaries(now, &revocations, &policies, &replay)?;
         loaded.verifier().revalidate(&session.inner, &boundaries)?;
         Ok(session.admission_facts())
+    }
+
+    /// Redacted effective caveat chain of the verified session's selected
+    /// capability, chosen by the same canonical containment as admission. This
+    /// is an observation for reviewers and local logs, never authority.
+    /// Called by remote admission and tests only; the gateway/project sites do not
+    /// emit it, and it checks expiry but not revocation.
+    // r[impl mantle.authority_attenuation.composition_order]
+    pub fn effective_caveat_chain(
+        &self,
+        session: &GatewaySession,
+        now: u64,
+    ) -> Result<crate::remote_build::authority_caveats::EffectiveCaveatChain, Error> {
+        if now >= session.inner.expires_unix_s() {
+            return Err(Error);
+        }
+        let loaded = self.load(now)?;
+        let enforcement = loaded.verifier().enforcement(session.inner.request())?;
+        let selected = selected_capability(session.inner.effective_capabilities(), &enforcement)?;
+        let chain = crate::remote_build::authority_caveats::EffectiveCaveatChain::from_documents(&selected.caveats);
+        debug_assert!(chain.caveats.len() <= crunch_remote_core::caveat::MAX_CHAIN);
+        Ok(chain)
     }
 
     fn replay_for(
@@ -449,17 +482,24 @@ impl Loaded {
         revocations: &'a dyn ucan::RevocationChecker,
         policies: &'a dyn ucan::CaveatPolicySet,
         replay: &'a dyn ucan::HolderInvocationReplayAdmission,
-    ) -> UcanEnforcementBoundaries<'a> {
-        UcanEnforcementBoundaries {
+    ) -> Result<UcanEnforcementBoundaries<'a>, Error> {
+        let holder_limits = ucan::HolderInvocationLimits::try_new(
+            MAX_HOLDER_AUDIENCE_BYTES,
+            MAX_HOLDER_RESOURCE_BYTES,
+            MAX_HOLDER_ABILITY_BYTES,
+        )
+        .map_err(|_| Error)?;
+        Ok(UcanEnforcementBoundaries {
             verification_time: ucan::VerificationTime::from_unix_seconds(now),
             key_resolver: &self.keys,
+            trusted_roots: &self.snapshot.trusted_roots,
             proof_store: &self.proofs,
             revocations,
             caveat_policies: policies,
             replay,
             verification_limits: ucan::VerificationLimits::strict(),
-            holder_limits: ucan::HolderInvocationLimits::default(),
-        }
+            holder_limits,
+        })
     }
 }
 struct CurrentRevocations {
@@ -536,9 +576,10 @@ fn private_read(path: &Path) -> Result<Zeroizing<Vec<u8>>, Error> {
     {
         return Err(Error);
     }
-    let mut bytes = Zeroizing::new(Vec::with_capacity(metadata.len() as usize));
+    let capacity = usize::try_from(metadata.len()).map_err(|_| Error)?;
+    let mut bytes = Zeroizing::new(Vec::with_capacity(capacity));
     file.take(MAX_AUTHORITY_BYTES + 1).read_to_end(&mut bytes).map_err(|_| Error)?;
-    if bytes.len() as u64 > MAX_AUTHORITY_BYTES {
+    if u64::try_from(bytes.len()).map_err(|_| Error)? > MAX_AUTHORITY_BYTES {
         return Err(Error);
     }
     Ok(bytes)

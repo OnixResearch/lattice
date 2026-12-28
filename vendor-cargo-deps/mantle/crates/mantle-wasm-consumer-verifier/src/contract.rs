@@ -32,23 +32,6 @@ pub enum ConsumerMemberStatus {
     Mismatched,
 }
 
-/// Files and source directories have distinct identity algorithms.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum ConsumerMemberKind {
-    File,
-    SourceTree,
-}
-
-/// One regular file in a verified source tree. Paths are source-relative,
-/// never absolute consumer paths; payload bytes are not included.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ConsumerSourceFile {
-    pub relative_path: String,
-    pub digest_blake3: String,
-    pub size_bytes: u64,
-}
-
 /// One bounded member observation in a report.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ConsumerMemberObservation {
@@ -58,12 +41,6 @@ pub struct ConsumerMemberObservation {
     pub digest_blake3: String,
     /// Declared byte length of the member object.
     pub size_bytes: u64,
-    /// Observed identity algorithm. Absent when the member is unavailable.
-    #[serde(default)]
-    pub kind: Option<ConsumerMemberKind>,
-    /// Exact regular-file inventory for a source tree; empty for files.
-    #[serde(default)]
-    pub source_files: Vec<ConsumerSourceFile>,
     /// Byte-layer outcome. Absent for structural-only reports.
     pub status: Option<ConsumerMemberStatus>,
 }

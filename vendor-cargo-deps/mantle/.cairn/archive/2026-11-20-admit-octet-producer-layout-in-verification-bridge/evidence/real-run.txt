@@ -1,0 +1,6 @@
+# real producer-output run, 2026-11-20T10:21:47-05:00, commit 7fdb6b861
+# binary: target/release/mantle-verification-bridge b3=300ac6a826724f99799668dd6646c2959387cc38ac113068b8c4f53dfd45fa9b
+$ target/release/mantle-verification-bridge octet-job /datapool/mantle-store/convergence-pilot-20261119/store/zjq6whhf2c641vkz89kgwwpbajjq5cbq-octet-mantle-aeneas-consumer-job-v1 /home/brittonr/wt/convergence-evidence/realization/producer-export d5b34c2d64b1227417a46df8ed8427f2d10ed3c8 /tmp/bridge-layout-check-handoff
+EXIT=0
+# handoff tree compared with the pilot handoff written by the b14db98cb binary (convergence-evidence/realization/handoff):
+identical: every file byte-equal

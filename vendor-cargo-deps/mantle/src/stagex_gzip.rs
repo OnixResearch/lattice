@@ -5,13 +5,8 @@ use std::path::PathBuf;
 
 use serde::Serialize;
 
-use crate::source_bundle::SourceFileType;
-use crate::source_bundle::SourceRecord;
-use crate::source_bundle::SourceRecordKind;
-use crate::source_bundle::materialize_source_record_for_offline_use;
-use crate::source_bundle::read_source_bundle;
+use crate::stagex_common::SourceMaterializationSpec;
 
-const SOURCE_RECORD_NAME_KEY: &str = "name";
 const GZIP_RECORD_NAME: &str = "gzip-1.2.4-src";
 const GZIP_SOURCE_OUTPUT_NAME: &str = "gzip-1.2.4";
 pub(crate) const GZIP_SOURCE_ARTIFACT_ID: &str = "gzip-1.2.4-source";
@@ -40,16 +35,12 @@ pub(crate) const GZIP_MAKECRC_BLAKE3: &str = "dd10648de513f76a1ecdbfa23cc88953f8
 const GZIP_CRC_TABLE_BLAKE3: &str = "19a3f07c4b071fe898927d1da2c3b64d37e02b0e8cf309d2a9fc4d70ac9d8fa1";
 pub(crate) const GZIP_FINAL_BLAKE3: &str = "d2939461715a694222c1a612c0908754e599eb2d268fe012c525845367eff04a";
 const GZIP_SMOKE_BLAKE3: &str = "78abaccbae9efa7039ff82d80215d2fbd3c4cd0221dadd85dd9df731f15d8751";
-const GZIP_SOURCE_NAMES: [&str; GZIP_SOURCE_COMPILE_COUNT as usize] = [
+const GZIP_SOURCE_NAMES: [&str; 14] = [
     "gzip", "bits", "crypt", "deflate", "getopt", "inflate", "lzw", "trees", "unlzh", "unlzw", "unpack", "unzip",
     "util", "zip",
 ];
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct GzipExpectedOutput {
-    pub artifact_id: &'static str,
-    pub digest_blake3: &'static str,
-}
+pub(crate) type GzipExpectedOutput = crate::stagex_common::StagexExpectedOutput;
 
 pub(crate) const GZIP_EXPECTED_OUTPUTS: [GzipExpectedOutput; GZIP_OUTPUT_COUNT] = [
     GzipExpectedOutput {
@@ -74,25 +65,9 @@ pub(crate) const GZIP_EXPECTED_OUTPUTS: [GzipExpectedOutput; GZIP_OUTPUT_COUNT] 
     },
 ];
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub(crate) struct GzipSourceMaterializationReport {
-    pub format: &'static str,
-    pub source_bundle_manifest_blake3: String,
-    pub artifact_id: &'static str,
-    pub record_name: &'static str,
-    pub record_identity: String,
-    pub record_content_blake3: String,
-    pub output_path: PathBuf,
-    pub non_claim: &'static str,
-}
+pub(crate) type GzipSourceMaterializationReport = crate::stagex_common::StagexSourceMaterializationReport;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub(crate) struct GzipOutputReport {
-    pub artifact_id: String,
-    pub path: PathBuf,
-    pub bytes_len: u64,
-    pub digest_blake3: String,
-}
+pub(crate) type GzipOutputReport = crate::stagex_common::StagexOutputReport;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub(crate) struct GzipInventoryReport {
@@ -109,44 +84,9 @@ pub(crate) struct GzipInventoryReport {
     pub non_claim: &'static str,
 }
 
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct GzipInventoryRequest<'a> {
-    pub source_root: &'a Path,
-    pub tinycc27_root: &'a Path,
-    pub scratch_dir: &'a Path,
-    pub protected_exec_enforced: bool,
-}
+pub(crate) type GzipInventoryRequest<'a> = crate::stagex_common::StagexInventoryRequest<'a>;
 
-#[derive(Debug)]
-pub(crate) enum StagexGzipError {
-    SourceRecordNotFound,
-    Materialization(String),
-    Runtime(crate::stagex_mes_lib::MesLibraryPlanError),
-}
-
-impl std::fmt::Display for StagexGzipError {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::SourceRecordNotFound => write!(formatter, "gzip source record was not found"),
-            Self::Materialization(message) => write!(formatter, "gzip materialization failed: {message}"),
-            Self::Runtime(error) => write!(formatter, "gzip runtime failed: {error}"),
-        }
-    }
-}
-
-impl std::error::Error for StagexGzipError {}
-
-impl From<crate::stagex_mes_lib::MesLibraryPlanError> for StagexGzipError {
-    fn from(error: crate::stagex_mes_lib::MesLibraryPlanError) -> Self {
-        Self::Runtime(error)
-    }
-}
-
-impl From<crate::stagex_tinycc::TinyccError> for StagexGzipError {
-    fn from(error: crate::stagex_tinycc::TinyccError) -> Self {
-        Self::Materialization(error.to_string())
-    }
-}
+pub(crate) type StagexGzipError = crate::stagex_common::StagexPlanError;
 
 pub(crate) fn source_artifact_digests() -> [(&'static str, &'static str); GZIP_SOURCE_ARTIFACT_COUNT] {
     [
@@ -160,41 +100,34 @@ pub(crate) fn materialize_authenticated_gzip_source(
     expected_manifest_blake3: &str,
     scratch_dir: &Path,
 ) -> Result<GzipSourceMaterializationReport, StagexGzipError> {
-    if !bundle_path.is_absolute() || !bundle_path.is_file() {
-        return Err(StagexGzipError::Materialization(format!(
-            "source bundle is not an absolute file: {}",
-            bundle_path.display()
-        )));
-    }
-    let manifest = read_source_bundle(bundle_path)
-        .map_err(|error| StagexGzipError::Materialization(format!("reading source bundle: {error}")))?;
-    if manifest.manifest_blake3 != expected_manifest_blake3 {
-        return Err(StagexGzipError::Materialization(format!(
-            "source-bundle manifest mismatch: expected {expected_manifest_blake3}, observed {}",
-            manifest.manifest_blake3
-        )));
-    }
-    let record = find_source_record(&manifest.records)?;
-    validate_source_record(record)?;
-    fs::create_dir(scratch_dir)
-        .map_err(|error| StagexGzipError::Materialization(format!("creating gzip source scratch: {error}")))?;
-    let output_path = scratch_dir.join(GZIP_SOURCE_OUTPUT_NAME);
-    materialize_source_record_for_offline_use(record, &output_path).map_err(|error| {
-        StagexGzipError::Materialization(format!("materializing gzip source {}: {error}", record.identity))
-    })?;
-    if !output_path.join("gzip.c").is_file() || !output_path.join("util.c").is_file() {
-        return Err(StagexGzipError::Materialization("materialized gzip tree lacks gzip.c or util.c".to_string()));
-    }
-    assert!(output_path.is_absolute());
-    assert_eq!(record.content_blake3, GZIP_SOURCE_CONTENT_BLAKE3);
+    const SPEC: SourceMaterializationSpec<'static> =
+        SourceMaterializationSpec::absolute_file_first_match("gzip", GZIP_RECORD_NAME, GZIP_SOURCE_OUTPUT_NAME);
+    let materialized = crate::stagex_common::materialize_authenticated_source(
+        bundle_path,
+        expected_manifest_blake3,
+        scratch_dir,
+        &SPEC,
+        |record| -> Result<(), StagexGzipError> {
+            crate::stagex_common::validate_fixed_url_archive_record(record, GZIP_SOURCE_CONTENT_BLAKE3, "gzip")
+        },
+        |_record, output_path| {
+            crate::stagex_common::validate_required_source_files(
+                &output_path,
+                &["gzip.c", "util.c"],
+                "materialized gzip tree lacks gzip.c or util.c",
+            )?;
+            Ok(output_path)
+        },
+    )?;
+    assert_eq!(materialized.record_content_blake3, GZIP_SOURCE_CONTENT_BLAKE3);
     Ok(GzipSourceMaterializationReport {
         format: GZIP_SOURCE_REPORT_FORMAT,
-        source_bundle_manifest_blake3: manifest.manifest_blake3,
+        source_bundle_manifest_blake3: materialized.source_bundle_manifest_blake3,
         artifact_id: GZIP_SOURCE_ARTIFACT_ID,
         record_name: GZIP_RECORD_NAME,
-        record_identity: record.identity.clone(),
-        record_content_blake3: record.content_blake3.clone(),
-        output_path,
+        record_identity: materialized.record_identity,
+        record_content_blake3: materialized.record_content_blake3,
+        output_path: materialized.output_path,
         non_claim: GZIP_SOURCE_NON_CLAIM,
     })
 }
@@ -278,7 +211,10 @@ fn prepare_crc_source(request: &GzipInventoryRequest<'_>, source_root: &Path) ->
     let stripped = strip_crc_table(&util_bytes)?;
     crate::stagex_mes_lib::write_create_new(&source_root.join("makecrc.c"), GZIP_MAKECRC_SOURCE)?;
     let makecrc = request.scratch_dir.join("generated/bin/makecrc");
-    fs::create_dir_all(makecrc.parent().expect("makecrc has parent"))
+    let makecrc_dir = makecrc
+        .parent()
+        .ok_or_else(|| StagexGzipError::Materialization("gzip generator path has no parent directory".to_string()))?;
+    fs::create_dir_all(makecrc_dir)
         .map_err(|error| StagexGzipError::Materialization(format!("creating gzip generator output: {error}")))?;
     let args = static_link_args(request.tinycc27_root, &makecrc, &["makecrc.c"])?;
     crate::stagex_mes_lib::run_bounded_process(
@@ -311,23 +247,23 @@ fn strip_crc_table(input: &[u8]) -> Result<Vec<u8>, StagexGzipError> {
     let text = std::str::from_utf8(input)
         .map_err(|error| StagexGzipError::Materialization(format!("gzip util.c is not UTF-8: {error}")))?;
     let mut output = String::new();
-    let mut inside = false;
+    let mut is_inside = false;
     let mut range_count = 0_u32;
     for line in text.split_inclusive('\n') {
-        if !inside && line.trim_start().starts_with(GZIP_CRC_TABLE_START) {
-            inside = true;
+        if !is_inside && line.trim_start().starts_with(GZIP_CRC_TABLE_START) {
+            is_inside = true;
             range_count = range_count.saturating_add(1);
             continue;
         }
-        if inside {
+        if is_inside {
             if line.trim() == GZIP_CRC_TABLE_END {
-                inside = false;
+                is_inside = false;
             }
             continue;
         }
         output.push_str(line);
     }
-    if inside || range_count != 1 {
+    if is_inside || range_count != 1 {
         return Err(StagexGzipError::Materialization(format!(
             "gzip util.c CRC table range count is {range_count}; expected one closed range"
         )));
@@ -367,7 +303,7 @@ fn build_gzip(
     )?;
     crate::stagex_tinycc::set_owner_executable(&output)?;
     validate_nonempty_file(&output, "gzip 1.2.4")?;
-    assert_eq!(GZIP_SOURCE_NAMES.len(), usize::try_from(GZIP_SOURCE_COMPILE_COUNT).unwrap());
+    assert_eq!(u32::try_from(GZIP_SOURCE_NAMES.len()), Ok(GZIP_SOURCE_COMPILE_COUNT));
     assert!(output.is_file());
     Ok(output)
 }
@@ -448,11 +384,12 @@ fn run_gzip_smokes(
         &empty_env,
         &request.scratch_dir.join("gzip-decompress.stderr.txt"),
     )?;
-    require_expected_process_failure(
+    crate::stagex_common::require_expected_process_failure(
         gunzip,
         &["-f", "smoke/malformed.gz"],
         source_root,
         &request.scratch_dir.join("gzip-malformed.stderr.txt"),
+        "gunzip accepted malformed input",
     )?;
     let observed = fs::read(smoke_root.join("smoke.txt"))
         .map_err(|error| StagexGzipError::Materialization(format!("reading gzip smoke output: {error}")))?;
@@ -462,33 +399,6 @@ fn run_gzip_smokes(
     assert_eq!(observed, GZIP_SMOKE_INPUT);
     assert!(smoke_root.join("smoke.txt").is_file());
     Ok(())
-}
-
-fn require_expected_process_failure(
-    executable: &Path,
-    args: &[&str],
-    current_dir: &Path,
-    stderr_path: &Path,
-) -> Result<(), StagexGzipError> {
-    match crate::stagex_mes_lib::run_bounded_process(
-        executable,
-        args,
-        current_dir,
-        &BTreeMap::<String, String>::new(),
-        stderr_path,
-    ) {
-        Err(crate::stagex_mes_lib::MesLibraryPlanError::ProcessFailure {
-            exit_code: Some(exit_code),
-            stderr,
-            ..
-        }) if exit_code != 0 && !stderr.trim().is_empty() => {
-            assert_ne!(exit_code, 0);
-            assert!(!stderr.trim().is_empty());
-            Ok(())
-        }
-        Ok(()) => Err(StagexGzipError::Materialization("gunzip accepted malformed input".to_string())),
-        Err(error) => Err(StagexGzipError::Runtime(error)),
-    }
 }
 
 fn collect_outputs(
@@ -521,51 +431,11 @@ fn collect_outputs(
 }
 
 fn validate_expected_outputs(outputs: &[GzipOutputReport]) -> Result<(), StagexGzipError> {
-    if outputs.len() != GZIP_EXPECTED_OUTPUTS.len() {
-        return Err(StagexGzipError::Materialization(format!(
-            "gzip output count mismatch: expected {}, observed {}",
-            GZIP_EXPECTED_OUTPUTS.len(),
-            outputs.len()
-        )));
-    }
-    for expected in GZIP_EXPECTED_OUTPUTS {
-        let Some(output) = outputs.iter().find(|output| output.artifact_id == expected.artifact_id) else {
-            return Err(StagexGzipError::Materialization(format!("gzip output {} is missing", expected.artifact_id)));
-        };
-        if output.digest_blake3 != expected.digest_blake3 {
-            return Err(StagexGzipError::Materialization(format!(
-                "gzip output {} BLAKE3 mismatch: expected {}, observed {}",
-                expected.artifact_id, expected.digest_blake3, output.digest_blake3
-            )));
-        }
-    }
-    assert_eq!(outputs.len(), GZIP_EXPECTED_OUTPUTS.len());
-    assert!(outputs.iter().all(|output| output.bytes_len > 0));
-    Ok(())
-}
-
-fn find_source_record(records: &[SourceRecord]) -> Result<&SourceRecord, StagexGzipError> {
-    records
-        .iter()
-        .find(|record| record.metadata.get(SOURCE_RECORD_NAME_KEY).map(String::as_str) == Some(GZIP_RECORD_NAME))
-        .ok_or(StagexGzipError::SourceRecordNotFound)
-}
-
-fn validate_source_record(record: &SourceRecord) -> Result<(), StagexGzipError> {
-    if record.kind != SourceRecordKind::FixedUrl || record.content_blake3 != GZIP_SOURCE_CONTENT_BLAKE3 {
-        return Err(StagexGzipError::Materialization(format!(
-            "gzip source record {} has substituted kind or content identity",
-            record.identity
-        )));
-    }
-    if record.files.len() != 1 || record.files.iter().any(|entry| entry.file_type != SourceFileType::Regular) {
-        return Err(StagexGzipError::Materialization(
-            "gzip source record must contain exactly one archive payload".to_string(),
-        ));
-    }
-    assert_eq!(record.kind, SourceRecordKind::FixedUrl);
-    assert_eq!(record.content_blake3, GZIP_SOURCE_CONTENT_BLAKE3);
-    Ok(())
+    crate::stagex_common::validate_expected_outputs(
+        outputs,
+        &GZIP_EXPECTED_OUTPUTS,
+        crate::stagex_common::ExpectedOutputsValidationSpec::fail_fast_non_empty("gzip"),
+    )
 }
 
 fn configured_source_digest_blake3(source_root: &Path) -> Result<String, StagexGzipError> {

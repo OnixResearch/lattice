@@ -6,12 +6,14 @@ use std::path::PathBuf;
 
 use serde::Serialize;
 
+#[cfg(test)]
 use crate::source_bundle::SourceFileType;
 use crate::source_bundle::SourceRecord;
+#[cfg(test)]
 use crate::source_bundle::SourceRecordKind;
-use crate::source_bundle::materialize_source_record_for_offline_use;
-use crate::source_bundle::read_source_bundle;
+use crate::stagex_common::SourceMaterializationSpec;
 
+#[cfg(test)]
 const SOURCE_RECORD_NAME_KEY: &str = "name";
 const DIFFUTILS_RECORD_NAME: &str = "diffutils-2.7-src";
 const DIFFUTILS_SOURCE_OUTPUT_NAME: &str = "diffutils-2.7";
@@ -78,11 +80,7 @@ const DIFFUTILS_DIFF_OBSERVATION_BLAKE3: &str = "db3c58f16a007600d256c0be6306d55
 const DIFFUTILS_CMP_OBSERVATION_BLAKE3: &str = "5d5856604bb2fa260c00b5ed8bcaa9a6b0bb89a644c7b23a2b678bf0e9127f6e";
 const DIFFUTILS_REJECTION_BLAKE3: &str = "202fa55131223d7bc743f2ff8d6896e001df815d001f698d58be1bc451ea5725";
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct DiffutilsExpectedOutput {
-    pub artifact_id: &'static str,
-    pub digest_blake3: &'static str,
-}
+pub(crate) type DiffutilsExpectedOutput = crate::stagex_common::StagexExpectedOutput;
 
 pub(crate) const DIFFUTILS_EXPECTED_OUTPUTS: [DiffutilsExpectedOutput; DIFFUTILS_OUTPUT_COUNT] = [
     DiffutilsExpectedOutput {
@@ -111,25 +109,9 @@ pub(crate) const DIFFUTILS_EXPECTED_OUTPUTS: [DiffutilsExpectedOutput; DIFFUTILS
     },
 ];
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub(crate) struct DiffutilsSourceMaterializationReport {
-    pub format: &'static str,
-    pub source_bundle_manifest_blake3: String,
-    pub artifact_id: &'static str,
-    pub record_name: &'static str,
-    pub record_identity: String,
-    pub record_content_blake3: String,
-    pub output_path: PathBuf,
-    pub non_claim: &'static str,
-}
+pub(crate) type DiffutilsSourceMaterializationReport = crate::stagex_common::StagexSourceMaterializationReport;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub(crate) struct DiffutilsOutputReport {
-    pub artifact_id: String,
-    pub path: PathBuf,
-    pub bytes_len: u64,
-    pub digest_blake3: String,
-}
+pub(crate) type DiffutilsOutputReport = crate::stagex_common::StagexOutputReport;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub(crate) struct DiffutilsInventoryReport {
@@ -144,45 +126,9 @@ pub(crate) struct DiffutilsInventoryReport {
     pub non_claim: &'static str,
 }
 
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct DiffutilsInventoryRequest<'a> {
-    pub source_root: &'a Path,
-    pub tcc_musl_v2_root: &'a Path,
-    pub musl_native_root: &'a Path,
-    pub scratch_dir: &'a Path,
-    pub protected_exec_enforced: bool,
-}
+pub(crate) type DiffutilsInventoryRequest<'a> = crate::stagex_common::StagexMuslNativeInventoryRequest<'a>;
 
-#[derive(Debug)]
-pub(crate) enum StagexDiffutilsError {
-    SourceRecordNotFound,
-    Materialization(String),
-    Runtime(crate::stagex_mes_lib::MesLibraryPlanError),
-}
-
-impl std::fmt::Display for StagexDiffutilsError {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::SourceRecordNotFound => write!(formatter, "GNU diffutils source record was not found"),
-            Self::Materialization(message) => write!(formatter, "GNU diffutils materialization failed: {message}"),
-            Self::Runtime(error) => write!(formatter, "GNU diffutils runtime failed: {error}"),
-        }
-    }
-}
-
-impl std::error::Error for StagexDiffutilsError {}
-
-impl From<crate::stagex_mes_lib::MesLibraryPlanError> for StagexDiffutilsError {
-    fn from(error: crate::stagex_mes_lib::MesLibraryPlanError) -> Self {
-        Self::Runtime(error)
-    }
-}
-
-impl From<crate::stagex_tinycc::TinyccError> for StagexDiffutilsError {
-    fn from(error: crate::stagex_tinycc::TinyccError) -> Self {
-        Self::Materialization(error.to_string())
-    }
-}
+pub(crate) type StagexDiffutilsError = crate::stagex_common::StagexPlanError;
 
 pub(crate) fn source_artifact_digests() -> [(&'static str, &'static str); DIFFUTILS_SOURCE_ARTIFACT_COUNT] {
     [
@@ -196,33 +142,30 @@ pub(crate) fn materialize_authenticated_diffutils_source(
     expected_manifest_blake3: &str,
     scratch_dir: &Path,
 ) -> Result<DiffutilsSourceMaterializationReport, StagexDiffutilsError> {
-    validate_bundle_path(bundle_path)?;
-    let manifest = read_source_bundle(bundle_path)
-        .map_err(|error| StagexDiffutilsError::Materialization(format!("reading source bundle: {error}")))?;
-    if manifest.manifest_blake3 != expected_manifest_blake3 {
-        return Err(StagexDiffutilsError::Materialization(format!(
-            "source-bundle manifest mismatch: expected {expected_manifest_blake3}, observed {}",
-            manifest.manifest_blake3
-        )));
-    }
-    let record = find_source_record(&manifest.records)?;
-    validate_source_record(record)?;
-    fs::create_dir(scratch_dir).map_err(|error| {
-        StagexDiffutilsError::Materialization(format!("creating diffutils source scratch: {error}"))
-    })?;
-    let output_path = scratch_dir.join(DIFFUTILS_SOURCE_OUTPUT_NAME);
-    materialize_source_record_for_offline_use(record, &output_path).map_err(|error| {
-        StagexDiffutilsError::Materialization(format!("materializing diffutils source {}: {error}", record.identity))
-    })?;
-    validate_materialized_source(&output_path)?;
+    const SPEC: SourceMaterializationSpec<'static> = SourceMaterializationSpec::absolute_file_first_match(
+        "diffutils",
+        DIFFUTILS_RECORD_NAME,
+        DIFFUTILS_SOURCE_OUTPUT_NAME,
+    );
+    let materialized = crate::stagex_common::materialize_authenticated_source(
+        bundle_path,
+        expected_manifest_blake3,
+        scratch_dir,
+        &SPEC,
+        validate_source_record,
+        |_record, output_path| {
+            validate_materialized_source(&output_path)?;
+            Ok(output_path)
+        },
+    )?;
     let source_materialization = DiffutilsSourceMaterializationReport {
         format: DIFFUTILS_SOURCE_REPORT_FORMAT,
-        source_bundle_manifest_blake3: manifest.manifest_blake3,
+        source_bundle_manifest_blake3: materialized.source_bundle_manifest_blake3,
         artifact_id: DIFFUTILS_SOURCE_ARTIFACT_ID,
         record_name: DIFFUTILS_RECORD_NAME,
-        record_identity: record.identity.clone(),
-        record_content_blake3: record.content_blake3.clone(),
-        output_path,
+        record_identity: materialized.record_identity,
+        record_content_blake3: materialized.record_content_blake3,
+        output_path: materialized.output_path,
         non_claim: DIFFUTILS_SOURCE_NON_CLAIM,
     };
     assert_eq!(source_materialization.record_content_blake3, DIFFUTILS_SOURCE_CONTENT_BLAKE3);
@@ -273,18 +216,6 @@ fn write_inventory(scratch_dir: &Path, report: &DiffutilsInventoryReport) -> Res
     crate::stagex_mes_lib::write_create_new(&scratch_dir.join("diffutils-inventory.json"), &bytes)?;
     assert!(!bytes.is_empty());
     assert!(scratch_dir.join("diffutils-inventory.json").is_file());
-    Ok(())
-}
-
-fn validate_bundle_path(bundle_path: &Path) -> Result<(), StagexDiffutilsError> {
-    if !bundle_path.is_absolute() || !bundle_path.is_file() {
-        return Err(StagexDiffutilsError::Materialization(format!(
-            "source bundle is not an absolute file: {}",
-            bundle_path.display()
-        )));
-    }
-    assert!(bundle_path.is_absolute());
-    assert!(bundle_path.is_file());
     Ok(())
 }
 
@@ -403,22 +334,32 @@ fn build_diffutils(
     let object_root = source_root.join("stagex-objects");
     fs::create_dir(&object_root)
         .map_err(|error| StagexDiffutilsError::Materialization(format!("creating diffutils object root: {error}")))?;
-    let cmp_objects =
-        compile_target_sources(request, source_root, &object_root, &compiler, "cmp", &DIFFUTILS_CMP_SOURCES)?;
-    let diff_objects =
-        compile_target_sources(request, source_root, &object_root, &compiler, "diff", &DIFFUTILS_DIFF_SOURCES)?;
-    let cmp = link_target(request, source_root, output_root, &compiler, "cmp", &cmp_objects)?;
-    let diff = link_target(request, source_root, output_root, &compiler, "diff", &diff_objects)?;
+    let build_context = DiffutilsBuildContext {
+        request,
+        source_root,
+        object_root: &object_root,
+        output_root,
+        compiler: &compiler,
+    };
+    let cmp_objects = compile_target_sources(&build_context, "cmp", &DIFFUTILS_CMP_SOURCES)?;
+    let diff_objects = compile_target_sources(&build_context, "diff", &DIFFUTILS_DIFF_SOURCES)?;
+    let cmp = link_target(&build_context, "cmp", &cmp_objects)?;
+    let diff = link_target(&build_context, "diff", &diff_objects)?;
     assert!(cmp.is_file());
     assert!(diff.is_file());
     Ok(DiffutilsBinaries { diff, cmp })
 }
 
+struct DiffutilsBuildContext<'a> {
+    request: &'a DiffutilsInventoryRequest<'a>,
+    source_root: &'a Path,
+    object_root: &'a Path,
+    output_root: &'a Path,
+    compiler: &'a Path,
+}
+
 fn compile_target_sources<const SOURCE_COUNT: usize>(
-    request: &DiffutilsInventoryRequest<'_>,
-    source_root: &Path,
-    object_root: &Path,
-    compiler: &Path,
+    context: &DiffutilsBuildContext<'_>,
     target: &str,
     sources: &[&str; SOURCE_COUNT],
 ) -> Result<Vec<String>, StagexDiffutilsError> {
@@ -426,14 +367,14 @@ fn compile_target_sources<const SOURCE_COUNT: usize>(
     for (index, source_name) in sources.iter().enumerate() {
         let source = format!("{source_name}.c");
         let object_relative = format!("stagex-objects/{target}-{source_name}.o");
-        let object = object_root.join(format!("{target}-{source_name}.o"));
-        let args = compile_args(request.musl_native_root, &source, &object_relative)?;
+        let object = context.object_root.join(format!("{target}-{source_name}.o"));
+        let args = compile_args(context.request.musl_native_root, &source, &object_relative)?;
         crate::stagex_mes_lib::run_bounded_process(
-            compiler,
+            context.compiler,
             &args,
-            source_root,
+            context.source_root,
             &BTreeMap::<String, String>::new(),
-            &request.scratch_dir.join(format!("diffutils-{target}-compile-{index:02}.stderr.txt")),
+            &context.request.scratch_dir.join(format!("diffutils-{target}-compile-{index:02}.stderr.txt")),
         )?;
         fs::set_permissions(&object, fs::Permissions::from_mode(DIFFUTILS_OBJECT_MODE)).map_err(|error| {
             StagexDiffutilsError::Materialization(format!(
@@ -462,29 +403,26 @@ fn compile_args(musl_native_root: &Path, source: &str, object: &str) -> Result<V
 }
 
 fn link_target(
-    request: &DiffutilsInventoryRequest<'_>,
-    source_root: &Path,
-    output_root: &Path,
-    compiler: &Path,
+    context: &DiffutilsBuildContext<'_>,
     target: &str,
     objects: &[String],
 ) -> Result<PathBuf, StagexDiffutilsError> {
-    let output = output_root.join(target);
+    let output = context.output_root.join(target);
     let mut args = vec![
         "-nostdlib".to_string(),
         "-static".to_string(),
         "-o".to_string(),
         utf8_path(&output, "diffutils output")?.to_string(),
-        utf8_path(&request.musl_native_root.join("lib/crt1.o"), "native musl crt1")?.to_string(),
+        utf8_path(&context.request.musl_native_root.join("lib/crt1.o"), "native musl crt1")?.to_string(),
     ];
     args.extend(objects.iter().cloned());
-    args.push(utf8_path(&request.musl_native_root.join("lib/libc.a"), "native musl libc")?.to_string());
+    args.push(utf8_path(&context.request.musl_native_root.join("lib/libc.a"), "native musl libc")?.to_string());
     crate::stagex_mes_lib::run_bounded_process(
-        compiler,
+        context.compiler,
         &args,
-        source_root,
+        context.source_root,
         &BTreeMap::<String, String>::new(),
-        &request.scratch_dir.join(format!("diffutils-{target}-link.stderr.txt")),
+        &context.request.scratch_dir.join(format!("diffutils-{target}-link.stderr.txt")),
     )?;
     validate_nonempty_file(&output, &format!("GNU {target} 2.7"))?;
     fs::set_permissions(&output, fs::Permissions::from_mode(DIFFUTILS_OUTPUT_MODE))
@@ -524,19 +462,52 @@ fn run_diffutils_smokes(
     fs::write(&second, DIFFUTILS_CHANGED_BYTES)
         .map_err(|error| StagexDiffutilsError::Materialization(format!("writing changed diffutils input: {error}")))?;
     let diff_changed = smoke_root.join("diff-changed.out");
-    let diff_result =
-        run_capture(request, &binaries.diff, &["first.txt", "second.txt"], &smoke_root, &diff_changed, "diff-changed");
+    let diff_result = run_capture(
+        request,
+        &crate::stagex_mes_lib::BoundedCapturedCommand {
+            executable: &binaries.diff,
+            current_dir: &smoke_root,
+            stdout: &diff_changed,
+            label: "diff-changed",
+        },
+        &["first.txt", "second.txt"],
+    );
     require_difference_process(diff_result)?;
     let cmp_changed = smoke_root.join("cmp-changed.out");
-    let cmp_result =
-        run_capture(request, &binaries.cmp, &["first.txt", "second.txt"], &smoke_root, &cmp_changed, "cmp-changed");
+    let cmp_result = run_capture(
+        request,
+        &crate::stagex_mes_lib::BoundedCapturedCommand {
+            executable: &binaries.cmp,
+            current_dir: &smoke_root,
+            stdout: &cmp_changed,
+            label: "cmp-changed",
+        },
+        &["first.txt", "second.txt"],
+    );
     require_difference_process(cmp_result)?;
     let version = smoke_root.join("version.txt");
-    run_capture(request, &binaries.diff, &["--version"], &smoke_root, &version, "version")?;
+    run_capture(
+        request,
+        &crate::stagex_mes_lib::BoundedCapturedCommand {
+            executable: &binaries.diff,
+            current_dir: &smoke_root,
+            stdout: &version,
+            label: "version",
+        },
+        &["--version"],
+    )?;
     validate_version(&version)?;
     let malformed_stdout = smoke_root.join("malformed.out");
-    let malformed_result =
-        run_capture(request, &binaries.diff, &["--mantle-invalid-option"], &smoke_root, &malformed_stdout, "malformed");
+    let malformed_result = run_capture(
+        request,
+        &crate::stagex_mes_lib::BoundedCapturedCommand {
+            executable: &binaries.diff,
+            current_dir: &smoke_root,
+            stdout: &malformed_stdout,
+            label: "malformed",
+        },
+        &["--mantle-invalid-option"],
+    );
     require_rejected_process(malformed_result)?;
     require_exact_bytes(&malformed_stdout, b"", "diffutils malformed stdout")?;
     let rejection = smoke_root.join("malformed-rejection.json");
@@ -572,23 +543,23 @@ fn run_success<S: AsRef<std::ffi::OsStr>>(
 
 fn run_capture<S: AsRef<std::ffi::OsStr>>(
     request: &DiffutilsInventoryRequest<'_>,
-    executable: &Path,
+    spec: &crate::stagex_mes_lib::BoundedCapturedCommand<'_>,
     args: &[S],
-    current_dir: &Path,
-    stdout: &Path,
-    label: &str,
 ) -> Result<(), StagexDiffutilsError> {
+    let stderr_path = request.scratch_dir.join(format!("diffutils-{}.stderr.txt", spec.label));
     crate::stagex_mes_lib::run_bounded_process_capturing_stdout(
-        executable,
+        spec.executable,
         args,
-        current_dir,
+        spec.current_dir,
         &BTreeMap::<String, String>::new(),
-        stdout,
-        DIFFUTILS_FILE_BYTES_MAX,
-        &request.scratch_dir.join(format!("diffutils-{label}.stderr.txt")),
+        &crate::stagex_mes_lib::BoundedStdoutCapture {
+            stdout_path: spec.stdout,
+            stdout_bytes_max: DIFFUTILS_FILE_BYTES_MAX,
+            stderr_path: &stderr_path,
+        },
     )?;
-    assert!(executable.is_file());
-    assert!(stdout.is_file());
+    assert!(spec.executable.is_file());
+    assert!(spec.stdout.is_file());
     Ok(())
 }
 
@@ -657,57 +628,20 @@ fn collect_outputs(
 }
 
 fn validate_expected_outputs(outputs: &[DiffutilsOutputReport]) -> Result<(), StagexDiffutilsError> {
-    if outputs.len() != DIFFUTILS_EXPECTED_OUTPUTS.len() {
-        return Err(StagexDiffutilsError::Materialization(format!(
-            "expected {} diffutils outputs, observed {}",
-            DIFFUTILS_EXPECTED_OUTPUTS.len(),
-            outputs.len()
-        )));
-    }
-    let observed = outputs
-        .iter()
-        .map(|output| (output.artifact_id.as_str(), output.digest_blake3.as_str()))
-        .collect::<BTreeMap<_, _>>();
-    let mismatches = DIFFUTILS_EXPECTED_OUTPUTS
-        .iter()
-        .filter_map(|expected| {
-            let actual = observed.get(expected.artifact_id).copied().unwrap_or("missing");
-            (actual != expected.digest_blake3).then(|| format!("{}={actual}", expected.artifact_id))
-        })
-        .collect::<Vec<_>>();
-    if !mismatches.is_empty() {
-        return Err(StagexDiffutilsError::Materialization(format!(
-            "diffutils output BLAKE3 mismatches: {}",
-            mismatches.join(", ")
-        )));
-    }
-    assert_eq!(outputs.len(), DIFFUTILS_EXPECTED_OUTPUTS.len());
-    assert!(mismatches.is_empty());
-    Ok(())
-}
-
-fn find_source_record(records: &[SourceRecord]) -> Result<&SourceRecord, StagexDiffutilsError> {
-    records
-        .iter()
-        .find(|record| record.metadata.get(SOURCE_RECORD_NAME_KEY).map(String::as_str) == Some(DIFFUTILS_RECORD_NAME))
-        .ok_or(StagexDiffutilsError::SourceRecordNotFound)
+    crate::stagex_common::validate_expected_outputs(
+        outputs,
+        &DIFFUTILS_EXPECTED_OUTPUTS,
+        crate::stagex_common::ExpectedOutputsValidationSpec::collect_map_mismatches(
+            "diffutils",
+            crate::stagex_common::OutputCountCheck::ExpectedFirst,
+            ", ",
+            crate::stagex_common::OutputPostCheck::OutputCountOnly,
+        ),
+    )
 }
 
 fn validate_source_record(record: &SourceRecord) -> Result<(), StagexDiffutilsError> {
-    if record.kind != SourceRecordKind::FixedUrl || record.content_blake3 != DIFFUTILS_SOURCE_CONTENT_BLAKE3 {
-        return Err(StagexDiffutilsError::Materialization(format!(
-            "diffutils source record {} has substituted kind or content identity",
-            record.identity
-        )));
-    }
-    if record.files.len() != 1 || record.files.iter().any(|entry| entry.file_type != SourceFileType::Regular) {
-        return Err(StagexDiffutilsError::Materialization(
-            "diffutils source record must contain exactly one archive payload".to_string(),
-        ));
-    }
-    assert_eq!(record.kind, SourceRecordKind::FixedUrl);
-    assert_eq!(record.content_blake3, DIFFUTILS_SOURCE_CONTENT_BLAKE3);
-    Ok(())
+    crate::stagex_common::validate_fixed_url_archive_record(record, DIFFUTILS_SOURCE_CONTENT_BLAKE3, "diffutils")
 }
 
 pub(crate) fn configured_source_digest_blake3() -> String {
@@ -839,7 +773,7 @@ mod tests {
                 symlink_target: None,
                 chunk_index: None,
                 chunk_count: None,
-                blake3: blake3::hash(b"x").to_hex().to_string(),
+                blake3: crunch_store::Blake3Hex::from_bytes(blake3::hash(b"x").as_bytes()),
             }],
             store_path_attestation: None,
         }

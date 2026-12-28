@@ -5,13 +5,10 @@ use std::path::PathBuf;
 
 use serde::Serialize;
 
-use crate::source_bundle::SourceFileType;
-use crate::source_bundle::SourceRecord;
-use crate::source_bundle::SourceRecordKind;
-use crate::source_bundle::materialize_source_record_for_offline_use;
+#[cfg(test)]
 use crate::source_bundle::read_source_bundle;
+use crate::stagex_common::SourceMaterializationSpec;
 
-const SOURCE_RECORD_NAME_KEY: &str = "name";
 const BASH_RECORD_NAME: &str = "bash-2.05b-src";
 const BASH_SOURCE_OUTPUT_NAME: &str = "bash-2.05b";
 pub(crate) const BASH_SOURCE_ARTIFACT_ID: &str = "bash-2.05b-source";
@@ -120,7 +117,7 @@ const BASH_HELPERS: [BashHelperSpec; BASH_HELPER_COUNT] = [
     },
 ];
 
-pub(crate) const CORE_SOURCES: [&str; BASH_CORE_COMPILE_COUNT as usize] = [
+pub(crate) const CORE_SOURCES: [&str; 42] = [
     "shell",
     "eval",
     "y.tab",
@@ -164,9 +161,8 @@ pub(crate) const CORE_SOURCES: [&str; BASH_CORE_COMPILE_COUNT as usize] = [
     "xmalloc",
     "siglist",
 ];
-pub(crate) const GLOB_SOURCES: [&str; BASH_GLOB_COMPILE_COUNT as usize] =
-    ["lib/glob/glob", "lib/glob/strmatch", "lib/glob/smatch"];
-pub(crate) const SH_LIBRARY_SOURCES: [&str; BASH_SH_LIBRARY_COMPILE_COUNT as usize] = [
+pub(crate) const GLOB_SOURCES: [&str; 3] = ["lib/glob/glob", "lib/glob/strmatch", "lib/glob/smatch"];
+pub(crate) const SH_LIBRARY_SOURCES: [&str; 39] = [
     "lib/sh/clktck",
     "lib/sh/getcwd",
     "lib/sh/getenv",
@@ -207,7 +203,7 @@ pub(crate) const SH_LIBRARY_SOURCES: [&str; BASH_SH_LIBRARY_COMPILE_COUNT as usi
     "lib/sh/xstrchr",
     "lib/sh/zcatfd",
 ];
-const BUILTIN_SOURCES: [&str; BASH_BUILTIN_COMPILE_COUNT as usize] = [
+const BUILTIN_SOURCES: [&str; 5] = [
     "builtins/common",
     "builtins/evalstring",
     "builtins/evalfile",
@@ -215,11 +211,7 @@ const BUILTIN_SOURCES: [&str; BASH_BUILTIN_COMPILE_COUNT as usize] = [
     "builtins/getopt",
 ];
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct BashExpectedOutput {
-    pub artifact_id: &'static str,
-    pub digest_blake3: &'static str,
-}
+pub(crate) type BashExpectedOutput = crate::stagex_common::StagexExpectedOutput;
 
 pub(crate) const BASH_EXPECTED_OUTPUTS: [BashExpectedOutput; BASH_OUTPUT_COUNT] = [
     BashExpectedOutput {
@@ -236,25 +228,9 @@ pub(crate) const BASH_EXPECTED_OUTPUTS: [BashExpectedOutput; BASH_OUTPUT_COUNT] 
     },
 ];
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub(crate) struct BashSourceMaterializationReport {
-    pub format: &'static str,
-    pub source_bundle_manifest_blake3: String,
-    pub artifact_id: &'static str,
-    pub record_name: &'static str,
-    pub record_identity: String,
-    pub record_content_blake3: String,
-    pub output_path: PathBuf,
-    pub non_claim: &'static str,
-}
+pub(crate) type BashSourceMaterializationReport = crate::stagex_common::StagexSourceMaterializationReport;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub(crate) struct BashOutputReport {
-    pub artifact_id: String,
-    pub path: PathBuf,
-    pub bytes_len: u64,
-    pub digest_blake3: String,
-}
+pub(crate) type BashOutputReport = crate::stagex_common::StagexOutputReport;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub(crate) struct BashInventoryReport {
@@ -270,44 +246,9 @@ pub(crate) struct BashInventoryReport {
     pub non_claim: &'static str,
 }
 
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct BashInventoryRequest<'a> {
-    pub source_root: &'a Path,
-    pub tinycc27_root: &'a Path,
-    pub scratch_dir: &'a Path,
-    pub protected_exec_enforced: bool,
-}
+pub(crate) type BashInventoryRequest<'a> = crate::stagex_common::StagexInventoryRequest<'a>;
 
-#[derive(Debug)]
-pub(crate) enum StagexBashError {
-    SourceRecordNotFound,
-    Materialization(String),
-    Runtime(crate::stagex_mes_lib::MesLibraryPlanError),
-}
-
-impl std::fmt::Display for StagexBashError {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::SourceRecordNotFound => write!(formatter, "bash source record was not found"),
-            Self::Materialization(message) => write!(formatter, "bash materialization failed: {message}"),
-            Self::Runtime(error) => write!(formatter, "bash runtime failed: {error}"),
-        }
-    }
-}
-
-impl std::error::Error for StagexBashError {}
-
-impl From<crate::stagex_mes_lib::MesLibraryPlanError> for StagexBashError {
-    fn from(error: crate::stagex_mes_lib::MesLibraryPlanError) -> Self {
-        Self::Runtime(error)
-    }
-}
-
-impl From<crate::stagex_tinycc::TinyccError> for StagexBashError {
-    fn from(error: crate::stagex_tinycc::TinyccError) -> Self {
-        Self::Materialization(error.to_string())
-    }
-}
+pub(crate) type StagexBashError = crate::stagex_common::StagexPlanError;
 
 pub(crate) fn source_artifact_digests() -> Vec<(&'static str, &'static str)> {
     let mut artifacts = Vec::with_capacity(BASH_SOURCE_ARTIFACT_COUNT);
@@ -324,41 +265,34 @@ pub(crate) fn materialize_authenticated_bash_source(
     expected_manifest_blake3: &str,
     scratch_dir: &Path,
 ) -> Result<BashSourceMaterializationReport, StagexBashError> {
-    if !bundle_path.is_absolute() || !bundle_path.is_file() {
-        return Err(StagexBashError::Materialization(format!(
-            "source bundle is not an absolute file: {}",
-            bundle_path.display()
-        )));
-    }
-    let manifest = read_source_bundle(bundle_path)
-        .map_err(|error| StagexBashError::Materialization(format!("reading source bundle: {error}")))?;
-    if manifest.manifest_blake3 != expected_manifest_blake3 {
-        return Err(StagexBashError::Materialization(format!(
-            "source-bundle manifest mismatch: expected {expected_manifest_blake3}, observed {}",
-            manifest.manifest_blake3
-        )));
-    }
-    let record = find_source_record(&manifest.records)?;
-    validate_source_record(record)?;
-    fs::create_dir(scratch_dir)
-        .map_err(|error| StagexBashError::Materialization(format!("creating bash source scratch: {error}")))?;
-    let output_path = scratch_dir.join(BASH_SOURCE_OUTPUT_NAME);
-    materialize_source_record_for_offline_use(record, &output_path).map_err(|error| {
-        StagexBashError::Materialization(format!("materializing bash source {}: {error}", record.identity))
-    })?;
-    if !output_path.join("shell.c").is_file() || !output_path.join("execute_cmd.c").is_file() {
-        return Err(StagexBashError::Materialization("materialized bash tree lacks required source files".to_string()));
-    }
-    assert!(output_path.is_absolute());
-    assert_eq!(record.content_blake3, BASH_SOURCE_CONTENT_BLAKE3);
+    const SPEC: SourceMaterializationSpec<'static> =
+        SourceMaterializationSpec::absolute_file_first_match("bash", BASH_RECORD_NAME, BASH_SOURCE_OUTPUT_NAME);
+    let materialized = crate::stagex_common::materialize_authenticated_source(
+        bundle_path,
+        expected_manifest_blake3,
+        scratch_dir,
+        &SPEC,
+        |record| -> Result<(), StagexBashError> {
+            crate::stagex_common::validate_fixed_url_archive_record(record, BASH_SOURCE_CONTENT_BLAKE3, "bash")
+        },
+        |_record, output_path| {
+            crate::stagex_common::validate_required_source_files(
+                &output_path,
+                &["shell.c", "execute_cmd.c"],
+                "materialized bash tree lacks required source files",
+            )?;
+            Ok(output_path)
+        },
+    )?;
+    assert_eq!(materialized.record_content_blake3, BASH_SOURCE_CONTENT_BLAKE3);
     Ok(BashSourceMaterializationReport {
         format: BASH_SOURCE_REPORT_FORMAT,
-        source_bundle_manifest_blake3: manifest.manifest_blake3,
+        source_bundle_manifest_blake3: materialized.source_bundle_manifest_blake3,
         artifact_id: BASH_SOURCE_ARTIFACT_ID,
         record_name: BASH_RECORD_NAME,
-        record_identity: record.identity.clone(),
-        record_content_blake3: record.content_blake3.clone(),
-        output_path,
+        record_identity: materialized.record_identity,
+        record_content_blake3: materialized.record_content_blake3,
+        output_path: materialized.output_path,
         non_claim: BASH_SOURCE_NON_CLAIM,
     })
 }
@@ -383,7 +317,8 @@ pub(crate) fn derive_bash_inventory(request: BashInventoryRequest<'_>) -> Result
     let report = BashInventoryReport {
         format: BASH_REPORT_FORMAT,
         configured_source_digest_blake3,
-        helper_count: u32::try_from(BASH_HELPER_COUNT).unwrap(),
+        helper_count: u32::try_from(BASH_HELPER_COUNT)
+            .map_err(|_| StagexBashError::Materialization("bash helper count overflow".to_string()))?,
         source_compile_count: BASH_SOURCE_COMPILE_COUNT,
         build_command_count: BASH_BUILD_COMMAND_COUNT,
         smoke_command_count: BASH_SMOKE_COMMAND_COUNT,
@@ -485,7 +420,7 @@ fn extract_heredoc(source: &[u8], tag: &str) -> Result<Vec<u8>, StagexBashError>
 }
 
 fn validate_helper_digests() -> Result<(), StagexBashError> {
-    let mut mismatches = Vec::new();
+    let mut mismatches = Vec::with_capacity(BASH_HELPERS.len());
     for helper in BASH_HELPERS {
         let bytes = extract_heredoc(BASH_RECIPE_SOURCE, helper.tag)?;
         let observed = blake3::hash(&bytes).to_hex().to_string();
@@ -510,36 +445,47 @@ fn build_bash(
     output_root: &Path,
 ) -> Result<PathBuf, StagexBashError> {
     let compiler = request.tinycc27_root.join("bin/tcc");
-    let mut objects = Vec::with_capacity(usize::try_from(BASH_SOURCE_COMPILE_COUNT).unwrap());
-    compile_source_group(request, &compiler, source_root, &mut objects, "core", &CORE_SOURCES)?;
-    compile_source_group(request, &compiler, source_root, &mut objects, "generated", &[
+    let expected_compile_count = usize::try_from(BASH_SOURCE_COMPILE_COUNT)
+        .map_err(|_| StagexBashError::Materialization("bash compile count does not fit usize".to_string()))?;
+    let mut objects = Vec::with_capacity(expected_compile_count);
+    let build_context = BashBuildContext {
+        request,
+        compiler: &compiler,
+        source_root,
+    };
+    compile_source_group(&build_context, &mut objects, "core", &CORE_SOURCES)?;
+    compile_source_group(&build_context, &mut objects, "generated", &[
         "builtins/bootstrap_stubs",
         "lib/readline/readline_stub",
     ])?;
-    compile_source_group(request, &compiler, source_root, &mut objects, "glob", &GLOB_SOURCES)?;
-    compile_source_group(request, &compiler, source_root, &mut objects, "tilde", &["lib/tilde/tilde"])?;
-    compile_source_group(request, &compiler, source_root, &mut objects, "sh", &SH_LIBRARY_SOURCES)?;
-    compile_source_group(request, &compiler, source_root, &mut objects, "builtin", &BUILTIN_SOURCES)?;
+    compile_source_group(&build_context, &mut objects, "glob", &GLOB_SOURCES)?;
+    compile_source_group(&build_context, &mut objects, "tilde", &["lib/tilde/tilde"])?;
+    compile_source_group(&build_context, &mut objects, "sh", &SH_LIBRARY_SOURCES)?;
+    compile_source_group(&build_context, &mut objects, "builtin", &BUILTIN_SOURCES)?;
     let bash = output_root.join("bash");
     link_bash(request, &compiler, source_root, &bash, &objects)?;
     crate::stagex_tinycc::set_owner_executable(&bash)?;
     validate_nonempty_file(&bash, "bash 2.05b")?;
-    assert_eq!(objects.len(), usize::try_from(BASH_SOURCE_COMPILE_COUNT).unwrap());
+    assert_eq!(objects.len(), expected_compile_count);
     assert!(bash.is_file());
     Ok(bash)
 }
 
+struct BashBuildContext<'a> {
+    request: &'a BashInventoryRequest<'a>,
+    compiler: &'a Path,
+    source_root: &'a Path,
+}
+
 fn compile_source_group(
-    request: &BashInventoryRequest<'_>,
-    compiler: &Path,
-    source_root: &Path,
+    context: &BashBuildContext<'_>,
     objects: &mut Vec<String>,
     group: &str,
     sources: &[&str],
 ) -> Result<(), StagexBashError> {
     for (source_index, source_name) in sources.iter().enumerate() {
         let object = format!("bash-{group}-{source_index:02}.o");
-        let mut args = compiler_prefix(request.tinycc27_root)?;
+        let mut args = compiler_prefix(context.request.tinycc27_root)?;
         args.extend([
             "-I.".to_string(),
             "-Iinclude".to_string(),
@@ -552,17 +498,19 @@ fn compile_source_group(
             object.clone(),
         ]);
         crate::stagex_mes_lib::run_bounded_process(
-            compiler,
+            context.compiler,
             &args,
-            source_root,
+            context.source_root,
             &BTreeMap::<String, String>::new(),
-            &request.scratch_dir.join(format!("bash-compile-{group}-{source_index:02}.stderr.txt")),
+            &context.request.scratch_dir.join(format!("bash-compile-{group}-{source_index:02}.stderr.txt")),
         )?;
-        validate_nonempty_file(&source_root.join(&object), &object)?;
+        validate_nonempty_file(&context.source_root.join(&object), &object)?;
         objects.push(object);
     }
     assert!(!sources.is_empty());
-    assert!(objects.len() <= usize::try_from(BASH_SOURCE_COMPILE_COUNT).unwrap());
+    let observed_count = u32::try_from(objects.len())
+        .map_err(|_| StagexBashError::Materialization("bash object count overflow".to_string()))?;
+    assert!(observed_count <= BASH_SOURCE_COMPILE_COUNT);
     Ok(())
 }
 
@@ -597,7 +545,7 @@ fn link_bash(
         &BTreeMap::<String, String>::new(),
         &request.scratch_dir.join("bash-link.stderr.txt"),
     )?;
-    assert_eq!(objects.len(), usize::try_from(BASH_SOURCE_COMPILE_COUNT).unwrap());
+    assert_eq!(u32::try_from(objects.len()), Ok(BASH_SOURCE_COMPILE_COUNT));
     assert!(args.iter().all(|argument| !argument.is_empty()));
     Ok(())
 }
@@ -632,11 +580,12 @@ fn run_bash_smokes(
         &empty_env,
         &request.scratch_dir.join("bash-positive.stderr.txt"),
     )?;
-    require_expected_process_failure(
+    crate::stagex_common::require_expected_process_failure(
         bash,
         &["-c", "if"],
         &smoke_root,
         &request.scratch_dir.join("bash-negative.stderr.txt"),
+        "bash accepted malformed command",
     )?;
     let output = smoke_root.join("positive.txt");
     let bytes = fs::read(&output)
@@ -647,33 +596,6 @@ fn run_bash_smokes(
     assert_eq!(bytes, BASH_SMOKE_OUTPUT);
     assert!(output.is_file());
     Ok(output)
-}
-
-fn require_expected_process_failure(
-    executable: &Path,
-    args: &[&str],
-    current_dir: &Path,
-    stderr_path: &Path,
-) -> Result<(), StagexBashError> {
-    match crate::stagex_mes_lib::run_bounded_process(
-        executable,
-        args,
-        current_dir,
-        &BTreeMap::<String, String>::new(),
-        stderr_path,
-    ) {
-        Err(crate::stagex_mes_lib::MesLibraryPlanError::ProcessFailure {
-            exit_code: Some(exit_code),
-            stderr,
-            ..
-        }) if exit_code != 0 && !stderr.trim().is_empty() => {
-            assert_ne!(exit_code, 0);
-            assert!(!stderr.trim().is_empty());
-            Ok(())
-        }
-        Ok(()) => Err(StagexBashError::Materialization("bash accepted malformed command".to_string())),
-        Err(error) => Err(StagexBashError::Runtime(error)),
-    }
 }
 
 fn create_sh_alias(bash: &Path, output_root: &Path) -> Result<PathBuf, StagexBashError> {
@@ -704,48 +626,15 @@ fn collect_outputs(bash: &Path, sh: &Path, smoke: &Path) -> Result<Vec<BashOutpu
 }
 
 fn validate_expected_outputs(outputs: &[BashOutputReport]) -> Result<(), StagexBashError> {
-    let mut mismatches = Vec::new();
-    for expected in BASH_EXPECTED_OUTPUTS {
-        let observed = outputs.iter().find(|output| output.artifact_id == expected.artifact_id).ok_or_else(|| {
-            StagexBashError::Materialization(format!("bash output {} is missing", expected.artifact_id))
-        })?;
-        if observed.digest_blake3 != expected.digest_blake3 {
-            mismatches.push(format!("{}={}", expected.artifact_id, observed.digest_blake3));
-        }
-    }
-    if !mismatches.is_empty() {
-        return Err(StagexBashError::Materialization(format!(
-            "bash output BLAKE3 mismatches: {}",
-            mismatches.join(",")
-        )));
-    }
-    assert_eq!(outputs.len(), BASH_EXPECTED_OUTPUTS.len());
-    assert!(outputs.iter().all(|output| output.digest_blake3.len() == blake3::OUT_LEN * 2));
-    Ok(())
-}
-
-fn find_source_record(records: &[SourceRecord]) -> Result<&SourceRecord, StagexBashError> {
-    records
-        .iter()
-        .find(|record| record.metadata.get(SOURCE_RECORD_NAME_KEY).map(String::as_str) == Some(BASH_RECORD_NAME))
-        .ok_or(StagexBashError::SourceRecordNotFound)
-}
-
-fn validate_source_record(record: &SourceRecord) -> Result<(), StagexBashError> {
-    if record.kind != SourceRecordKind::FixedUrl || record.content_blake3 != BASH_SOURCE_CONTENT_BLAKE3 {
-        return Err(StagexBashError::Materialization(format!(
-            "bash source record {} has substituted kind or content identity",
-            record.identity
-        )));
-    }
-    if record.files.len() != 1 || record.files.iter().any(|entry| entry.file_type != SourceFileType::Regular) {
-        return Err(StagexBashError::Materialization(
-            "bash source record must contain exactly one archive payload".to_string(),
-        ));
-    }
-    assert_eq!(record.kind, SourceRecordKind::FixedUrl);
-    assert_eq!(record.content_blake3, BASH_SOURCE_CONTENT_BLAKE3);
-    Ok(())
+    crate::stagex_common::validate_expected_outputs(
+        outputs,
+        &BASH_EXPECTED_OUTPUTS,
+        crate::stagex_common::ExpectedOutputsValidationSpec::collect_missing_immediate(
+            "bash",
+            crate::stagex_common::OutputCountCheck::None,
+            crate::stagex_common::MissingOutputStyle::OutputIsMissing,
+        ),
+    )
 }
 
 fn configured_source_digest_blake3() -> Result<String, StagexBashError> {
@@ -807,7 +696,7 @@ fn blake3_file_hex(path: &Path, label: &str) -> Result<String, StagexBashError> 
     }
     let bytes =
         fs::read(path).map_err(|error| StagexBashError::Materialization(format!("reading {label}: {error}")))?;
-    assert_eq!(u64::try_from(bytes.len()).unwrap(), metadata.len());
+    assert_eq!(u64::try_from(bytes.len()), Ok(metadata.len()));
     assert!(!bytes.is_empty());
     Ok(blake3::hash(&bytes).to_hex().to_string())
 }

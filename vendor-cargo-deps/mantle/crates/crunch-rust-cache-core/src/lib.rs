@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 #![cfg_attr(not(kani), feature(register_tool))]
 #![register_tool(tigerstyle)]
 //! Pure bounded identity and admission logic for local Rust unit results.
@@ -5,15 +6,181 @@
 //! This crate does not read files, inspect the environment, spawn processes,
 //! or access castore. Shell code supplies normalized and verified facts.
 extern crate alloc;
+pub mod abi_cutoff;
+pub mod bao_stream;
+pub mod build_script_pe;
+pub mod build_singularity;
+pub mod ca_roots;
+pub mod canonical_ar;
+pub mod canonical_archive;
+pub mod canonical_elf;
+pub mod canonical_gzip;
+pub mod canonical_macho;
+pub mod canonical_remap;
+pub mod canonical_tar;
+pub mod canonical_zip;
+pub mod cas_http;
 pub mod cc;
+pub mod determinism_proof;
+pub mod early_cutoff;
 pub mod error;
+pub mod fleet_peers;
+pub mod hyperstore_commit;
+pub mod hyperstore_plane;
+pub mod mesh_health;
+pub mod nix_accel;
+pub mod quic_pool;
+pub mod quorum;
+pub mod repro_diff;
+pub mod rising_tide;
+pub mod rustc_argv;
+pub mod sealed_crate_name;
+pub mod sealed_store_hash;
 pub mod slots;
+pub mod ucan;
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 
+pub use abi_cutoff::ABI_CUTOFF_HIT_DOMAIN;
+pub use abi_cutoff::ABI_DEPENDENCY_KEY_DOMAIN;
+pub use abi_cutoff::ABI_INTERFACE_DOMAIN;
+pub use abi_cutoff::ABI_INTERFACE_SCHEMA_V1;
+pub use abi_cutoff::AbiCutoffError;
+pub use abi_cutoff::AbiDependencyKey;
+pub use abi_cutoff::AbiInterfaceDigest;
+pub use abi_cutoff::AbiInterfaceExtraction;
+pub use abi_cutoff::VerifiedAbiCutoffHit;
+pub use abi_cutoff::canonical_abi_dependency_frontier_digest;
+pub use abi_cutoff::compute_crate_public_abi_digest;
+pub use abi_cutoff::compute_public_abi_digest;
+pub use abi_cutoff::extract_crate_public_abi_interface;
+pub use abi_cutoff::extract_public_abi_interface;
+pub use abi_cutoff::verify_abi_cutoff_hit;
+pub use abi_cutoff::verify_crate_abi_cutoff_hit;
+pub use canonical_ar::AR_CANONICALIZE_REPORT_SCHEMA;
+pub use canonical_ar::ArCanonicalizeError;
+pub use canonical_ar::ArCanonicalizeOptions;
+pub use canonical_ar::ArCanonicalizeReport;
+pub use canonical_ar::canonicalize_ar_archive;
+pub use canonical_ar::has_gnu_ar_magic;
+pub use canonical_archive::ARCHIVE_CANONICALIZE_SCHEMA_V1;
+pub use canonical_archive::ARCHIVE_DETECT_PREFIX_BYTES;
+pub use canonical_archive::ARTIFACT_CANONICALIZE_SCHEMA_V1;
+pub use canonical_archive::ArchiveCanonicalizeDetail;
+pub use canonical_archive::ArchiveCanonicalizeError;
+pub use canonical_archive::ArchiveCanonicalizeReport;
+pub use canonical_archive::ArchiveFormat;
+pub use canonical_archive::ArtifactCanonicalizeDetail;
+pub use canonical_archive::ArtifactCanonicalizeError;
+pub use canonical_archive::ArtifactCanonicalizeReport;
+pub use canonical_archive::ArtifactFormat;
+pub use canonical_archive::canonicalize_if_known_archive;
+pub use canonical_archive::canonicalize_if_known_artifact;
+pub use canonical_archive::canonicalize_known_archive;
+pub use canonical_archive::canonicalize_known_artifact;
+pub use canonical_archive::detect_archive_format;
+pub use canonical_archive::detect_artifact_format;
+pub use canonical_elf::ELF_CANONICALIZE_SCHEMA_V1;
+pub use canonical_elf::ElfCanonicalizeError;
+pub use canonical_elf::ElfCanonicalizeReport;
+pub use canonical_elf::canonicalize_elf64_le_build_id;
+pub use canonical_elf::has_elf64_le_header;
+pub use canonical_gzip::GZIP_CANONICALIZE_SCHEMA_V1;
+pub use canonical_gzip::GzipCanonicalizeError;
+pub use canonical_gzip::GzipCanonicalizeReport;
+pub use canonical_gzip::canonicalize_gzip_stream;
+pub use canonical_gzip::has_gzip_header;
+pub use canonical_macho::MACHO_CANONICALIZE_SCHEMA_V1;
+pub use canonical_macho::MachOCanonicalizeError;
+pub use canonical_macho::MachOCanonicalizeReport;
+pub use canonical_macho::canonicalize_macho64_le_uuid;
+pub use canonical_macho::has_macho64_le_header;
+pub use canonical_tar::CanonicalTarEntry;
+pub use canonical_tar::CanonicalTarEntryKind;
+pub use canonical_tar::MAX_USTAR_ENTRIES;
+pub use canonical_tar::TAR_CANONICALIZE_REPORT_SCHEMA;
+pub use canonical_tar::TarCanonicalizeError;
+pub use canonical_tar::TarCanonicalizeReport;
+pub use canonical_tar::USTAR_BLOCK_BYTES;
+pub use canonical_tar::build_canonical_ustar_tar;
+pub use canonical_tar::canonicalize_ustar_tar;
+pub use canonical_tar::has_ustar_tar_header;
+pub use canonical_zip::CanonicalZipEntry;
+pub use canonical_zip::CanonicalZipEntryKind;
+pub use canonical_zip::MAX_ZIP_ENTRIES;
+pub use canonical_zip::ZIP_CANONICALIZE_SCHEMA_V1;
+pub use canonical_zip::ZipCanonicalizeError;
+pub use canonical_zip::ZipCanonicalizeReport;
+pub use canonical_zip::build_canonical_zip_archive;
+pub use canonical_zip::canonicalize_zip_archive;
+pub use canonical_zip::has_zip_header;
 pub use error::RustCacheError;
+pub use hyperstore_commit::BuilderArtifactSamples;
+pub use hyperstore_commit::CanonicalizedTreeEntry;
+pub use hyperstore_commit::CanonicalizedTreeOutput;
+pub use hyperstore_commit::DEFAULT_FLEET_BUILDERS;
+pub use hyperstore_commit::FloatingTipAdmissionInput;
+pub use hyperstore_commit::FloatingTipAdmissionOutcome;
+pub use hyperstore_commit::HYPERSTORE_COMMIT_SCHEMA;
+pub use hyperstore_commit::HYPERSTORE_TREE_CANON_SCHEMA;
+pub use hyperstore_commit::HyperstoreCommitError;
+pub use hyperstore_commit::HyperstoreQuorumDecision;
+pub use hyperstore_commit::HyperstoreRebaseReuseOutcome;
+pub use hyperstore_commit::HyperstoreTreeCanonicalizationSummary;
+pub use hyperstore_commit::QUORUM_STATUS_ATTESTED;
+pub use hyperstore_commit::QUORUM_STATUS_DIVERGED;
+pub use hyperstore_commit::QUORUM_STATUS_INSUFFICIENT;
+pub use hyperstore_commit::TreeArtifactInput;
+pub use hyperstore_commit::canonicalize_hyperstore_tree;
+pub use hyperstore_commit::evaluate_floating_tip_admission;
+pub use hyperstore_commit::evaluate_hyperstore_quorum;
+pub use hyperstore_commit::evaluate_rmeta_rebase_cutoff;
+pub use hyperstore_plane::HYPERSTORE_ENTRY_SCHEMA;
+pub use hyperstore_plane::HYPERSTORE_KEY_DOMAIN;
+pub use hyperstore_plane::HYPERSTORE_QUORUM_CERT_SCHEMA;
+pub use hyperstore_plane::HYPERSTORE_QUORUM_SIGNING_DOMAIN;
+pub use hyperstore_plane::HyperstoreDomain;
+pub use hyperstore_plane::HyperstoreEntryEnvelope;
+pub use hyperstore_plane::HyperstorePlaneError;
+pub use hyperstore_plane::HyperstoreQuorumCertificate;
+pub use hyperstore_plane::HyperstoreTier;
+pub use hyperstore_plane::MIN_HYPERSTORE_QUORUM;
+pub use hyperstore_plane::QuorumHostSignature;
+pub use hyperstore_plane::VerifiedTrustedHyperstoreEnvelope;
+pub use hyperstore_plane::build_quorum_certificate;
+pub use hyperstore_plane::build_staging_envelope;
+pub use hyperstore_plane::build_trusted_envelope;
+pub use hyperstore_plane::derive_hyperstore_key;
+pub use hyperstore_plane::derive_quorum_signing_digest;
+pub use hyperstore_plane::sign_quorum_host_attestation;
+pub use hyperstore_plane::validate_hyperstore_envelope;
+pub use hyperstore_plane::verify_quorum_promotion;
+pub use hyperstore_plane::verify_trusted_envelope;
+pub use repro_diff::DwarfStringPathLeak;
+pub use repro_diff::PERTURB_CHECK_REPORT_SCHEMA;
+pub use repro_diff::PerturbCheckEvalInput;
+pub use repro_diff::PerturbCheckReport;
+pub use repro_diff::PerturbCheckVerdict;
+pub use repro_diff::PerturbationAxis;
+pub use repro_diff::PerturbationProfile;
+pub use repro_diff::SHF_COMPRESSED;
+pub use repro_diff::analyze_artifact_dwarf_string_leaks;
+pub use repro_diff::analyze_elf64_le_dwarf_string_leaks;
+pub use repro_diff::default_adversarial_perturbation_pair;
+pub use repro_diff::detect_artifact_compressed_dwarf_sections;
+pub use repro_diff::detect_elf64_le_compressed_dwarf_sections;
+pub use repro_diff::evaluate_perturb_check_results;
+pub use repro_diff::scan_dwarf_string_section_path_leaks;
 use serde::Deserialize;
 use serde::Serialize;
+pub use ucan::UCAN_SCHEMA_V1;
+pub use ucan::UcanCapability;
+pub use ucan::UcanError;
+pub use ucan::UcanPayload;
+pub use ucan::VerifiedUcan;
+pub use ucan::mint_ucan_token;
+pub use ucan::parse_ucan_authorization_header;
+pub use ucan::verify_ucan_token;
 
 pub mod shared;
 pub mod wrapper;
@@ -52,13 +219,7 @@ const FILE_MODE_EXECUTABLE: u32 = 0o755;
 const FILE_MODE_REGULAR: u32 = 0o644;
 
 #[derive(Clone, Copy)]
-struct ValidationCode<'a>(&'a str);
-
-#[derive(Clone, Copy)]
-struct TypedRefRule<'a> {
-    prefix: &'a str,
-    code: ValidationCode<'a>,
-}
+pub(crate) struct ValidationCode<'a>(pub(crate) &'a str);
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
 #[serde(deny_unknown_fields)]
@@ -295,10 +456,7 @@ pub fn validate_rust_result(result: &RustUnitResult) -> Result<(), RustCacheErro
 }
 
 pub fn canonical_result_index(action_ref: String, result_refs: Vec<String>) -> Result<RustResultIndex, RustCacheError> {
-    validate_typed_ref(&action_ref, TypedRefRule {
-        prefix: RUST_ACTION_REF_PREFIX,
-        code: ValidationCode("rust-index-action-ref-invalid"),
-    })?;
+    validate_typed_ref(&action_ref, RUST_ACTION_REF_PREFIX, ValidationCode("rust-index-action-ref-invalid"))?;
     let result_refs = sorted_unique(result_refs);
     validate_result_refs(&result_refs)?;
     let hashable = RustIndexHashable {
@@ -323,10 +481,7 @@ pub fn validate_result_index(index: &RustResultIndex) -> Result<(), RustCacheErr
     if index.schema != RUST_RESULT_INDEX_SCHEMA {
         return Err(RustCacheError::new("rust-result-index-schema-unsupported".to_string()));
     }
-    validate_typed_ref(&index.action_ref, TypedRefRule {
-        prefix: RUST_ACTION_REF_PREFIX,
-        code: ValidationCode("rust-index-action-ref-invalid"),
-    })?;
+    validate_typed_ref(&index.action_ref, RUST_ACTION_REF_PREFIX, ValidationCode("rust-index-action-ref-invalid"))?;
     validate_result_refs(&index.result_refs)?;
     if index.result_refs != sorted_unique(index.result_refs.clone()) {
         return Err(RustCacheError::new("rust-result-index-not-canonical".to_string()));
@@ -383,10 +538,7 @@ pub fn plan_local_reuse(
     policy: &LocalCachePolicy,
     candidates: Vec<LocalCandidateFacts>,
 ) -> Result<LocalReusePlan, RustCacheError> {
-    validate_typed_ref(action_ref, TypedRefRule {
-        prefix: RUST_ACTION_REF_PREFIX,
-        code: ValidationCode("rust-local-action-ref-invalid"),
-    })?;
+    validate_typed_ref(action_ref, RUST_ACTION_REF_PREFIX, ValidationCode("rust-local-action-ref-invalid"))?;
     validate_local_cache_policy(policy)?;
     let max_candidates = usize::try_from(policy.max_candidates)
         .map_err(|_| RustCacheError::new("rust-local-candidate-limit-invalid"))?;
@@ -533,10 +685,7 @@ fn validate_build_facts(facts: &[RustBuildFact], limit: usize, code: &str) -> Re
 }
 
 fn validate_result_input(input: &RustUnitResultInput) -> Result<(), RustCacheError> {
-    validate_typed_ref(&input.action_ref, TypedRefRule {
-        prefix: RUST_ACTION_REF_PREFIX,
-        code: ValidationCode("rust-result-action-ref-invalid"),
-    })?;
+    validate_typed_ref(&input.action_ref, RUST_ACTION_REF_PREFIX, ValidationCode("rust-result-action-ref-invalid"))?;
     validate_castore_node(&input.root_node)?;
     if input.artifacts.is_empty() || input.artifacts.len() > MAX_RESULT_ARTIFACTS {
         return Err(RustCacheError::new("rust-result-artifact-count-invalid".to_string()));
@@ -566,10 +715,7 @@ fn validate_result_receipt_ref(receipt_ref: &str) -> Result<(), RustCacheError> 
     } else {
         "mantle-rust-receipt://blake3/"
     };
-    validate_typed_ref(receipt_ref, TypedRefRule {
-        prefix,
-        code: ValidationCode("rust-result-receipt-ref-invalid"),
-    })?;
+    validate_typed_ref(receipt_ref, prefix, ValidationCode("rust-result-receipt-ref-invalid"))?;
     assert!(receipt_ref.starts_with(prefix));
     assert!(!receipt_ref.is_empty());
     Ok(())
@@ -631,10 +777,7 @@ fn validate_result_refs(result_refs: &[String]) -> Result<(), RustCacheError> {
         return Err(RustCacheError::new("rust-result-index-count-invalid".to_string()));
     }
     for result_ref in result_refs {
-        validate_typed_ref(result_ref, TypedRefRule {
-            prefix: RUST_RESULT_REF_PREFIX,
-            code: ValidationCode("rust-result-index-ref-invalid"),
-        })?;
+        validate_typed_ref(result_ref, RUST_RESULT_REF_PREFIX, ValidationCode("rust-result-index-ref-invalid"))?;
     }
     assert!(!result_refs.is_empty());
     assert!(result_refs.len() <= MAX_RESULT_CANDIDATES);
@@ -751,10 +894,27 @@ fn validate_bounded_text(value: &str, code: ValidationCode<'_>) -> Result<(), Ru
     Ok(())
 }
 
-fn validate_blake3(value: &str, code: ValidationCode<'_>) -> Result<(), RustCacheError> {
-    let is_valid = value.len() == BLAKE3_HEX_CHARS
-        && value.bytes().all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase());
-    if !is_valid {
+/// Decode a strict 64-character lowercase hexadecimal digest into 32 bytes.
+#[must_use]
+pub fn decode_lower_hex32(value: &str) -> Option<[u8; 32]> {
+    if value.len() != BLAKE3_HEX_CHARS {
+        return None;
+    }
+    let mut out = [0_u8; 32];
+    match data_encoding::HEXLOWER.decode_mut(value.as_bytes(), &mut out) {
+        Ok(32) => Some(out),
+        _ => None,
+    }
+}
+
+/// Returns `true` iff `value` is a strict 64-character lowercase hexadecimal string.
+#[must_use]
+pub fn is_valid_lower_hex64(value: &str) -> bool {
+    decode_lower_hex32(value).is_some()
+}
+
+pub(crate) fn validate_blake3(value: &str, code: ValidationCode<'_>) -> Result<(), RustCacheError> {
+    if !is_valid_lower_hex64(value) {
         return Err(RustCacheError::new(code.0.to_string()));
     }
     assert_eq!(value.len(), BLAKE3_HEX_CHARS);
@@ -762,12 +922,12 @@ fn validate_blake3(value: &str, code: ValidationCode<'_>) -> Result<(), RustCach
     Ok(())
 }
 
-fn validate_typed_ref(value: &str, rule: TypedRefRule<'_>) -> Result<(), RustCacheError> {
-    let Some(digest) = value.strip_prefix(rule.prefix) else {
-        return Err(RustCacheError::new(rule.code.0.to_string()));
+pub(crate) fn validate_typed_ref(value: &str, prefix: &str, code: ValidationCode<'_>) -> Result<(), RustCacheError> {
+    let Some(digest) = value.strip_prefix(prefix) else {
+        return Err(RustCacheError::new(code.0.to_string()));
     };
-    validate_blake3(digest, rule.code)?;
-    assert!(value.starts_with(rule.prefix));
+    validate_blake3(digest, code)?;
+    assert!(value.starts_with(prefix));
     assert_eq!(digest.len(), BLAKE3_HEX_CHARS);
     Ok(())
 }
@@ -792,7 +952,7 @@ fn digest_ref(prefix: &str, domain: &[u8], value: &impl Serialize) -> Result<Str
     Ok(reference)
 }
 
-fn domain_digest(domain: &[u8], bytes: &[u8]) -> String {
+pub(crate) fn domain_digest(domain: &[u8], bytes: &[u8]) -> String {
     let mut hasher = blake3::Hasher::new();
     hasher.update(domain);
     hasher.update(&[DOMAIN_SEPARATOR]);
@@ -803,7 +963,7 @@ fn domain_digest(domain: &[u8], bytes: &[u8]) -> String {
     digest
 }
 
-fn sorted_unique<T: Ord>(values: Vec<T>) -> Vec<T> {
+pub(crate) fn sorted_unique<T: Ord>(values: Vec<T>) -> Vec<T> {
     let set = values.into_iter().collect::<BTreeSet<_>>();
     let values = set.into_iter().collect::<Vec<_>>();
     assert!(values.windows(2).all(|pair| pair[0] < pair[1]));

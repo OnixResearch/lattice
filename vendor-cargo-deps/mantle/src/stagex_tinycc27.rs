@@ -34,11 +34,7 @@ pub(crate) const TINYCC27_FINAL_BLAKE3: &str = "51a5345bd89dbdb0537340f90151c663
 pub(crate) const TINYCC27_PATCHED_SOURCE_BLAKE3: &str =
     "684632508d70bc1cfd9941cb8f3ceea609507347f677eb29f148d86000d29711";
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct Tinycc27ExpectedOutput {
-    pub artifact_id: &'static str,
-    pub digest_blake3: &'static str,
-}
+pub(crate) type Tinycc27ExpectedOutput = crate::stagex_common::StagexExpectedOutput;
 
 pub(crate) const TINYCC27_EXPECTED_OUTPUTS: [Tinycc27ExpectedOutput; TINYCC27_OUTPUT_COUNT] = [
     Tinycc27ExpectedOutput {
@@ -127,17 +123,7 @@ pub(crate) const TINYCC27_POSITIVE_SMOKE_SOURCE: &[u8] =
     b"int stagex_tinycc27_add(int left, int right) { return left + right; }\n";
 pub(crate) const TINYCC27_MALFORMED_SMOKE_SOURCE: &[u8] = b"int stagex_tinycc27_broken( {\n";
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub(crate) struct Tinycc27SourceMaterializationReport {
-    pub format: &'static str,
-    pub source_bundle_manifest_blake3: String,
-    pub artifact_id: &'static str,
-    pub record_name: &'static str,
-    pub record_identity: String,
-    pub record_content_blake3: String,
-    pub output_path: PathBuf,
-    pub non_claim: &'static str,
-}
+pub(crate) type Tinycc27SourceMaterializationReport = crate::stagex_common::StagexSourceMaterializationReport;
 
 #[derive(Debug, Clone)]
 pub(crate) struct Tinycc27InventoryRequest<'a> {
@@ -148,13 +134,7 @@ pub(crate) struct Tinycc27InventoryRequest<'a> {
     pub protected_exec_enforced: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub(crate) struct Tinycc27Output {
-    pub artifact_id: String,
-    pub path: PathBuf,
-    pub bytes_len: u64,
-    pub digest_blake3: String,
-}
+pub(crate) type Tinycc27Output = crate::stagex_common::StagexOutputReport;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub(crate) struct Tinycc27InventoryReport {
@@ -171,44 +151,7 @@ pub(crate) struct Tinycc27InventoryReport {
     pub non_claim: &'static str,
 }
 
-#[derive(Debug)]
-pub(crate) enum Tinycc27Error {
-    Bundle(crate::RunError),
-    InvalidAuthority(String),
-    Materialization(String),
-    Runtime(crate::stagex_mes_lib::MesLibraryPlanError),
-}
-
-impl std::fmt::Display for Tinycc27Error {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Bundle(error) => write!(formatter, "reading TinyCC 0.9.27 source bundle: {error}"),
-            Self::InvalidAuthority(message) => write!(formatter, "invalid TinyCC 0.9.27 source authority: {message}"),
-            Self::Materialization(message) => write!(formatter, "materializing TinyCC 0.9.27 source: {message}"),
-            Self::Runtime(error) => write!(formatter, "building TinyCC 0.9.27: {error}"),
-        }
-    }
-}
-
-impl std::error::Error for Tinycc27Error {}
-
-impl From<crate::stagex_mes_lib::MesLibraryPlanError> for Tinycc27Error {
-    fn from(error: crate::stagex_mes_lib::MesLibraryPlanError) -> Self {
-        Self::Runtime(error)
-    }
-}
-
-impl From<crate::stagex_tinycc::TinyccError> for Tinycc27Error {
-    fn from(error: crate::stagex_tinycc::TinyccError) -> Self {
-        Self::Materialization(error.to_string())
-    }
-}
-
-impl From<crate::RunError> for Tinycc27Error {
-    fn from(error: crate::RunError) -> Self {
-        Self::Bundle(error)
-    }
-}
+pub(crate) type Tinycc27Error = crate::stagex_common::StagexBundleRuntimeError;
 
 pub(crate) fn source_artifact_digest() -> (&'static str, &'static str) {
     (TINYCC27_SOURCE_ARTIFACT_ID, TINYCC27_SOURCE_CONTENT_BLAKE3)
@@ -402,7 +345,10 @@ fn rebuild_tinycc27_runtime(
 
 fn write_tinycc27_stdarg_headers(mes_root: &Path, include: &Path) -> Result<(), Tinycc27Error> {
     let mes_config = mes_root.join("include/mes/config.h");
-    fs::create_dir_all(mes_config.parent().expect("Mes config has a parent")).map_err(|error| {
+    let mes_config_dir = mes_config.parent().ok_or_else(|| {
+        Tinycc27Error::Materialization("TinyCC 0.9.27 Mes config has no parent directory".to_string())
+    })?;
+    fs::create_dir_all(mes_config_dir).map_err(|error| {
         Tinycc27Error::Materialization(format!("creating TinyCC 0.9.27 Mes config directory: {error}"))
     })?;
     fs::write(&mes_config, b"#undef SYSTEM_LIBC\n#define MES_VERSION \"0.27.1\"\n")
@@ -605,11 +551,12 @@ fn run_tinycc27_smokes(request: &Tinycc27InventoryRequest<'_>, compiler: &Path) 
         &empty_env,
         &smoke_root.join("positive.stderr.txt"),
     )?;
-    require_expected_compile_failure(
+    crate::stagex_common::require_expected_process_failure(
         compiler,
         &["-c", "-o", "malformed.o", "malformed.c"],
         &smoke_root,
         &smoke_root.join("malformed.stderr.txt"),
+        "TinyCC 0.9.27 accepted malformed smoke source",
     )?;
     validate_nonempty_file(&smoke_root.join("positive.o"), "TinyCC 0.9.27 positive smoke object")?;
     if smoke_root.join("malformed.o").exists() {
@@ -620,33 +567,6 @@ fn run_tinycc27_smokes(request: &Tinycc27InventoryRequest<'_>, compiler: &Path) 
     assert!(smoke_root.join("positive.o").is_file());
     assert!(!smoke_root.join("malformed.o").exists());
     Ok(())
-}
-
-fn require_expected_compile_failure(
-    compiler: &Path,
-    args: &[&str],
-    current_dir: &Path,
-    stderr_path: &Path,
-) -> Result<(), Tinycc27Error> {
-    match crate::stagex_mes_lib::run_bounded_process(
-        compiler,
-        args,
-        current_dir,
-        &BTreeMap::<String, String>::new(),
-        stderr_path,
-    ) {
-        Err(crate::stagex_mes_lib::MesLibraryPlanError::ProcessFailure {
-            exit_code: Some(exit_code),
-            stderr,
-            ..
-        }) if exit_code != 0 && !stderr.trim().is_empty() => {
-            assert_ne!(exit_code, 0);
-            assert!(!stderr.trim().is_empty());
-            Ok(())
-        }
-        Ok(()) => Err(Tinycc27Error::Materialization("TinyCC 0.9.27 accepted malformed smoke source".to_string())),
-        Err(error) => Err(Tinycc27Error::Runtime(error)),
-    }
 }
 
 fn collect_tinycc27_outputs(
@@ -841,7 +761,7 @@ mod tests {
                 symlink_target: None,
                 chunk_index: None,
                 chunk_count: None,
-                blake3: TEST_BLAKE3.to_string(),
+                blake3: crunch_store::Blake3Hex::from_bytes(&[0xaa; 32]),
             }],
             store_path_attestation: None,
         }

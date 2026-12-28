@@ -32,6 +32,8 @@ family. A successful planning report now contains the versioned
 The plan binds import identity, roots, native units, exact path maps, source requirements, profiles, diagnostics, route, and non-claims.
 Its BLAKE3 identity covers these fields.
 `cache-only-preserve-v1` identifies exact-path cache observation, not local build authority.
+`cache-inputs-build-roots-v1` identifies exact-path input hydration plus root execution;
+its realization receipt keeps the same field set and records hydrated input facts.
 This classification does not prove source availability, scheduler execution, store admission, realization, or output trust.
 
 The same family includes `mantle-foreign-realization-receipt-v1`.
@@ -56,6 +58,14 @@ and ordinary OCI import receipt. Their `credential_mode` records only
 from the DTOs and negative fixtures. Contract conformance does not grant
 registry trust, authorization, tag immutability, signature verification, or
 release eligibility.
+
+The `crunch-build-report-v1` contract also covers optional `finish_gates`,
+`plan_output_bindings`, and `pool_goal_observations`, plus native dynamic-plan
+`source_slices`. Empty optional collections remain omitted by the Rust producer;
+the base and populated fixtures cover both compatible forms. Adversarial fixtures
+reject unknown finish-gate schema versions, malformed plan/source digests, and
+negative worker generations. These are report-shape checks, not finish-gate,
+output-binding, worker-trust, or execution authority.
 
 Full-source provider promotion has a contracted
 `mantle-full-source-provider-admission-v2` report. It binds the normalized
@@ -82,6 +92,22 @@ excludes checkout, source-state, cache, credential, executable, and temporary
 paths. `fixed_point: true` means only that the recorded stage1/stage2 binary
 digests match under this bounded proof; it does not promote compiler, seed,
 release, independent-rebuild, deployment, or full-Cargo claims.
+
+Cold StageX adoption uses the `bootstrap.cold-stagex-adoption-report`
+compatibility family for `mantle-cold-stagex-store-adoption-v1`. Its Rust owner
+is `StagexAdoptionReport`; the native-row operator rejects unsupported versions,
+incomplete publication and report-identity drift before native builds, then
+rechecks the selected signer and current signed outputs. This is an explicit
+operator-consumer boundary, not an internal-only encoding or an addition to
+the curated generated-schema cohort. Classification alone does not reverify a
+cold proof, authorize a signer, establish current NAR bytes or grant new
+provider, fixed-point, native-row or release claims.
+
+The `bootstrap.native-row-receipt-checker` compatibility family covers the
+separate checker in `tools/check_native_row_receipts.rs`. Its contract export
+describes the original row validators, and its verification mode invokes those
+same validators over supplied evidence. It adds no aggregate receipt version
+and does not turn exported conventions into observed native execution or trust.
 
 ## Authority flow
 

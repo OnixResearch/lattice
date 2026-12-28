@@ -6,13 +6,12 @@ use std::path::PathBuf;
 
 use serde::Serialize;
 
-use crate::source_bundle::SourceFileType;
-use crate::source_bundle::SourceRecord;
-use crate::source_bundle::SourceRecordKind;
-use crate::source_bundle::materialize_source_record_for_offline_use;
+#[cfg(test)]
 use crate::source_bundle::read_source_bundle;
+#[cfg(test)]
+use crate::stagex_common::RecordLookupPolicy;
+use crate::stagex_common::SourceMaterializationSpec;
 
-const SOURCE_RECORD_NAME_KEY: &str = "name";
 const MUSL_RECORD_NAME: &str = "musl-1.1.24-src";
 const MUSL_SOURCE_OUTPUT_NAME: &str = "musl-1.1.24";
 pub(crate) const MUSL_SOURCE_ARTIFACT_ID: &str = "musl-1.1.24-source";
@@ -42,9 +41,8 @@ const MUSL_PASS2_CRTI_BLAKE3: &str = "ecf4006e5ea51c3ad49a243165909cd4f9eddfbe18
 const MUSL_PASS2_CRTN_BLAKE3: &str = "b3b3153225cc100b8c429f5916ae36b96ef4903169b86f841f86498c0fd7251d";
 const MUSL_PASS2_HEADERS_BLAKE3: &str = "4d5a63f48ef27c8377a5319d3d68cd1a2b724a974ee5d8281a67f8fb0b5dc1c7";
 const MUSL_PASS2_SMOKE_BINARY_BLAKE3: &str = "30c18329ab3981639dba0dbdef48cd01beae52abab89c8b732f8f6eb1248fc57";
-const MUSL_EMPTY_ARCHIVE_COUNT: u32 = 8;
 const MUSL_SMOKE_COMMAND_COUNT: u32 = 3;
-const MUSL_OUTPUT_COUNT: usize = 1 + 3 + MUSL_EMPTY_ARCHIVE_COUNT as usize + 1 + 1;
+const MUSL_OUTPUT_COUNT: usize = 1 + 3 + 8 + 1 + 1;
 const EMPTY_ARCHIVE_BYTES: &[u8] = b"!<arch>\n";
 const POSITIVE_SMOKE_SOURCE: &[u8] = b"#include <stddef.h>\nint main(void) { return sizeof(size_t) == 0; }\n";
 const MALFORMED_SMOKE_SOURCE: &[u8] = b"int broken( {\n";
@@ -377,11 +375,7 @@ const MUSL_PASS2_HELPERS: [MuslHelperSpec; MUSL_PASS2_HELPER_COUNT] = [
     },
 ];
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct MuslExpectedOutput {
-    pub artifact_id: &'static str,
-    pub digest_blake3: &'static str,
-}
+pub(crate) type MuslExpectedOutput = crate::stagex_common::StagexExpectedOutput;
 
 pub(crate) const MUSL_EXPECTED_OUTPUTS: [MuslExpectedOutput; MUSL_OUTPUT_COUNT] = [
     MuslExpectedOutput {
@@ -507,25 +501,9 @@ pub(crate) enum MuslProfile {
     Second,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub(crate) struct MuslSourceMaterializationReport {
-    pub format: &'static str,
-    pub source_bundle_manifest_blake3: String,
-    pub artifact_id: &'static str,
-    pub record_name: &'static str,
-    pub record_identity: String,
-    pub record_content_blake3: String,
-    pub output_path: PathBuf,
-    pub non_claim: &'static str,
-}
+pub(crate) type MuslSourceMaterializationReport = crate::stagex_common::StagexSourceMaterializationReport;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub(crate) struct MuslOutputReport {
-    pub artifact_id: String,
-    pub path: PathBuf,
-    pub bytes_len: u64,
-    pub digest_blake3: String,
-}
+pub(crate) type MuslOutputReport = crate::stagex_common::StagexOutputReport;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub(crate) struct MuslInventoryReport {
@@ -630,36 +608,7 @@ impl MuslProfile {
     }
 }
 
-#[derive(Debug)]
-pub(crate) enum StagexMuslError {
-    SourceRecordNotFound,
-    Materialization(String),
-    Runtime(crate::stagex_mes_lib::MesLibraryPlanError),
-}
-
-impl std::fmt::Display for StagexMuslError {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::SourceRecordNotFound => write!(formatter, "musl source record was not found"),
-            Self::Materialization(message) => write!(formatter, "musl materialization failed: {message}"),
-            Self::Runtime(error) => write!(formatter, "musl runtime failed: {error}"),
-        }
-    }
-}
-
-impl std::error::Error for StagexMuslError {}
-
-impl From<crate::stagex_mes_lib::MesLibraryPlanError> for StagexMuslError {
-    fn from(error: crate::stagex_mes_lib::MesLibraryPlanError) -> Self {
-        Self::Runtime(error)
-    }
-}
-
-impl From<crate::stagex_tinycc::TinyccError> for StagexMuslError {
-    fn from(error: crate::stagex_tinycc::TinyccError) -> Self {
-        Self::Materialization(error.to_string())
-    }
-}
+pub(crate) type StagexMuslError = crate::stagex_common::StagexPlanError;
 
 pub(crate) fn source_artifact_digests() -> Vec<(&'static str, &'static str)> {
     profile_source_artifact_digests(MuslProfile::First, true)
@@ -690,43 +639,36 @@ pub(crate) fn materialize_authenticated_musl_source(
     expected_manifest_blake3: &str,
     scratch_dir: &Path,
 ) -> Result<MuslSourceMaterializationReport, StagexMuslError> {
-    if !bundle_path.is_absolute() || !bundle_path.is_file() {
-        return Err(StagexMuslError::Materialization(format!(
-            "source bundle is not an absolute file: {}",
-            bundle_path.display()
-        )));
-    }
-    validate_bound_recipe()?;
-    let manifest = read_source_bundle(bundle_path)
-        .map_err(|error| StagexMuslError::Materialization(format!("reading source bundle: {error}")))?;
-    if manifest.manifest_blake3 != expected_manifest_blake3 {
-        return Err(StagexMuslError::Materialization(format!(
-            "source-bundle manifest mismatch: expected {expected_manifest_blake3}, observed {}",
-            manifest.manifest_blake3
-        )));
-    }
-    let record = find_source_record(&manifest.records)?;
-    validate_source_record(record)?;
-    fs::create_dir(scratch_dir)
-        .map_err(|error| StagexMuslError::Materialization(format!("creating musl source scratch: {error}")))?;
-    let output_path = scratch_dir.join(MUSL_SOURCE_OUTPUT_NAME);
-    materialize_source_record_for_offline_use(record, &output_path).map_err(|error| {
-        StagexMuslError::Materialization(format!("materializing musl source {}: {error}", record.identity))
-    })?;
-    let output_path = resolve_materialized_source_root(&output_path)?;
-    if !output_path.join("configure").is_file() || !output_path.join("src/internal/libc.h").is_file() {
-        return Err(StagexMuslError::Materialization("materialized musl tree lacks required source files".to_string()));
-    }
-    assert!(output_path.is_absolute());
-    assert_eq!(record.content_blake3, MUSL_SOURCE_CONTENT_BLAKE3);
+    const SPEC: SourceMaterializationSpec<'static> =
+        SourceMaterializationSpec::absolute_file_first_match("musl", MUSL_RECORD_NAME, MUSL_SOURCE_OUTPUT_NAME);
+    let materialized = crate::stagex_common::materialize_authenticated_source(
+        bundle_path,
+        expected_manifest_blake3,
+        scratch_dir,
+        &SPEC,
+        |record| -> Result<(), StagexMuslError> {
+            validate_bound_recipe()?;
+            crate::stagex_common::validate_fixed_url_archive_record(record, MUSL_SOURCE_CONTENT_BLAKE3, "musl")
+        },
+        |_record, output_path| {
+            let output_path = resolve_materialized_source_root(&output_path)?;
+            crate::stagex_common::validate_required_source_files(
+                &output_path,
+                &["configure", "src/internal/libc.h"],
+                "materialized musl tree lacks required source files",
+            )?;
+            Ok(output_path)
+        },
+    )?;
+    assert_eq!(materialized.record_content_blake3, MUSL_SOURCE_CONTENT_BLAKE3);
     Ok(MuslSourceMaterializationReport {
         format: MUSL_SOURCE_REPORT_FORMAT,
-        source_bundle_manifest_blake3: manifest.manifest_blake3,
+        source_bundle_manifest_blake3: materialized.source_bundle_manifest_blake3,
         artifact_id: MUSL_SOURCE_ARTIFACT_ID,
         record_name: MUSL_RECORD_NAME,
-        record_identity: record.identity.clone(),
-        record_content_blake3: record.content_blake3.clone(),
-        output_path,
+        record_identity: materialized.record_identity,
+        record_content_blake3: materialized.record_content_blake3,
+        output_path: materialized.output_path,
         non_claim: MUSL_SOURCE_NON_CLAIM,
     })
 }
@@ -760,7 +702,8 @@ pub(crate) fn derive_musl_inventory(request: MuslInventoryRequest<'_>) -> Result
     let report = MuslInventoryReport {
         format: request.profile.report_format(),
         configured_source_digest_blake3,
-        helper_count: u32::try_from(request.profile.helpers().len()).unwrap(),
+        helper_count: u32::try_from(request.profile.helpers().len())
+            .map_err(|_| StagexMuslError::Materialization("musl helper count overflow".to_string()))?,
         source_compile_count: u32::try_from(libc_sources.len())
             .map_err(|_| StagexMuslError::Materialization("musl source count overflow".to_string()))?,
         crt_compile_count: u32::try_from(crt_sources.len())
@@ -920,7 +863,7 @@ fn extract_helper(source: &[u8], target: &str) -> Result<Vec<u8>, StagexMuslErro
 
 fn validate_helper_digests(profile: MuslProfile) -> Result<(), StagexMuslError> {
     let helpers = profile.helpers();
-    let mut mismatches = Vec::new();
+    let mut mismatches = Vec::with_capacity(helpers.len());
     for helper in helpers {
         let observed = blake3::hash(&extract_helper(profile.recipe(), helper.target)?).to_hex().to_string();
         if observed != helper.digest_blake3 {
@@ -1034,6 +977,11 @@ pub(crate) fn selected_sources(root: &Path) -> Result<Vec<String>, StagexMuslErr
             .to_str()
             .ok_or_else(|| StagexMuslError::Materialization("musl source path is not UTF-8".to_string()))?;
         if let Some((directory, leaf)) = relative.split_once("/x86_64/") {
+            if arch.len() >= MUSL_TREE_ENTRY_COUNT_MAX {
+                return Err(StagexMuslError::Materialization(format!(
+                    "musl arch source count exceeds {MUSL_TREE_ENTRY_COUNT_MAX}"
+                )));
+            }
             arch.insert(format!("{directory}/{leaf}"), format!("{source_prefix}/{relative}"));
         } else {
             let slash_count = relative.matches('/').count();
@@ -1043,6 +991,11 @@ pub(crate) fn selected_sources(root: &Path) -> Result<Vec<String>, StagexMuslErr
                 slash_count == 0
             };
             if is_base_source {
+                if base.len() >= MUSL_TREE_ENTRY_COUNT_MAX {
+                    return Err(StagexMuslError::Materialization(format!(
+                        "musl base source count exceeds {MUSL_TREE_ENTRY_COUNT_MAX}"
+                    )));
+                }
                 base.insert(relative.to_string(), format!("{source_prefix}/{relative}"));
             }
         }
@@ -1253,43 +1206,17 @@ fn run_smokes(
         &BTreeMap::<String, String>::new(),
         &smoke.join("positive-link.stderr.txt"),
     )?;
-    require_expected_compile_failure(
+    crate::stagex_common::require_expected_process_failure(
         compiler,
         &["-nostdinc", "-I", &include, "-c", "-o", "malformed.o", "malformed.c"],
         &smoke,
         &smoke.join("malformed.stderr.txt"),
+        "musl compiler accepted malformed source",
     )?;
     validate_nonempty_file(&binary, "musl smoke binary")?;
     assert!(object.is_file());
     assert!(!smoke.join("malformed.o").exists());
     Ok(binary)
-}
-
-fn require_expected_compile_failure(
-    compiler: &Path,
-    args: &[&str],
-    current_dir: &Path,
-    stderr_path: &Path,
-) -> Result<(), StagexMuslError> {
-    match crate::stagex_mes_lib::run_bounded_process(
-        compiler,
-        args,
-        current_dir,
-        &BTreeMap::<String, String>::new(),
-        stderr_path,
-    ) {
-        Err(crate::stagex_mes_lib::MesLibraryPlanError::ProcessFailure {
-            exit_code: Some(exit_code),
-            stderr,
-            ..
-        }) if exit_code != 0 && !stderr.trim().is_empty() => {
-            assert_ne!(exit_code, 0);
-            assert!(!stderr.trim().is_empty());
-            Ok(())
-        }
-        Ok(()) => Err(StagexMuslError::Materialization("musl compiler accepted malformed source".to_string())),
-        Err(error) => Err(StagexMuslError::Runtime(error)),
-    }
 }
 
 fn collect_outputs(
@@ -1340,26 +1267,11 @@ fn collect_outputs(
 }
 
 fn validate_expected_outputs(outputs: &[MuslOutputReport], profile: MuslProfile) -> Result<(), StagexMuslError> {
-    let expected_outputs = profile.expected_outputs();
-    let mut mismatches = Vec::new();
-    for expected in expected_outputs {
-        let output = outputs
-            .iter()
-            .find(|output| output.artifact_id == expected.artifact_id)
-            .ok_or_else(|| StagexMuslError::Materialization(format!("musl report lacks {}", expected.artifact_id)))?;
-        if output.digest_blake3 != expected.digest_blake3 {
-            mismatches.push(format!("{}={}", expected.artifact_id, output.digest_blake3));
-        }
-    }
-    if !mismatches.is_empty() {
-        return Err(StagexMuslError::Materialization(format!(
-            "musl output BLAKE3 mismatches: {}",
-            mismatches.join(",")
-        )));
-    }
-    assert_eq!(outputs.len(), expected_outputs.len());
-    assert!(outputs.iter().all(|output| output.digest_blake3.len() == blake3::OUT_LEN * 2));
-    Ok(())
+    crate::stagex_common::validate_expected_outputs(
+        outputs,
+        profile.expected_outputs(),
+        crate::stagex_common::ExpectedOutputsValidationSpec::collect_report_lacks("musl"),
+    )
 }
 
 fn configured_source_digest(
@@ -1425,30 +1337,6 @@ fn resolve_materialized_source_root(output_path: &Path) -> Result<PathBuf, Stage
     )))
 }
 
-fn find_source_record(records: &[SourceRecord]) -> Result<&SourceRecord, StagexMuslError> {
-    records
-        .iter()
-        .find(|record| record.metadata.get(SOURCE_RECORD_NAME_KEY).map(String::as_str) == Some(MUSL_RECORD_NAME))
-        .ok_or(StagexMuslError::SourceRecordNotFound)
-}
-
-fn validate_source_record(record: &SourceRecord) -> Result<(), StagexMuslError> {
-    if record.kind != SourceRecordKind::FixedUrl || record.content_blake3 != MUSL_SOURCE_CONTENT_BLAKE3 {
-        return Err(StagexMuslError::Materialization(format!(
-            "musl source record {} has substituted kind or content identity",
-            record.identity
-        )));
-    }
-    if record.files.len() != 1 || record.files.iter().any(|entry| entry.file_type != SourceFileType::Regular) {
-        return Err(StagexMuslError::Materialization(
-            "musl source record must contain exactly one archive payload".to_string(),
-        ));
-    }
-    assert_eq!(record.kind, SourceRecordKind::FixedUrl);
-    assert_eq!(record.content_blake3, MUSL_SOURCE_CONTENT_BLAKE3);
-    Ok(())
-}
-
 fn validate_bound_recipe() -> Result<(), StagexMuslError> {
     validate_bound_recipe_for_profile(MuslProfile::First)
 }
@@ -1469,7 +1357,7 @@ fn validate_bound_recipe_for_profile(profile: MuslProfile) -> Result<(), StagexM
 
 fn bounded_tree_paths(root: &Path) -> Result<Vec<PathBuf>, StagexMuslError> {
     let mut pending = vec![root.to_path_buf()];
-    let mut paths = Vec::new();
+    let mut paths = Vec::with_capacity(MUSL_TREE_ENTRY_COUNT_MAX.min(256));
     while let Some(directory) = pending.pop() {
         let mut children = fs::read_dir(&directory)
             .map_err(|error| {
@@ -1631,7 +1519,12 @@ mod tests {
 
     #[test]
     fn missing_source_record_is_rejected() {
-        let error = find_source_record(&[]).unwrap_err();
+        let error = crate::stagex_common::find_source_record::<StagexMuslError>(
+            &[],
+            MUSL_RECORD_NAME,
+            RecordLookupPolicy::FirstMatch,
+        )
+        .unwrap_err();
         assert!(error.to_string().contains("not found"));
         assert!(!error.to_string().is_empty());
     }

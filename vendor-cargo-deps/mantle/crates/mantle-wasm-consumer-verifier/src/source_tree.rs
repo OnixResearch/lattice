@@ -1,130 +1,201 @@
-//! Remeasure the producer's source-tree identity without copying the tree.
-//! The record encoding and breadth-first sorted traversal match
-//! crunch-wasm-component::files::copy_source_tree, including empty directories.
+//! Mantle v1 framing over a bounded-tree plan, not a second tree walker.
+
 use std::borrow::ToOwned;
-use std::collections::VecDeque;
-use std::format;
 use std::io::Read;
+use std::io::Write;
+use std::os::unix::ffi::OsStrExt;
+use std::path::Path;
+use std::path::PathBuf;
 use std::string::String;
 use std::string::ToString;
 use std::vec::Vec;
 
+use bounded_tree_cap::PreparedTree;
+use bounded_tree_core::EntryKind;
+use bounded_tree_core::LimitValues;
+use bounded_tree_core::SymlinkPolicy;
+use bounded_tree_core::TreeLimits;
 use cap_fs_ext::DirExt;
 use cap_fs_ext::FollowSymlinks;
 use cap_fs_ext::OpenOptionsFollowExt;
+use cap_fs_ext::OpenOptionsSyncExt;
 use cap_std::fs::Dir;
+use cap_std::fs::File;
+use cap_std::fs::MetadataExt;
 use cap_std::fs::OpenOptions;
-use cap_std::fs::OpenOptionsExt;
 
-use super::ConsumerMemberKind;
-use super::ConsumerSourceFile;
-use super::Measurement;
+use crate::shell::ShellError;
 
-const MAX_TREE_ENTRIES: usize = 10_000;
-const MAX_TREE_DEPTH: u32 = 64;
-const MAX_TREE_BYTES: u64 = 536_870_912;
+pub(crate) const MAX_TREE_ENTRIES: u64 = 10_000;
+pub(crate) const MAX_TREE_DEPTH: u64 = 64;
+pub(crate) const MAX_TREE_BYTES: u64 = 536_870_912;
+const STREAM_BUFFER_BYTES: usize = 65_536;
 
-pub(super) fn measure(root: Dir, expected_bytes: u64) -> Measurement {
-    if expected_bytes > MAX_TREE_BYTES {
-        return Measurement::LengthMismatch;
+/// Resolve each parent separately: capability containment alone permits internal
+/// symlinks, whereas the published verifier rejects them in every component.
+pub(crate) fn open_parent(root: &Dir, relative: &Path, create: bool) -> Result<(Dir, std::ffi::OsString), ShellError> {
+    let mut parent = root.try_clone().map_err(|_| ShellError::MemberUnavailable)?;
+    let mut components = relative.components();
+    let leaf = components.next_back().ok_or(ShellError::InvalidMemberPath)?;
+    for component in components {
+        if create {
+            match parent.create_dir(component.as_os_str()) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(_) => return Err(ShellError::DestinationUnavailable),
+            }
+        }
+        parent = parent.open_dir_nofollow(component.as_os_str()).map_err(|_| ShellError::MemberUnavailable)?;
     }
-    match measure_inner(root, expected_bytes) {
-        Ok((digest, files)) => Measurement::Identity {
-            digest,
-            kind: ConsumerMemberKind::SourceTree,
-            source_files: files,
-        },
-        Err(measurement) => measurement,
-    }
+    Ok((parent, leaf.as_os_str().to_owned()))
 }
 
-fn record(hasher: &mut blake3::Hasher, tag: &[u8], relative: &str, size: u64) {
-    hasher.update(tag);
-    hasher.update(&(relative.len() as u64).to_le_bytes());
-    hasher.update(relative.as_bytes());
-    hasher.update(&size.to_le_bytes());
+/// Nonblocking protects the metadata/open race from regular-file-to-FIFO
+/// substitution. Opened metadata, rather than the earlier name, is authoritative.
+pub(crate) fn open_regular(parent: &Dir, name: &Path, expected_bytes: u64) -> Result<File, ShellError> {
+    if !parent.symlink_metadata(name).map_err(|_| ShellError::MemberUnavailable)?.is_file() {
+        return Err(ShellError::UnsupportedMember);
+    }
+    let mut options = OpenOptions::new();
+    options.read(true).follow(FollowSymlinks::No).nonblock(true);
+    let file = parent.open_with(name, &options).map_err(|_| ShellError::MemberUnavailable)?;
+    check_file(&file, expected_bytes)?;
+    Ok(file)
 }
 
-fn measure_inner(root: Dir, expected_bytes: u64) -> Result<(String, Vec<ConsumerSourceFile>), Measurement> {
-    let mut queue = VecDeque::from([(root, String::new(), 0_u32)]);
-    let mut entry_count = 0_usize;
-    let mut byte_count = 0_u64;
+fn check_file(file: &File, expected_bytes: u64) -> Result<(), ShellError> {
+    let metadata = file.metadata().map_err(|_| ShellError::MemberUnavailable)?;
+    if !metadata.is_file() {
+        return Err(ShellError::UnsupportedMember);
+    }
+    if metadata.len() != expected_bytes {
+        return Err(ShellError::MemberMismatch);
+    }
+    Ok(())
+}
+
+/// Stream exactly the declared file bytes plus one EOF probe. Optionally copy
+/// into a newly created file while updating Mantle's enclosing tree hash.
+pub(crate) fn stream_file(
+    file: &mut File,
+    mut output: Option<&mut File>,
+    expected_bytes: u64,
+    mut enclosing: Option<&mut blake3::Hasher>,
+) -> Result<blake3::Hash, ShellError> {
+    debug_assert!(expected_bytes <= crate::shell::MAX_MEMBER_BYTES);
     let mut hasher = blake3::Hasher::new();
-    let mut files = Vec::new();
-    while let Some((directory, relative, depth)) = queue.pop_front() {
-        if depth > MAX_TREE_DEPTH {
-            return Err(Measurement::LengthMismatch);
+    let mut buffer = [0_u8; STREAM_BUFFER_BYTES];
+    let mut remaining = expected_bytes;
+    while remaining > 0 {
+        let capacity_bytes =
+            usize::try_from(remaining.min(STREAM_BUFFER_BYTES as u64)).map_err(|_| ShellError::BoundExceeded)?;
+        let count = file.read(&mut buffer[..capacity_bytes]).map_err(|_| ShellError::MemberUnavailable)?;
+        debug_assert!(count <= capacity_bytes);
+        if count == 0 {
+            return Err(ShellError::MemberMismatch);
         }
-        let mut names = Vec::new();
-        for entry in directory.entries().map_err(|_| Measurement::Missing)? {
-            let entry = entry.map_err(|_| Measurement::Missing)?;
-            entry_count = entry_count.checked_add(1).ok_or(Measurement::LengthMismatch)?;
-            if entry_count > MAX_TREE_ENTRIES {
-                return Err(Measurement::LengthMismatch);
-            }
-            names.push(entry.file_name());
+        if let Some(writer) = output.as_deref_mut() {
+            writer.write_all(&buffer[..count]).map_err(|_| ShellError::DestinationUnavailable)?;
         }
-        names.sort();
-        for name in names {
-            let name_text = name.to_str().ok_or(Measurement::Missing)?;
-            if name_text.is_empty() || name_text == "." || name_text == ".." {
-                return Err(Measurement::Missing);
+        if let Some(tree) = enclosing.as_deref_mut() {
+            tree.update(&buffer[..count]);
+        }
+        hasher.update(&buffer[..count]);
+        remaining -= count as u64;
+    }
+    if file.read(&mut buffer[..1]).map_err(|_| ShellError::MemberUnavailable)? != 0 {
+        return Err(ShellError::MemberMismatch);
+    }
+    check_file(file, expected_bytes)?;
+    Ok(hasher.finalize())
+}
+
+pub(crate) fn create_file(parent: &Dir, name: &Path) -> Result<File, ShellError> {
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true).follow(FollowSymlinks::No);
+    parent.open_with(name, &options).map_err(|_| ShellError::DestinationUnavailable)
+}
+
+pub(crate) fn prepare(source: &Dir) -> Result<PreparedTree, ShellError> {
+    // Producer checks directory depth when dequeuing it. A file directly under
+    // directory depth 64 therefore has 65 components and remains admissible.
+    let tree_bounds = TreeLimits::new(LimitValues {
+        entries: MAX_TREE_ENTRIES,
+        depth: MAX_TREE_DEPTH.saturating_add(1),
+        path_bytes: MAX_TREE_DEPTH.saturating_add(1).saturating_mul(256),
+        file_bytes: MAX_TREE_BYTES,
+        total_bytes: MAX_TREE_BYTES,
+        symlink_target_bytes: 1,
+    })
+    .map_err(|_| ShellError::BoundExceeded)?;
+    let prepared = bounded_tree_cap::prepare(source, tree_bounds, SymlinkPolicy::Reject).map_err(ShellError::Tree)?;
+    debug_assert!(prepared.plan().member_facts().len() as u64 <= MAX_TREE_ENTRIES);
+    debug_assert_eq!(prepared.plan().operations().len(), prepared.plan().member_facts().len());
+    if prepared
+        .plan()
+        .member_facts()
+        .iter()
+        .any(|fact| fact.kind() == EntryKind::Directory && fact.path().components().len() as u64 > MAX_TREE_DEPTH)
+    {
+        return Err(ShellError::BoundExceeded);
+    }
+    Ok(prepared)
+}
+
+// r[impl mantle.wasm_source_closure_trees.identity]
+// r[impl mantle.wasm_source_closure_trees.bounds]
+pub(crate) fn measure(source: &Dir, prepared: &PreparedTree) -> Result<(String, u64), ShellError> {
+    debug_assert!(prepared.plan().member_facts().len() as u64 <= MAX_TREE_ENTRIES);
+    let mut facts = prepared.plan().member_facts().iter().collect::<Vec<_>>();
+    // BFS, sorted direct native filenames: at each depth, parents are visited
+    // in lexicographic component order. Do not sort lossy UTF-8 text.
+    facts.sort_by(|left, right| {
+        let left = left.path().components();
+        let right = right.path().components();
+        left.len().cmp(&right.len()).then_with(|| left.cmp(right))
+    });
+    let mut hasher = blake3::Hasher::new();
+    let mut total_bytes = 0_u64;
+    for fact in facts {
+        let path = native_path(fact.path().components());
+        let text = path.to_string_lossy();
+        let tag: &[u8] = match fact.kind() {
+            EntryKind::Directory => b"dir\0",
+            EntryKind::File => b"file\0",
+            _ => return Err(ShellError::UnsupportedMember),
+        };
+        hasher.update(tag);
+        hasher.update(&(text.len() as u64).to_le_bytes());
+        hasher.update(text.as_bytes());
+        hasher.update(&fact.file_bytes().to_le_bytes());
+        if fact.kind() == EntryKind::File {
+            let (parent, name) = open_parent(source, &path, false)?;
+            let mut file = open_regular(&parent, Path::new(&name), fact.file_bytes())?;
+            let digest = stream_file(&mut file, None, fact.file_bytes(), Some(&mut hasher))?;
+            if fact.file_content().map(|value| *value.as_bytes()) != Some(*digest.as_bytes()) {
+                return Err(ShellError::MemberMismatch);
             }
-            let child = if relative.is_empty() {
-                name_text.to_owned()
-            } else {
-                format!("{relative}/{name_text}")
-            };
-            let metadata = directory.symlink_metadata(&name).map_err(|_| Measurement::Missing)?;
-            if metadata.is_dir() {
-                let child_directory = directory.open_dir_nofollow(&name).map_err(|_| Measurement::Missing)?;
-                record(&mut hasher, b"dir\0", &child, 0);
-                queue.push_back((child_directory, child, depth + 1));
-            } else if metadata.is_file() {
-                let size = metadata.len();
-                byte_count = byte_count.checked_add(size).ok_or(Measurement::LengthMismatch)?;
-                if byte_count > expected_bytes {
-                    return Err(Measurement::LengthMismatch);
-                }
-                let mut options = OpenOptions::new();
-                options.read(true).follow(FollowSymlinks::No).custom_flags(0o4000);
-                let file = directory.open_with(&name, &options).map_err(|_| Measurement::Missing)?;
-                let opened = file.metadata().map_err(|_| Measurement::Missing)?;
-                if !opened.is_file() || opened.len() != size {
-                    return Err(Measurement::LengthMismatch);
-                }
-                record(&mut hasher, b"file\0", &child, size);
-                let mut file_hasher = blake3::Hasher::new();
-                let mut reader = file.take(size.saturating_add(1));
-                let mut buffer = [0_u8; 65_536];
-                let mut read = 0_u64;
-                loop {
-                    let count = reader.read(&mut buffer).map_err(|_| Measurement::Missing)?;
-                    if count == 0 {
-                        break;
-                    }
-                    read += count as u64;
-                    if read > size {
-                        return Err(Measurement::LengthMismatch);
-                    }
-                    hasher.update(&buffer[..count]);
-                    file_hasher.update(&buffer[..count]);
-                }
-                if read != size {
-                    return Err(Measurement::LengthMismatch);
-                }
-                files.push(ConsumerSourceFile {
-                    relative_path: child,
-                    digest_blake3: file_hasher.finalize().to_hex().to_string(),
-                    size_bytes: size,
-                });
-            } else {
-                return Err(Measurement::Missing);
-            }
+            total_bytes = total_bytes.checked_add(fact.file_bytes()).ok_or(ShellError::BoundExceeded)?;
         }
     }
-    if byte_count != expected_bytes {
-        return Err(Measurement::LengthMismatch);
+    // Re-observe names, empty directories, kinds, and content. This detects
+    // ordinary concurrent changes, but is deliberately not an atomic snapshot.
+    if prepare(source)?.plan() != prepared.plan() {
+        return Err(ShellError::MemberMismatch);
     }
-    Ok((hasher.finalize().to_hex().to_string(), files))
+    debug_assert!(total_bytes <= MAX_TREE_BYTES);
+    Ok((hasher.finalize().to_hex().to_string(), total_bytes))
+}
+
+fn native_path(components: &[Vec<u8>]) -> PathBuf {
+    components.iter().map(|part| std::ffi::OsStr::from_bytes(part)).collect()
+}
+
+pub(crate) fn check_directory_binding(parent: &Dir, name: &Path, opened: &Dir) -> Result<(), ShellError> {
+    let named = parent.symlink_metadata(name).map_err(|_| ShellError::MemberUnavailable)?;
+    let opened = opened.dir_metadata().map_err(|_| ShellError::MemberUnavailable)?;
+    if !named.is_dir() || named.dev() != opened.dev() || named.ino() != opened.ino() {
+        return Err(ShellError::MemberMismatch);
+    }
+    Ok(())
 }

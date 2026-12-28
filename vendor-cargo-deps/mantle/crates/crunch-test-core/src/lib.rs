@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 #![no_std]
 //! Bounded Rust libtest contract. Scheduling and signed reuse remain Mantle's.
 extern crate alloc;
@@ -10,6 +11,7 @@ use alloc::vec::Vec;
 
 use crunch_spacewasm_core::HarnessLine;
 use crunch_spacewasm_core::parse_libtest_events;
+pub use mantle_store_contract::Blake3Hex;
 use serde::Deserialize;
 use serde::Serialize;
 
@@ -25,7 +27,7 @@ type Result<T, E = String> = core::result::Result<T, E>;
 pub struct Tool {
     pub root: String,
     pub member: String,
-    pub blake3: String,
+    pub blake3: Blake3Hex,
 }
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -170,9 +172,6 @@ fn digest(value: &impl Serialize) -> Result<String> {
     let bytes = serde_json::to_vec(value).map_err(|_| "test-encoding".to_string())?;
     Ok(blake3::hash(&bytes).to_hex().to_string())
 }
-fn hex(value: &str) -> bool {
-    value.len() == 64 && value.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
-}
 fn relative(value: &str) -> bool {
     !value.is_empty()
         && !value.starts_with('/')
@@ -189,7 +188,9 @@ fn root(value: &str, prefix: StorePrefix<'_>) -> bool {
         .is_some_and(|s| !s.is_empty() && !s.contains('/') && s != "." && s != "..")
 }
 fn tool(target: &Target, value: &Tool) -> bool {
-    target.inputs.contains_key(&value.root) && relative(&value.member) && hex(&value.blake3)
+    target.inputs.contains_key(&value.root)
+        && relative(&value.member)
+        && blake3::Hash::from_hex(value.blake3.as_bytes()).is_ok_and(|hash| hash.to_hex().as_str() == value.blake3)
 }
 fn validate(target: &Target) -> Result<()> {
     validate_identity(target)?;
@@ -240,7 +241,10 @@ fn validate_identity(target: &Target) -> Result<()> {
 fn validate_inputs(target: &Target) -> Result<()> {
     if target.inputs.is_empty()
         || target.inputs.len() > 128
-        || target.inputs.iter().any(|(p, h)| !root(p, StorePrefix(&target.store_prefix)) || !hex(h))
+        || target.inputs.iter().any(|(p, h)| {
+            !root(p, StorePrefix(&target.store_prefix))
+                || !blake3::Hash::from_hex(h.as_bytes()).is_ok_and(|hash| hash.to_hex().as_str() == h)
+        })
     {
         return Err("test-inputs".into());
     }

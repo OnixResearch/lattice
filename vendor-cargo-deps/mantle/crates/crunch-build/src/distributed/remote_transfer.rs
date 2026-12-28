@@ -12,10 +12,23 @@
 
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
+use std::marker::PhantomData;
 
 use crunch_remote_core::attempt::RemoteAttemptId;
 use crunch_remote_core::attempt::RemoteFenceGeneration;
 use crunch_remote_core::attempt::RemoteJobId;
+pub use crunch_remote_core::transfer::DEFAULT_REMOTE_TRANSFER_ARTIFACTS;
+pub use crunch_remote_core::transfer::DEFAULT_REMOTE_TRANSFER_BUFFERED_CHUNKS;
+pub use crunch_remote_core::transfer::DEFAULT_REMOTE_TRANSFER_CHECKPOINT_BYTES;
+pub use crunch_remote_core::transfer::DEFAULT_REMOTE_TRANSFER_CHUNK_BYTES;
+pub use crunch_remote_core::transfer::DEFAULT_REMOTE_TRANSFER_CHUNKS;
+pub use crunch_remote_core::transfer::DEFAULT_REMOTE_TRANSFER_CONTROL_BYTES;
+pub use crunch_remote_core::transfer::DEFAULT_REMOTE_TRANSFER_IDLE_PROGRESS_STEPS;
+pub use crunch_remote_core::transfer::DEFAULT_REMOTE_TRANSFER_IN_FLIGHT_BYTES;
+pub use crunch_remote_core::transfer::DEFAULT_REMOTE_TRANSFER_IN_FLIGHT_CHUNKS;
+pub use crunch_remote_core::transfer::DEFAULT_REMOTE_TRANSFER_REPLAY_ROUNDS;
+pub use crunch_remote_core::transfer::DEFAULT_REMOTE_TRANSFER_TOTAL_BYTES;
+pub use crunch_remote_core::transfer::RemoteTransferReasonCode;
 use crunch_remote_core::transfer::TRANSFER_CHECKPOINT_DOMAIN;
 use crunch_remote_core::transfer::TRANSFER_MANIFEST_DOMAIN;
 use crunch_remote_core::transfer::TRANSFER_POLICY_DOMAIN;
@@ -66,7 +79,6 @@ use crunch_remote_core::transfer::validate_transfer_idle_progress;
 use crunch_remote_core::transfer::validate_transfer_manifest_artifacts;
 use crunch_remote_core::transfer::validate_transfer_manifest_envelope;
 use crunch_remote_core::transfer::validate_transfer_manifest_prefix;
-use crunch_remote_core::transfer::validate_transfer_policy;
 use crunch_remote_core::transfer::validate_transfer_receiver_facts;
 use crunch_remote_core::transfer::validate_transfer_scope;
 use serde::Deserialize;
@@ -74,18 +86,6 @@ use serde::Serialize;
 
 pub const REMOTE_TRANSFER_MANIFEST_SCHEMA: &str = "mantle-remote-transfer-manifest-v1";
 pub const REMOTE_TRANSFER_CHECKPOINT_SCHEMA: &str = "mantle-remote-transfer-checkpoint-v1";
-
-pub const DEFAULT_REMOTE_TRANSFER_CHUNK_BYTES: u32 = 65_536;
-pub const DEFAULT_REMOTE_TRANSFER_IN_FLIGHT_BYTES: u64 = 1_048_576;
-pub const DEFAULT_REMOTE_TRANSFER_IN_FLIGHT_CHUNKS: u32 = 16;
-pub const DEFAULT_REMOTE_TRANSFER_BUFFERED_CHUNKS: u32 = 16;
-pub const DEFAULT_REMOTE_TRANSFER_ARTIFACTS: u32 = 4_096;
-pub const DEFAULT_REMOTE_TRANSFER_CHUNKS: u32 = 65_536;
-pub const DEFAULT_REMOTE_TRANSFER_TOTAL_BYTES: u64 = 1_073_741_824;
-pub const DEFAULT_REMOTE_TRANSFER_CHECKPOINT_BYTES: u32 = 262_144;
-pub const DEFAULT_REMOTE_TRANSFER_IDLE_PROGRESS_STEPS: u32 = 1_024;
-pub const DEFAULT_REMOTE_TRANSFER_REPLAY_ROUNDS: u32 = 4;
-pub const DEFAULT_REMOTE_TRANSFER_CONTROL_BYTES: u32 = 1_048_576;
 
 #[cfg(test)]
 const SHA256_HEX_LENGTH_CHARS: usize = 64;
@@ -95,9 +95,32 @@ const INITIAL_CHUNK_INDEX: u32 = 0;
 const INITIAL_CHUNK_OFFSET_BYTES: u64 = 0;
 const INITIAL_CHUNK_SEQUENCE: u64 = 0;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct RemoteTransferDigestTag;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct RemoteTransferSessionIdTag;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct RemoteTransferArtifactIdTag;
+
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(transparent)]
-pub struct RemoteTransferDigest(String);
+#[serde(transparent, bound = "")]
+pub struct RemoteTransferToken<Tag>(String, PhantomData<Tag>);
+
+impl<Tag> RemoteTransferToken<Tag> {
+    pub(super) fn from_raw(value: String) -> Self {
+        Self(value, PhantomData)
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+pub type RemoteTransferDigest = RemoteTransferToken<RemoteTransferDigestTag>;
+pub type RemoteTransferSessionId = RemoteTransferToken<RemoteTransferSessionIdTag>;
+pub type RemoteTransferArtifactId = RemoteTransferToken<RemoteTransferArtifactIdTag>;
 
 impl RemoteTransferDigest {
     pub fn new(value: impl Into<String>) -> Result<Self, RemoteTransferReasonCode> {
@@ -105,17 +128,9 @@ impl RemoteTransferDigest {
         if !crunch_remote_core::output::is_blake3_hex_digest(&value) {
             return Err(RemoteTransferReasonCode::DigestInvalid);
         }
-        Ok(Self(value))
-    }
-
-    pub fn as_str(&self) -> &str {
-        &self.0
+        Ok(Self(value, PhantomData))
     }
 }
-
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(transparent)]
-pub struct RemoteTransferSessionId(String);
 
 impl RemoteTransferSessionId {
     pub fn new(value: impl Into<String>) -> Result<Self, RemoteTransferReasonCode> {
@@ -123,17 +138,9 @@ impl RemoteTransferSessionId {
         if !crunch_remote_core::output::is_blake3_hex_digest(&value) {
             return Err(RemoteTransferReasonCode::SessionIdentityInvalid);
         }
-        Ok(Self(value))
-    }
-
-    pub fn as_str(&self) -> &str {
-        &self.0
+        Ok(Self(value, PhantomData))
     }
 }
-
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(transparent)]
-pub struct RemoteTransferArtifactId(String);
 
 impl RemoteTransferArtifactId {
     pub fn new(value: impl Into<String>) -> Result<Self, RemoteTransferReasonCode> {
@@ -141,11 +148,7 @@ impl RemoteTransferArtifactId {
         if !is_transfer_artifact_id_valid(&value) {
             return Err(RemoteTransferReasonCode::ArtifactIdentityInvalid);
         }
-        Ok(Self(value))
-    }
-
-    pub fn as_str(&self) -> &str {
-        &self.0
+        Ok(Self(value, PhantomData))
     }
 }
 
@@ -186,59 +189,7 @@ pub struct RemoteTransferArtifact {
     pub chunks: Vec<RemoteTransferChunkDescriptor>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RemoteTransferPolicy {
-    pub chunk_bytes_max: u32,
-    pub in_flight_bytes_max: u64,
-    pub in_flight_chunks_max: u32,
-    pub buffered_chunks_max: u32,
-    pub artifact_count_max: u32,
-    pub chunk_count_max: u32,
-    pub total_bytes_max: u64,
-    pub checkpoint_bytes_max: u32,
-    pub idle_progress_steps_max: u32,
-    pub replay_rounds_max: u32,
-    pub control_bytes_max: u32,
-}
-
-impl Default for RemoteTransferPolicy {
-    fn default() -> Self {
-        Self {
-            chunk_bytes_max: DEFAULT_REMOTE_TRANSFER_CHUNK_BYTES,
-            in_flight_bytes_max: DEFAULT_REMOTE_TRANSFER_IN_FLIGHT_BYTES,
-            in_flight_chunks_max: DEFAULT_REMOTE_TRANSFER_IN_FLIGHT_CHUNKS,
-            buffered_chunks_max: DEFAULT_REMOTE_TRANSFER_BUFFERED_CHUNKS,
-            artifact_count_max: DEFAULT_REMOTE_TRANSFER_ARTIFACTS,
-            chunk_count_max: DEFAULT_REMOTE_TRANSFER_CHUNKS,
-            total_bytes_max: DEFAULT_REMOTE_TRANSFER_TOTAL_BYTES,
-            checkpoint_bytes_max: DEFAULT_REMOTE_TRANSFER_CHECKPOINT_BYTES,
-            idle_progress_steps_max: DEFAULT_REMOTE_TRANSFER_IDLE_PROGRESS_STEPS,
-            replay_rounds_max: DEFAULT_REMOTE_TRANSFER_REPLAY_ROUNDS,
-            control_bytes_max: DEFAULT_REMOTE_TRANSFER_CONTROL_BYTES,
-        }
-    }
-}
-
-impl RemoteTransferPolicy {
-    pub fn validate(self) -> Result<(), RemoteTransferReasonCode> {
-        if !validate_transfer_policy(TransferPolicyFacts {
-            chunk_bytes_max: self.chunk_bytes_max,
-            in_flight_bytes_max: self.in_flight_bytes_max,
-            in_flight_chunks_max: self.in_flight_chunks_max,
-            buffered_chunks_max: self.buffered_chunks_max,
-            artifact_count_max: self.artifact_count_max,
-            chunk_count_max: self.chunk_count_max,
-            total_bytes_max: self.total_bytes_max,
-            checkpoint_bytes_max: self.checkpoint_bytes_max,
-            idle_progress_steps_max: self.idle_progress_steps_max,
-            replay_rounds_max: self.replay_rounds_max,
-            control_bytes_max: self.control_bytes_max,
-        }) {
-            return Err(RemoteTransferReasonCode::PolicyInvalid);
-        }
-        Ok(())
-    }
-}
+pub type RemoteTransferPolicy = TransferPolicyFacts;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RemoteTransferManifest {
@@ -390,116 +341,9 @@ pub struct RemoteTransferCompletionDecision {
     pub output_admission_claimed: bool,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum RemoteTransferReasonCode {
-    ManifestCanonical,
-    ManifestSchemaUnsupported,
-    ManifestSerializationFailed,
-    ManifestIdentityMismatch,
-    ManifestBoundsExceeded,
-    ArtifactIdentityInvalid,
-    ArtifactDuplicate,
-    ArtifactSizeInvalid,
-    ArtifactDigestConflict,
-    ArtifactUnknown,
-    ChunkIndexInvalid,
-    ChunkOffsetInvalid,
-    ChunkSizeInvalid,
-    ChunkDigestConflict,
-    ChunkUnknown,
-    ChunkNotDemanded,
-    ChunkSequenceInvalid,
-    DigestInvalid,
-    NarSha256Invalid,
-    StorePrefixInvalid,
-    SessionIdentityInvalid,
-    PolicyInvalid,
-    PolicySerializationFailed,
-    PolicyDigestMismatch,
-    ArithmeticOverflow,
-    TotalBytesExceeded,
-    ReceiverFactsInvalid,
-    CheckpointSchemaUnsupported,
-    CheckpointSerializationFailed,
-    CheckpointTooLarge,
-    CheckpointDigestMismatch,
-    CheckpointScopeMismatch,
-    CheckpointAcknowledgementRegressed,
-    CheckpointCounterRegressed,
-    CheckpointCounterInvalid,
-    CheckpointCursorForged,
-    AcknowledgedChunkMissing,
-    CreditGrantInvalid,
-    CreditExceeded,
-    BufferedChunkLimitExceeded,
-    ChunkAlreadyInFlight,
-    ChunkDigestMismatch,
-    AcknowledgementUnknown,
-    AcknowledgementMismatch,
-    IdleProgressExceeded,
-    ProgressCounterRegressed,
-    TransferContinue,
-    TransferAlreadyPresent,
-    TransferDemandSatisfied,
-    TransferRejected,
-}
-
-impl RemoteTransferReasonCode {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::ManifestCanonical => "manifest-canonical",
-            Self::ManifestSchemaUnsupported => "manifest-schema-unsupported",
-            Self::ManifestSerializationFailed => "manifest-serialization-failed",
-            Self::ManifestIdentityMismatch => "manifest-identity-mismatch",
-            Self::ManifestBoundsExceeded => "manifest-bounds-exceeded",
-            Self::ArtifactIdentityInvalid => "artifact-identity-invalid",
-            Self::ArtifactDuplicate => "artifact-duplicate",
-            Self::ArtifactSizeInvalid => "artifact-size-invalid",
-            Self::ArtifactDigestConflict => "artifact-digest-conflict",
-            Self::ArtifactUnknown => "artifact-unknown",
-            Self::ChunkIndexInvalid => "chunk-index-invalid",
-            Self::ChunkOffsetInvalid => "chunk-offset-invalid",
-            Self::ChunkSizeInvalid => "chunk-size-invalid",
-            Self::ChunkDigestConflict => "chunk-digest-conflict",
-            Self::ChunkUnknown => "chunk-unknown",
-            Self::ChunkNotDemanded => "chunk-not-demanded",
-            Self::ChunkSequenceInvalid => "chunk-sequence-invalid",
-            Self::DigestInvalid => "digest-invalid",
-            Self::NarSha256Invalid => "nar-sha256-invalid",
-            Self::StorePrefixInvalid => "store-prefix-invalid",
-            Self::SessionIdentityInvalid => "session-identity-invalid",
-            Self::PolicyInvalid => "transfer-policy-invalid",
-            Self::PolicySerializationFailed => "transfer-policy-serialization-failed",
-            Self::PolicyDigestMismatch => "transfer-policy-digest-mismatch",
-            Self::ArithmeticOverflow => "transfer-arithmetic-overflow",
-            Self::TotalBytesExceeded => "transfer-total-bytes-exceeded",
-            Self::ReceiverFactsInvalid => "receiver-facts-invalid",
-            Self::CheckpointSchemaUnsupported => "checkpoint-schema-unsupported",
-            Self::CheckpointSerializationFailed => "checkpoint-serialization-failed",
-            Self::CheckpointTooLarge => "checkpoint-too-large",
-            Self::CheckpointDigestMismatch => "checkpoint-digest-mismatch",
-            Self::CheckpointScopeMismatch => "checkpoint-scope-mismatch",
-            Self::CheckpointAcknowledgementRegressed => "checkpoint-acknowledgement-regressed",
-            Self::CheckpointCounterRegressed => "checkpoint-counter-regressed",
-            Self::CheckpointCounterInvalid => "checkpoint-counter-invalid",
-            Self::CheckpointCursorForged => "checkpoint-cursor-forged",
-            Self::AcknowledgedChunkMissing => "acknowledged-chunk-missing",
-            Self::CreditGrantInvalid => "credit-grant-invalid",
-            Self::CreditExceeded => "receiver-credit-exceeded",
-            Self::BufferedChunkLimitExceeded => "buffered-chunk-limit-exceeded",
-            Self::ChunkAlreadyInFlight => "chunk-already-in-flight",
-            Self::ChunkDigestMismatch => "chunk-digest-mismatch",
-            Self::AcknowledgementUnknown => "acknowledgement-unknown",
-            Self::AcknowledgementMismatch => "acknowledgement-mismatch",
-            Self::IdleProgressExceeded => "idle-progress-exceeded",
-            Self::ProgressCounterRegressed => "progress-counter-regressed",
-            Self::TransferContinue => "transfer-continue",
-            Self::TransferAlreadyPresent => "transfer-already-present",
-            Self::TransferDemandSatisfied => "transfer-demand-satisfied",
-            Self::TransferRejected => "transfer-rejected",
-        }
-    }
+fn domain_transfer_digest(domain: &str, bytes: &[u8]) -> Result<RemoteTransferDigest, RemoteTransferReasonCode> {
+    let raw = transfer_domain_digest(domain, bytes).map_err(|_| RemoteTransferReasonCode::ArithmeticOverflow)?;
+    Ok(RemoteTransferToken(blake3::Hash::from_bytes(raw).to_hex().to_string(), PhantomData))
 }
 
 pub fn canonical_remote_transfer_policy_digest(
@@ -507,14 +351,7 @@ pub fn canonical_remote_transfer_policy_digest(
 ) -> Result<RemoteTransferDigest, RemoteTransferReasonCode> {
     policy.validate()?;
     let bytes = serde_json::to_vec(&policy).map_err(|_| RemoteTransferReasonCode::PolicySerializationFailed)?;
-    let digest = RemoteTransferDigest(
-        blake3::Hash::from_bytes(
-            transfer_domain_digest(TRANSFER_POLICY_DOMAIN, &bytes)
-                .map_err(|_| RemoteTransferReasonCode::ArithmeticOverflow)?,
-        )
-        .to_hex()
-        .to_string(),
-    );
+    let digest = domain_transfer_digest(TRANSFER_POLICY_DOMAIN, &bytes)?;
     debug_assert!(!bytes.is_empty());
     Ok(digest)
 }
@@ -555,14 +392,7 @@ pub fn canonicalize_remote_transfer_manifest(
     if canonical_bytes.len() > u32_to_usize(policy.control_bytes_max)? {
         return Err(RemoteTransferReasonCode::ManifestBoundsExceeded);
     }
-    let digest_blake3 = RemoteTransferDigest(
-        blake3::Hash::from_bytes(
-            transfer_domain_digest(TRANSFER_MANIFEST_DOMAIN, &canonical_bytes)
-                .map_err(|_| RemoteTransferReasonCode::ArithmeticOverflow)?,
-        )
-        .to_hex()
-        .to_string(),
-    );
+    let digest_blake3 = domain_transfer_digest(TRANSFER_MANIFEST_DOMAIN, &canonical_bytes)?;
     let artifact_count =
         u32::try_from(manifest.artifacts.len()).map_err(|_| RemoteTransferReasonCode::ManifestBoundsExceeded)?;
     debug_assert_eq!(artifact_count, totals.artifact_count);
@@ -1076,14 +906,7 @@ fn checkpoint_payload_digest(
         reused_bytes: checkpoint.reused_bytes,
     };
     let bytes = serde_json::to_vec(&payload).map_err(|_| RemoteTransferReasonCode::CheckpointSerializationFailed)?;
-    Ok(RemoteTransferDigest(
-        blake3::Hash::from_bytes(
-            transfer_domain_digest(TRANSFER_CHECKPOINT_DOMAIN, &bytes)
-                .map_err(|_| RemoteTransferReasonCode::ArithmeticOverflow)?,
-        )
-        .to_hex()
-        .to_string(),
-    ))
+    domain_transfer_digest(TRANSFER_CHECKPOINT_DOMAIN, &bytes)
 }
 
 fn validate_checkpoint_counters(

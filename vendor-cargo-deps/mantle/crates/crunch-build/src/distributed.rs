@@ -26,11 +26,14 @@ pub use remote_transfer::*;
 pub use resource_policy::*;
 pub use resource_quota_store::*;
 
+#[cfg(test)]
 use crate::scheduling::ContentLocalityClass;
 use crate::scheduling::EligiblePreferenceFacts;
 use crate::scheduling::HardEligibilityFacts;
 use crate::scheduling::IneligibleReason;
+#[cfg(test)]
 use crate::scheduling::ResourceFitClass;
+#[cfg(test)]
 use crate::scheduling::TransferCostClass;
 use crate::scheduling::normalize_eligible_preference;
 
@@ -87,34 +90,13 @@ pub struct RealizationKeyRequest {
 
 impl RealizationKeyRequest {
     fn validate(&self) -> Result<(), RealizationKeyError> {
-        validate_non_empty(NonEmptyField {
-            field: "derivation.identity",
-            value: &self.derivation.identity,
-        })?;
-        validate_non_empty(NonEmptyField {
-            field: "derivation.builder",
-            value: &self.derivation.builder,
-        })?;
-        validate_non_empty(NonEmptyField {
-            field: "platform.system",
-            value: &self.platform.system,
-        })?;
-        validate_non_empty(NonEmptyField {
-            field: "store.logical_prefix",
-            value: &self.store.logical_prefix,
-        })?;
-        validate_non_empty(NonEmptyField {
-            field: "store.output_prefix",
-            value: &self.store.output_prefix,
-        })?;
-        validate_non_empty(NonEmptyField {
-            field: "sandbox.hermeticity",
-            value: &self.sandbox.hermeticity,
-        })?;
-        validate_non_empty(NonEmptyField {
-            field: "realizer_profile.name",
-            value: &self.realizer_profile.name,
-        })?;
+        validate_non_empty("derivation.identity", &self.derivation.identity)?;
+        validate_non_empty("derivation.builder", &self.derivation.builder)?;
+        validate_non_empty("platform.system", &self.platform.system)?;
+        validate_non_empty("store.logical_prefix", &self.store.logical_prefix)?;
+        validate_non_empty("store.output_prefix", &self.store.output_prefix)?;
+        validate_non_empty("sandbox.hermeticity", &self.sandbox.hermeticity)?;
+        validate_non_empty("realizer_profile.name", &self.realizer_profile.name)?;
         validate_sorted_unique_by(&self.input_closure, |fact| fact.store_path.as_str(), "input_closure.store_path")?;
         validate_sorted_unique_by(&self.toolchains, |fact| fact.name.as_str(), "toolchains.name")?;
         validate_sorted_unique_by(
@@ -344,18 +326,14 @@ impl Default for DistributedProfileConfig {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ResolverProfileConfig {
+pub struct ServiceProfileConfig {
     pub name: String,
     pub capabilities: Vec<String>,
     pub parameters: BTreeMap<String, String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PublisherProfileConfig {
-    pub name: String,
-    pub capabilities: Vec<String>,
-    pub parameters: BTreeMap<String, String>,
-}
+pub type ResolverProfileConfig = ServiceProfileConfig;
+pub type PublisherProfileConfig = ServiceProfileConfig;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RealizerProfileConfig {
@@ -431,11 +409,7 @@ where S: snix_build::buildservice::BuildService + Send + Sync
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RemoteBuildFallbackPolicy {
-    Never,
-    OnRemoteFailure,
-}
+pub use crunch_remote_core::provider::DispatchFallbackPolicy as RemoteBuildFallbackPolicy;
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum RemoteBuildServiceDispatchError {
@@ -468,13 +442,7 @@ pub fn classify_remote_build_service_failure(
     reason: impl Into<String>,
 ) -> RemoteFailureDecision {
     let reason = reason.into();
-    let core_policy = match policy {
-        RemoteBuildFallbackPolicy::Never => crunch_remote_core::provider::DispatchFallbackPolicy::Never,
-        RemoteBuildFallbackPolicy::OnRemoteFailure => {
-            crunch_remote_core::provider::DispatchFallbackPolicy::OnRemoteFailure
-        }
-    };
-    match crunch_remote_core::provider::classify_dispatch_failure(core_policy) {
+    match crunch_remote_core::provider::classify_dispatch_failure(policy) {
         crunch_remote_core::provider::DispatchFailureDecision::ReturnFailure => {
             RemoteFailureDecision::ReturnFailure(RemoteBuildServiceDispatchError::Phase { phase, reason })
         }
@@ -609,6 +577,17 @@ where
                 RemoteFailureDecision::FallbackToLocal { .. } => self.local.do_build(request).await,
             },
         }
+    }
+
+    /// Watch-cancellable execution takes the local sandbox path: the remote
+    /// realizer cannot prove owned child teardown when its future is dropped.
+    async fn do_build_cancellable(
+        &self,
+        request: snix_build::buildservice::BuildRequest,
+        cancellation: tokio::sync::watch::Receiver<bool>,
+    ) -> std::io::Result<snix_build::buildservice::BuildResult> {
+        validate_remote_build_service_request(&request).map_err(remote_dispatch_io_error)?;
+        self.local.do_build_cancellable(request, cancellation).await
     }
 }
 
@@ -968,23 +947,10 @@ pub struct ReadyDerivationGoal {
 
 /// Results of the existing hard route checks, normalized without provider
 /// names or transport-specific state.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct RemoteRouteEligibilityChecks {
-    pub capability_allowed: bool,
-    pub output_trust_allowed: bool,
-    pub upload_allowed: bool,
-    pub network_allowed: bool,
-    pub store_prefix_matches: bool,
-    pub hard_resource_fit: bool,
-}
+pub type RemoteRouteEligibilityChecks = HardEligibilityFacts;
 
 /// Provider-neutral preference facts admitted only after all hard route checks.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct RemoteRoutePreferenceFacts {
-    pub resource_fit: ResourceFitClass,
-    pub content_locality: ContentLocalityClass,
-    pub transfer_cost: TransferCostClass,
-}
+pub type RemoteRoutePreferenceFacts = EligiblePreferenceFacts;
 
 /// Keep route eligibility as a hard gate before scheduler preference.
 ///
@@ -993,16 +959,8 @@ pub fn normalize_remote_route_scheduling_facts(
     checks: RemoteRouteEligibilityChecks,
     preference: RemoteRoutePreferenceFacts,
 ) -> Result<EligiblePreferenceFacts, IneligibleReason> {
-    let eligibility = HardEligibilityFacts {
-        capability_allowed: checks.capability_allowed,
-        output_trust_allowed: checks.output_trust_allowed,
-        upload_allowed: checks.upload_allowed,
-        network_allowed: checks.network_allowed,
-        store_prefix_matches: checks.store_prefix_matches,
-        hard_resource_fit: checks.hard_resource_fit,
-    };
     let normalized = normalize_eligible_preference(
-        eligibility,
+        checks,
         preference.resource_fit,
         preference.content_locality,
         preference.transfer_cost,
@@ -1123,14 +1081,9 @@ pub enum RealizationKeyError {
     Serialize { source: serde_json::Error },
 }
 
-struct NonEmptyField<'a> {
-    field: &'static str,
-    value: &'a str,
-}
-
-fn validate_non_empty(input: NonEmptyField<'_>) -> Result<(), RealizationKeyError> {
-    if input.value.is_empty() {
-        return Err(RealizationKeyError::EmptyField { field: input.field });
+fn validate_non_empty(field: &'static str, value: &str) -> Result<(), RealizationKeyError> {
+    if value.is_empty() {
+        return Err(RealizationKeyError::EmptyField { field });
     }
     Ok(())
 }
@@ -1146,6 +1099,569 @@ where F: Fn(&'a T) -> &'a str {
         previous = Some(current);
     }
     Ok(())
+}
+
+/// One admitted pool endpoint with its own execution service.
+#[derive(Debug, Clone)]
+pub struct PoolEndpointService<S> {
+    endpoint_id: String,
+    service: S,
+}
+
+impl<S> PoolEndpointService<S> {
+    pub fn new(endpoint_id: impl Into<String>, service: S) -> Self {
+        Self {
+            endpoint_id: endpoint_id.into(),
+            service,
+        }
+    }
+
+    pub fn endpoint_id(&self) -> &str {
+        &self.endpoint_id
+    }
+}
+
+#[derive(Debug, thiserror::Error, Clone, PartialEq, Eq)]
+pub enum PoolSelectionError {
+    #[error("pool has no admitted endpoints")]
+    NoEndpoints,
+    #[error("pool endpoint id is empty or duplicated")]
+    InvalidEndpoint,
+    #[error("no admitted endpoint fits this goal")]
+    NoFit,
+    #[error("selector chose an endpoint outside the admitted pool")]
+    OutOfRange,
+    #[error("pool capacity snapshot is unavailable or inconsistent")]
+    CapacitySnapshotInvalid,
+}
+
+/// Executes one prepared goal on one admitted endpoint. A pool endpoint is not
+/// necessarily a Snix `BuildService`: the remote client needs the prepared
+/// payload, which a bare `BuildRequest` does not carry.
+#[async_trait::async_trait]
+pub trait PoolGoalExecutor: Send + Sync {
+    async fn execute(&self, goal: PreparedPoolGoal) -> std::io::Result<snix_build::buildservice::BuildResult>;
+
+    /// Execute with an operator cancellation signal.
+    ///
+    /// Executors that cannot interrupt an in-flight exchange keep the default
+    /// behaviour and ignore the signal; the remote pool executor terminates its
+    /// transport child so the attempt can be settled.
+    async fn execute_cancellable(
+        &self,
+        goal: PreparedPoolGoal,
+        cancellation: tokio::sync::watch::Receiver<bool>,
+    ) -> std::io::Result<snix_build::buildservice::BuildResult> {
+        let _ = cancellation;
+        self.execute(goal).await
+    }
+}
+
+/// Adapter for endpoints that really are Snix build services. It executes the
+/// goal's concrete request and ignores the extra resolved facts.
+#[derive(Debug, Clone)]
+pub struct BuildServiceExecutor<S> {
+    service: S,
+}
+
+impl<S> BuildServiceExecutor<S> {
+    pub fn new(service: S) -> Self {
+        Self { service }
+    }
+}
+
+#[async_trait::async_trait]
+impl<S> PoolGoalExecutor for BuildServiceExecutor<S>
+where S: snix_build::buildservice::BuildService
+{
+    async fn execute(&self, goal: PreparedPoolGoal) -> std::io::Result<snix_build::buildservice::BuildResult> {
+        self.service.do_build(goal.request).await
+    }
+}
+
+/// Executes each prepared goal on exactly one admitted pool endpoint. It owns
+/// no placement policy, reservation, or fallback: the injected selector decides
+/// from resolved facts, and the selected endpoint's service performs the build.
+/// One bounded per-goal pool observation: where the goal ran and under which
+/// attempt/fence and output trust set. Placement/attempt/trust facts only; it
+/// carries no output bytes and no authority.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PoolGoalObservation {
+    pub drv_key: String,
+    pub endpoint_id: String,
+    pub worker_generation: u64,
+    pub job_id: String,
+    pub attempt_id: String,
+    pub fence_generation: u64,
+    pub trusted_output_key_names: Vec<String>,
+}
+
+/// Bounded observation count per pool dispatch.
+pub const MAX_POOL_GOAL_OBSERVATIONS: usize = 4_096;
+
+/// Record one observation into a shared sink; entries beyond the bound are
+/// dropped, not grown.
+pub fn record_pool_observation(sink: &std::sync::Mutex<Vec<PoolGoalObservation>>, observation: PoolGoalObservation) {
+    let Ok(mut observations) = sink.lock() else {
+        return;
+    };
+    if observations.len() >= MAX_POOL_GOAL_OBSERVATIONS {
+        return;
+    }
+    observations.push(observation);
+}
+
+pub struct PoolDispatch {
+    endpoints: Vec<PoolEndpointService<std::sync::Arc<dyn PoolGoalExecutor>>>,
+    endpoint_ids: Vec<String>,
+    selector: std::sync::Arc<dyn PoolGoalSelector>,
+    /// Bound on concurrent dispatches from the admitted pool session policy.
+    session_limit: Option<std::sync::Arc<tokio::sync::Semaphore>>,
+    /// Admitted pre-dispatch local fallback policy.
+    local_fallback: bool,
+    /// Operator-declared quantified requirements applied to every pool goal.
+    resource_requirements: Option<RemoteResourceRequirements>,
+    /// Bounded per-goal placement/attempt/trust observations.
+    observations: std::sync::Arc<std::sync::Mutex<Vec<PoolGoalObservation>>>,
+}
+
+impl std::fmt::Debug for PoolDispatch {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("PoolDispatch")
+            .field("endpoint_ids", &self.endpoint_ids)
+            .finish_non_exhaustive()
+    }
+}
+
+impl PoolDispatch {
+    pub fn new(
+        endpoints: Vec<PoolEndpointService<std::sync::Arc<dyn PoolGoalExecutor>>>,
+        selector: std::sync::Arc<dyn PoolGoalSelector>,
+    ) -> Result<Self, PoolSelectionError> {
+        if endpoints.is_empty() {
+            return Err(PoolSelectionError::NoEndpoints);
+        }
+        let endpoint_ids = endpoints.iter().map(|endpoint| endpoint.endpoint_id.clone()).collect::<Vec<_>>();
+        let mut seen = std::collections::BTreeSet::new();
+        let is_valid = endpoint_ids.iter().all(|id| !id.is_empty() && seen.insert(id.clone()));
+        if !is_valid {
+            return Err(PoolSelectionError::InvalidEndpoint);
+        }
+        debug_assert_eq!(endpoint_ids.len(), endpoints.len());
+        debug_assert!(endpoint_ids.iter().all(|id| !id.is_empty()));
+        Ok(Self {
+            endpoints,
+            endpoint_ids,
+            selector,
+            session_limit: None,
+            local_fallback: false,
+            resource_requirements: None,
+            observations: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+        })
+    }
+
+    /// Allow local execution when placement fails before dispatch.
+    #[must_use]
+    pub fn with_local_fallback(mut self, allowed: bool) -> Self {
+        self.local_fallback = allowed;
+        self
+    }
+
+    /// Whether the admitted policy allows local fallback before dispatch.
+    pub fn allows_local_fallback(&self) -> bool {
+        self.local_fallback
+    }
+
+    /// Attach the operator-declared quantified requirements for every goal.
+    #[must_use]
+    pub fn with_resource_requirements(mut self, requirements: Option<RemoteResourceRequirements>) -> Self {
+        self.resource_requirements = requirements;
+        self
+    }
+
+    /// The declared requirements every pool goal carries, when any.
+    pub fn resource_requirements(&self) -> Option<&RemoteResourceRequirements> {
+        self.resource_requirements.as_ref()
+    }
+
+    /// The bounded observation sink shared with every endpoint executor.
+    pub fn observation_sink(&self) -> std::sync::Arc<std::sync::Mutex<Vec<PoolGoalObservation>>> {
+        std::sync::Arc::clone(&self.observations)
+    }
+
+    /// Record one observation; entries beyond the bound are dropped, not grown.
+    pub fn record_observation(&self, observation: PoolGoalObservation) {
+        record_pool_observation(&self.observations, observation);
+    }
+
+    /// Share an already-created observation sink with this dispatch.
+    #[must_use]
+    pub fn with_observation_sink(mut self, sink: std::sync::Arc<std::sync::Mutex<Vec<PoolGoalObservation>>>) -> Self {
+        self.observations = sink;
+        self
+    }
+
+    /// A snapshot of the recorded observations, bounded by construction.
+    pub fn observations(&self) -> Vec<PoolGoalObservation> {
+        self.observations.lock().map(|observations| observations.clone()).unwrap_or_default()
+    }
+
+    /// Bound concurrent dispatches by the admitted pool session policy.
+    #[must_use]
+    pub fn with_session_limit(mut self, max_concurrency: u32) -> Self {
+        assert!(max_concurrency >= 1, "pool session concurrency must be positive");
+        let permits = match usize::try_from(max_concurrency) {
+            Ok(count) => count,
+            Err(_) => tokio::sync::Semaphore::MAX_PERMITS,
+        };
+        self.session_limit = Some(std::sync::Arc::new(tokio::sync::Semaphore::new(permits)));
+        self
+    }
+
+    pub fn endpoint_ids(&self) -> &[String] {
+        &self.endpoint_ids
+    }
+
+    /// Validate, select from resolved facts, and execute on that endpoint.
+    ///
+    /// Selection uses the facts the Worker resolved, not live coordinator
+    /// occupancy. Two goals can therefore select the same endpoint before
+    /// either reserves capacity; the loser reports `worker-concurrency-limit`
+    /// from the current-state admission. That is a placement correction, not a
+    /// build retry: try the next endpoint once each, keeping the selector's
+    /// first choice when it has capacity.
+    pub async fn dispatch(&self, goal: PreparedPoolGoal) -> std::io::Result<snix_build::buildservice::BuildResult> {
+        self.dispatch_with(goal, None).await
+    }
+
+    /// Dispatch with an operator cancellation signal. Cancellation is not a
+    /// placement failure, so it is never retried on another endpoint.
+    pub async fn dispatch_cancellable(
+        &self,
+        goal: PreparedPoolGoal,
+        cancellation: tokio::sync::watch::Receiver<bool>,
+    ) -> std::io::Result<snix_build::buildservice::BuildResult> {
+        self.dispatch_with(goal, Some(cancellation)).await
+    }
+
+    async fn dispatch_with(
+        &self,
+        goal: PreparedPoolGoal,
+        cancellation: Option<tokio::sync::watch::Receiver<bool>>,
+    ) -> std::io::Result<snix_build::buildservice::BuildResult> {
+        assert!(!self.endpoints.is_empty(), "remote pool must contain at least one endpoint");
+        validate_remote_build_service_request(&goal.request).map_err(remote_dispatch_io_error)?;
+        let _session_permit = match &self.session_limit {
+            Some(limit) => Some(match cancellation.as_ref() {
+                Some(receiver) => {
+                    let mut wait = receiver.clone();
+                    tokio::select! {
+                        permit = limit.acquire() => {
+                            permit.map_err(|_| std::io::Error::other("remote-pool:session-limit-closed"))?
+                        }
+                        _ = wait.changed() => {
+                            return Err(std::io::Error::new(
+                                std::io::ErrorKind::InvalidInput,
+                                "remote-pool:cancelled-before-dispatch",
+                            ));
+                        }
+                    }
+                }
+                None => limit.acquire().await.map_err(|_| std::io::Error::other("remote-pool:session-limit-closed"))?,
+            }),
+            None => None,
+        };
+        let mut wait_attempts = 0_u32;
+        loop {
+            let first = self.selector.select(&goal, &self.endpoint_ids).map_err(|error| {
+                if self.local_fallback {
+                    std::io::Error::new(std::io::ErrorKind::WouldBlock, "remote-pool:placement-unavailable")
+                } else {
+                    std::io::Error::new(std::io::ErrorKind::InvalidInput, format!("remote-pool:{error}"))
+                }
+            })?;
+            let mut tried = std::collections::BTreeSet::new();
+            let mut index = first;
+            for _ in 0..self.endpoints.len() {
+                if !tried.insert(index) {
+                    break;
+                }
+                let endpoint = self.endpoints.get(index).ok_or_else(|| {
+                    std::io::Error::new(std::io::ErrorKind::InvalidInput, "remote-pool:selector-out-of-range")
+                })?;
+                let attempt = match cancellation.as_ref() {
+                    Some(receiver) => endpoint.service.execute_cancellable(goal.clone(), receiver.clone()).await,
+                    None => endpoint.service.execute(goal.clone()).await,
+                };
+                match attempt {
+                    Ok(result) => return Ok(result),
+                    Err(error) if pool_endpoint_busy(&error) => {
+                        let next_index = index.saturating_add(1);
+                        index = if next_index >= self.endpoints.len() {
+                            0
+                        } else {
+                            next_index
+                        };
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
+            // Every endpoint is at its current concurrency limit. A pool with
+            // fewer slots than ready goals must queue, not fail the goal.
+            wait_attempts = wait_attempts.saturating_add(1);
+            if wait_attempts >= POOL_BUSY_WAIT_ATTEMPTS_MAX {
+                return Err(std::io::Error::new(
+                    if self.local_fallback {
+                        std::io::ErrorKind::WouldBlock
+                    } else {
+                        std::io::ErrorKind::InvalidInput
+                    },
+                    "remote-pool:no-endpoint-with-capacity",
+                ));
+            }
+            if let Some(receiver) = cancellation.as_ref()
+                && *receiver.borrow()
+            {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "remote-pool:cancelled-before-dispatch",
+                ));
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(POOL_BUSY_WAIT_INTERVAL_MS)).await;
+        }
+    }
+}
+
+/// How long a queued goal waits for endpoint capacity before failing.
+const POOL_BUSY_WAIT_INTERVAL_MS: u64 = 50;
+/// 12,000 attempts × 50 ms = ten minutes, matching the default build budget.
+const POOL_BUSY_WAIT_ATTEMPTS_MAX: u32 = 12_000;
+
+/// Whether an endpoint refused the goal because its current concurrency is
+/// fully reserved. The pool may re-place that goal on another endpoint.
+fn pool_endpoint_busy(error: &std::io::Error) -> bool {
+    error.to_string().contains("worker-concurrency-limit")
+}
+
+/// One derivation in the resolved closure: exact path, derivation-modulo hash,
+/// and canonical derivation bytes. The Worker already holds these in its
+/// registry; a remote executor sends them because a bare request cannot express
+/// the closure.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PoolClosureEntry {
+    pub drv_path: String,
+    pub hash_derivation_modulo: String,
+    pub derivation_json: String,
+    /// Resolved output paths for outputs the derivation does not declare.
+    /// Content-addressed outputs become known only after the dependency is
+    /// built, so a dependent goal cannot derive them from the derivation JSON.
+    pub outputs: Vec<PoolClosureOutput>,
+}
+
+/// One resolved output of a closure derivation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PoolClosureOutput {
+    pub name: String,
+    pub logical_path: String,
+}
+
+/// Maximum derivations one goal closure may carry.
+pub const MAX_POOL_GOAL_CLOSURE_ENTRIES: usize = 4_096;
+/// Maximum combined closure derivation bytes.
+pub const MAX_POOL_GOAL_CLOSURE_BYTES: usize = 67_108_864;
+/// Maximum resolved outputs carried for one closure derivation.
+pub const MAX_POOL_CLOSURE_OUTPUTS: usize = 64;
+
+/// Facts the Worker resolved for one ready native goal. A bare
+/// `BuildRequest` cannot express pool placement requirements, so the executor
+/// seam must carry these explicitly rather than infer them from the request.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PreparedPoolGoal {
+    pub request: snix_build::buildservice::BuildRequest,
+    /// Canonical semantic action identity the Worker already resolved.
+    pub action_ref: String,
+    /// Absolute logical store path of the concrete derivation.
+    pub drv_path: String,
+    /// The concrete derivation serialized canonically. A remote executor sends
+    /// this because a `BuildRequest` cannot express it and the Nickel closure is
+    /// not retained after conversion.
+    pub derivation_json: String,
+    /// Resolved derivation closure (root plus transitive inputs), bounded.
+    pub closure: Vec<PoolClosureEntry>,
+    pub system: String,
+    pub required_features: Vec<String>,
+    pub required_sandbox_mode: String,
+    pub required_network_mode: String,
+    pub semantic_accelerator_classes: Vec<String>,
+    /// BLAKE3 of `action_ref`; binds the semantic requirement, never capacity.
+    pub placement_key_blake3: String,
+    pub requested: crunch_remote_core::resource::Capacity,
+    /// Operator-declared quantified requirements carried by this goal.
+    pub resource_requirements: Option<RemoteResourceRequirements>,
+}
+
+#[derive(Debug, thiserror::Error, Clone, PartialEq, Eq)]
+pub enum PreparedPoolGoalError {
+    #[error("prepared pool goal system is empty or too long")]
+    InvalidSystem,
+    #[error("prepared pool goal sandbox or network mode is empty")]
+    InvalidMode,
+    #[error("prepared pool goal action identity is empty or too long")]
+    InvalidActionIdentity,
+    #[error("prepared pool goal derivation path is empty or too long")]
+    InvalidDerivationPath,
+    #[error("prepared pool goal derivation payload is empty or too large")]
+    InvalidDerivationPayload,
+    #[error("prepared pool goal closure is malformed or too large")]
+    InvalidClosure,
+    #[error("prepared pool goal declares too many features or classes")]
+    TooManyCapabilities,
+    #[error("prepared pool goal capability name is empty or too long")]
+    InvalidCapabilityName,
+    #[error("prepared pool goal resource requirements are not canonical")]
+    InvalidResourceRequirements,
+}
+
+pub const MAX_POOL_GOAL_CAPABILITIES: usize = 32;
+pub const MAX_POOL_GOAL_CAPABILITY_BYTES: usize = 128;
+pub const MAX_POOL_GOAL_SYSTEM_BYTES: usize = 128;
+pub const MAX_POOL_GOAL_ACTION_REF_BYTES: usize = 512;
+/// Matches the remote build payload bound.
+pub const MAX_POOL_GOAL_DERIVATION_BYTES: usize = 1_048_576;
+pub const MAX_POOL_GOAL_DRV_PATH_BYTES: usize = 512;
+
+impl PreparedPoolGoal {
+    pub fn new(facts: PreparedPoolGoalFacts) -> Result<Self, PreparedPoolGoalError> {
+        let has_system = !facts.system.is_empty() && facts.system.len() <= MAX_POOL_GOAL_SYSTEM_BYTES;
+        if !has_system {
+            return Err(PreparedPoolGoalError::InvalidSystem);
+        }
+        let has_modes = !facts.required_sandbox_mode.is_empty() && !facts.required_network_mode.is_empty();
+        if !has_modes {
+            return Err(PreparedPoolGoalError::InvalidMode);
+        }
+        let has_action = !facts.action_ref.is_empty() && facts.action_ref.len() <= MAX_POOL_GOAL_ACTION_REF_BYTES;
+        if !has_action {
+            return Err(PreparedPoolGoalError::InvalidActionIdentity);
+        }
+        let has_drv_path = !facts.drv_path.is_empty()
+            && facts.drv_path.starts_with('/')
+            && facts.drv_path.len() <= MAX_POOL_GOAL_DRV_PATH_BYTES;
+        if !has_drv_path {
+            return Err(PreparedPoolGoalError::InvalidDerivationPath);
+        }
+        let has_derivation =
+            !facts.derivation_json.is_empty() && facts.derivation_json.len() <= MAX_POOL_GOAL_DERIVATION_BYTES;
+        if !has_derivation {
+            return Err(PreparedPoolGoalError::InvalidDerivationPayload);
+        }
+        validate_pool_closure(&facts.closure)?;
+        let placement_key_blake3 = blake3::hash(facts.action_ref.as_bytes()).to_hex().to_string();
+        let capability_count = facts.required_features.len().saturating_add(facts.semantic_accelerator_classes.len());
+        if capability_count > MAX_POOL_GOAL_CAPABILITIES {
+            return Err(PreparedPoolGoalError::TooManyCapabilities);
+        }
+        let names = facts.required_features.iter().chain(facts.semantic_accelerator_classes.iter());
+        let has_valid_names =
+            names.clone().all(|name| !name.is_empty() && name.len() <= MAX_POOL_GOAL_CAPABILITY_BYTES);
+        if !has_valid_names {
+            return Err(PreparedPoolGoalError::InvalidCapabilityName);
+        }
+        if let Some(requirements) = &facts.resource_requirements {
+            canonical_remote_resource_requirements(requirements)
+                .map_err(|_| PreparedPoolGoalError::InvalidResourceRequirements)?;
+        }
+        debug_assert!(has_system && has_modes && has_action && has_drv_path && has_derivation);
+        debug_assert!(capability_count <= MAX_POOL_GOAL_CAPABILITIES);
+        Ok(Self {
+            request: facts.request,
+            action_ref: facts.action_ref,
+            drv_path: facts.drv_path,
+            derivation_json: facts.derivation_json,
+            closure: facts.closure,
+            system: facts.system,
+            required_features: facts.required_features,
+            required_sandbox_mode: facts.required_sandbox_mode,
+            required_network_mode: facts.required_network_mode,
+            semantic_accelerator_classes: facts.semantic_accelerator_classes,
+            placement_key_blake3,
+            requested: facts.requested,
+            resource_requirements: facts.resource_requirements,
+        })
+    }
+}
+
+fn validate_pool_closure(closure: &[PoolClosureEntry]) -> Result<(), PreparedPoolGoalError> {
+    if closure.len() > MAX_POOL_GOAL_CLOSURE_ENTRIES {
+        return Err(PreparedPoolGoalError::InvalidClosure);
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    let mut total_bytes = 0_usize;
+    for entry in closure {
+        let has_path = !entry.drv_path.is_empty()
+            && entry.drv_path.starts_with('/')
+            && entry.drv_path.len() <= MAX_POOL_GOAL_DRV_PATH_BYTES;
+        let has_hdm = entry.hash_derivation_modulo.len() == 64
+            && entry
+                .hash_derivation_modulo
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte));
+        let has_bytes =
+            !entry.derivation_json.is_empty() && entry.derivation_json.len() <= MAX_POOL_GOAL_DERIVATION_BYTES;
+        if !has_path || !has_hdm {
+            return Err(PreparedPoolGoalError::InvalidClosure);
+        }
+        if !has_bytes || !seen.insert(entry.drv_path.as_str()) {
+            return Err(PreparedPoolGoalError::InvalidClosure);
+        }
+        if entry.outputs.len() > MAX_POOL_CLOSURE_OUTPUTS {
+            return Err(PreparedPoolGoalError::InvalidClosure);
+        }
+        let mut output_names = std::collections::BTreeSet::new();
+        for output in &entry.outputs {
+            let is_valid = !output.name.is_empty()
+                && output.name.len() <= MAX_POOL_GOAL_CAPABILITY_BYTES
+                && output.logical_path.starts_with('/')
+                && output.logical_path.len() <= MAX_POOL_GOAL_DRV_PATH_BYTES
+                && output_names.insert(output.name.as_str());
+            if !is_valid {
+                return Err(PreparedPoolGoalError::InvalidClosure);
+            }
+        }
+        total_bytes = total_bytes.saturating_add(entry.derivation_json.len());
+    }
+    if total_bytes > MAX_POOL_GOAL_CLOSURE_BYTES {
+        return Err(PreparedPoolGoalError::InvalidClosure);
+    }
+    debug_assert!(closure.len() <= MAX_POOL_GOAL_CLOSURE_ENTRIES);
+    debug_assert!(total_bytes <= MAX_POOL_GOAL_CLOSURE_BYTES);
+    Ok(())
+}
+
+/// Owned inputs to `PreparedPoolGoal::new`; kept separate so callers can build
+/// the facts without moving the request twice.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PreparedPoolGoalFacts {
+    pub request: snix_build::buildservice::BuildRequest,
+    pub action_ref: String,
+    pub drv_path: String,
+    pub derivation_json: String,
+    pub closure: Vec<PoolClosureEntry>,
+    pub system: String,
+    pub required_features: Vec<String>,
+    pub required_sandbox_mode: String,
+    pub required_network_mode: String,
+    pub semantic_accelerator_classes: Vec<String>,
+    pub requested: crunch_remote_core::resource::Capacity,
+    pub resource_requirements: Option<RemoteResourceRequirements>,
+}
+
+/// Chooses the endpoint for one prepared goal. The selector receives the
+/// resolved facts, never a bare `BuildRequest`.
+pub trait PoolGoalSelector: Send + Sync {
+    fn select(&self, goal: &PreparedPoolGoal, endpoint_ids: &[String]) -> Result<usize, PoolSelectionError>;
 }
 
 #[cfg(test)]
@@ -1234,6 +1750,7 @@ mod tests {
                 output_needles: std::collections::BTreeSet::new(),
             }],
             log: Some(log.to_string()),
+            timing: None,
         }
     }
 
@@ -1930,6 +2447,7 @@ mod tests {
                 Ok(snix_build::buildservice::BuildResult {
                     outputs: vec![],
                     log: Some("local".to_string()),
+                    timing: None,
                 })
             }
         }
@@ -1970,6 +2488,7 @@ mod tests {
                 Ok(snix_build::buildservice::BuildResult {
                     outputs: vec![],
                     log: Some("remote".to_string()),
+                    timing: None,
                 })
             }
         }
@@ -2138,5 +2657,504 @@ mod tests {
                 field: "input_closure.store_path"
             })
         ));
+    }
+
+    struct FakePoolService {
+        label: &'static str,
+        calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    #[async_trait::async_trait]
+    impl snix_build::buildservice::BuildService for FakePoolService {
+        async fn do_build(
+            &self,
+            _request: snix_build::buildservice::BuildRequest,
+        ) -> std::io::Result<snix_build::buildservice::BuildResult> {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(build_result(self.label))
+        }
+    }
+
+    struct SystemSelector {
+        desired: &'static str,
+    }
+
+    impl PoolGoalSelector for SystemSelector {
+        fn select(&self, goal: &PreparedPoolGoal, endpoint_ids: &[String]) -> Result<usize, PoolSelectionError> {
+            if goal.system != self.desired {
+                return Err(PoolSelectionError::NoFit);
+            }
+            endpoint_ids.iter().position(|id| id == "worker-b").ok_or(PoolSelectionError::NoFit)
+        }
+    }
+
+    struct OutOfRangeSelector;
+
+    impl PoolGoalSelector for OutOfRangeSelector {
+        fn select(&self, _goal: &PreparedPoolGoal, _endpoint_ids: &[String]) -> Result<usize, PoolSelectionError> {
+            Ok(9)
+        }
+    }
+
+    fn pool_dispatch(
+        selector: std::sync::Arc<dyn PoolGoalSelector>,
+    ) -> (
+        PoolDispatch,
+        std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    ) {
+        let first = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let second = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let dispatch = PoolDispatch::new(
+            vec![
+                PoolEndpointService::new(
+                    "worker-a",
+                    std::sync::Arc::new(BuildServiceExecutor::new(FakePoolService {
+                        label: "a",
+                        calls: first.clone(),
+                    })) as std::sync::Arc<dyn PoolGoalExecutor>,
+                ),
+                PoolEndpointService::new(
+                    "worker-b",
+                    std::sync::Arc::new(BuildServiceExecutor::new(FakePoolService {
+                        label: "b",
+                        calls: second.clone(),
+                    })) as std::sync::Arc<dyn PoolGoalExecutor>,
+                ),
+            ],
+            selector,
+        )
+        .expect("fixture pool dispatch");
+        (dispatch, first, second)
+    }
+
+    fn goal_with_system(system: &str) -> PreparedPoolGoal {
+        let mut facts = prepared_pool_goal_facts();
+        facts.system = system.to_string();
+        PreparedPoolGoal::new(facts).expect("prepared goal")
+    }
+
+    #[test]
+    fn pool_dispatch_executes_only_on_the_selected_endpoint() {
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let (dispatch, first, second) = pool_dispatch(std::sync::Arc::new(SystemSelector {
+            desired: "x86_64-linux",
+        }));
+        assert_eq!(dispatch.endpoint_ids(), &[String::from("worker-a"), String::from("worker-b")]);
+        let result = runtime.block_on(dispatch.dispatch(goal_with_system("x86_64-linux"))).unwrap();
+        assert_eq!(result.log.as_deref(), Some("b"));
+        assert_eq!(first.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert_eq!(second.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    struct BusyExecutor {
+        calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    #[async_trait::async_trait]
+    impl PoolGoalExecutor for BusyExecutor {
+        async fn execute(&self, _goal: PreparedPoolGoal) -> std::io::Result<snix_build::buildservice::BuildResult> {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "remote-pool:admission:worker-concurrency-limit",
+            ))
+        }
+    }
+
+    struct FirstSelector;
+
+    impl PoolGoalSelector for FirstSelector {
+        fn select(&self, _goal: &PreparedPoolGoal, _endpoint_ids: &[String]) -> Result<usize, PoolSelectionError> {
+            Ok(0)
+        }
+    }
+
+    #[test]
+    fn pool_dispatch_replaces_a_busy_endpoint_without_retrying_the_build() {
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let busy_calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let second_calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let dispatch = PoolDispatch::new(
+            vec![
+                PoolEndpointService::new(
+                    "worker-a",
+                    std::sync::Arc::new(BusyExecutor {
+                        calls: busy_calls.clone(),
+                    }) as std::sync::Arc<dyn PoolGoalExecutor>,
+                ),
+                PoolEndpointService::new(
+                    "worker-b",
+                    std::sync::Arc::new(BuildServiceExecutor::new(FakePoolService {
+                        label: "b",
+                        calls: second_calls.clone(),
+                    })) as std::sync::Arc<dyn PoolGoalExecutor>,
+                ),
+            ],
+            std::sync::Arc::new(FirstSelector),
+        )
+        .expect("fixture pool dispatch");
+        let result = runtime.block_on(dispatch.dispatch(goal_with_system("x86_64-linux"))).unwrap();
+        assert_eq!(result.log.as_deref(), Some("b"));
+        assert_eq!(busy_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(second_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    struct CancelledExecutor {
+        calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    #[async_trait::async_trait]
+    impl PoolGoalExecutor for CancelledExecutor {
+        async fn execute(&self, _goal: PreparedPoolGoal) -> std::io::Result<snix_build::buildservice::BuildResult> {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "remote-pool:cancelled-before-dispatch"))
+        }
+
+        async fn execute_cancellable(
+            &self,
+            _goal: PreparedPoolGoal,
+            _cancellation: tokio::sync::watch::Receiver<bool>,
+        ) -> std::io::Result<snix_build::buildservice::BuildResult> {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "remote-pool:cancelled-before-dispatch"))
+        }
+    }
+
+    #[test]
+    fn pool_dispatch_does_not_retry_cancellation_on_another_endpoint() {
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let cancelled_calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let second_calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let dispatch = PoolDispatch::new(
+            vec![
+                PoolEndpointService::new(
+                    "worker-a",
+                    std::sync::Arc::new(CancelledExecutor {
+                        calls: cancelled_calls.clone(),
+                    }) as std::sync::Arc<dyn PoolGoalExecutor>,
+                ),
+                PoolEndpointService::new(
+                    "worker-b",
+                    std::sync::Arc::new(BuildServiceExecutor::new(FakePoolService {
+                        label: "b",
+                        calls: second_calls.clone(),
+                    })) as std::sync::Arc<dyn PoolGoalExecutor>,
+                ),
+            ],
+            std::sync::Arc::new(FirstSelector),
+        )
+        .expect("fixture pool dispatch");
+        let (_sender, receiver) = tokio::sync::watch::channel(false);
+        let error = runtime
+            .block_on(dispatch.dispatch_cancellable(goal_with_system("x86_64-linux"), receiver))
+            .unwrap_err();
+        assert!(error.to_string().contains("cancelled"), "{error}");
+        assert_eq!(cancelled_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(second_calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn pool_dispatch_denies_unplaceable_out_of_range_and_invalid_pools() {
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let (no_fit, first, second) = pool_dispatch(std::sync::Arc::new(SystemSelector {
+            desired: "aarch64-linux",
+        }));
+        let error = runtime.block_on(no_fit.dispatch(goal_with_system("x86_64-linux"))).unwrap_err();
+        assert!(error.to_string().contains("remote-pool:no admitted endpoint fits"));
+        assert_eq!(first.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert_eq!(second.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+        let (out_of_range, _, _) = pool_dispatch(std::sync::Arc::new(OutOfRangeSelector));
+        let error = runtime.block_on(out_of_range.dispatch(goal_with_system("x86_64-linux"))).unwrap_err();
+        assert!(error.to_string().contains("selector-out-of-range"));
+
+        let empty = PoolDispatch::new(Vec::new(), std::sync::Arc::new(OutOfRangeSelector));
+        assert_eq!(empty.err(), Some(PoolSelectionError::NoEndpoints));
+
+        let duplicate = PoolDispatch::new(
+            vec![
+                PoolEndpointService::new(
+                    "worker-a",
+                    std::sync::Arc::new(BuildServiceExecutor::new(FakePoolService {
+                        label: "a",
+                        calls: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                    })) as std::sync::Arc<dyn PoolGoalExecutor>,
+                ),
+                PoolEndpointService::new(
+                    "worker-a",
+                    std::sync::Arc::new(BuildServiceExecutor::new(FakePoolService {
+                        label: "b",
+                        calls: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                    })) as std::sync::Arc<dyn PoolGoalExecutor>,
+                ),
+            ],
+            std::sync::Arc::new(OutOfRangeSelector),
+        );
+        assert_eq!(duplicate.err(), Some(PoolSelectionError::InvalidEndpoint));
+    }
+
+    #[test]
+    fn pool_dispatch_validates_the_request_before_selecting() {
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let (dispatch, first, second) = pool_dispatch(std::sync::Arc::new(SystemSelector {
+            desired: "x86_64-linux",
+        }));
+        let mut facts = prepared_pool_goal_facts();
+        facts.request.command_args.clear();
+        let goal = PreparedPoolGoal::new(facts).expect("prepared goal");
+        let error = runtime.block_on(dispatch.dispatch(goal)).unwrap_err();
+        assert!(error.to_string().contains("remote"));
+        assert_eq!(first.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert_eq!(second.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    fn prepared_pool_goal_facts() -> PreparedPoolGoalFacts {
+        PreparedPoolGoalFacts {
+            request: concrete_build_request(),
+            action_ref: "action:fixture".to_string(),
+            drv_path: "/mantle/store/00000000000000000000000000000000-fixture.drv".to_string(),
+            derivation_json: "{\"name\":\"fixture\"}".to_string(),
+            closure: Vec::new(),
+            system: "x86_64-linux".to_string(),
+            required_features: vec!["native-compile".to_string()],
+            required_sandbox_mode: "practical".to_string(),
+            required_network_mode: "none".to_string(),
+            semantic_accelerator_classes: Vec::new(),
+            requested: crunch_remote_core::resource::Capacity {
+                cpu_units: 1,
+                memory_bytes: 1_024,
+                scratch_bytes: 1_024,
+            },
+            resource_requirements: None,
+        }
+    }
+
+    #[test]
+    fn prepared_goal_validates_resolved_closure_outputs() {
+        let mut facts = prepared_pool_goal_facts();
+        let mut entry = PoolClosureEntry {
+            drv_path: "/mantle/store/11111111111111111111111111111111-fixture.drv".to_string(),
+            hash_derivation_modulo: "0".repeat(64),
+            derivation_json: "{}".to_string(),
+            outputs: vec![PoolClosureOutput {
+                name: "out".to_string(),
+                logical_path: "/mantle/store/22222222222222222222222222222222-fixture".to_string(),
+            }],
+        };
+        facts.closure = vec![entry.clone()];
+        assert!(PreparedPoolGoal::new(facts.clone()).is_ok());
+        entry.outputs.push(PoolClosureOutput {
+            name: "out".to_string(),
+            logical_path: "/mantle/store/33333333333333333333333333333333-fixture".to_string(),
+        });
+        facts.closure = vec![entry];
+        assert_eq!(PreparedPoolGoal::new(facts).err(), Some(PreparedPoolGoalError::InvalidClosure));
+    }
+
+    #[test]
+    fn prepared_goal_requires_resolved_placement_facts() {
+        let mut facts = prepared_pool_goal_facts();
+        facts.system = String::new();
+        assert_eq!(PreparedPoolGoal::new(facts.clone()).err(), Some(PreparedPoolGoalError::InvalidSystem));
+
+        facts.system = "x86_64-linux".to_string();
+        facts.required_network_mode = String::new();
+        assert_eq!(PreparedPoolGoal::new(facts.clone()).err(), Some(PreparedPoolGoalError::InvalidMode));
+
+        facts.required_network_mode = "none".to_string();
+        facts.action_ref = String::new();
+        assert_eq!(PreparedPoolGoal::new(facts.clone()).err(), Some(PreparedPoolGoalError::InvalidActionIdentity));
+
+        facts.action_ref = "action:fixture".to_string();
+        facts.derivation_json = String::new();
+        assert_eq!(PreparedPoolGoal::new(facts.clone()).err(), Some(PreparedPoolGoalError::InvalidDerivationPayload));
+
+        facts.derivation_json = "{\"name\":\"fixture\"}".to_string();
+        facts.required_features = vec![String::new()];
+        assert_eq!(PreparedPoolGoal::new(facts).err(), Some(PreparedPoolGoalError::InvalidCapabilityName));
+
+        let goal = PreparedPoolGoal::new(prepared_pool_goal_facts()).expect("prepared goal");
+        assert_eq!(goal.system, "x86_64-linux");
+        assert_eq!(goal.requested.cpu_units, 1);
+        assert_eq!(goal.placement_key_blake3, blake3::hash(b"action:fixture").to_hex().to_string());
+    }
+
+    #[test]
+    fn goal_selector_receives_prepared_facts_not_the_bare_request() {
+        struct SystemSelector;
+
+        impl PoolGoalSelector for SystemSelector {
+            fn select(&self, goal: &PreparedPoolGoal, endpoint_ids: &[String]) -> Result<usize, PoolSelectionError> {
+                if goal.system != "x86_64-linux" || goal.required_features != ["native-compile".to_string()] {
+                    return Err(PoolSelectionError::NoFit);
+                }
+                endpoint_ids.iter().position(|id| id == "worker-b").ok_or(PoolSelectionError::NoFit)
+            }
+        }
+
+        let goal = PreparedPoolGoal::new(prepared_pool_goal_facts()).expect("prepared goal");
+        let endpoints = vec![String::from("worker-a"), String::from("worker-b")];
+        assert_eq!(SystemSelector.select(&goal, &endpoints), Ok(1));
+        assert_eq!(SystemSelector.select(&goal, &[String::from("worker-a")]), Err(PoolSelectionError::NoFit));
+    }
+
+    #[test]
+    fn remote_first_and_local_realizer_preserve_configured_local_execution_policy() {
+        use snix_build::buildservice::BuildService as _;
+        use snix_build::buildservice::SandboxFailureClass;
+        use snix_build::buildservice::classified_io_error;
+
+        struct TightBudgetLocalService {
+            policy: crate::LocalExecutionPolicy,
+        }
+
+        #[async_trait::async_trait]
+        impl snix_build::buildservice::BuildService for TightBudgetLocalService {
+            async fn do_build(
+                &self,
+                _request: snix_build::buildservice::BuildRequest,
+            ) -> std::io::Result<snix_build::buildservice::BuildResult> {
+                let snix_policy = self.policy.to_snix_execution_policy().unwrap();
+                match snix_policy.wall_deadline {
+                    snix_build::buildservice::SandboxWallDeadline::Bounded { wall_deadline_ms } => {
+                        Err(classified_io_error(
+                            std::io::ErrorKind::TimedOut,
+                            SandboxFailureClass::WallDeadlineExceeded,
+                            format!("bounded fallback enforced {wall_deadline_ms} ms"),
+                        ))
+                    }
+                    snix_build::buildservice::SandboxWallDeadline::Unlimited => Ok(build_result("unlimited")),
+                }
+            }
+        }
+
+        struct FailingRemoteRealizer;
+
+        #[async_trait::async_trait]
+        impl DerivationRealizer for FailingRemoteRealizer {
+            fn profile(&self) -> RealizerProfileFacts {
+                RealizerProfileFacts {
+                    name: "failing-remote".to_string(),
+                    version: 1,
+                    capabilities: vec!["remote".to_string()],
+                    parameters: BTreeMap::new(),
+                }
+            }
+
+            async fn realize(
+                &self,
+                _request: snix_build::buildservice::BuildRequest,
+            ) -> std::io::Result<snix_build::buildservice::BuildResult> {
+                Err(std::io::Error::other("remote unreachable"))
+            }
+        }
+
+        let mut policy = crate::LocalExecutionPolicy::standard();
+        policy.wall_deadline = crate::LocalWallDeadlinePolicy::Bounded { wall_deadline_secs: 5 };
+        let local = TightBudgetLocalService { policy: policy.clone() };
+        let realizer = LocalBuildServiceRealizer::new(local, FailingRemoteRealizer.profile());
+        let remote_first = RemoteFirstBuildService::new(
+            FailingRemoteRealizer,
+            TightBudgetLocalService { policy },
+            RemoteBuildFallbackPolicy::OnRemoteFailure,
+        );
+
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let fallback_err = rt.block_on(remote_first.do_build(concrete_build_request())).unwrap_err();
+        assert_eq!(fallback_err.kind(), std::io::ErrorKind::TimedOut);
+        assert!(fallback_err.to_string().contains("5000 ms"));
+
+        let realizer_err = rt.block_on(realizer.realize(concrete_build_request())).unwrap_err();
+        assert_eq!(realizer_err.kind(), std::io::ErrorKind::TimedOut);
+    }
+
+    #[test]
+    fn remote_first_and_local_realizer_enforce_real_bubblewrap_tight_budget() {
+        use snix_build::buildservice::BubblewrapBuildService;
+        use snix_build::buildservice::BuildConstraints;
+        use snix_build::buildservice::BuildRequest;
+        use snix_build::buildservice::BuildService as _;
+        use snix_build::buildservice::ClassifiedBuildServiceError;
+        use snix_build::buildservice::SandboxFailureClass;
+        use snix_castore::blobservice::MemoryBlobService;
+
+        if !crate::test_support::real_bwrap_and_shell_available() {
+            eprintln!("skipping: real bwrap and static sandbox shell unavailable");
+            return;
+        }
+
+        struct FailingRemoteRealizer;
+
+        #[async_trait::async_trait]
+        impl DerivationRealizer for FailingRemoteRealizer {
+            fn profile(&self) -> RealizerProfileFacts {
+                RealizerProfileFacts {
+                    name: "failing-remote".to_string(),
+                    version: 1,
+                    capabilities: vec!["remote".to_string()],
+                    parameters: BTreeMap::new(),
+                }
+            }
+
+            async fn realize(
+                &self,
+                _request: snix_build::buildservice::BuildRequest,
+            ) -> std::io::Result<snix_build::buildservice::BuildResult> {
+                Err(std::io::Error::other("remote unreachable"))
+            }
+        }
+
+        let workdir = tempfile::tempdir().unwrap();
+        let mut policy = crate::LocalExecutionPolicy::standard();
+        policy.wall_deadline = crate::LocalWallDeadlinePolicy::Bounded { wall_deadline_secs: 1 };
+        let snix_policy = policy.to_snix_execution_policy().unwrap();
+        let ds = crate::test_support::tmp_ds();
+        let local_bwrap =
+            BubblewrapBuildService::new(workdir.path().to_path_buf(), MemoryBlobService::default(), ds.clone())
+                .with_execution_policy(snix_policy.clone())
+                .unwrap();
+        let realizer_bwrap =
+            BubblewrapBuildService::new(workdir.path().to_path_buf(), MemoryBlobService::default(), ds)
+                .with_execution_policy(snix_policy)
+                .unwrap();
+
+        let realizer = LocalBuildServiceRealizer::new(realizer_bwrap, FailingRemoteRealizer.profile());
+        let remote_first = RemoteFirstBuildService::new(
+            FailingRemoteRealizer,
+            local_bwrap,
+            RemoteBuildFallbackPolicy::OnRemoteFailure,
+        );
+
+        let make_req = || BuildRequest {
+            working_dir: std::path::PathBuf::from("build"),
+            scratch_paths: vec![std::path::PathBuf::from("build"), std::path::PathBuf::from("nix/store")],
+            inputs_dir: std::path::PathBuf::from("nix/store"),
+            outputs: vec![std::path::PathBuf::from("nix/store/fallback-out")],
+            constraints: std::iter::once(BuildConstraints::ProvideBinSh).collect(),
+            command_args: vec![
+                "/bin/sh".to_string(),
+                "-c".to_string(),
+                "/bin/busybox sleep 5; /bin/busybox echo late > /nix/store/fallback-out".to_string(),
+            ],
+            ..Default::default()
+        };
+
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let fallback_err = rt.block_on(remote_first.do_build(make_req())).unwrap_err();
+        assert_eq!(fallback_err.kind(), std::io::ErrorKind::TimedOut);
+        let fallback_classified = fallback_err
+            .get_ref()
+            .and_then(|e| e.downcast_ref::<ClassifiedBuildServiceError>())
+            .expect("RemoteFirst fallback timeout must carry ClassifiedBuildServiceError");
+        assert_eq!(fallback_classified.class, SandboxFailureClass::WallDeadlineExceeded);
+
+        let realizer_err = rt.block_on(realizer.realize(make_req())).unwrap_err();
+        assert_eq!(realizer_err.kind(), std::io::ErrorKind::TimedOut);
+        let realizer_classified = realizer_err
+            .get_ref()
+            .and_then(|e| e.downcast_ref::<ClassifiedBuildServiceError>())
+            .expect("LocalBuildServiceRealizer timeout must carry ClassifiedBuildServiceError");
+        assert_eq!(realizer_classified.class, SandboxFailureClass::WallDeadlineExceeded);
     }
 }

@@ -7,13 +7,14 @@ use std::path::PathBuf;
 
 use serde::Serialize;
 
-use crate::source_bundle::SourceFileType;
 use crate::source_bundle::SourceRecord;
-use crate::source_bundle::SourceRecordKind;
-use crate::source_bundle::materialize_source_record_for_offline_use;
+#[cfg(test)]
 use crate::source_bundle::read_source_bundle;
+use crate::stagex_common::FetchUrlArchiveSpec;
+#[cfg(test)]
+use crate::stagex_common::RecordLookupPolicy;
+use crate::stagex_common::SourceMaterializationSpec;
 
-const SOURCE_RECORD_NAME_KEY: &str = "name";
 const GAWK_RECORD_NAME: &str = "gawk-3.0.4-src";
 const GAWK_RECORD_IDENTITY: &str = "fixed-url-26df0c332cbf1ba0f74000fa7384284180e583a84eeec6976e989dee9e869b77";
 const GAWK_SOURCE_OUTPUT_NAME: &str = "gawk-3.0.4";
@@ -99,11 +100,7 @@ const REQUIRED_SOURCE_FILES: &[&str] = &[
     "version.c",
 ];
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct GawkExpectedOutput {
-    pub artifact_id: &'static str,
-    pub digest_blake3: &'static str,
-}
+pub(crate) type GawkExpectedOutput = crate::stagex_common::StagexExpectedOutput;
 
 pub(crate) const GAWK_EXPECTED_OUTPUTS: [GawkExpectedOutput; GAWK_OUTPUT_COUNT] = [
     GawkExpectedOutput {
@@ -144,25 +141,9 @@ pub(crate) const GAWK_EXPECTED_OUTPUTS: [GawkExpectedOutput; GAWK_OUTPUT_COUNT] 
     },
 ];
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub(crate) struct GawkSourceMaterializationReport {
-    pub format: &'static str,
-    pub source_bundle_manifest_blake3: String,
-    pub artifact_id: &'static str,
-    pub record_name: &'static str,
-    pub record_identity: String,
-    pub record_content_blake3: String,
-    pub output_path: PathBuf,
-    pub non_claim: &'static str,
-}
+pub(crate) type GawkSourceMaterializationReport = crate::stagex_common::StagexSourceMaterializationReport;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub(crate) struct GawkOutputReport {
-    pub artifact_id: String,
-    pub path: PathBuf,
-    pub bytes_len: u64,
-    pub digest_blake3: String,
-}
+pub(crate) type GawkOutputReport = crate::stagex_common::StagexOutputReport;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub(crate) struct GawkInventoryReport {
@@ -177,39 +158,9 @@ pub(crate) struct GawkInventoryReport {
     pub non_claim: &'static str,
 }
 
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct GawkInventoryRequest<'a> {
-    pub source_root: &'a Path,
-    pub tcc_musl_v2_root: &'a Path,
-    pub musl_native_root: &'a Path,
-    pub scratch_dir: &'a Path,
-    pub protected_exec_enforced: bool,
-}
+pub(crate) type GawkInventoryRequest<'a> = crate::stagex_common::StagexMuslNativeInventoryRequest<'a>;
 
-#[derive(Debug)]
-pub(crate) enum StagexGawkError {
-    SourceRecordNotFound,
-    Materialization(String),
-    Runtime(crate::stagex_mes_lib::MesLibraryPlanError),
-}
-
-impl std::fmt::Display for StagexGawkError {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::SourceRecordNotFound => write!(formatter, "GNU Gawk source record was not found"),
-            Self::Materialization(message) => write!(formatter, "GNU Gawk materialization failed: {message}"),
-            Self::Runtime(error) => write!(formatter, "GNU Gawk runtime failed: {error}"),
-        }
-    }
-}
-
-impl std::error::Error for StagexGawkError {}
-
-impl From<crate::stagex_mes_lib::MesLibraryPlanError> for StagexGawkError {
-    fn from(error: crate::stagex_mes_lib::MesLibraryPlanError) -> Self {
-        Self::Runtime(error)
-    }
-}
+pub(crate) type StagexGawkError = crate::stagex_common::StagexPlanError;
 
 pub(crate) fn source_artifact_digests() -> [(&'static str, &'static str); GAWK_SOURCE_ARTIFACT_COUNT] {
     [
@@ -223,31 +174,27 @@ pub(crate) fn materialize_authenticated_gawk_source(
     expected_manifest_blake3: &str,
     scratch_dir: &Path,
 ) -> Result<GawkSourceMaterializationReport, StagexGawkError> {
-    validate_bundle_path(bundle_path)?;
-    let manifest = read_source_bundle(bundle_path)
-        .map_err(|error| StagexGawkError::Materialization(format!("reading source bundle: {error}")))?;
-    if manifest.manifest_blake3 != expected_manifest_blake3 {
-        return Err(StagexGawkError::Materialization(format!(
-            "source-bundle manifest mismatch: expected {expected_manifest_blake3}, observed {}",
-            manifest.manifest_blake3
-        )));
-    }
-    let record = find_source_record(&manifest.records)?;
-    validate_source_record(record)?;
-    fs::create_dir(scratch_dir)
-        .map_err(|error| StagexGawkError::Materialization(format!("creating Gawk source scratch: {error}")))?;
-    let output_path = scratch_dir.join(GAWK_SOURCE_OUTPUT_NAME);
-    materialize_source_record_for_offline_use(record, &output_path)
-        .map_err(|error| StagexGawkError::Materialization(format!("materializing Gawk source: {error}")))?;
-    validate_materialized_source(&output_path)?;
+    const SPEC: SourceMaterializationSpec<'static> =
+        SourceMaterializationSpec::regular_file_unique_match("Gawk", GAWK_RECORD_NAME, GAWK_SOURCE_OUTPUT_NAME);
+    let materialized = crate::stagex_common::materialize_authenticated_source(
+        bundle_path,
+        expected_manifest_blake3,
+        scratch_dir,
+        &SPEC,
+        validate_source_record,
+        |_record, output_path| {
+            validate_materialized_source(&output_path)?;
+            Ok(output_path)
+        },
+    )?;
     let materialization = GawkSourceMaterializationReport {
         format: GAWK_SOURCE_REPORT_FORMAT,
-        source_bundle_manifest_blake3: manifest.manifest_blake3,
+        source_bundle_manifest_blake3: materialized.source_bundle_manifest_blake3,
         artifact_id: GAWK_SOURCE_ARTIFACT_ID,
         record_name: GAWK_RECORD_NAME,
-        record_identity: record.identity.clone(),
-        record_content_blake3: record.content_blake3.clone(),
-        output_path,
+        record_identity: materialized.record_identity,
+        record_content_blake3: materialized.record_content_blake3,
+        output_path: materialized.output_path,
         non_claim: GAWK_SOURCE_NON_CLAIM,
     };
     assert_eq!(materialization.record_identity, GAWK_RECORD_IDENTITY);
@@ -255,76 +202,22 @@ pub(crate) fn materialize_authenticated_gawk_source(
     Ok(materialization)
 }
 
-fn validate_bundle_path(path: &Path) -> Result<(), StagexGawkError> {
-    if !path.is_absolute() || !path.is_file() {
-        return Err(StagexGawkError::Materialization(format!(
-            "source bundle must be an absolute regular file: {}",
-            path.display()
-        )));
-    }
-    let bytes_len = path
-        .metadata()
-        .map_err(|error| StagexGawkError::Materialization(format!("reading source-bundle metadata: {error}")))?
-        .len();
-    if bytes_len == 0 {
-        return Err(StagexGawkError::Materialization("source bundle is empty".to_string()));
-    }
-    assert!(path.is_absolute());
-    assert!(bytes_len > 0);
-    Ok(())
-}
-
+#[cfg(test)]
 fn find_source_record(records: &[SourceRecord]) -> Result<&SourceRecord, StagexGawkError> {
-    let matches = records
-        .iter()
-        .filter(|record| record.metadata.get(SOURCE_RECORD_NAME_KEY).map(String::as_str) == Some(GAWK_RECORD_NAME))
-        .collect::<Vec<_>>();
-    if matches.len() != 1 {
-        return Err(StagexGawkError::SourceRecordNotFound);
-    }
-    assert_eq!(matches.len(), 1);
-    assert_eq!(matches[0].metadata.get(SOURCE_RECORD_NAME_KEY).map(String::as_str), Some(GAWK_RECORD_NAME));
-    Ok(matches[0])
+    crate::stagex_common::find_source_record(records, GAWK_RECORD_NAME, RecordLookupPolicy::UniqueMatch)
 }
 
 fn validate_source_record(record: &SourceRecord) -> Result<(), StagexGawkError> {
-    require_record_fact(record.identity == GAWK_RECORD_IDENTITY, "source record identity")?;
-    require_record_fact(record.kind == SourceRecordKind::FixedUrl, "source record kind")?;
-    require_metadata(record, "builder", "builtin:fetchurl")?;
-    require_metadata(record, "hash", GAWK_RECORD_HASH)?;
-    require_metadata(record, "hash_algo", "sha256")?;
-    require_metadata(record, "hash_mode", "recursive")?;
-    require_metadata(record, "payload_encoding", GAWK_RECORD_PAYLOAD_ENCODING)?;
-    require_metadata(record, "unpack", GAWK_RECORD_UNPACK)?;
-    require_metadata(record, "url", GAWK_RECORD_URL)?;
-    require_record_fact(record.content_blake3 == GAWK_SOURCE_CONTENT_BLAKE3, "source content BLAKE3")?;
-    require_record_fact(record.files.len() == 1, "source record file count")?;
-    let archive = &record.files[0];
-    require_record_fact(archive.path == "archive", "source archive path")?;
-    require_record_fact(archive.file_type == SourceFileType::Regular, "source archive file type")?;
-    require_record_fact(!archive.executable, "source archive mode")?;
-    require_record_fact(archive.size > 0, "source archive size")?;
-    require_record_fact(archive.content_hex.is_some(), "source archive bytes")?;
-    assert_eq!(record.identity, GAWK_RECORD_IDENTITY);
-    assert_eq!(record.files.len(), 1);
-    Ok(())
-}
-
-fn require_record_fact(condition: bool, label: &str) -> Result<(), StagexGawkError> {
-    if !condition {
-        return Err(StagexGawkError::Materialization(format!("unexpected Gawk {label}")));
-    }
-    Ok(())
-}
-
-fn require_metadata(record: &SourceRecord, key: &str, expected: &str) -> Result<(), StagexGawkError> {
-    let observed = record.metadata.get(key).map(String::as_str);
-    if observed != Some(expected) {
-        return Err(StagexGawkError::Materialization(format!(
-            "unexpected Gawk source metadata {key}: expected {expected}, observed {observed:?}"
-        )));
-    }
-    Ok(())
+    const SPEC: FetchUrlArchiveSpec<'static> = FetchUrlArchiveSpec {
+        label: "Gawk",
+        identity: GAWK_RECORD_IDENTITY,
+        hash: GAWK_RECORD_HASH,
+        payload_encoding: GAWK_RECORD_PAYLOAD_ENCODING,
+        unpack: GAWK_RECORD_UNPACK,
+        url: GAWK_RECORD_URL,
+        content_blake3: GAWK_SOURCE_CONTENT_BLAKE3,
+    };
+    crate::stagex_common::validate_fetchurl_archive_record(record, &SPEC)
 }
 
 fn validate_materialized_source(path: &Path) -> Result<(), StagexGawkError> {
@@ -671,9 +564,15 @@ fn build_gawk(
         "-Dstrtod=mantle_strtod".to_string(),
         "-Datof=mantle_atof".to_string(),
     ];
+    let context = GawkCompileContext {
+        request,
+        source_root,
+        compiler: &compiler,
+        common_args: &common_args,
+    };
     let mut objects = Vec::with_capacity(GAWK_COMPILE_SOURCES.len() + 1);
     for source in GAWK_COMPILE_SOURCES {
-        objects.push(compile_gawk_source(request, source_root, &compiler, &common_args, source, false)?);
+        objects.push(compile_gawk_source(&context, source, false)?);
     }
     let parser = if source_root.join("awkgram.c").is_file() {
         "awkgram.c"
@@ -682,38 +581,45 @@ fn build_gawk(
     } else {
         return Err(StagexGawkError::Materialization("no pregenerated Gawk parser source was found".to_string()));
     };
-    objects.push(compile_gawk_source(request, source_root, &compiler, &common_args, parser, parser == "awktab.c")?);
+    objects.push(compile_gawk_source(&context, parser, parser == "awktab.c")?);
     let gawk = link_gawk(request, source_root, output_bin, &compiler, &objects)?;
     assert_eq!(objects.len(), GAWK_OBJECT_COUNT);
     assert!(gawk.is_file());
     Ok(gawk)
 }
 
+struct GawkCompileContext<'a> {
+    request: &'a GawkInventoryRequest<'a>,
+    source_root: &'a Path,
+    compiler: &'a Path,
+    common_args: &'a [String],
+}
+
 fn compile_gawk_source(
-    request: &GawkInventoryRequest<'_>,
-    source_root: &Path,
-    compiler: &Path,
-    common_args: &[String],
+    context: &GawkCompileContext<'_>,
     source: &str,
-    define_alloca: bool,
+    should_define_alloca: bool,
 ) -> Result<String, StagexGawkError> {
     let object = format!("{}.o", source.trim_end_matches(".c"));
     let mut args = vec!["-c".to_string()];
-    args.extend_from_slice(common_args);
-    if define_alloca {
+    args.extend_from_slice(context.common_args);
+    if should_define_alloca {
         args.push("-Dalloca=malloc".to_string());
     }
     args.push(source.to_string());
     args.push("-o".to_string());
     args.push(object.clone());
     crate::stagex_mes_lib::run_bounded_process(
-        compiler,
+        context.compiler,
         &args,
-        source_root,
+        context.source_root,
         &BTreeMap::<String, String>::new(),
-        &request.scratch_dir.join(format!("gawk-{}-compile.stderr.txt", source.trim_end_matches(".c"))),
+        &context
+            .request
+            .scratch_dir
+            .join(format!("gawk-{}-compile.stderr.txt", source.trim_end_matches(".c"))),
     )?;
-    let object_path = source_root.join(&object);
+    let object_path = context.source_root.join(&object);
     add_owner_read_write_mode(&object_path)?;
     validate_nonempty_artifact(&object_path, "Gawk object")?;
     assert_eq!(
@@ -723,7 +629,7 @@ fn compile_gawk_source(
             .unwrap_or(0),
         GAWK_OBJECT_OWNER_READ_WRITE_MASK
     );
-    assert!(source_root.join(source).is_file());
+    assert!(context.source_root.join(source).is_file());
     Ok(object)
 }
 
@@ -861,11 +767,13 @@ fn run_gawk_smoke(
         &args,
         smoke,
         &gawk_environment(),
-        &stdin_path,
-        GAWK_OBSERVATION_BYTES_MAX,
-        &stdout_path,
-        GAWK_OBSERVATION_BYTES_MAX,
-        &stderr_path,
+        &crate::stagex_mes_lib::BoundedStdinStdoutCapture {
+            stdin_path: &stdin_path,
+            stdin_bytes_max: GAWK_OBSERVATION_BYTES_MAX,
+            stdout_path: &stdout_path,
+            stdout_bytes_max: GAWK_OBSERVATION_BYTES_MAX,
+            stderr_path: &stderr_path,
+        },
     )?;
     assert!(stdout_path.is_file());
     assert!(stderr_path.is_file());
@@ -883,11 +791,13 @@ fn run_negative_smoke(gawk: &Path, smoke: &Path) -> Result<(PathBuf, i32), Stage
         &args,
         smoke,
         &gawk_environment(),
-        &stdin_path,
-        GAWK_OBSERVATION_BYTES_MAX,
-        &stdout_path,
-        GAWK_OBSERVATION_BYTES_MAX,
-        &stderr_path,
+        &crate::stagex_mes_lib::BoundedStdinStdoutCapture {
+            stdin_path: &stdin_path,
+            stdin_bytes_max: GAWK_OBSERVATION_BYTES_MAX,
+            stdout_path: &stdout_path,
+            stdout_bytes_max: GAWK_OBSERVATION_BYTES_MAX,
+            stderr_path: &stderr_path,
+        },
     )?;
     if exit_code == 0 {
         return Err(StagexGawkError::Materialization("invalid Gawk program unexpectedly succeeded".to_string()));
@@ -933,27 +843,11 @@ fn collect_outputs(
 }
 
 fn validate_expected_outputs(outputs: &[GawkOutputReport]) -> Result<(), StagexGawkError> {
-    if outputs.len() != GAWK_EXPECTED_OUTPUTS.len() {
-        return Err(StagexGawkError::Materialization(format!(
-            "expected {} Gawk outputs, observed {}",
-            GAWK_EXPECTED_OUTPUTS.len(),
-            outputs.len()
-        )));
-    }
-    for expected in GAWK_EXPECTED_OUTPUTS {
-        let observed = outputs.iter().find(|output| output.artifact_id == expected.artifact_id).ok_or_else(|| {
-            StagexGawkError::Materialization(format!("Gawk output is missing: {}", expected.artifact_id))
-        })?;
-        if observed.digest_blake3 != expected.digest_blake3 {
-            return Err(StagexGawkError::Materialization(format!(
-                "Gawk output {} BLAKE3 mismatch: expected {}, observed {}",
-                expected.artifact_id, expected.digest_blake3, observed.digest_blake3
-            )));
-        }
-    }
-    assert_eq!(outputs.len(), GAWK_EXPECTED_OUTPUTS.len());
-    assert!(outputs.iter().all(|output| output.digest_blake3.len() == BLAKE3_HEX_CHAR_COUNT));
-    Ok(())
+    crate::stagex_common::validate_expected_outputs(
+        outputs,
+        &GAWK_EXPECTED_OUTPUTS,
+        crate::stagex_common::ExpectedOutputsValidationSpec::fail_fast_blake3_hex("Gawk"),
+    )
 }
 
 fn output_report(artifact_id: &str, path: &Path) -> Result<GawkOutputReport, StagexGawkError> {
@@ -986,7 +880,7 @@ fn require_exact_bytes(path: &Path, expected: &[u8], label: &str) -> Result<(), 
             "{label} mismatch: expected {expected:?}, observed {observed:?}"
         )));
     }
-    assert_eq!(u64::try_from(observed.len()).unwrap_or(u64::MAX), metadata.len());
+    assert_eq!(u64::try_from(observed.len()), Ok(metadata.len()));
     assert_eq!(observed, expected);
     Ok(())
 }

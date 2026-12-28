@@ -24,11 +24,7 @@ const TCC_MUSL_POSITIVE_BINARY_BLAKE3: &str = "92ebe6be234ab289a07f5560ce0f25b1a
 const POSITIVE_SMOKE_SOURCE: &[u8] = b"int main(void) { return 0; }\n";
 const MALFORMED_SMOKE_SOURCE: &[u8] = b"int broken( {\n";
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct TccMuslExpectedOutput {
-    pub artifact_id: &'static str,
-    pub digest_blake3: &'static str,
-}
+pub(crate) type TccMuslExpectedOutput = crate::stagex_common::StagexExpectedOutput;
 
 pub(crate) const TCC_MUSL_EXPECTED_OUTPUTS: [TccMuslExpectedOutput; TCC_MUSL_OUTPUT_COUNT] = [
     TccMuslExpectedOutput {
@@ -53,13 +49,7 @@ pub(crate) const TCC_MUSL_EXPECTED_OUTPUTS: [TccMuslExpectedOutput; TCC_MUSL_OUT
     },
 ];
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub(crate) struct TccMuslOutputReport {
-    pub artifact_id: String,
-    pub path: PathBuf,
-    pub bytes_len: u64,
-    pub digest_blake3: String,
-}
+pub(crate) type TccMuslOutputReport = crate::stagex_common::StagexOutputReport;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub(crate) struct TccMuslInventoryReport {
@@ -82,46 +72,7 @@ pub(crate) struct TccMuslInventoryRequest<'a> {
     pub protected_exec_enforced: bool,
 }
 
-#[derive(Debug)]
-pub(crate) enum TccMuslError {
-    Materialization(String),
-    Runtime(crate::stagex_mes_lib::MesLibraryPlanError),
-}
-
-impl std::fmt::Display for TccMuslError {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Materialization(message) => write!(formatter, "musl-linked TinyCC materialization failed: {message}"),
-            Self::Runtime(error) => write!(formatter, "musl-linked TinyCC runtime failed: {error}"),
-        }
-    }
-}
-
-impl std::error::Error for TccMuslError {}
-
-impl From<crate::stagex_mes_lib::MesLibraryPlanError> for TccMuslError {
-    fn from(error: crate::stagex_mes_lib::MesLibraryPlanError) -> Self {
-        Self::Runtime(error)
-    }
-}
-
-impl From<crate::stagex_tinycc::TinyccError> for TccMuslError {
-    fn from(error: crate::stagex_tinycc::TinyccError) -> Self {
-        Self::Materialization(error.to_string())
-    }
-}
-
-impl From<crate::stagex_tinycc27::Tinycc27Error> for TccMuslError {
-    fn from(error: crate::stagex_tinycc27::Tinycc27Error) -> Self {
-        Self::Materialization(error.to_string())
-    }
-}
-
-impl From<crate::stagex_tcc_musl_prep::TccMuslPrepError> for TccMuslError {
-    fn from(error: crate::stagex_tcc_musl_prep::TccMuslPrepError) -> Self {
-        Self::Materialization(error.to_string())
-    }
-}
+pub(crate) type TccMuslError = crate::stagex_common::StagexRuntimeError;
 
 pub(crate) fn source_artifact_digests() -> [(&'static str, &'static str); 1] {
     [(TCC_MUSL_RECIPE_ARTIFACT_ID, TCC_MUSL_RECIPE_BLAKE3)]
@@ -362,43 +313,17 @@ fn run_smokes(
         &empty_env,
         &smoke.join("positive-link.stderr.txt"),
     )?;
-    require_expected_failure(
+    crate::stagex_common::require_expected_process_failure(
         compiler,
         &["-c", "-o", "malformed.o", "malformed.c"],
         &smoke,
         &smoke.join("malformed.stderr.txt"),
+        "musl-linked TinyCC accepted malformed source",
     )?;
     validate_nonempty_file(&object, "musl-linked TinyCC smoke object")?;
     validate_nonempty_file(&binary, "musl-linked TinyCC smoke binary")?;
     assert!(!smoke.join("malformed.o").exists());
     Ok((object, binary))
-}
-
-fn require_expected_failure(
-    compiler: &Path,
-    args: &[&str],
-    current_dir: &Path,
-    stderr_path: &Path,
-) -> Result<(), TccMuslError> {
-    match crate::stagex_mes_lib::run_bounded_process(
-        compiler,
-        args,
-        current_dir,
-        &BTreeMap::<String, String>::new(),
-        stderr_path,
-    ) {
-        Err(crate::stagex_mes_lib::MesLibraryPlanError::ProcessFailure {
-            exit_code: Some(exit_code),
-            stderr,
-            ..
-        }) if exit_code != 0 && !stderr.trim().is_empty() => {
-            assert_ne!(exit_code, 0);
-            assert!(!stderr.trim().is_empty());
-            Ok(())
-        }
-        Ok(()) => Err(TccMuslError::Materialization("musl-linked TinyCC accepted malformed source".to_string())),
-        Err(error) => Err(TccMuslError::Runtime(error)),
-    }
 }
 
 fn collect_outputs(
@@ -431,24 +356,11 @@ fn collect_outputs(
 }
 
 fn validate_expected_outputs(outputs: &[TccMuslOutputReport]) -> Result<(), TccMuslError> {
-    let mut mismatches = Vec::new();
-    for expected in TCC_MUSL_EXPECTED_OUTPUTS {
-        let output = outputs.iter().find(|output| output.artifact_id == expected.artifact_id).ok_or_else(|| {
-            TccMuslError::Materialization(format!("musl-linked TinyCC report lacks {}", expected.artifact_id))
-        })?;
-        if output.digest_blake3 != expected.digest_blake3 {
-            mismatches.push(format!("{}={}", expected.artifact_id, output.digest_blake3));
-        }
-    }
-    if !mismatches.is_empty() {
-        return Err(TccMuslError::Materialization(format!(
-            "musl-linked TinyCC output BLAKE3 mismatches: {}",
-            mismatches.join(",")
-        )));
-    }
-    assert_eq!(outputs.len(), TCC_MUSL_EXPECTED_OUTPUTS.len());
-    assert!(outputs.iter().all(|output| output.digest_blake3.len() == blake3::OUT_LEN * 2));
-    Ok(())
+    crate::stagex_common::validate_expected_outputs(
+        outputs,
+        &TCC_MUSL_EXPECTED_OUTPUTS,
+        crate::stagex_common::ExpectedOutputsValidationSpec::collect_report_lacks("musl-linked TinyCC"),
+    )
 }
 
 fn configured_source_digest_blake3() -> String {

@@ -1,28 +1,393 @@
 #![feature(register_tool)]
 #![register_tool(tigerstyle)]
-// crunch library crate -- re-exports for integration tests.
+// The attestation async dispatcher nests store futures beyond rustc's default query depth.
+#![recursion_limit = "256"]
+// crunch library crate -- CLI, domain modules, and re-exports for integration tests.
 
+mod ambient_env;
+mod artifact_cmd;
+mod aspen_mesh_cmd;
+mod ast_grep_evidence;
+mod attest_cmd;
 pub mod bootstrap;
 mod bootstrap_effect_port;
-#[allow(dead_code)]
+mod bootstrap_operation;
+mod bootstrap_parity;
+mod bootstrap_pin_cmd;
+mod bootstrap_source_root;
+mod bootstrap_validate;
+mod build_application;
+mod build_cmd;
 pub mod build_correctness;
+mod build_failure;
+mod build_interchange;
+mod build_log;
+mod build_observation;
+mod build_plan;
+mod build_report;
+mod build_singularity_cmd;
+pub mod ca_receipt_cmd;
+pub mod ca_root_cmd;
+mod cache_substitution;
+mod cairn_release_handoff;
+mod cargo_acquisition;
+mod cargo_build_bundle;
+mod cargo_build_bundle_cmd;
+mod cargo_free_self_build;
+mod cargo_import;
+mod cargo_import_cli;
+mod cargo_profile;
+mod cargo_profile_manifest;
+pub mod catalog_cmd;
+mod causal_trace_diagnostic;
+mod child_exec;
+mod cli;
+mod command_input;
+pub mod compat_shims;
+mod content_bound_requirement_evidence;
+pub mod devenv_bridge;
+pub mod devshell_realise;
+pub mod direnv_fast;
+#[cfg(test)]
+mod distributed_eval_assessment;
+mod early_native_row_receipt;
+mod early_native_row_receipt_shell;
 pub mod elf_dynamic_fixup_core;
 pub mod elf_dynamic_fixup_shell;
+mod elf_local_symbol_core;
+mod elf_local_symbol_shell;
 pub mod errors;
+pub mod eval_daemon_cmd;
+mod evaluation_cmd;
+mod evaluation_stream_output;
+mod evaluator_budget;
+mod expression_scratch;
+mod external_batch_dispatch;
+mod fast_daemon_cmd;
+mod filegen_cmd;
+mod final_native_row_receipt_shell;
+mod fix;
+pub mod flake_devshell_bridge;
+mod fleet_exec_cmd;
+mod foreign_derivation_import;
+mod foreign_executable_plan;
+mod foreign_graph_compiler;
+mod foreign_import_cmd;
+mod foreign_provenance_audit;
+mod foreign_realization;
+mod foreign_realization_receipt;
+mod foreign_realization_shell;
 pub mod fresh_clone_fixed_point;
+mod frontend_artifact_export;
+mod frontend_artifact_spec;
+mod frontend_artifact_store;
+mod full_source_provider;
+mod full_source_rust_binding;
+mod full_source_rust_binding_shell;
+mod function_address_binding_cmd;
+mod generated_file_check;
+mod generated_file_write;
+mod global_reproducibility_cmd;
+mod global_reproducibility_release;
+mod host_environment;
+pub mod iets_bridge;
+mod linux_rename;
+mod log_cmd;
+#[cfg(test)]
+mod machine_contract_producer_tests;
+mod mantlepkgs_adapter;
+mod mantlepkgs_cmd;
+mod mantlepkgs_minify_cmd;
+mod mantlepkgs_version_cmd;
+mod native_toolchain_closure;
+mod nickel_export;
+mod nickel_export_core_adapter;
+mod nix_accel_cmd;
+mod nix_daemon_client;
+mod nix_derivation_adapter;
+#[cfg(test)]
+mod nix_evidence_core;
+mod nix_free_demo_bundle;
+mod nix_free_demo_cmd;
+#[cfg(target_os = "linux")]
+mod nix_gateway;
+mod nix_index_midx;
+mod nix_onramp_cmd;
+mod nix_producer;
+mod nix_producer_shell;
+pub mod nixpkgs_adhoc;
 pub mod oci_projection;
+mod oci_projection_shell;
 pub mod oci_registry;
+mod oci_registry_shell;
+mod offline_cargo;
 pub mod operator_contract;
+mod operator_diagnostics;
+pub mod p2p_pool_offload;
+#[cfg(test)]
+mod picolibc_comparison;
+mod pin_import;
+mod portable_receipt;
+mod presentation;
+#[cfg(test)]
+mod preserves_release_carrier;
+#[cfg(test)]
+mod process_env;
+mod profile_cli;
+mod project_build;
+mod project_cmd;
+mod project_resolve;
+mod project_retention_fact;
+mod proof_clock_seccomp;
 pub mod protected_exec;
+// Seccomp policy helpers are Linux-only; non-Linux targets retain type definitions for parity.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub mod protected_exec_seccomp;
+mod provider_output_publication;
+mod realization_routing;
+mod rebuild_authority;
+mod release_attestation;
+mod release_capability;
+mod release_chapter_transport;
+mod release_cmd;
+#[cfg(test)]
+mod release_current_pointer;
+mod release_evidence;
+mod release_nix_witness;
+mod release_publication;
+mod release_reproducibility;
+mod release_source;
+mod release_tree_copy;
+mod remote_attempt_log_store;
+// Remote build messages retain complete protocol payloads; boxing would change established internal
+// handoff shapes.
+mod remote_build;
+mod remote_credential_state;
 pub mod remote_credentials;
+mod remote_failure_debug;
+mod remote_failure_replay_identity;
+mod remote_farm_config;
 pub mod remote_nominal;
+mod remote_service_secrets;
+mod remote_telemetry_export;
+mod remote_test_interruption;
+mod remote_trace_context;
+mod remote_transfer;
+mod run_binary_selection;
+mod rust_bootstrap_patch_plan;
+mod rust_cache_build_script_pe_cmd;
+mod rust_cache_cas_cmd;
+pub mod rust_cache_fleet;
+// Rust-plan compatibility receipts expose wide Cargo-shaped adapters and preserve detailed typed
+// failures.
+mod rust_plan;
+mod rust_plan_execution;
+// Source-provider receipts retain full stage payloads and detailed fail-closed errors across the
+// shell boundary.
+mod rust_source_provider;
+mod rust_source_provider_scratch;
+#[cfg(test)]
+mod rustc_dev_guide;
+mod self_build;
+mod semantic_graph;
+mod semantic_graph_cmd;
+mod shared_rust_signing_key;
+mod shell_cmd;
+pub mod shell_profile_pin;
 pub mod signing_key;
+pub mod snix_eval_bridge;
 mod source_built_fixed_point;
 mod source_built_fixed_point_action_trust;
-#[cfg(test)]
+mod source_built_fixed_point_dev_cache;
+mod source_built_fixed_point_mantle_actions;
+mod source_built_fixed_point_native_actions;
 mod source_built_fixed_point_planning;
+mod source_built_fixed_point_receipt;
+mod source_built_fixed_point_resume;
+mod source_built_fixed_point_resume_bundle;
+mod source_built_fixed_point_rust_actions;
+mod source_built_fixed_point_shell;
+mod source_built_fixed_point_stagex_actions;
+pub mod source_built_fixed_point_stagex_adoption;
 pub mod source_built_fixed_point_trust_report;
 pub mod source_built_fixed_point_verifier_self_test;
+mod source_built_mantle_programs;
+mod source_built_native_programs;
+mod source_built_program_authoring;
+mod source_built_recipe;
+mod source_built_recipe_exec;
+mod source_built_rust_programs;
+mod source_built_stagex_programs;
+mod source_bundle;
+mod source_observation;
+mod source_root_capability;
+mod source_root_manifest;
+mod source_root_provider;
+mod source_root_provider_flow;
+mod source_toolchain_closure;
+mod stagex_archive_core;
+mod stagex_bash;
+mod stagex_bash_full;
+mod stagex_binutils;
+mod stagex_bison;
+mod stagex_bzip2;
+mod stagex_common;
+mod stagex_coreutils;
+mod stagex_diffutils;
+mod stagex_flex;
+mod stagex_gawk;
+mod stagex_gnu_patch;
+mod stagex_grep;
+mod stagex_gzip;
+mod stagex_m4;
+mod stagex_make;
+mod stagex_mes;
+mod stagex_mes_lib;
+mod stagex_mes_sources;
+mod stagex_musl;
+mod stagex_musl_native;
+mod stagex_oyacc;
+mod stagex_patch;
+mod stagex_provider;
+mod stagex_sed;
+mod stagex_sources;
+mod stagex_stage0;
+mod stagex_stage0_full;
+mod stagex_tar;
+mod stagex_tcc_musl;
+mod stagex_tcc_musl_prep;
+mod stagex_tcc_musl_v2;
+mod stagex_tcc_selfhost;
+mod stagex_tinycc;
+mod stagex_tinycc27;
+mod stagex_transition;
+pub mod stale_fuse_reaper;
+mod store_cmd;
+pub mod store_delta_cmd;
+mod structured_refactor;
+mod test_cli;
+mod test_sentinel;
+mod transcript_cmd;
+mod trusted_keys;
+mod ucan_cmd;
 pub mod user_profile_cmd;
+#[cfg(test)]
+mod vendor_source_manifest;
+mod verification_gauntlet_cmd;
+mod wasm_component_cmd;
+mod witness_handoff;
+mod witness_rebuild;
+
+#[cfg(test)]
+pub(crate) use cli::Args;
+pub(crate) use cli::ArtifactAction;
+pub(crate) use cli::AttestAction;
+pub(crate) use cli::AttestPolicyProfileArg;
+pub(crate) use cli::AttestVerifyAction;
+#[cfg(test)]
+pub(crate) use cli::BUILD_JSON_REPORT_SCHEMA;
+pub(crate) use cli::BuildOutputMode;
+pub(crate) use cli::BuildProjectExprRequest;
+#[cfg(test)]
+pub(crate) use cli::Command;
+pub(crate) use cli::EXPECTED_RUN_OUTCOME_COUNT;
+pub(crate) use cli::FilegenCommandAction;
+pub(crate) use cli::GauntletReportKind;
+pub(crate) use cli::PreparedRemoteDispatch;
+pub(crate) use cli::ReceiptAction;
+pub(crate) use cli::ReceiptBundleAction;
+pub(crate) use cli::ReleaseAction;
+pub(crate) use cli::ReleaseGauntletAction;
+pub(crate) use cli::ReleaseTransportAction;
+pub(crate) use cli::RemoteAction;
+pub(crate) use cli::RemoteBuildSelection;
+pub(crate) use cli::RemoteBuildSelectionInput;
+pub(crate) use cli::RemoteDispatchExecutionInput;
+pub(crate) use cli::RemoteDispatchPreparationInput;
+pub(crate) use cli::RemoteFailureDebugAction;
+pub(crate) use cli::RemotePoolAction;
+pub(crate) use cli::RemoteServeBinding;
+pub(crate) use cli::RemoteServeExecutor;
+pub(crate) use cli::RemoteTicketAction;
+pub(crate) use cli::RunContext;
+pub(crate) use cli::RustPlanExecutionMode;
+pub(crate) use cli::RustPlanExecutionRequest;
+pub(crate) use cli::SourceAction;
+pub(crate) use cli::SourceBundleAction;
+pub(crate) use cli::StoreAction;
+pub(crate) use cli::StoreArchiveAction;
+pub(crate) use cli::StoreArchiveFormat;
+pub(crate) use cli::StoreCompositionAction;
+pub(crate) use cli::WasmComponentAction;
+pub(crate) use cli::build_project_expr;
+pub(crate) use cli::configure_remote_dispatch_diagnostics;
+pub(crate) use cli::current_dir_or_error;
+pub(crate) use cli::empty_remote_telemetry_buffer;
+pub(crate) use cli::execute_remote_dispatch;
+pub use cli::main as cli_main;
+pub(crate) use cli::name_to_build_target;
+pub(crate) use cli::open_remote_dispatch_store;
+pub(crate) use cli::prepare_remote_dispatch;
+pub(crate) use cli::remote_build_selection;
+pub(crate) use cli::remote_client_build_json_report;
+pub(crate) use cli::run_remote_live_command;
+pub(crate) use cli::source_root_provider_store_name;
+pub(crate) use cli::standard_remote_transfer_policy;
+pub(crate) use cli::unix_time_now_s;
+pub use errors::RunError;
+
+/// Returns `true` iff `value` is a canonical 64-character lowercase hexadecimal digest.
+pub(crate) fn is_lower_hex_64(value: &str) -> bool {
+    crunch_store::is_canonical_blake3_hex(value)
+}
+
+pub mod adopt;
+#[cfg(target_os = "linux")]
+pub mod bao_range_fuse;
+pub mod binary_provenance_verify;
+pub mod blake3_chunk_cas;
+pub mod blake3_fast;
+pub mod blake3_merkle_dir;
+pub mod blake3_merkle_sync;
+pub mod blake3_primitives;
+pub mod blake3_sha256_bridge;
+pub mod ca_hyperstore_cmd;
+pub mod ca_store_cmd;
+pub mod ca_tree_cmd;
+pub mod cargo_full_executor;
+pub mod cargo_lock_lowering;
+pub mod cas_test_runner;
+pub mod closure_graduate;
+pub mod closure_minify;
+pub mod composefs_store;
+pub mod cpp_abi_pipeline;
+pub mod debug_sandbox;
+pub mod elf_abi_cutoff;
+pub mod elf_provenance;
+pub mod elf_relocate;
+pub mod elf_shrinkwrap;
+pub mod fleet_action_gossip;
+pub mod graph_query_ide;
+pub mod hybrid_exec;
+pub mod macho_pe_abi_cutoff;
+pub mod mantle_ux;
+pub mod mantled_daemon;
+pub mod mantlepkgs_abi_hotswap;
+pub mod mantlepkgs_catalog_index;
+pub mod mantlepkgs_microarch;
+pub mod mantlepkgs_supply_chain;
+pub mod nickel_fast_eval;
+pub mod nix_grpc_builder;
+pub mod nix_index_db;
+#[cfg(target_os = "linux")]
+pub mod omnibin_fuse;
+pub mod polyglot_dag;
+pub mod rust_pipelining;
+pub mod sandbox_profile_hash;
+pub mod store_relocate;
+pub mod storeld_codegen;
+pub mod ux_diagnostics;
+pub mod ux_packages;
+pub mod ux_setup_status;
+#[cfg(target_os = "linux")]
+pub mod zero_mat_fuse;

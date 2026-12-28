@@ -7,7 +7,6 @@ use crunch_release_core::AST_GREP_STRUCTURAL_CLAIM_SCOPE;
 use crunch_release_core::AST_GREP_STRUCTURAL_EVIDENCE_SCHEMA;
 use crunch_release_core::DeterministicBuildProofReceipt;
 use crunch_release_core::DeterministicSandboxIsolationEvidence;
-use crunch_release_core::KaniSolverIdentity;
 use crunch_release_core::ReleaseVerificationDecision;
 use crunch_release_core::ReleaseVerificationFact;
 use crunch_release_core::ReleaseVerificationFacts;
@@ -113,22 +112,22 @@ pub(crate) fn cmd_release(
     // filesystem, process, or transport capability.
     crate::command_input::admit_release_action_or_block(&action)?;
     match action {
-        crate::ReleaseAction::Create { .. } => cmd_release_create(context, release_create_command(action)?),
-        crate::ReleaseAction::Verify { .. } => {
+        crate::ReleaseAction::Create(_) => cmd_release_create(context, release_create_command(action)?),
+        crate::ReleaseAction::Verify(_) => {
             cmd_release_verify(release_verify_request(action, current_dir)?, context.is_json_output)
         }
         crate::ReleaseAction::Transport { action } => cmd_release_transport_action(action, context.is_json_output),
-        crate::ReleaseAction::Reproduce { .. } => cmd_release_reproduce(context, release_reproduce_command(action)?),
+        crate::ReleaseAction::Reproduce(_) => cmd_release_reproduce(context, release_reproduce_command(action)?),
         crate::ReleaseAction::FunctionAddressBind { .. } => cmd_release_function_address_action(action, context),
         crate::ReleaseAction::GlobalReproducibility { .. } => cmd_global_reproducibility_action(action, context),
         crate::ReleaseAction::GlobalReproducibilityEvidence { .. } => {
             cmd_global_reproducibility_evidence_action(action, context)
         }
         crate::ReleaseAction::Gauntlet { action } => cmd_release_gauntlet_action(action, context),
-        crate::ReleaseAction::NixWitness { .. } => cmd_release_nix_witness_action(action, context),
+        crate::ReleaseAction::NixWitness(_) => cmd_release_nix_witness_action(action, context),
         crate::ReleaseAction::Attest { .. } => cmd_release_attest_action(action, context),
         crate::ReleaseAction::WitnessExport { .. } => cmd_release_witness_export_action(action, context),
-        crate::ReleaseAction::WitnessRebuild { .. } => {
+        crate::ReleaseAction::WitnessRebuild(_) => {
             cmd_release_witness_rebuild(context, release_witness_rebuild_command(action)?)
         }
     }
@@ -157,13 +156,11 @@ fn cmd_release_gauntlet_action(
                 } else {
                     EffectKind::ReadFiles
                 };
-                let observed = release_observation(
+                let observed = succeeded_release_observation(
                     kind,
                     authority,
                     facts.output_path,
                     EffectMeasure::Bytes(facts.output_bytes),
-                    ObservationStatus::Succeeded,
-                    None,
                 );
                 match classify_release_operation(&plan, &[observed]) {
                     ApplicationOutcome::Completed => Ok(()),
@@ -178,9 +175,9 @@ fn cmd_release_gauntlet_action(
         Err(capability) => {
             let failed = failed_release_observation(&plan.effects.effects[0], capability.code);
             match classify_release_operation(&plan, &[failed]) {
-                ApplicationOutcome::Failed { .. } => {
-                    Err(port.original_failure.expect("the failed gauntlet port retained its original error"))
-                }
+                ApplicationOutcome::Failed { .. } => Err(port.original_failure.unwrap_or_else(|| {
+                    RunError::Internal("failed gauntlet port did not retain its original error".to_string())
+                })),
                 other => Err(RunError::Internal(format!("gauntlet failure contradicted its plan: {other:?}"))),
             }
         }
@@ -207,7 +204,9 @@ where F: FnOnce() -> Result<T, RunError>
     type Output = T;
 
     fn execute(&mut self) -> Result<T, CapabilityError> {
-        let operation = self.operation.take().expect("one release plan calls its port once");
+        let Some(operation) = self.operation.take() else {
+            return Err(CapabilityError::new("release-adapter-reused", "release effect port executed more than once"));
+        };
         match operation() {
             Ok(output) => Ok(output),
             Err(error) => {
@@ -235,22 +234,24 @@ fn release_plan(
         .map_err(|error| RunError::Internal(format!("release effect plan rejected: {}", error.code())))
 }
 
-fn release_observation(
+fn succeeded_release_observation(
     operation: ReleaseEffectOperation,
     kind: EffectKind,
     output: Option<&Path>,
     usage: EffectMeasure,
-    status: ObservationStatus,
-    code: Option<&str>,
 ) -> Observation {
     Observation {
         effect_id: EffectId(String::from(operation.identity())),
         kind,
-        status,
+        status: ObservationStatus::Succeeded,
         output: output.map_or(EffectOutput::None, |path| EffectOutput::Identity(path.to_string_lossy().into_owned())),
         usage,
-        diagnostics_code: code.map(String::from),
+        diagnostics_code: None,
     }
+}
+
+fn observed_item_count(count: usize, label: &str) -> Result<u32, RunError> {
+    u32::try_from(count).map_err(|_| RunError::Internal(format!("{label} count exceeded u32 range: {count}")))
 }
 
 fn zero_release_usage(limit: EffectMeasure) -> EffectMeasure {
@@ -332,9 +333,9 @@ where
             let observed = failed_release_observation(effect, capability.code);
             let outcome = classify_release_operation(plan, &[observed]);
             match outcome {
-                ApplicationOutcome::Failed { .. } => {
-                    Err(port.original_failure.expect("the failed port retained its original CLI error"))
-                }
+                ApplicationOutcome::Failed { .. } => Err(port.original_failure.unwrap_or_else(|| {
+                    RunError::Internal("failed release port did not retain its original CLI error".to_string())
+                })),
                 other => Err(RunError::Internal(format!("release port failure contradicted plan: {other:?}"))),
             }
         }
@@ -350,13 +351,12 @@ fn read_verified_release_manifest(
         || verify_release_evidence_bundle(bundle_dir),
         |manifest| {
             observed_release_file_bytes(&bundle_dir.join("manifest.json"))?;
-            Ok(release_observation(
+            let binary_count = observed_item_count(manifest.binaries.len(), "release manifest binaries")?;
+            Ok(succeeded_release_observation(
                 operation,
                 EffectKind::ReadFiles,
                 Some(bundle_dir),
-                EffectMeasure::Items(u32::try_from(manifest.binaries.len()).unwrap_or(u32::MAX)),
-                ObservationStatus::Succeeded,
-                None,
+                EffectMeasure::Items(binary_count),
             ))
         },
     )?;
@@ -384,78 +384,78 @@ fn observed_release_directory(path: &Path) -> Result<(), RunError> {
 fn cmd_release_transport_action(action: crate::ReleaseTransportAction, is_json_output: bool) -> Result<(), RunError> {
     match action {
         crate::ReleaseTransportAction::Pack { bundle_dir, to } => {
-            let kind = ReleaseEffectOperation::TransportPack;
-            let plan = release_plan(
-                kind,
-                Some(&to),
-                EffectMeasure::Items(crunch_release_core::CHAPTER_TRANSPORT_MAX_MEMBERS_COUNT),
-            )?;
-            let (outcome, _) = execute_release_operation(
-                &plan,
-                || crate::release_chapter_transport::pack_release_transport(&bundle_dir, &to),
-                |outcome| {
-                    observed_release_directory(&outcome.transport_dir)?;
-                    Ok(release_observation(
-                        kind,
-                        EffectKind::WriteFiles,
-                        Some(&outcome.transport_dir),
-                        EffectMeasure::Items(outcome.receipt.member_count),
-                        ObservationStatus::Succeeded,
-                        None,
-                    ))
-                },
-            )?;
-            render_release_transport_output(&outcome, is_json_output, "packed")
+            cmd_release_transport_pack(&bundle_dir, &to, is_json_output)
         }
         crate::ReleaseTransportAction::Inspect { transport_dir } => {
-            let kind = ReleaseEffectOperation::TransportInspect;
-            let plan = release_plan(
-                kind,
-                Some(&transport_dir),
-                EffectMeasure::Items(crunch_release_core::CHAPTER_TRANSPORT_MAX_MEMBERS_COUNT),
-            )?;
-            let (inspection, _) = execute_release_operation(
-                &plan,
-                || crate::release_chapter_transport::inspect_release_transport(&transport_dir),
-                |inspection| {
-                    observed_release_directory(&inspection.transport_dir)?;
-                    Ok(release_observation(
-                        kind,
-                        EffectKind::ReadFiles,
-                        Some(&inspection.transport_dir),
-                        EffectMeasure::Items(inspection.receipt.member_count),
-                        ObservationStatus::Succeeded,
-                        None,
-                    ))
-                },
-            )?;
-            render_release_transport_output(&inspection, is_json_output, "valid")
+            cmd_release_transport_inspect(&transport_dir, is_json_output)
         }
         crate::ReleaseTransportAction::Unpack { transport_dir, to } => {
-            let kind = ReleaseEffectOperation::TransportUnpack;
-            let plan = release_plan(
-                kind,
-                Some(&to),
-                EffectMeasure::Items(crunch_release_core::CHAPTER_TRANSPORT_MAX_MEMBERS_COUNT),
-            )?;
-            let (outcome, _) = execute_release_operation(
-                &plan,
-                || crate::release_chapter_transport::unpack_release_transport(&transport_dir, &to),
-                |outcome| {
-                    observed_release_directory(&outcome.destination_dir)?;
-                    Ok(release_observation(
-                        kind,
-                        EffectKind::WriteFiles,
-                        Some(&outcome.destination_dir),
-                        EffectMeasure::Items(outcome.member_count),
-                        ObservationStatus::Succeeded,
-                        None,
-                    ))
-                },
-            )?;
-            render_release_transport_output(&outcome, is_json_output, "unpacked")
+            cmd_release_transport_unpack(&transport_dir, &to, is_json_output)
         }
     }
+}
+
+fn cmd_release_transport_pack(bundle_dir: &Path, to: &Path, is_json_output: bool) -> Result<(), RunError> {
+    let kind = ReleaseEffectOperation::TransportPack;
+    let plan =
+        release_plan(kind, Some(to), EffectMeasure::Items(crunch_release_core::CHAPTER_TRANSPORT_MAX_MEMBERS_COUNT))?;
+    let (outcome, _) = execute_release_operation(
+        &plan,
+        || crate::release_chapter_transport::pack_release_transport(bundle_dir, to),
+        |outcome| {
+            observed_release_directory(&outcome.transport_dir)?;
+            Ok(succeeded_release_observation(
+                kind,
+                EffectKind::WriteFiles,
+                Some(&outcome.transport_dir),
+                EffectMeasure::Items(outcome.receipt.member_count),
+            ))
+        },
+    )?;
+    render_release_transport_output(&outcome, is_json_output, "packed")
+}
+
+fn cmd_release_transport_inspect(transport_dir: &Path, is_json_output: bool) -> Result<(), RunError> {
+    let kind = ReleaseEffectOperation::TransportInspect;
+    let plan = release_plan(
+        kind,
+        Some(transport_dir),
+        EffectMeasure::Items(crunch_release_core::CHAPTER_TRANSPORT_MAX_MEMBERS_COUNT),
+    )?;
+    let (inspection, _) = execute_release_operation(
+        &plan,
+        || crate::release_chapter_transport::inspect_release_transport(transport_dir),
+        |inspection| {
+            observed_release_directory(&inspection.transport_dir)?;
+            Ok(succeeded_release_observation(
+                kind,
+                EffectKind::ReadFiles,
+                Some(&inspection.transport_dir),
+                EffectMeasure::Items(inspection.receipt.member_count),
+            ))
+        },
+    )?;
+    render_release_transport_output(&inspection, is_json_output, "valid")
+}
+
+fn cmd_release_transport_unpack(transport_dir: &Path, to: &Path, is_json_output: bool) -> Result<(), RunError> {
+    let kind = ReleaseEffectOperation::TransportUnpack;
+    let plan =
+        release_plan(kind, Some(to), EffectMeasure::Items(crunch_release_core::CHAPTER_TRANSPORT_MAX_MEMBERS_COUNT))?;
+    let (outcome, _) = execute_release_operation(
+        &plan,
+        || crate::release_chapter_transport::unpack_release_transport(transport_dir, to),
+        |outcome| {
+            observed_release_directory(&outcome.destination_dir)?;
+            Ok(succeeded_release_observation(
+                kind,
+                EffectKind::WriteFiles,
+                Some(&outcome.destination_dir),
+                EffectMeasure::Items(outcome.member_count),
+            ))
+        },
+    )?;
+    render_release_transport_output(&outcome, is_json_output, "unpacked")
 }
 
 fn render_release_transport_output<T: serde::Serialize>(
@@ -513,16 +513,16 @@ fn cmd_release_function_address_action(
         },
         |output| {
             let bytes = observed_release_file_bytes(&output.receipt_path)?;
-            if bytes != u64::try_from(output.canonical_bytes.len()).unwrap_or(u64::MAX) {
+            let expected_bytes = u64::try_from(output.canonical_bytes.len())
+                .map_err(|_| RunError::Internal("function-address receipt size exceeded u64 range".to_string()))?;
+            if bytes != expected_bytes {
                 return Err(RunError::Internal("function-address receipt read-back size differs".to_string()));
             }
-            Ok(release_observation(
+            Ok(succeeded_release_observation(
                 kind,
                 EffectKind::WriteFiles,
                 Some(&output.receipt_path),
                 EffectMeasure::Bytes(bytes),
-                ObservationStatus::Succeeded,
-                None,
             ))
         },
     )?;
@@ -567,14 +567,7 @@ fn cmd_global_reproducibility_action(
             } else {
                 EffectKind::ReadFiles
             };
-            Ok(release_observation(
-                kind,
-                authority,
-                output.report_path.as_deref(),
-                usage,
-                ObservationStatus::Succeeded,
-                None,
-            ))
+            Ok(succeeded_release_observation(kind, authority, output.report_path.as_deref(), usage))
         },
     )?;
     render_global_reproducibility(&output, context.is_json_output)
@@ -615,13 +608,11 @@ fn cmd_global_reproducibility_evidence_action(
         },
         |output| {
             let bytes = observed_release_file_bytes(&output.evidence_path)?;
-            Ok(release_observation(
+            Ok(succeeded_release_observation(
                 kind,
                 EffectKind::WriteFiles,
                 Some(&output.evidence_path),
                 EffectMeasure::Bytes(bytes),
-                ObservationStatus::Succeeded,
-                None,
             ))
         },
     )?;
@@ -665,97 +656,15 @@ fn cmd_release_witness_export_action(
 }
 
 fn release_create_command(action: crate::ReleaseAction) -> Result<ReleaseCreateCommand, RunError> {
-    let crate::ReleaseAction::Create {
-        release_id,
-        bundle_dir,
-        binary,
-        proof_bundle,
-        provider_fixed_point_proof,
-        reproducibility_report,
-        source_acquisition_url,
-        source_observation,
-        git_source_url,
-        git_source_commit,
-        git_source_ref,
-        git_source_tag,
-        cairn_handoff,
-        external_evidence,
-        external_evidence_role,
-        external_evidence_schema,
-        external_evidence_claim_scope,
-        external_evidence_non_claim,
-        kani_toolchain_evidence,
-        stack_provenance_sidecar,
-        stack_provenance_valence_receipt,
-        stack_provenance_binary,
-        requirement_evidence_root,
-        requirement_evidence_input,
-        workflow_command,
-        workflow_version,
-    } = action
-    else {
+    let crate::ReleaseAction::Create(args) = action else {
         return Err(RunError::Internal("expected release create action".to_string()));
     };
-    debug_assert!(binary.capacity() >= binary.len());
-    debug_assert!(external_evidence.capacity() >= external_evidence.len());
-    Ok(ReleaseCreateCommand {
-        release_id,
-        bundle_dir,
-        binary,
-        proof_bundle,
-        provider_fixed_point_proof,
-        reproducibility_report,
-        source_acquisition_url,
-        source_observation,
-        git_source_url,
-        git_source_commit,
-        git_source_ref,
-        git_source_tag,
-        cairn_handoff,
-        external_evidence,
-        external_evidence_role,
-        external_evidence_schema,
-        external_evidence_claim_scope,
-        external_evidence_non_claim,
-        kani_toolchain_evidence,
-        stack_provenance_sidecar,
-        stack_provenance_valence_receipt,
-        stack_provenance_binary,
-        requirement_evidence_root,
-        requirement_evidence_input,
-        workflow_command,
-        workflow_version,
-    })
+    debug_assert!(args.binary.capacity() >= args.binary.len());
+    debug_assert!(args.external_evidence.capacity() >= args.external_evidence.len());
+    Ok(*args)
 }
 
-struct ReleaseCreateCommand {
-    release_id: String,
-    bundle_dir: Option<PathBuf>,
-    binary: Vec<PathBuf>,
-    proof_bundle: PathBuf,
-    provider_fixed_point_proof: Option<PathBuf>,
-    reproducibility_report: Option<PathBuf>,
-    source_acquisition_url: Option<String>,
-    source_observation: Option<PathBuf>,
-    git_source_url: Option<String>,
-    git_source_commit: Option<String>,
-    git_source_ref: Option<String>,
-    git_source_tag: Option<String>,
-    cairn_handoff: Option<PathBuf>,
-    external_evidence: Vec<PathBuf>,
-    external_evidence_role: Vec<String>,
-    external_evidence_schema: Vec<String>,
-    external_evidence_claim_scope: Vec<String>,
-    external_evidence_non_claim: Vec<String>,
-    kani_toolchain_evidence: Vec<PathBuf>,
-    stack_provenance_sidecar: Option<PathBuf>,
-    stack_provenance_valence_receipt: Option<PathBuf>,
-    stack_provenance_binary: Option<PathBuf>,
-    requirement_evidence_root: Option<PathBuf>,
-    requirement_evidence_input: Option<String>,
-    workflow_command: String,
-    workflow_version: String,
-}
+type ReleaseCreateCommand = crate::cli::ReleaseCreateArgs;
 
 fn cmd_release_create(context: ReleaseCommandContext<'_>, command: ReleaseCreateCommand) -> Result<(), RunError> {
     let kind = ReleaseEffectOperation::Create;
@@ -771,13 +680,12 @@ fn cmd_release_create(context: ReleaseCommandContext<'_>, command: ReleaseCreate
         |(prepared, manifest)| {
             observed_release_directory(&prepared.request.bundle_dir)?;
             observed_release_file_bytes(&prepared.request.bundle_dir.join("manifest.json"))?;
-            Ok(release_observation(
+            let binary_count = observed_item_count(manifest.binaries.len(), "created release binaries")?;
+            Ok(succeeded_release_observation(
                 kind,
                 EffectKind::WriteFiles,
                 Some(&prepared.request.bundle_dir),
-                EffectMeasure::Items(u32::try_from(manifest.binaries.len()).unwrap_or(u32::MAX)),
-                ObservationStatus::Succeeded,
-                None,
+                EffectMeasure::Items(binary_count),
             ))
         },
     )?;
@@ -1064,17 +972,22 @@ fn ast_grep_attachment_marker_present(request: &ExternalEvidenceCreateRequest) -
     request.claim_scope == AST_GREP_STRUCTURAL_CLAIM_SCOPE
 }
 
-#[derive(Debug, serde::Deserialize)]
-struct KaniToolchainEvidenceFile {
-    receipt_role: String,
-    kani_version: String,
-    rust_toolchain: String,
-    cbmc_version: String,
-    solver: KaniSolverIdentity,
-    invocation_wrapper: String,
-    closure_identity_blake3: String,
-    expected_closure_identity_blake3: String,
-    non_claims: Vec<String>,
+fn parse_kani_toolchain_evidence_file(bytes: &[u8]) -> Result<KaniToolchainEvidenceCreateRequest, serde_json::Error> {
+    let mut map: serde_json::Map<String, serde_json::Value> = serde_json::from_slice(bytes)?;
+    let mut take = |field: &'static str| -> Result<serde_json::Value, serde_json::Error> {
+        map.remove(field).ok_or_else(|| serde::de::Error::missing_field(field))
+    };
+    Ok(KaniToolchainEvidenceCreateRequest {
+        receipt_role: serde_json::from_value(take("receipt_role")?)?,
+        kani_version: serde_json::from_value(take("kani_version")?)?,
+        rust_toolchain: serde_json::from_value(take("rust_toolchain")?)?,
+        cbmc_version: serde_json::from_value(take("cbmc_version")?)?,
+        solver: serde_json::from_value(take("solver")?)?,
+        invocation_wrapper: serde_json::from_value(take("invocation_wrapper")?)?,
+        closure_identity_blake3: serde_json::from_value(take("closure_identity_blake3")?)?,
+        expected_closure_identity_blake3: serde_json::from_value(take("expected_closure_identity_blake3")?)?,
+        non_claims: serde_json::from_value(take("non_claims")?)?,
+    })
 }
 
 fn release_create_stack_provenance(
@@ -1109,19 +1022,9 @@ fn release_create_kani_toolchain_evidence(
         let resolved = resolve_input_path(current_dir, path);
         let bytes = std::fs::read(&resolved)
             .map_err(|error| RunError::Internal(format!("reading {}: {error}", resolved.display())))?;
-        let file: KaniToolchainEvidenceFile = serde_json::from_slice(&bytes)
+        let record = parse_kani_toolchain_evidence_file(&bytes)
             .map_err(|error| RunError::Internal(format!("parsing {}: {error}", resolved.display())))?;
-        records.push(KaniToolchainEvidenceCreateRequest {
-            receipt_role: file.receipt_role,
-            kani_version: file.kani_version,
-            rust_toolchain: file.rust_toolchain,
-            cbmc_version: file.cbmc_version,
-            solver: file.solver,
-            invocation_wrapper: file.invocation_wrapper,
-            closure_identity_blake3: file.closure_identity_blake3,
-            expected_closure_identity_blake3: file.expected_closure_identity_blake3,
-            non_claims: file.non_claims,
-        });
+        records.push(record);
     }
     debug_assert_eq!(records.len(), evidence_path_count);
     debug_assert!(records.capacity() >= records.len());
@@ -1181,7 +1084,10 @@ struct ReleaseVerifyEvaluation {
 }
 
 fn release_verify_request(action: crate::ReleaseAction, current_dir: &Path) -> Result<ReleaseVerifyRequest, RunError> {
-    let crate::ReleaseAction::Verify {
+    let crate::ReleaseAction::Verify(args) = action else {
+        return Err(RunError::Internal("expected release verify action".to_string()));
+    };
+    let crate::cli::ReleaseVerifyArgs {
         bundle_dir,
         require_reproducible,
         require_stagex_no_quorum,
@@ -1196,10 +1102,7 @@ fn release_verify_request(action: crate::ReleaseAction, current_dir: &Path) -> R
         requirement_coverage,
         source_review_policy,
         require_source_review,
-    } = action
-    else {
-        return Err(RunError::Internal("expected release verify action".to_string()));
-    };
+    } = *args;
     debug_assert!(require_external_evidence_role.capacity() >= require_external_evidence_role.len());
     debug_assert!(release_profile.capacity() >= release_profile.len());
     Ok(ReleaseVerifyRequest {
@@ -1230,18 +1133,18 @@ fn cmd_release_verify(request: ReleaseVerifyRequest, is_json_output: bool) -> Re
         || evaluate_release_verification(request),
         |evaluation| {
             observed_release_file_bytes(&evaluation.resolved_bundle_dir.join("manifest.json"))?;
-            Ok(release_observation(
+            let binary_count = observed_item_count(evaluation.manifest.binaries.len(), "verified release binaries")?;
+            let mut observation = succeeded_release_observation(
                 kind,
                 EffectKind::ReadFiles,
                 Some(&evaluation.resolved_bundle_dir),
-                EffectMeasure::Items(u32::try_from(evaluation.manifest.binaries.len()).unwrap_or(u32::MAX)),
-                if evaluation.decision.valid {
-                    ObservationStatus::Succeeded
-                } else {
-                    ObservationStatus::Failed
-                },
-                (!evaluation.decision.valid).then_some(RELEASE_VERIFY_INVALID_CODE),
-            ))
+                EffectMeasure::Items(binary_count),
+            );
+            if !evaluation.decision.valid {
+                observation.status = ObservationStatus::Failed;
+                observation.diagnostics_code = Some(String::from(RELEASE_VERIFY_INVALID_CODE));
+            }
+            Ok(observation)
         },
     )?;
     let is_valid = outcome == ApplicationOutcome::Completed;
@@ -1255,6 +1158,56 @@ fn cmd_release_verify(request: ReleaseVerifyRequest, is_json_output: bool) -> Re
 
 /// Diagnostic code for a verification decision that is not valid.
 const RELEASE_VERIFY_INVALID_CODE: &str = "release-verify-decision-invalid";
+
+struct ReleaseBundlePolicyEvaluation {
+    manifest: crate::release_evidence::ReleaseEvidenceManifest,
+    effective_stack_mode: crunch_release_core::ReleaseEvidenceMode,
+    stack_provenance_result: crunch_release_core::StackProvenanceReleaseVerification,
+    content_bound_requirement_result: crunch_release_core::ContentBoundRequirementVerificationV1,
+    cairn_handoff_result: crunch_release_core::CairnHandoffReleaseVerification,
+}
+
+fn evaluate_release_bundle_policies(
+    manifest: crate::release_evidence::ReleaseEvidenceManifest,
+    request: &ReleaseVerifyRequest,
+    is_onix_release: bool,
+) -> Result<ReleaseBundlePolicyEvaluation, RunError> {
+    let effective_stack_mode = crunch_release_core::stack_provenance_mode_for_release_profile(
+        request.release_profile.clone(),
+        request.stack_provenance_mode.clone(),
+    )
+    .map_err(|err| RunError::Internal(err.to_string()))?;
+    let crunch_release_core::ReleaseEvidenceEvaluation {
+        manifest,
+        verification: stack_provenance_result,
+    } = crunch_release_core::evaluate_stack_provenance_release_evidence(manifest, effective_stack_mode.to_string());
+    let crunch_release_core::ReleaseEvidenceEvaluation {
+        manifest,
+        verification: content_bound_requirement_result,
+    } = crunch_release_core::evaluate_content_bound_requirement_release_evidence(
+        manifest,
+        request.requirement_coverage_mode.clone(),
+    );
+    let crunch_release_core::ReleaseEvidenceBindingProjection {
+        mut manifest,
+        binding: cairn_binding,
+    } = crunch_release_core::release_evidence_cairn_bundle_binding(manifest)
+        .map_err(|error| RunError::Internal(error.to_string()))?;
+    let cairn_assessment = crunch_release_core::evaluate_cairn_handoff_release_evidence(
+        manifest.cairn_handoff_validation.take(),
+        cairn_binding,
+        is_onix_release,
+    );
+    manifest.cairn_handoff_validation = cairn_assessment.receipt;
+    Ok(ReleaseBundlePolicyEvaluation {
+        manifest,
+        effective_stack_mode,
+        stack_provenance_result,
+        content_bound_requirement_result,
+        cairn_handoff_result: cairn_assessment.verification,
+    })
+}
+
 // r[impl mantle.release_provenance.verification_decision.complete]
 fn evaluate_release_verification(request: ReleaseVerifyRequest) -> Result<ReleaseVerifyEvaluation, RunError> {
     let resolved_bundle_dir = resolve_input_path(&request.current_dir, request.bundle_dir.clone());
@@ -1289,65 +1242,38 @@ fn evaluate_release_verification(request: ReleaseVerifyRequest) -> Result<Releas
     let reproducibility_status = reproducibility_status(reproducibility.as_ref());
     let deterministic_result =
         evaluate_deterministic_release_claim(&manifest, &resolved_bundle_dir, deterministic_request)?;
-    let effective_stack_mode = crunch_release_core::stack_provenance_mode_for_release_profile(
-        request.release_profile.clone(),
-        request.stack_provenance_mode.clone(),
-    )
-    .map_err(|err| RunError::Internal(err.to_string()))?;
-    let crunch_release_core::ReleaseEvidenceEvaluation {
-        manifest,
-        verification: stack_provenance_result,
-    } = crunch_release_core::evaluate_stack_provenance_release_evidence(manifest, effective_stack_mode.to_string());
-    let crunch_release_core::ReleaseEvidenceEvaluation {
-        manifest,
-        verification: content_bound_requirement_result,
-    } = crunch_release_core::evaluate_content_bound_requirement_release_evidence(
-        manifest,
-        request.requirement_coverage_mode.clone(),
-    );
-    let crunch_release_core::ReleaseEvidenceBindingProjection {
-        mut manifest,
-        binding: cairn_binding,
-    } = crunch_release_core::release_evidence_cairn_bundle_binding(manifest)
-        .map_err(|error| RunError::Internal(error.to_string()))?;
-    let cairn_assessment = crunch_release_core::evaluate_cairn_handoff_release_evidence(
-        manifest.cairn_handoff_validation.take(),
-        cairn_binding,
-        is_onix_release,
-    );
-    manifest.cairn_handoff_validation = cairn_assessment.receipt;
-    let cairn_handoff_result = cairn_assessment.verification;
+    let policies = evaluate_release_bundle_policies(manifest, &request, is_onix_release)?;
     let stagex_result = selected_stagex_result(
         request.require_stagex_no_quorum,
-        &manifest,
+        &policies.manifest,
         &resolved_bundle_dir,
         reproducibility.as_ref(),
     );
     let decision = aggregate_release_verify_decision(ReleaseVerifyDecisionInput {
         request: &request,
-        manifest: &manifest,
+        manifest: &policies.manifest,
         reproducibility_status,
         deterministic_result: &deterministic_result,
         provider_fixed_point_result: &provider_fixed_point_result,
-        effective_stack_mode,
-        stack_provenance_result: &stack_provenance_result,
-        content_bound_requirement_result: &content_bound_requirement_result,
-        cairn_handoff_result: &cairn_handoff_result,
+        effective_stack_mode: policies.effective_stack_mode,
+        stack_provenance_result: &policies.stack_provenance_result,
+        content_bound_requirement_result: &policies.content_bound_requirement_result,
+        cairn_handoff_result: &policies.cairn_handoff_result,
         source_review_result: &source_review_result,
         stagex_result: stagex_result.as_ref(),
     });
 
     Ok(ReleaseVerifyEvaluation {
         resolved_bundle_dir,
-        manifest,
+        manifest: policies.manifest,
         reproducibility,
         reproducibility_status,
         deterministic_result,
         provider_fixed_point_result,
         release_profile: request.release_profile,
-        stack_provenance_result,
-        content_bound_requirement_result,
-        cairn_handoff_result,
+        stack_provenance_result: policies.stack_provenance_result,
+        content_bound_requirement_result: policies.content_bound_requirement_result,
+        cairn_handoff_result: policies.cairn_handoff_result,
         source_review_result,
         stagex_result,
         decision,
@@ -2270,43 +2196,15 @@ fn compute_artifact_set_digest(binaries: &[crate::release_evidence::BundledArtif
     hasher.finalize().to_hex().to_string()
 }
 
-struct ReleaseReproduceCommand {
-    bundle_dir: PathBuf,
-    rebuild_output_dir: PathBuf,
-    rebuild_command: PathBuf,
-    rebuild_args: Vec<std::ffi::OsString>,
-    workflow_version: String,
-    report_path: Option<PathBuf>,
-    deterministic_proof_runs: u32,
-    deterministic_proof_dir: Option<PathBuf>,
-}
+type ReleaseReproduceCommand = crate::cli::ReleaseReproduceArgs;
 
 fn release_reproduce_command(action: crate::ReleaseAction) -> Result<ReleaseReproduceCommand, RunError> {
-    let crate::ReleaseAction::Reproduce {
-        bundle_dir,
-        rebuild_output_dir,
-        rebuild_command,
-        rebuild_args,
-        workflow_version,
-        report_path,
-        deterministic_proof_runs,
-        deterministic_proof_dir,
-    } = action
-    else {
+    let crate::ReleaseAction::Reproduce(args) = action else {
         return Err(RunError::Internal("expected release reproduce action".to_string()));
     };
-    debug_assert!(rebuild_args.capacity() >= rebuild_args.len());
-    debug_assert!(workflow_version.capacity() >= workflow_version.len());
-    Ok(ReleaseReproduceCommand {
-        bundle_dir,
-        rebuild_output_dir,
-        rebuild_command,
-        rebuild_args,
-        workflow_version,
-        report_path,
-        deterministic_proof_runs,
-        deterministic_proof_dir,
-    })
+    debug_assert!(args.rebuild_args.capacity() >= args.rebuild_args.len());
+    debug_assert!(args.workflow_version.capacity() >= args.workflow_version.len());
+    Ok(*args)
 }
 
 fn cmd_release_reproduce(context: ReleaseCommandContext<'_>, command: ReleaseReproduceCommand) -> Result<(), RunError> {
@@ -2317,8 +2215,9 @@ fn cmd_release_reproduce(context: ReleaseCommandContext<'_>, command: ReleaseRep
         rebuild_args: command.rebuild_args,
         workflow_version: normalize_workflow_value(&command.workflow_version, DEFAULT_REPRODUCIBILITY_WORKFLOW_VERSION),
         report_path: command.report_path.map(|path| resolve_input_path(context.current_dir, path)),
-        deterministic_proof_runs: command.deterministic_proof_runs,
+        deterministic_proof_runs: command.deterministic_proof.deterministic_proof_runs,
         deterministic_proof_dir: command
+            .deterministic_proof
             .deterministic_proof_dir
             .map(|path| resolve_input_path(context.current_dir, path)),
     };
@@ -2331,13 +2230,11 @@ fn cmd_release_reproduce(context: ReleaseCommandContext<'_>, command: ReleaseRep
         || reproduce_release_artifacts(&request),
         |summary| {
             let bytes = observed_release_file_bytes(&summary.report_path)?;
-            Ok(release_observation(
+            Ok(succeeded_release_observation(
                 kind,
                 EffectKind::RunProcess,
                 Some(&summary.report_path),
                 EffectMeasure::Bytes(bytes),
-                ObservationStatus::Succeeded,
-                None,
             ))
         },
     )?;
@@ -2427,7 +2324,10 @@ fn emit_optional_release_reproduce_human(summary: &ReleaseReproduceSummary) {
 }
 
 fn release_nix_witness_command(action: crate::ReleaseAction) -> Result<ReleaseNixWitnessCommand, RunError> {
-    let crate::ReleaseAction::NixWitness {
+    let crate::ReleaseAction::NixWitness(args) = action else {
+        return Err(RunError::Internal("expected release Nix witness action".to_string()));
+    };
+    let crate::cli::ReleaseNixWitnessArgs {
         bundle_dir,
         nix_output_dir,
         deterministic_proof,
@@ -2441,10 +2341,7 @@ fn release_nix_witness_command(action: crate::ReleaseAction) -> Result<ReleaseNi
         nix_derivation_identity,
         nix_output_identity,
         require_match,
-    } = action
-    else {
-        return Err(RunError::Internal("expected release Nix witness action".to_string()));
-    };
+    } = *args;
     debug_assert!(build_flags.capacity() >= build_flags.len());
     debug_assert!(rust_toolchain_identity.capacity() >= rust_toolchain_identity.len());
     Ok(ReleaseNixWitnessCommand {
@@ -2509,13 +2406,11 @@ fn cmd_release_nix_witness(
         || write_release_nix_cross_builder_witness(&request),
         |summary| {
             let bytes = observed_release_file_bytes(&summary.receipt_path)?;
-            Ok(release_observation(
+            Ok(succeeded_release_observation(
                 kind,
                 EffectKind::WriteFiles,
                 Some(&summary.receipt_path),
                 EffectMeasure::Bytes(bytes),
-                ObservationStatus::Succeeded,
-                None,
             ))
         },
     )?;
@@ -2586,13 +2481,11 @@ fn cmd_release_attest(
             let bytes = attestation_bytes
                 .checked_add(signature_bytes)
                 .ok_or_else(|| RunError::Internal("release attestation output size overflowed".to_string()))?;
-            Ok(release_observation(
+            Ok(succeeded_release_observation(
                 kind,
                 EffectKind::WriteFiles,
                 created.attestation_path.parent(),
                 EffectMeasure::Bytes(bytes),
-                ObservationStatus::Succeeded,
-                None,
             ))
         },
     )?;
@@ -2655,13 +2548,11 @@ fn cmd_release_witness_export(
         |created| {
             observed_release_directory(&created.request_dir)?;
             let bytes = observed_release_file_bytes(&created.request_path)?;
-            Ok(release_observation(
+            Ok(succeeded_release_observation(
                 kind,
                 EffectKind::WriteFiles,
                 Some(&created.request_dir),
                 EffectMeasure::Bytes(bytes),
-                ObservationStatus::Succeeded,
-                None,
             ))
         },
     )?;
@@ -2693,7 +2584,10 @@ fn cmd_release_witness_export(
 }
 
 fn release_witness_rebuild_command(action: crate::ReleaseAction) -> Result<ReleaseWitnessRebuildCommand, RunError> {
-    let crate::ReleaseAction::WitnessRebuild {
+    let crate::ReleaseAction::WitnessRebuild(args) = action else {
+        return Err(RunError::Internal("expected release witness rebuild action".to_string()));
+    };
+    let crate::cli::ReleaseWitnessRebuildArgs {
         request_dir,
         scratch_dir,
         check,
@@ -2704,10 +2598,7 @@ fn release_witness_rebuild_command(action: crate::ReleaseAction) -> Result<Relea
         toolchain,
         host_class,
         signing_key,
-    } = action
-    else {
-        return Err(RunError::Internal("expected release witness rebuild action".to_string()));
-    };
+    } = *args;
     debug_assert!(identity.as_ref().is_none_or(|value| value.capacity() >= value.len()));
     debug_assert!(host_class.as_ref().is_none_or(|value| value.capacity() >= value.len()));
     Ok(ReleaseWitnessRebuildCommand {
@@ -2737,111 +2628,130 @@ struct ReleaseWitnessRebuildCommand {
     signing_key: Option<PathBuf>,
 }
 
-fn cmd_release_witness_rebuild(
+fn execute_witness_rebuild_workflow(
     context: ReleaseCommandContext<'_>,
-    command: ReleaseWitnessRebuildCommand,
-) -> Result<(), RunError> {
-    let resolved_request_dir = resolve_input_path(context.current_dir, command.request_dir);
-    let resolved_scratch_dir =
-        resolve_witness_scratch_dir(context.current_dir, &resolved_request_dir, command.scratch_dir)?;
-    let kind = ReleaseEffectOperation::WitnessRebuild;
-    let rebuild_plan = if command.is_check {
-        None
-    } else {
-        Some(release_plan(kind, Some(&resolved_scratch_dir), EffectMeasure::Items(16))?)
+    plan: &crate::witness_rebuild::WitnessRebuildPlan,
+    command: &ReleaseWitnessRebuildCommand,
+    metadata: &WitnessRebuildMetadata,
+) -> Result<(WitnessRebuildSuccess, crate::release_attestation::CreatedWitnessAttestation), RunError> {
+    if let Err(err) = prepare_witness_rebuild_scratch(plan) {
+        let failure_meta = build_prelaunch_failure_audit_meta(plan, err.message())?;
+        write_audit_meta(&audit_meta_path(plan), &failure_meta)?;
+        return Err(err);
+    }
+    let execution = run_witness_rebuild_workflow(plan)?;
+    if let Err(err) = validate_successful_rebuild(plan, &execution) {
+        let failure_meta = build_failure_audit_meta(
+            plan,
+            &execution.workflow_driver_path,
+            &execution.rebuilt_output_paths,
+            execution.started_unix_ms,
+            execution.finished_unix_ms,
+            err.message(),
+        )?;
+        write_audit_meta(&audit_meta_path(plan), &failure_meta)?;
+        return Err(err);
+    }
+    let success = WitnessRebuildSuccess {
+        rebuilt_output_paths: execution.rebuilt_output_paths,
+        workflow_driver_path: execution.workflow_driver_path,
+        started_unix_ms: execution.started_unix_ms,
+        finished_unix_ms: execution.finished_unix_ms,
+        output: execution.output,
     };
+    let created = create_witness_attestation(crate::release_attestation::WitnessAttestationRequest {
+        verification_dir: &plan.scratch_layout.verification_dir,
+        rebuilt_binary_paths: &success.rebuilt_output_paths,
+        witness_identity: command.identity.as_deref(),
+        system: &metadata.system,
+        toolchain: &metadata.toolchain,
+        host_class: &metadata.host_class,
+        source_acquisition_mode: source_acquisition_mode_for_plan(plan),
+        signing_key_path: command.signing_key.as_deref(),
+        state_dir: context.state_dir,
+    })?;
+    let audit_meta = build_success_audit_meta(plan, &success, &created.attestation_path, &created.signature_path)?;
+    write_audit_meta(&audit_meta_path(plan), &audit_meta)?;
+    Ok((success, created))
+}
+
+fn read_witness_rebuild_plan(
+    resolved_request_dir: &Path,
+    resolved_scratch_dir: &Path,
+    command: &ReleaseWitnessRebuildCommand,
+) -> Result<crate::witness_rebuild::WitnessRebuildPlan, RunError> {
     let read_kind = if command.is_check {
         ReleaseEffectOperation::WitnessRebuildCheck
     } else {
         ReleaseEffectOperation::WitnessRebuildRead
     };
-    let read_plan = release_plan(read_kind, Some(&resolved_request_dir), EffectMeasure::Items(16))?;
+    let read_plan = release_plan(read_kind, Some(resolved_request_dir), EffectMeasure::Items(16))?;
     let (plan, _) = execute_release_operation(
         &read_plan,
         || {
             plan_witness_rebuild(
-                &resolved_request_dir,
-                &resolved_scratch_dir,
+                resolved_request_dir,
+                resolved_scratch_dir,
                 command.is_require_independent_source,
                 command.is_require_git_source,
             )
         },
         |plan| {
             observed_release_directory(&plan.request_dir)?;
-            Ok(release_observation(
+            let expected_count = observed_item_count(plan.expected_outputs.len(), "witness expected outputs")?;
+            Ok(succeeded_release_observation(
                 read_kind,
                 EffectKind::ReadFiles,
                 Some(&plan.request_dir),
-                EffectMeasure::Items(u32::try_from(plan.expected_outputs.len()).unwrap_or(u32::MAX)),
-                ObservationStatus::Succeeded,
-                None,
+                EffectMeasure::Items(expected_count),
             ))
         },
     )?;
+    Ok(plan)
+}
+
+fn cmd_release_witness_rebuild(
+    context: ReleaseCommandContext<'_>,
+    command: ReleaseWitnessRebuildCommand,
+) -> Result<(), RunError> {
+    let resolved_request_dir = resolve_input_path(context.current_dir, command.request_dir.clone());
+    let resolved_scratch_dir =
+        resolve_witness_scratch_dir(context.current_dir, &resolved_request_dir, command.scratch_dir.clone())?;
+    let kind = ReleaseEffectOperation::WitnessRebuild;
+    let rebuild_plan = if command.is_check {
+        None
+    } else {
+        Some(release_plan(kind, Some(&resolved_scratch_dir), EffectMeasure::Items(16))?)
+    };
+    let plan = read_witness_rebuild_plan(&resolved_request_dir, &resolved_scratch_dir, &command)?;
     debug_assert!(!plan.release_id.is_empty());
     debug_assert!(plan.request_dir.components().next().is_some());
     if command.is_check {
         return print_witness_rebuild_check(&plan, context.is_json_output);
     }
 
-    let metadata = required_witness_rebuild_metadata(command.system, command.toolchain, command.host_class)?;
-    let effect_plan = rebuild_plan.expect("a requested witness rebuild has an admitted process plan");
+    let metadata = required_witness_rebuild_metadata(
+        command.system.clone(),
+        command.toolchain.clone(),
+        command.host_class.clone(),
+    )?;
+    let Some(effect_plan) = rebuild_plan else {
+        return Err(RunError::Internal("witness rebuild missing admitted process plan".to_string()));
+    };
     let ((success, created), _) = execute_release_operation(
         &effect_plan,
-        || {
-            if let Err(err) = prepare_witness_rebuild_scratch(&plan) {
-                let failure_meta = build_prelaunch_failure_audit_meta(&plan, err.message())?;
-                write_audit_meta(&audit_meta_path(&plan), &failure_meta)?;
-                return Err(err);
-            }
-            let execution = run_witness_rebuild_workflow(&plan)?;
-            if let Err(err) = validate_successful_rebuild(&plan, &execution) {
-                let failure_meta = build_failure_audit_meta(
-                    &plan,
-                    &execution.workflow_driver_path,
-                    &execution.rebuilt_output_paths,
-                    execution.started_unix_ms,
-                    execution.finished_unix_ms,
-                    err.message(),
-                )?;
-                write_audit_meta(&audit_meta_path(&plan), &failure_meta)?;
-                return Err(err);
-            }
-            let success = WitnessRebuildSuccess {
-                rebuilt_output_paths: execution.rebuilt_output_paths,
-                workflow_driver_path: execution.workflow_driver_path,
-                started_unix_ms: execution.started_unix_ms,
-                finished_unix_ms: execution.finished_unix_ms,
-                output: execution.output,
-            };
-            let created = create_witness_attestation(
-                &plan.scratch_layout.verification_dir,
-                &success.rebuilt_output_paths,
-                command.identity.as_deref(),
-                &metadata.system,
-                &metadata.toolchain,
-                &metadata.host_class,
-                source_acquisition_mode_for_plan(&plan),
-                command.signing_key.as_deref(),
-                context.state_dir,
-            )?;
-            let audit_meta =
-                build_success_audit_meta(&plan, &success, &created.attestation_path, &created.signature_path)?;
-            write_audit_meta(&audit_meta_path(&plan), &audit_meta)?;
-            Ok((success, created))
-        },
+        || execute_witness_rebuild_workflow(context, &plan, &command, &metadata),
         |(success, created)| {
             observed_release_directory(&plan.scratch_layout.scratch_root)?;
             observed_release_file_bytes(&created.attestation_path)?;
             observed_release_file_bytes(&created.signature_path)?;
             observed_release_file_bytes(&audit_meta_path(&plan))?;
-            Ok(release_observation(
+            let rebuilt_count = observed_item_count(success.rebuilt_output_paths.len(), "rebuilt witness outputs")?;
+            Ok(succeeded_release_observation(
                 kind,
                 EffectKind::RunProcess,
                 Some(&plan.scratch_layout.scratch_root),
-                EffectMeasure::Items(u32::try_from(success.rebuilt_output_paths.len()).unwrap_or(u32::MAX)),
-                ObservationStatus::Succeeded,
-                None,
+                EffectMeasure::Items(rebuilt_count),
             ))
         },
     )?;
@@ -2897,12 +2807,7 @@ fn normalize_workflow_value<V: AsRef<str>, D: AsRef<str>>(value: V, default_valu
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct WitnessRebuildMetadata {
-    system: String,
-    toolchain: String,
-    host_class: String,
-}
+type WitnessRebuildMetadata = crunch_attestation::release::RebuildEnvironmentSummary;
 
 fn required_witness_rebuild_metadata(
     system: Option<String>,

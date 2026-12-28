@@ -1,0 +1,184 @@
+{
+  "schema": "mantle-cargo-free-plan-probe-excerpt-v1",
+  "command": "mantle --json rust-plan --root <hydrated mantle-source copy with declared vendor inputs> --no-cargo-oracle --profile release",
+  "exit_code": 0,
+  "full_log_blake3": "d6c2e433b71834b8e61bdd8f2960141e43f7f1426cfa8f6c7edbf41dcd2b37e7",
+  "full_log_bytes": 5485452,
+  "binary_blake3": "557a5965a978aace1a607a9563286247c3231d59da95705e1fbe78dcdcab039c",
+  "readiness": {
+    "source_closure": true,
+    "native_package_target_planning": false,
+    "native_unit_graph_planning": false,
+    "native_host_unit_graph_planning": false,
+    "unit_derivation_graph": false
+  },
+  "cargo_mode_blockers": [
+    "native-host-unit-graph-planning-blocked",
+    "native-package-target-planning-blocked",
+    "native-unit-graph-planning-blocked",
+    "unit-derivation-graph-blocked"
+  ],
+  "native_package_target_blockers": [
+    {
+      "package_id": "git+https://github.com/cachix/turso.git?rev=dca55133caa690f90dcdd58d3c4329fb0703659c#dca55133caa690f90dcdd58d3c4329fb0703659c#turso@0.8.0-pre.7",
+      "class": "missing-path-dependency-manifest",
+      "message": "dependency `turso_core` manifest /home/brittonr/mantle-refreshed-profile-20261108/.prepared-cohort.source-built-fixed-point-staging-3716868/inputs/vendor-deps/turso/../../core/Cargo.toml is not readable"
+    },
+    {
+      "package_id": "git+ssh://git@github.com/OnixResearch/basalt.git?rev=4c5c9e919b4573a7865559db2dc98a99c0c58144#4c5c9e919b4573a7865559db2dc98a99c0c58144#basalt@0.1.0",
+      "class": "missing-path-dependency-manifest",
+      "message": "dependency `ucan` manifest /home/brittonr/mantle-refreshed-profile-20261108/.prepared-cohort.source-built-fixed-point-staging-3716868/inputs/vendor-deps/basalt/vendor/ucan/Cargo.toml is not readable"
+    }
+  ],
+  "native_unit_graph_blockers": [
+    {
+      "unit_id": null,
+      "package_id": null,
+      "class": "native-package-target-planning-blocked",
+      "message": "native unit graph planning requires ready native package/target facts"
+    },
+    {
+      "unit_id": null,
+      "package_id": "git+https://github.com/cachix/casita?rev=90404fcb1cfb3d83f2233715448dfefe913f5fd1#90404fcb1cfb3d83f2233715448dfefe913f5fd1#casita@0.1.0",
+      "class": "unresolved-path-dependency-edge",
+      "message": "path dependency `turso` has no native package fact"
+    },
+    {
+      "unit_id": null,
+      "package_id": "path+native#mantle@0.1.0",
+      "class": "unresolved-path-dependency-edge",
+      "message": "path dependency `basalt` has no native package fact"
+    }
+  ],
+  "native_host_unit_graph_blockers": [
+    {
+      "unit_id": null,
+      "package_id": null,
+      "class": "native-package-target-planning-blocked",
+      "message": "native host-unit graph planning requires ready native package/target facts"
+    },
+    {
+      "unit_id": null,
+      "package_id": null,
+      "class": "native-unit-graph-planning-blocked",
+      "message": "native host-unit graph planning requires ready native target unit facts"
+    },
+    {
+      "unit_id": "native:3d7c9ab041e9ad9922fcf3efe8402b11e27b1f39953a52f28786354b3bb89082:path+native#mantle@0.1.0:mantle:lib:build",
+      "package_id": "path+native#mantle@0.1.0",
+      "class": "unresolved-host-consumer-edge",
+      "message": "target dependency `basalt` has no native package fact"
+    },
+    {
+      "unit_id": "native:62c2a4ba455ab4c35e72975449424ff614edbcfe29eb3603fe2bbbf56b01c5ef:path+native#mantle@0.1.0:generate-operator-command-contract:bin:build",
+      "package_id": "path+native#mantle@0.1.0",
+      "class": "unresolved-host-consumer-edge",
+      "message": "target dependency `basalt` has no native package fact"
+    },
+    {
+      "unit_id": "native:77675cce2367469216cfdaec48426de88e883b8744a98b4bf78a8aaae1f0688d:path+native#mantle@0.1.0:mantle-protected-build-runner:bin:build",
+      "package_id": "path+native#mantle@0.1.0",
+      "class": "unresolved-host-consumer-edge",
+      "message": "target dependency `basalt` has no native package fact"
+    },
+    {
+      "unit_id": "native:c51ca3e7106abb075372fdbbef881a1a031db04c0564be95685218d531435701:path+native#mantle@0.1.0:crunch:bin:build",
+      "package_id": "path+native#mantle@0.1.0",
+      "class": "unresolved-host-consumer-edge",
+      "message": "target dependency `basalt` has no native package fact"
+    },
+    {
+      "unit_id": "native:ce5d9e83953d90fe1fdf95226965bc5679a3f62306ecdf7cb80c2b2911390c16:path+native#mantle@0.1.0:generate-portable-platform-profiles:bin:build",
+      "package_id": "path+native#mantle@0.1.0",
+      "class": "unresolved-host-consumer-edge",
+      "message": "target dependency `basalt` has no native package fact"
+    },
+    {
+      "unit_id": "native:da56a9cac3994ca405d1dc6bc363f5815397efc4ab75e2e0b8cb15ab6c22c4e9:git+https://github.com/cachix/casita?rev=90404fcb1cfb3d83f2233715448dfefe913f5fd1#90404fcb1cfb3d83f2233715448dfefe913f5fd1#casita@0.1.0:casita:lib:build",
+      "package_id": "git+https://github.com/cachix/casita?rev=90404fcb1cfb3d83f2233715448dfefe913f5fd1#90404fcb1cfb3d83f2233715448dfefe913f5fd1#casita@0.1.0",
+      "class": "unresolved-host-consumer-edge",
+      "message": "target dependency `turso` has no native package fact"
+    },
+    {
+      "unit_id": "native:ed6f284091421b1dd93f8e7db4f3a57b6da6bc02df530fb857f53a790727da12:path+native#mantle@0.1.0:mantle:bin:build",
+      "package_id": "path+native#mantle@0.1.0",
+      "class": "unresolved-host-consumer-edge",
+      "message": "target dependency `basalt` has no native package fact"
+    }
+  ],
+  "unit_derivation_graph_blockers": [
+    {
+      "unit_id": "native-host-unit-graph",
+      "package_id": null,
+      "class": "native-package-target-planning-blocked",
+      "message": "native host-unit graph planning requires ready native package/target facts"
+    },
+    {
+      "unit_id": "native-host-unit-graph",
+      "package_id": null,
+      "class": "native-unit-graph-planning-blocked",
+      "message": "native host-unit graph planning requires ready native target unit facts"
+    },
+    {
+      "unit_id": "native-unit-graph",
+      "package_id": null,
+      "class": "native-package-target-planning-blocked",
+      "message": "native unit graph planning requires ready native package/target facts"
+    },
+    {
+      "unit_id": "native-unit-graph",
+      "package_id": "git+https://github.com/cachix/casita?rev=90404fcb1cfb3d83f2233715448dfefe913f5fd1#90404fcb1cfb3d83f2233715448dfefe913f5fd1#casita@0.1.0",
+      "class": "unresolved-path-dependency-edge",
+      "message": "path dependency `turso` has no native package fact"
+    },
+    {
+      "unit_id": "native-unit-graph",
+      "package_id": "path+native#mantle@0.1.0",
+      "class": "unresolved-path-dependency-edge",
+      "message": "path dependency `basalt` has no native package fact"
+    },
+    {
+      "unit_id": "native:3d7c9ab041e9ad9922fcf3efe8402b11e27b1f39953a52f28786354b3bb89082:path+native#mantle@0.1.0:mantle:lib:build",
+      "package_id": "path+native#mantle@0.1.0",
+      "class": "unresolved-host-consumer-edge",
+      "message": "target dependency `basalt` has no native package fact"
+    },
+    {
+      "unit_id": "native:62c2a4ba455ab4c35e72975449424ff614edbcfe29eb3603fe2bbbf56b01c5ef:path+native#mantle@0.1.0:generate-operator-command-contract:bin:build",
+      "package_id": "path+native#mantle@0.1.0",
+      "class": "unresolved-host-consumer-edge",
+      "message": "target dependency `basalt` has no native package fact"
+    },
+    {
+      "unit_id": "native:77675cce2367469216cfdaec48426de88e883b8744a98b4bf78a8aaae1f0688d:path+native#mantle@0.1.0:mantle-protected-build-runner:bin:build",
+      "package_id": "path+native#mantle@0.1.0",
+      "class": "unresolved-host-consumer-edge",
+      "message": "target dependency `basalt` has no native package fact"
+    },
+    {
+      "unit_id": "native:c51ca3e7106abb075372fdbbef881a1a031db04c0564be95685218d531435701:path+native#mantle@0.1.0:crunch:bin:build",
+      "package_id": "path+native#mantle@0.1.0",
+      "class": "unresolved-host-consumer-edge",
+      "message": "target dependency `basalt` has no native package fact"
+    },
+    {
+      "unit_id": "native:ce5d9e83953d90fe1fdf95226965bc5679a3f62306ecdf7cb80c2b2911390c16:path+native#mantle@0.1.0:generate-portable-platform-profiles:bin:build",
+      "package_id": "path+native#mantle@0.1.0",
+      "class": "unresolved-host-consumer-edge",
+      "message": "target dependency `basalt` has no native package fact"
+    },
+    {
+      "unit_id": "native:da56a9cac3994ca405d1dc6bc363f5815397efc4ab75e2e0b8cb15ab6c22c4e9:git+https://github.com/cachix/casita?rev=90404fcb1cfb3d83f2233715448dfefe913f5fd1#90404fcb1cfb3d83f2233715448dfefe913f5fd1#casita@0.1.0:casita:lib:build",
+      "package_id": "git+https://github.com/cachix/casita?rev=90404fcb1cfb3d83f2233715448dfefe913f5fd1#90404fcb1cfb3d83f2233715448dfefe913f5fd1#casita@0.1.0",
+      "class": "unresolved-host-consumer-edge",
+      "message": "target dependency `turso` has no native package fact"
+    },
+    {
+      "unit_id": "native:ed6f284091421b1dd93f8e7db4f3a57b6da6bc02df530fb857f53a790727da12:path+native#mantle@0.1.0:mantle:bin:build",
+      "package_id": "path+native#mantle@0.1.0",
+      "class": "unresolved-host-consumer-edge",
+      "message": "target dependency `basalt` has no native package fact"
+    }
+  ],
+  "non_claim": "a blocked planning excerpt; not provider execution, stage equality, fixed point, determinism or release eligibility"
+}

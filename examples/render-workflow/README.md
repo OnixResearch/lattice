@@ -3,7 +3,7 @@
 This opt-in fixture is driven by `scripts/qualify-render.py`; see
 [render workflow admission and evidence](../../docs/render-workflow.md). It uses
 the hand-authored frozen scene from exact public Aspen revision
-`afc8308bff9a8c50b2315cb4a17c9454252d7c45`, its canonical manifest, actual
+`830486cbb46db9f74644b91ff1a4746790e963a2`, its canonical manifest, actual
 import-free renderer component, and existing controller/worker CLI/iroh route.
 No scene assets or code from Hatchet, Graphics Lab or private sources are needed.
 

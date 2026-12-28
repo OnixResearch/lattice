@@ -9,6 +9,9 @@ use std::os::unix::process::CommandExt as _;
 use std::path::Path;
 use std::path::PathBuf;
 use std::process::Command;
+use std::process::Stdio;
+use std::time::Duration;
+use std::time::Instant;
 
 use base64::Engine;
 use serde_json::Value;
@@ -93,6 +96,1976 @@ fn serial_transfer_guard() -> std::sync::MutexGuard<'static, ()> {
 /// Whether the caller holds the serialization guard for the transfer tests.
 const fn guard_is_held(_guard: &std::sync::MutexGuard<'static, ()>) -> bool {
     true
+}
+
+/// Executable pinned as an unrouted pool transport.
+///
+/// These pool tests require an endpoint whose profile does not fit, so the
+/// local fallback runs and the pinned program is never spawned. The Nix check
+/// sandbox has no host `/run/current-system` tree, so use the sandbox shell the
+/// check environment exports.
+fn test_transport_program() -> PathBuf {
+    PathBuf::from(std::env::var_os("SNIX_BUILD_SANDBOX_SHELL").unwrap_or_else(|| "/bin/sh".into()))
+}
+
+/// Pool mode: one admitted endpoint executes a ready goal through the ordinary
+/// Worker, using the same ticket, binding, and local-build receiver as the
+/// single-endpoint path.
+struct SinglePoolOutcome {
+    report: Value,
+    _root: tempfile::TempDir,
+}
+
+fn run_single_endpoint_pool_build(
+    guard: std::sync::MutexGuard<'static, ()>,
+    write_build: impl FnOnce(&Path),
+) -> SinglePoolOutcome {
+    let (output, _worker_store, root) = run_single_endpoint_pool_build_with(guard, write_build, |_| {}, true, None);
+    let report: Value = serde_json::from_slice(&output.stdout).expect("pool build JSON report");
+    SinglePoolOutcome { report, _root: root }
+}
+
+fn run_single_endpoint_pool_build_with(
+    guard: std::sync::MutexGuard<'static, ()>,
+    write_build: impl FnOnce(&Path),
+    prepare: impl FnOnce(&Path),
+    expect_success: bool,
+    seam_env: Option<(&str, &str)>,
+) -> (std::process::Output, PathBuf, tempfile::TempDir) {
+    let envs: Vec<(&str, &str)> = seam_env.into_iter().collect();
+    run_single_endpoint_pool_build_with_envs(guard, write_build, prepare, expect_success, &envs)
+}
+
+fn run_single_endpoint_pool_build_with_envs(
+    _guard: std::sync::MutexGuard<'static, ()>,
+    write_build: impl FnOnce(&Path),
+    prepare: impl FnOnce(&Path),
+    expect_success: bool,
+    seam_envs: &[(&str, &str)],
+) -> (std::process::Output, PathBuf, tempfile::TempDir) {
+    let root = tempfile::tempdir().expect("pool transfer tempdir");
+    let state_dir = root.path().join("state");
+    let client_store = root.path().join("client-store");
+    let worker_store = root.path().join("worker-store");
+    let worker_state = root.path().join("worker-state");
+    let build_file = root.path().join("pool-goal.ncl");
+    let pool_config = root.path().join("pool.ncl");
+    fs::create_dir_all(&state_dir).expect("state dir");
+    fs::create_dir_all(&client_store).expect("client store");
+    fs::create_dir_all(&worker_store).expect("worker store");
+    fs::create_dir_all(&worker_state).expect("worker state");
+    write_ticket_state_full(&state_dir, MAX_UPLOAD_BYTES, 8, &[BUILDER_ID]);
+    prepare(&state_dir);
+    write_build(&build_file);
+
+    let binary = PathBuf::from(env!("CARGO_BIN_EXE_mantle"));
+    // The debug binary carries debug info far beyond the transport-program bound;
+    // a tiny exec wrapper is the exact transport executable the pool pins.
+    let wrapper = root.path().join("mantle-transport.sh");
+    fs::write(&wrapper, format!("#!/bin/sh\nexec {} \"$@\"\n", binary.display())).expect("transport wrapper");
+    fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).expect("wrapper mode");
+    let binary_digest = blake3::hash(&fs::read(&wrapper).expect("wrapper bytes")).to_hex().to_string();
+    let signing_material = RESULT_SIGNING_KEY.split_once(':').expect("signing key material").1;
+    let binding_config = remote_binding_config_path(&state_dir);
+    let worker_args = vec![
+        "--state-dir".to_string(),
+        state_dir.display().to_string(),
+        "--store".to_string(),
+        worker_store.display().to_string(),
+        "--store-prefix".to_string(),
+        STORE_PREFIX.to_string(),
+        "--store-backend".to_string(),
+        "snix".to_string(),
+        "--remote-binding-config".to_string(),
+        binding_config.display().to_string(),
+        "remote".to_string(),
+        "serve".to_string(),
+        "--endpoint-id".to_string(),
+        BUILDER_ID.to_string(),
+        "--binding".to_string(),
+        "stdio-once".to_string(),
+        "--executor".to_string(),
+        "local-build".to_string(),
+        "--execution-state-dir".to_string(),
+        worker_state.display().to_string(),
+    ];
+    let args_json = serde_json::to_string(&worker_args).expect("worker args JSON");
+    let pool_source = format!(
+        r#"{{
+  pools = [{{
+    pool_id = "native-pool",
+    endpoints = [{{
+      endpoint_id = "{builder}",
+      transport = 'stdio,
+      credential_reference = "pool-bearer",
+      transport_program = "{binary}",
+      transport_program_digest_blake3 = "{digest}",
+      transport_args = {args},
+      trusted_output_keys = [{{ public_key_name = "cache.example.com-1", public_key_base64 = "{material}" }}],
+    }}],
+    session = {{ max_concurrency = 1, job_count_max = 4, session_bytes_max = 1048576 }},
+  }}],
+}}
+"#,
+        builder = BUILDER_ID,
+        binary = wrapper.display(),
+        digest = binary_digest,
+        args = args_json,
+        material = signing_material,
+    );
+    fs::write(&pool_config, pool_source).expect("pool configuration");
+
+    let mut command = Command::new(&binary);
+    configure_test_sandbox_command(&mut command);
+    command.args([
+        "--json",
+        "--state-dir",
+        state_dir.to_str().expect("UTF-8 state dir"),
+        "--store",
+        client_store.to_str().expect("UTF-8 client store"),
+        "--store-prefix",
+        STORE_PREFIX,
+        "build",
+        build_file.to_str().expect("UTF-8 build file"),
+        "--no-substitute",
+        "--builder-pool",
+        "native-pool",
+        "--builder-config",
+        pool_config.to_str().expect("UTF-8 pool config"),
+        "--builder-ticket-fd",
+        &format!("{BUILDER_ID}={REMOTE_TICKET_INPUT_FD}"),
+        "--remote-build-time-secs",
+        &MAX_BUILD_TIME_SECS.to_string(),
+    ]);
+    command.arg("--remote-binding-config").arg(&binding_config);
+    command.env("CREDENTIALS_DIRECTORY", state_dir.join("credentials"));
+    for &(key, value) in seam_envs {
+        command.env(key, value);
+    }
+    configure_ticket_input_fd(&mut command, &state_dir);
+    let output = command.output().expect("run pool build");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    if !output.status.success() && expect_success {
+        let report: Value = serde_json::from_slice(&output.stdout).unwrap_or(Value::Null);
+        let log = report["failed"][0]["saved_log_path"]
+            .as_str()
+            .and_then(|path| fs::read_to_string(path).ok())
+            .unwrap_or_default();
+        panic!("pool build status={:?} stderr={stderr} failed={} log={log}", output.status, report["failed"]);
+    }
+    (output, worker_store, root)
+}
+
+fn assert_one_pool_outcome(report: &Value) {
+    let outcomes = report["outcomes"].as_array().expect("outcomes array");
+    assert_eq!(outcomes.len(), 1, "one routed goal outcome: {report}");
+    assert!(report["failed"].as_array().is_some_and(Vec::is_empty));
+    assert!(outcomes[0]["outputs"].as_array().is_some_and(|outputs| !outputs.is_empty()));
+}
+
+#[test]
+fn production_pool_dispatches_one_goal_through_the_worker() {
+    let outcome = run_single_endpoint_pool_build(serial_transfer_guard(), write_replayable_derivation);
+    assert_one_pool_outcome(&outcome.report);
+    let observations = outcome.report["pool_goal_observations"].as_array().expect("pool observations");
+    assert_eq!(observations.len(), 1, "one recorded goal observation: {}", outcome.report);
+    assert_eq!(observations[0]["endpoint_id"], BUILDER_ID);
+    assert!(observations[0]["fence_generation"].as_u64().is_some_and(|fence| fence >= 1));
+    assert!(
+        observations[0]["trusted_output_key_names"]
+            .as_array()
+            .is_some_and(|keys| keys.iter().any(|key| key == "cache.example.com-1")),
+        "the observation must name the admitted output trust set: {}",
+        observations[0]
+    );
+}
+
+#[test]
+fn production_pool_rejects_a_malformed_ticket_credential() {
+    let (output, worker_store, _root) = run_single_endpoint_pool_build_with(
+        serial_transfer_guard(),
+        write_replayable_derivation,
+        |state_dir| {
+            fs::write(state_dir.join(REMOTE_TICKET_INPUT_FILENAME), b"not-a-ticket\n").expect("malformed ticket");
+        },
+        false,
+        None,
+    );
+    assert!(!output.status.success(), "a malformed credential must fail the build");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap_or(Value::Null);
+    let message = report["failed"][0]["message"].as_str().unwrap_or(&stderr);
+    assert!(
+        message.contains("ticket")
+            || message.contains("credential")
+            || stderr.contains("ticket")
+            || stderr.contains("credential"),
+        "the failure must name the malformed credential: {message} stderr={stderr}"
+    );
+    let entries = fs::read_dir(&worker_store).expect("worker store").count();
+    assert_eq!(entries, 0, "a malformed credential must not admit or build a goal");
+}
+
+/// A producer plan output is scanned, two dependent units are registered, the
+/// builder source input is transferred, and the chain is built through the
+/// pool: `unit.main` reads the output path of `unit.dep`.
+#[test]
+fn production_pool_admits_and_builds_a_returned_dynamic_plan_chain() {
+    let _guard = serial_transfer_guard();
+    let root = tempfile::tempdir().expect("pool dynamic plan tempdir");
+    let state_dir = root.path().join("state");
+    let client_store = root.path().join("client-store");
+    let worker_store = root.path().join("worker-store");
+    let worker_state = root.path().join("worker-state");
+    let build_file = root.path().join("producer.ncl");
+    let pool_config = root.path().join("pool.ncl");
+    for dir in [&state_dir, &client_store, &worker_store, &worker_state] {
+        fs::create_dir_all(dir).expect("pool dynamic plan directory");
+    }
+    write_ticket_state_full(&state_dir, MAX_UPLOAD_BYTES, 8, &[BUILDER_ID]);
+    let builder_name = "00000000000000000000000000000001-dynplan-builder";
+    let builder_logical = format!("{STORE_PREFIX}/{builder_name}");
+    let builder_host = client_store.join(builder_name);
+    fs::write(
+        &builder_host,
+        "#!/bin/sh\ncase \"$1\" in\n  dep) printf dep-ok > \"$out\" ;;\n  main) IFS= read -r dep < \"$2\"; printf 'main-%s' \"$dep\" > \"$out\" ;;\nesac\n",
+    )
+    .expect("plan builder script");
+    fs::set_permissions(&builder_host, fs::Permissions::from_mode(0o755)).expect("plan builder mode");
+    let plan_name = "00000000000000000000000000000002-dynplan.json";
+    let plan_logical = format!("{STORE_PREFIX}/{plan_name}");
+    let plan_host = client_store.join(plan_name);
+    let plan = serde_json::json!({
+        "schema": "mantle-plan-v1",
+        "producer": { "logical_name": "producer", "goal_hint": null },
+        "sources": [],
+        "units": [
+            {
+                "id": "unit.dep",
+                "derivation": {
+                    "name": "unit-dep",
+                    "builder": builder_logical,
+                    "system": "x86_64-linux",
+                    "args": ["dep"],
+                    "outputs": ["out"],
+                    "env": {},
+                    "inputs": [{ "kind": "store_path", "path": builder_logical }],
+                    "fixed_output": null,
+                    "addressing_mode": "input-addressed",
+                    "sandbox": "native",
+                    "dynamic_plan_outputs": []
+                },
+                "requested_outputs": ["out"],
+                "policy": {
+                    "sandbox": "inherit",
+                    "substitutions": "inherit",
+                    "store_prefix": "inherit",
+                    "host_paths": "none"
+                }
+            },
+            {
+                "id": "unit.main",
+                "derivation": {
+                    "name": "unit-main",
+                    "builder": builder_logical,
+                    "system": "x86_64-linux",
+                    "args": ["main", "{{mantle-unit-output:unit.dep:out}}"],
+                    "outputs": ["out"],
+                    "env": {},
+                    "inputs": [
+                        { "kind": "store_path", "path": builder_logical },
+                        { "kind": "unit_output", "unit": "unit.dep", "output": "out" }
+                    ],
+                    "fixed_output": null,
+                    "addressing_mode": "input-addressed",
+                    "sandbox": "native",
+                    "dynamic_plan_outputs": []
+                },
+                "requested_outputs": ["out"],
+                "policy": {
+                    "sandbox": "inherit",
+                    "substitutions": "inherit",
+                    "store_prefix": "inherit",
+                    "host_paths": "none"
+                }
+            }
+        ],
+        "roots": ["unit.main"],
+        "provenance": {}
+    });
+    fs::write(&plan_host, serde_json::to_vec(&plan).expect("plan JSON")).expect("plan file");
+    let lib = Path::new(env!("CARGO_MANIFEST_DIR")).join("lib/lib.ncl");
+    let producer_source = format!(
+        r#"let mantle = import "{}" in
+{{
+  name = "pool-dynplan-producer",
+  builder = "/bin/sh",
+  system = 'x86_64-linux,
+  args = ["-c", "IFS= read -r line < {}; printf '%s' \"$line\" > \"$plan\""],
+  outputs = ["plan"],
+  dynamic_plan_outputs = ["plan"],
+  env = {{}},
+  inputs = ["{}"],
+  addressing_mode = 'input-addressed,
+  sandbox = 'native,
+}} | mantle.Derivation
+"#,
+        lib.display(),
+        plan_logical,
+        plan_logical,
+    );
+    fs::write(&build_file, producer_source).expect("producer derivation");
+    let binary = PathBuf::from(env!("CARGO_BIN_EXE_mantle"));
+    let wrapper = root.path().join("mantle-transport.sh");
+    fs::write(&wrapper, format!("#!/bin/sh\nexec {} \"$@\"\n", binary.display())).expect("transport wrapper");
+    fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).expect("wrapper mode");
+    let binary_digest = blake3::hash(&fs::read(&wrapper).expect("wrapper bytes")).to_hex().to_string();
+    let signing_material = RESULT_SIGNING_KEY.split_once(':').expect("signing key material").1;
+    let binding_config = remote_binding_config_path(&state_dir);
+    let worker_args = vec![
+        "--state-dir".to_string(),
+        state_dir.display().to_string(),
+        "--store".to_string(),
+        worker_store.display().to_string(),
+        "--store-prefix".to_string(),
+        STORE_PREFIX.to_string(),
+        "--store-backend".to_string(),
+        "snix".to_string(),
+        "--remote-binding-config".to_string(),
+        binding_config.display().to_string(),
+        "remote".to_string(),
+        "serve".to_string(),
+        "--endpoint-id".to_string(),
+        BUILDER_ID.to_string(),
+        "--binding".to_string(),
+        "stdio-once".to_string(),
+        "--executor".to_string(),
+        "local-build".to_string(),
+        "--execution-state-dir".to_string(),
+        worker_state.display().to_string(),
+    ];
+    let args_json = serde_json::to_string(&worker_args).expect("worker args JSON");
+    let pool_source = format!(
+        r#"{{
+  pools = [{{
+    pool_id = "native-pool",
+    endpoints = [{{
+      endpoint_id = "{builder}",
+      transport = 'stdio,
+      credential_reference = "pool-bearer",
+      transport_program = "{binary}",
+      transport_program_digest_blake3 = "{digest}",
+      transport_args = {args},
+      trusted_output_keys = [{{ public_key_name = "cache.example.com-1", public_key_base64 = "{material}" }}],
+    }}],
+    session = {{ max_concurrency = 1, job_count_max = 8, session_bytes_max = 1048576 }},
+  }}],
+}}
+"#,
+        builder = BUILDER_ID,
+        binary = wrapper.display(),
+        digest = binary_digest,
+        args = args_json,
+        material = signing_material,
+    );
+    fs::write(&pool_config, pool_source).expect("pool configuration");
+    let local_store = root.path().join("local-store");
+    let local_state = root.path().join("local-state");
+    fs::create_dir_all(&local_store).expect("local store");
+    fs::create_dir_all(&local_state).expect("local state");
+    fs::copy(&builder_host, local_store.join(builder_name)).expect("local builder copy");
+    fs::copy(&plan_host, local_store.join(plan_name)).expect("local plan copy");
+    let local = Command::new(&binary)
+        .args([
+            "--json",
+            "--state-dir",
+            local_state.to_str().expect("UTF-8 state dir"),
+            "--store",
+            local_store.to_str().expect("UTF-8 store"),
+            "--store-prefix",
+            STORE_PREFIX,
+            "build",
+            build_file.to_str().expect("UTF-8 build file"),
+            "--no-substitute",
+        ])
+        .output()
+        .expect("run local dynamic plan build");
+    assert!(
+        local.status.success(),
+        "local dynamic plan build failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&local.stdout),
+        String::from_utf8_lossy(&local.stderr)
+    );
+    let output = pool_build_command(&binary, &state_dir, &client_store, &pool_config, &build_file)
+        .output()
+        .expect("run pool dynamic plan build");
+    if !output.status.success() {
+        let report: Value = serde_json::from_slice(&output.stdout).unwrap_or(Value::Null);
+        let log = report["failed"][0]["saved_log_path"]
+            .as_str()
+            .and_then(|path| fs::read_to_string(path).ok())
+            .unwrap_or_default();
+        panic!(
+            "pool dynamic plan build failed: failed={} log={log} stderr={}",
+            report["failed"],
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    let report: Value = serde_json::from_slice(&output.stdout).expect("pool dynamic plan JSON report");
+    assert!(report["failed"].as_array().is_some_and(Vec::is_empty));
+    let plans = report["native_dynamic_plans"].as_array().expect("native dynamic plans");
+    assert!(
+        plans
+            .iter()
+            .any(|row| row["accepted_unit_ids"].as_array().is_some_and(|ids| ids.iter().any(|id| id == "unit.main"))),
+        "the returned plan must be accepted: {report}"
+    );
+    let mut found = false;
+    for outcome in report["outcomes"].as_array().expect("outcomes") {
+        for output in outcome["outputs"].as_array().expect("outputs") {
+            let path = Path::new(output["path"].as_str().expect("output path"));
+            let candidate = if path.is_file() {
+                path.to_path_buf()
+            } else {
+                path.join("out")
+            };
+            if let Ok(bytes) = fs::read(&candidate)
+                && bytes == b"main-dep-ok"
+            {
+                found = true;
+            }
+        }
+    }
+    assert!(found, "the dependent dynamic plan unit output must be built: {report}");
+}
+
+/// Admitted pre-dispatch fallback (`fallback_policy = 'always`) runs the goal
+/// locally when no endpoint fits; the default policy fails instead.
+/// Pool mode: an operator-declared requirement larger than the endpoint's
+/// declared inventory is refused; the same requirement within the inventory
+/// dispatches normally.
+#[test]
+fn production_pool_enforces_declared_resource_quantities() {
+    let _guard = serial_transfer_guard();
+    let binary = PathBuf::from(env!("CARGO_BIN_EXE_mantle"));
+    let run = |inventory_cpu: u32, requirement_cpu: u32| -> (std::process::Output, PathBuf) {
+        let root = tempfile::tempdir().expect("resource pool tempdir");
+        let state_dir = root.path().join("state");
+        let client_store = root.path().join("client-store");
+        let worker_store = root.path().join("worker-store");
+        let worker_state = root.path().join("worker-state");
+        let build_file = root.path().join("goal.ncl");
+        let pool_config = root.path().join("pool.ncl");
+        let requirements = root.path().join("requirements.json");
+        for dir in [&state_dir, &client_store, &worker_store, &worker_state] {
+            fs::create_dir_all(dir).expect("resource pool directory");
+        }
+        write_ticket_state_full(&state_dir, MAX_UPLOAD_BYTES, 4, &[BUILDER_ID]);
+        write_replayable_derivation(&build_file);
+        fs::write(
+            &requirements,
+            format!(
+                r#"{{"quantities":{{"cpu_units":{requirement_cpu},"memory_bytes":1073741824,"scratch_bytes":1073741824}},"semantic_accelerator_classes":[]}}"#
+            ),
+        )
+        .expect("requirements JSON");
+        let wrapper = root.path().join("mantle-transport.sh");
+        fs::write(&wrapper, format!("#!/bin/sh\nexec {} \"$@\"\n", binary.display())).expect("transport wrapper");
+        fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).expect("wrapper mode");
+        let binary_digest = blake3::hash(&fs::read(&wrapper).expect("wrapper bytes")).to_hex().to_string();
+        let signing_material = RESULT_SIGNING_KEY.split_once(':').expect("signing key material").1;
+        let binding_config = remote_binding_config_path(&state_dir);
+        let worker_args = vec![
+            "--state-dir".to_string(),
+            state_dir.display().to_string(),
+            "--store".to_string(),
+            worker_store.display().to_string(),
+            "--store-prefix".to_string(),
+            STORE_PREFIX.to_string(),
+            "--store-backend".to_string(),
+            "snix".to_string(),
+            "--remote-binding-config".to_string(),
+            binding_config.display().to_string(),
+            "remote".to_string(),
+            "serve".to_string(),
+            "--endpoint-id".to_string(),
+            BUILDER_ID.to_string(),
+            "--binding".to_string(),
+            "stdio-once".to_string(),
+            "--executor".to_string(),
+            "local-build".to_string(),
+            "--execution-state-dir".to_string(),
+            worker_state.display().to_string(),
+        ];
+        let args_json = serde_json::to_string(&worker_args).expect("worker args JSON");
+        let pool_source = format!(
+            r#"{{
+  pools = [{{
+    pool_id = "native-pool",
+    endpoints = [{{
+      endpoint_id = "{builder}",
+      transport = 'stdio,
+      credential_reference = "pool-bearer",
+      transport_program = "{binary}",
+      transport_program_digest_blake3 = "{digest}",
+      transport_args = {args},
+      trusted_output_keys = [{{ public_key_name = "cache.example.com-1", public_key_base64 = "{material}" }}],
+      profile = {{
+        system = "x86_64-linux",
+        max_concurrency = 1,
+        resource_inventory = {{ total = {{ cpu_units = {inventory_cpu}, memory_bytes = 2147483648, scratch_bytes = 2147483648 }} }},
+      }},
+    }}],
+    session = {{ max_concurrency = 1, job_count_max = 4, session_bytes_max = 1048576 }},
+  }}],
+}}
+"#,
+            builder = BUILDER_ID,
+            binary = wrapper.display(),
+            digest = binary_digest,
+            args = args_json,
+            material = signing_material,
+            inventory_cpu = inventory_cpu,
+        );
+        fs::write(&pool_config, pool_source).expect("pool configuration");
+        let mut command = pool_build_command(&binary, &state_dir, &client_store, &pool_config, &build_file);
+        command.arg("--remote-resource-requirements").arg(&requirements);
+        let output = command.output().expect("run resource pool build");
+        (output, root.path().to_path_buf())
+    };
+    let (fitting, _fitting_root) = run(4, 2);
+    if !fitting.status.success() {
+        let report: Value = serde_json::from_slice(&fitting.stdout).unwrap_or(Value::Null);
+        let log = report["failed"][0]["saved_log_path"]
+            .as_str()
+            .and_then(|path| fs::read_to_string(path).ok())
+            .unwrap_or_default();
+        panic!(
+            "fitting requirement failed: failed={} log={log} stderr={}",
+            report["failed"],
+            String::from_utf8_lossy(&fitting.stderr)
+        );
+    }
+    let report: Value = serde_json::from_slice(&fitting.stdout).expect("resource pool JSON report");
+    assert!(report["failed"].as_array().is_some_and(Vec::is_empty), "{report}");
+    let (oversized, _oversized_root) = run(1, 2);
+    assert!(!oversized.status.success(), "a requirement above the inventory must be refused");
+    let text = format!("{}{}", String::from_utf8_lossy(&oversized.stdout), String::from_utf8_lossy(&oversized.stderr));
+    assert!(
+        text.contains("placement-unavailable") || text.contains("no admitted endpoint fits"),
+        "unexpected oversized-requirement failure: {text}"
+    );
+    let unbound = tempfile::tempdir().expect("unbound requirements tempdir");
+    let unbound_file = unbound.path().join("goal.ncl");
+    let unbound_requirements = unbound.path().join("requirements.json");
+    write_replayable_derivation(&unbound_file);
+    fs::write(&unbound_requirements, br#"{"quantities":{"cpu_units":1,"memory_bytes":1073741824,"scratch_bytes":1073741824},"semantic_accelerator_classes":[]}"#)
+        .expect("unbound requirements JSON");
+    let rejected = Command::new(&binary)
+        .args([
+            "--json",
+            "build",
+            unbound_file.to_str().expect("UTF-8 build file"),
+            "--no-substitute",
+            "--remote-resource-requirements",
+            unbound_requirements.to_str().expect("UTF-8 requirements"),
+        ])
+        .output()
+        .expect("run unbound requirements build");
+    assert!(!rejected.status.success(), "requirements without a remote builder must be refused");
+    let rejected_text =
+        format!("{}{}", String::from_utf8_lossy(&rejected.stdout), String::from_utf8_lossy(&rejected.stderr));
+    assert!(
+        rejected_text.contains("requires --builder or --builder-pool"),
+        "unexpected unbound-requirements failure: {rejected_text}"
+    );
+}
+
+/// Pool mode: a job reassigned to a newer fence between admission and
+/// completion must reject the stale completion before exporting its outputs.
+#[test]
+#[cfg_attr(
+    not(feature = "remote-pool-test-seams"),
+    ignore = "needs the opt-in remote-pool-test-seams Cargo feature"
+)]
+fn production_pool_rejects_a_stale_completion_after_reassignment() {
+    let signal_dir = tempfile::tempdir().expect("seam signal dir");
+    let signal_path = signal_dir.path().join("reassign-fired");
+    let signal_text = signal_path.to_str().expect("UTF-8 signal path");
+    let (output, _worker_store, root) = run_single_endpoint_pool_build_with_envs(
+        serial_transfer_guard(),
+        write_replayable_derivation,
+        |_| {},
+        false,
+        &[
+            ("MANTLE_TEST_REASSIGN_POOL_ATTEMPT", "1"),
+            ("MANTLE_TEST_REASSIGN_POOL_ATTEMPT_SIGNAL", signal_text),
+        ],
+    );
+    assert!(signal_path.is_file(), "reassignment seam must actually fire when remote-pool-test-seams is enabled");
+    assert!(!output.status.success(), "a stale completion must fail the goal");
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap_or(Value::Null);
+    let text = format!("{}{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+    assert!(
+        text.contains("attempt-stale") || text.contains("stale-report-rejected"),
+        "unexpected stale-completion failure: {text}"
+    );
+    assert!(
+        report["outcomes"].as_array().is_some_and(Vec::is_empty),
+        "a stale completion must not report an outcome: {report}"
+    );
+    let client_entries = fs::read_dir(root.path().join("client-store")).expect("client store entries").count();
+    assert_eq!(client_entries, 0, "a stale attempt must not materialize outputs");
+    let state: Value = serde_json::from_slice(
+        &fs::read(root.path().join("state").join("remote-coordinator-state.json")).expect("coordinator state"),
+    )
+    .expect("coordinator state JSON");
+    let successor = state["jobs"]
+        .as_object()
+        .expect("jobs")
+        .values()
+        .any(|job| job["current_attempt"]["fence_generation"].as_u64().is_some_and(|fence| fence > 1));
+    assert!(successor, "the reassigned attempt must own a newer fence: {state}");
+}
+
+/// Without the explicit `remote-pool-test-seams` feature, even debug builds
+/// with `debug_assertions` enabled must ignore both fault-injection env vars.
+#[test]
+#[cfg(not(feature = "remote-pool-test-seams"))]
+fn default_build_ignores_remote_pool_fault_injection_env_vars() {
+    let signal_dir = tempfile::tempdir().expect("seam signal dir");
+    let reassign_signal = signal_dir.path().join("reassign-fired");
+    let tamper_signal = signal_dir.path().join("tamper-fired");
+    let (output, _worker_store, _root) = run_single_endpoint_pool_build_with_envs(
+        serial_transfer_guard(),
+        write_replayable_derivation,
+        |_| {},
+        true,
+        &[
+            ("MANTLE_TEST_REASSIGN_POOL_ATTEMPT", "1"),
+            ("MANTLE_TEST_REASSIGN_POOL_ATTEMPT_SIGNAL", reassign_signal.to_str().expect("UTF-8")),
+            ("MANTLE_TEST_TAMPER_POOL_OUTPUT_NAR", "1"),
+            ("MANTLE_TEST_TAMPER_POOL_OUTPUT_NAR_SIGNAL", tamper_signal.to_str().expect("UTF-8")),
+        ],
+    );
+    assert!(output.status.success(), "default build must ignore remote pool fault-injection env vars");
+    assert!(!reassign_signal.exists(), "reassignment seam must not fire without remote-pool-test-seams");
+    assert!(!tamper_signal.exists(), "tamper seam must not fire without remote-pool-test-seams");
+    let report: Value = serde_json::from_slice(&output.stdout).expect("pool build JSON report");
+    assert_one_pool_outcome(&report);
+}
+
+/// A source input produced by an earlier local build lives only in the client
+/// store backend; the pool must upload that live store object to the worker.
+#[test]
+fn production_pool_admits_a_live_private_source_input() {
+    let input_path = std::rc::Rc::new(std::cell::RefCell::new(None::<String>));
+    let slot = input_path.clone();
+    let (output, worker_store, _root) = run_single_endpoint_pool_build_with(
+        serial_transfer_guard(),
+        move |path| {
+            let input = slot.borrow().clone().expect("live input path");
+            write_seen_input_derivation(path, &input);
+        },
+        |state_dir| {
+            let client_store = state_dir.parent().expect("state parent").join("client-store");
+            let input = run_local_private_input_build(state_dir, &client_store);
+            *input_path.borrow_mut() = Some(input);
+        },
+        true,
+        None,
+    );
+    let report: Value = serde_json::from_slice(&output.stdout).expect("pool private-input JSON report");
+    let outcomes = report["outcomes"].as_array().expect("outcomes");
+    assert_eq!(outcomes.len(), 1, "one routed goal: {report}");
+    let reported = Path::new(outcomes[0]["outputs"][0]["path"].as_str().expect("output path"));
+    let output_path = if reported.exists() {
+        reported.to_path_buf()
+    } else {
+        Path::new(report["output_dir"].as_str().expect("output dir"))
+            .join(reported.file_name().expect("output basename"))
+    };
+    assert_eq!(fs::read(&output_path).expect("pool output bytes"), b"seen-private-ok");
+    let input = input_path.borrow().clone().expect("live input path");
+    let input_file = worker_store.join(Path::new(&input).file_name().expect("input basename"));
+    assert_eq!(
+        fs::read(&input_file).expect("transferred live input bytes"),
+        b"private-ok",
+        "the worker store must receive the live input NAR"
+    );
+}
+
+fn run_local_private_input_build(state_dir: &Path, client_store: &Path) -> String {
+    let build_file = state_dir.parent().expect("state parent").join("private-input.ncl");
+    let lib = Path::new(env!("CARGO_MANIFEST_DIR")).join("lib/lib.ncl");
+    fs::write(
+        &build_file,
+        format!(
+            r#"let mantle = import "{}" in
+{{
+  name = "production-private-input",
+  builder = "/bin/sh",
+  system = 'x86_64-linux,
+  args = ["-c", "printf private-ok > $out"],
+  outputs = ["out"],
+  env = {{}},
+  inputs = [],
+  addressing_mode = 'input-addressed,
+  sandbox = 'native,
+}} | mantle.Derivation
+"#,
+            lib.display()
+        ),
+    )
+    .expect("private input derivation");
+    let binary = PathBuf::from(env!("CARGO_BIN_EXE_mantle"));
+    let mut command = Command::new(&binary);
+    configure_test_sandbox_command(&mut command);
+    let output = command
+        .args([
+            "--json",
+            "--state-dir",
+            state_dir.to_str().expect("UTF-8 state dir"),
+            "--store",
+            client_store.to_str().expect("UTF-8 client store"),
+            "--store-prefix",
+            STORE_PREFIX,
+            "build",
+            build_file.to_str().expect("UTF-8 build file"),
+            "--no-substitute",
+        ])
+        .output()
+        .expect("run private input build");
+    assert!(output.status.success(), "private input build failed: {}", String::from_utf8_lossy(&output.stderr));
+    let report: Value = serde_json::from_slice(&output.stdout).expect("private input JSON report");
+    let reported = Path::new(report["outcomes"][0]["outputs"][0]["path"].as_str().expect("output path"));
+    format!("{STORE_PREFIX}/{}", reported.file_name().expect("output basename").to_string_lossy())
+}
+
+fn write_seen_input_derivation(path: &Path, input: &str) {
+    let lib = Path::new(env!("CARGO_MANIFEST_DIR")).join("lib/lib.ncl");
+    let source = format!(
+        r#"let mantle = import "{}" in
+{{
+  name = "production-seen-input",
+  builder = "/bin/sh",
+  system = 'x86_64-linux,
+  args = ["-c", "IFS= read -r value < {}; printf 'seen-%s' \"$value\" > \"$out\""],
+  outputs = ["out"],
+  env = {{}},
+  inputs = ["{}"],
+  addressing_mode = 'input-addressed,
+  sandbox = 'native,
+}} | mantle.Derivation
+"#,
+        lib.display(),
+        input,
+        input,
+    );
+    fs::write(path, source).expect("seen-input derivation");
+}
+
+#[test]
+fn production_pool_local_fallback_runs_when_no_endpoint_fits() {
+    let _guard = serial_transfer_guard();
+    let root = tempfile::tempdir().expect("pool fallback tempdir");
+    let state_dir = root.path().join("state");
+    let client_store = root.path().join("client-store");
+    let build_file = root.path().join("goal.ncl");
+    let fallback_config = root.path().join("fallback-pool.ncl");
+    let strict_config = root.path().join("strict-pool.ncl");
+    fs::create_dir_all(&state_dir).expect("state dir");
+    fs::create_dir_all(&client_store).expect("client store");
+    write_ticket_state_full(&state_dir, MAX_UPLOAD_BYTES, 4, &[BUILDER_ID]);
+    write_replayable_derivation(&build_file);
+    let program = test_transport_program();
+    let digest = blake3::hash(&fs::read(&program).expect("program bytes")).to_hex().to_string();
+    let pool_source = |policy: &str| {
+        format!(
+            r#"{{
+  pools = [{{
+    pool_id = "native-pool",
+    fallback_policy = '{policy},
+    endpoints = [{{
+      endpoint_id = "{builder}",
+      transport = 'stdio,
+      credential_reference = "pool-bearer",
+      transport_program = "{}",
+      transport_program_digest_blake3 = "{}",
+      transport_args = [],
+      profile = {{ system = "aarch64-linux" }},
+      trusted_output_keys = [{{ public_key_name = "cache.example.com-1", public_key_base64 = "AAAA" }}],
+    }}],
+    session = {{ max_concurrency = 1, job_count_max = 4, session_bytes_max = 1048576 }},
+  }}],
+}}
+"#,
+            program.display(),
+            digest,
+            builder = BUILDER_ID,
+        )
+    };
+    fs::write(&fallback_config, pool_source("always")).expect("fallback pool configuration");
+    fs::write(&strict_config, pool_source("trusted-only")).expect("strict pool configuration");
+    let binary = PathBuf::from(env!("CARGO_BIN_EXE_mantle"));
+    let strict = pool_build_command(&binary, &state_dir, &client_store, &strict_config, &build_file)
+        .output()
+        .expect("run strict pool build");
+    assert!(!strict.status.success(), "without fallback an unplaceable goal must fail");
+    let strict_text = format!("{}{}", String::from_utf8_lossy(&strict.stdout), String::from_utf8_lossy(&strict.stderr));
+    assert!(
+        strict_text.contains("placement-unavailable") || strict_text.contains("no admitted endpoint fits"),
+        "unexpected strict failure: {strict_text}"
+    );
+    let fallback = pool_build_command(&binary, &state_dir, &client_store, &fallback_config, &build_file)
+        .output()
+        .expect("run fallback pool build");
+    assert!(
+        fallback.status.success(),
+        "admitted fallback must build locally: stdout={} stderr={}",
+        String::from_utf8_lossy(&fallback.stdout),
+        String::from_utf8_lossy(&fallback.stderr)
+    );
+    let report: Value = serde_json::from_slice(&fallback.stdout).expect("fallback JSON report");
+    let outcomes = report["outcomes"].as_array().expect("outcomes array");
+    assert_eq!(outcomes.len(), 1, "one local outcome: {report}");
+    assert!(report["failed"].as_array().is_some_and(Vec::is_empty));
+}
+
+/// Two trusted keys with the same name must fail pool admission before dispatch.
+#[test]
+fn production_pool_rejects_ambiguous_output_keys_before_dispatch() {
+    let _guard = serial_transfer_guard();
+    let root = tempfile::tempdir().expect("pool ambiguous key tempdir");
+    let state_dir = root.path().join("state");
+    let client_store = root.path().join("client-store");
+    let build_file = root.path().join("goal.ncl");
+    let pool_config = root.path().join("pool.ncl");
+    fs::create_dir_all(&state_dir).expect("state dir");
+    fs::create_dir_all(&client_store).expect("client store");
+    write_ticket_state_full(&state_dir, MAX_UPLOAD_BYTES, 4, &[BUILDER_ID]);
+    write_replayable_derivation(&build_file);
+    let pool_source = format!(
+        r#"{{
+  pools = [{{
+    pool_id = "native-pool",
+    endpoints = [{{
+      endpoint_id = "{builder}",
+      transport = 'stdio,
+      credential_reference = "pool-bearer",
+      transport_program = "/bin/true",
+      transport_program_digest_blake3 = "{digest}",
+      transport_args = [],
+      trusted_output_keys = [
+        {{ public_key_name = "cache.example.com-1", public_key_base64 = "AAAA" }},
+        {{ public_key_name = "cache.example.com-1", public_key_base64 = "BBBB" }},
+      ],
+    }}],
+    session = {{ max_concurrency = 1, job_count_max = 4, session_bytes_max = 1048576 }},
+  }}],
+}}
+"#,
+        builder = BUILDER_ID,
+        digest = "0".repeat(64),
+    );
+    fs::write(&pool_config, pool_source).expect("pool configuration");
+    let binary = PathBuf::from(env!("CARGO_BIN_EXE_mantle"));
+    let output = pool_build_command(&binary, &state_dir, &client_store, &pool_config, &build_file)
+        .output()
+        .expect("run ambiguous-key pool build");
+    assert!(!output.status.success(), "ambiguous output keys must reject the pool");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("trusted output keys must be unique"), "unexpected failure: {stderr}");
+    assert_eq!(fs::read_dir(&client_store).expect("client store entries").count(), 0);
+}
+
+/// A second pool build of the same derivation must hit the client store cache
+/// without spawning another worker.
+#[test]
+fn production_pool_second_build_hits_the_client_cache() {
+    let _guard = serial_transfer_guard();
+    let root = tempfile::tempdir().expect("pool cache tempdir");
+    let state_dir = root.path().join("state");
+    let client_store = root.path().join("client-store");
+    let worker_store = root.path().join("worker-store");
+    let worker_state = root.path().join("worker-state");
+    let build_file = root.path().join("goal.ncl");
+    let pool_config = root.path().join("pool.ncl");
+    let lifecycle_log = root.path().join("worker-lifecycle.log");
+    for dir in [&state_dir, &client_store, &worker_store, &worker_state] {
+        fs::create_dir_all(dir).expect("pool cache directory");
+    }
+    write_ticket_state_full(&state_dir, MAX_UPLOAD_BYTES, 8, &[BUILDER_ID]);
+    write_replayable_derivation(&build_file);
+    let binary = PathBuf::from(env!("CARGO_BIN_EXE_mantle"));
+    let wrapper = root.path().join("mantle-transport.sh");
+    fs::write(
+        &wrapper,
+        format!(
+            "#!/bin/sh\nprintf 'start %s %s\\n' \"$(date +%s%N)\" \"$$\" >> {}\n{} \"$@\"\nstatus=$?\nprintf 'end %s %s\\n' \"$(date +%s%N)\" \"$$\" >> {}\nexit $status\n",
+            lifecycle_log.display(),
+            binary.display(),
+            lifecycle_log.display()
+        ),
+    )
+    .expect("transport wrapper");
+    fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).expect("wrapper mode");
+    let binary_digest = blake3::hash(&fs::read(&wrapper).expect("wrapper bytes")).to_hex().to_string();
+    let signing_material = RESULT_SIGNING_KEY.split_once(':').expect("signing key material").1;
+    let binding_config = remote_binding_config_path(&state_dir);
+    let worker_args = vec![
+        "--state-dir".to_string(),
+        state_dir.display().to_string(),
+        "--store".to_string(),
+        worker_store.display().to_string(),
+        "--store-prefix".to_string(),
+        STORE_PREFIX.to_string(),
+        "--store-backend".to_string(),
+        "snix".to_string(),
+        "--remote-binding-config".to_string(),
+        binding_config.display().to_string(),
+        "remote".to_string(),
+        "serve".to_string(),
+        "--endpoint-id".to_string(),
+        BUILDER_ID.to_string(),
+        "--binding".to_string(),
+        "stdio-once".to_string(),
+        "--executor".to_string(),
+        "local-build".to_string(),
+        "--execution-state-dir".to_string(),
+        worker_state.display().to_string(),
+    ];
+    let args_json = serde_json::to_string(&worker_args).expect("worker args JSON");
+    let pool_source = format!(
+        r#"{{
+  pools = [{{
+    pool_id = "native-pool",
+    endpoints = [{{
+      endpoint_id = "{builder}",
+      transport = 'stdio,
+      credential_reference = "pool-bearer",
+      transport_program = "{binary}",
+      transport_program_digest_blake3 = "{digest}",
+      transport_args = {args},
+      trusted_output_keys = [{{ public_key_name = "cache.example.com-1", public_key_base64 = "{material}" }}],
+    }}],
+    session = {{ max_concurrency = 1, job_count_max = 4, session_bytes_max = 1048576 }},
+  }}],
+}}
+"#,
+        builder = BUILDER_ID,
+        binary = wrapper.display(),
+        digest = binary_digest,
+        args = args_json,
+        material = signing_material,
+    );
+    fs::write(&pool_config, pool_source).expect("pool configuration");
+    let run = || {
+        let output = pool_build_command(&binary, &state_dir, &client_store, &pool_config, &build_file)
+            .output()
+            .expect("run pool build");
+        assert!(output.status.success(), "pool build failed: {}", String::from_utf8_lossy(&output.stderr));
+        serde_json::from_slice::<Value>(&output.stdout).expect("pool JSON report")
+    };
+    let first = run();
+    assert_eq!(first["outcomes"][0]["cached"], false, "first build must execute: {first}");
+    let second = run();
+    assert_eq!(second["outcomes"][0]["cached"], true, "second build must hit the cache: {second}");
+    let log = fs::read_to_string(&lifecycle_log).expect("worker lifecycle log");
+    assert_eq!(worker_lifetimes(&log).len(), 1, "cache hit must not spawn a worker: {log}");
+}
+
+/// Single-builder and pool builds of the same derivation must produce identical
+/// output bytes.
+#[test]
+fn production_single_builder_and_pool_outputs_match() {
+    let _guard = serial_transfer_guard();
+    let root = tempfile::tempdir().expect("single builder comparison tempdir");
+    let state_dir = root.path().join("state");
+    let store_dir = root.path().join("store");
+    let build_file = root.path().join("single.ncl");
+    fs::create_dir_all(&state_dir).expect("state dir");
+    fs::create_dir_all(&store_dir).expect("store dir");
+    write_ticket_state(&state_dir);
+    write_replayable_derivation(&build_file);
+    let output = remote_build_command(&state_dir, &store_dir, &build_file)
+        .output()
+        .expect("run single-builder build");
+    assert!(output.status.success(), "single-builder build failed: {}", String::from_utf8_lossy(&output.stderr));
+    let report: Value = serde_json::from_slice(&output.stdout).expect("single-builder JSON report");
+    let reported = Path::new(report["outcomes"][0]["outputs"][0]["path"].as_str().expect("output path"));
+    let single_path = if reported.exists() {
+        reported.to_path_buf()
+    } else {
+        Path::new(report["output_dir"].as_str().expect("output dir"))
+            .join(reported.file_name().expect("output basename"))
+    };
+    let single_bytes = fs::read(&single_path).expect("single-builder output bytes");
+    let pool_outcome = run_single_endpoint_pool_build(_guard, write_replayable_derivation);
+    let pool_report = &pool_outcome.report;
+    let reported = Path::new(pool_report["outcomes"][0]["outputs"][0]["path"].as_str().expect("pool output path"));
+    let pool_path = if reported.exists() {
+        reported.to_path_buf()
+    } else {
+        Path::new(pool_report["output_dir"].as_str().expect("pool output dir"))
+            .join(reported.file_name().expect("output basename"))
+    };
+    let pool_bytes = fs::read(&pool_path).expect("pool output bytes");
+    assert!(!single_bytes.is_empty());
+    assert_eq!(pool_bytes, single_bytes, "pool output must match the single-builder build");
+    eprintln!(
+        "pool-parity single-builder: bytes={} blake3={}",
+        single_bytes.len(),
+        blake3::hash(&single_bytes).to_hex()
+    );
+}
+
+/// Local and pool builds of the same derivation must produce identical output
+/// bytes.
+#[test]
+fn production_pool_output_matches_local_build() {
+    let local = tempfile::tempdir().expect("local comparison tempdir");
+    let local_store = local.path().join("store");
+    let local_state = local.path().join("state");
+    fs::create_dir_all(&local_store).expect("local store");
+    fs::create_dir_all(&local_state).expect("local state");
+    let local_file = local.path().join("local.ncl");
+    write_replayable_derivation(&local_file);
+    let binary = PathBuf::from(env!("CARGO_BIN_EXE_mantle"));
+    let local_output = Command::new(&binary)
+        .args([
+            "--json",
+            "--state-dir",
+            local_state.to_str().expect("UTF-8 state dir"),
+            "--store",
+            local_store.to_str().expect("UTF-8 local store"),
+            "--store-prefix",
+            STORE_PREFIX,
+            "build",
+            local_file.to_str().expect("UTF-8 build file"),
+            "--no-substitute",
+        ])
+        .output()
+        .expect("run local build");
+    assert!(
+        local_output.status.success(),
+        "local build failed: {}",
+        String::from_utf8_lossy(&local_output.stderr)
+    );
+    let local_report: Value = serde_json::from_slice(&local_output.stdout).expect("local JSON report");
+    assert!(
+        local_report.get("pool_goal_observations").is_none(),
+        "ordinary local JSON must not gain the pool observation field"
+    );
+    let local_path = Path::new(local_report["outcomes"][0]["outputs"][0]["path"].as_str().expect("local output path"));
+    let local_bytes = fs::read(local_path).expect("local output bytes");
+    let pool_outcome = run_single_endpoint_pool_build(serial_transfer_guard(), write_replayable_derivation);
+    let pool_report = &pool_outcome.report;
+    let reported = Path::new(pool_report["outcomes"][0]["outputs"][0]["path"].as_str().expect("pool output path"));
+    // Pool outcomes may report the logical store path; the physical export is
+    // the report's output_dir plus the store basename.
+    let pool_path = if reported.exists() {
+        reported.to_path_buf()
+    } else {
+        Path::new(pool_report["output_dir"].as_str().expect("pool output dir"))
+            .join(reported.file_name().expect("output basename"))
+    };
+    let pool_bytes = fs::read(&pool_path)
+        .unwrap_or_else(|error| panic!("pool output bytes at {pool_path:?}: {error}; report={pool_report}"));
+    assert!(!local_bytes.is_empty());
+    assert_eq!(pool_bytes, local_bytes, "pool output must match the local build");
+    eprintln!("pool-parity local: bytes={} blake3={}", local_bytes.len(), blake3::hash(&local_bytes).to_hex());
+}
+
+#[test]
+fn production_pool_diamond_runs_on_one_endpoint_at_concurrency_one() {
+    let outcome = run_single_endpoint_pool_build(serial_transfer_guard(), |path| {
+        write_pool_diamond_derivation(path, Some("input-addressed"))
+    });
+    assert_one_pool_outcome(&outcome.report);
+    let outputs = outcome.report["outcomes"][0]["outputs"].as_array().expect("root outputs");
+    let graph = fs::read_to_string(Path::new(outputs[0]["path"].as_str().expect("root output path")).join("graph.txt"))
+        .expect("diamond graph output");
+    assert!(graph.contains("shared foundation"), "graph carries the shared dependency: {graph}");
+    assert!(graph.contains("left branch"), "graph carries the left branch: {graph}");
+    assert!(graph.contains("right branch"), "graph carries the right branch: {graph}");
+}
+
+#[test]
+fn production_pool_dispatches_one_content_addressed_goal_through_the_worker() {
+    let outcome = run_single_endpoint_pool_build(serial_transfer_guard(), write_content_addressed_derivation);
+    assert_one_pool_outcome(&outcome.report);
+}
+
+/// Pool mode: a failed exchange settles its attempt so the endpoint's
+/// concurrency slot is not leaked to the next goal.
+#[test]
+#[cfg_attr(
+    not(feature = "remote-pool-test-seams"),
+    ignore = "needs the opt-in remote-pool-test-seams Cargo feature"
+)]
+fn production_pool_failures_release_attempt_capacity() {
+    let _guard = serial_transfer_guard();
+    let root = tempfile::tempdir().expect("pool failure tempdir");
+    let state_dir = root.path().join("state");
+    let client_store = root.path().join("client-store");
+    let worker_store = root.path().join("worker-store");
+    let worker_state = root.path().join("worker-state");
+    let failing_file = root.path().join("failing.ncl");
+    let good_file = root.path().join("good.ncl");
+    let second_good_file = root.path().join("good-two.ncl");
+    let third_good_file = root.path().join("good-three.ncl");
+    let missing_input_file = root.path().join("missing-input.ncl");
+    let wrong_key_pool_config = root.path().join("wrong-key-pool.ncl");
+    let pool_config = root.path().join("pool.ncl");
+    let dead_pool_config = root.path().join("dead-pool.ncl");
+    let dead_worker_pool_config = root.path().join("dead-worker-pool.ncl");
+    let slow_worker_death_file = root.path().join("slow-worker-death.ncl");
+    for dir in [&state_dir, &client_store, &worker_store, &worker_state] {
+        fs::create_dir_all(dir).expect("pool failure directory");
+    }
+    write_ticket_state_full(&state_dir, MAX_UPLOAD_BYTES, 8, &[BUILDER_ID]);
+    write_failing_capture_derivation(&failing_file);
+    write_replayable_derivation(&good_file);
+    write_named_replay_derivation(&second_good_file, "production-remote-replay-two");
+    write_named_replay_derivation(&third_good_file, "production-remote-replay-three");
+    write_missing_input_derivation(&missing_input_file);
+    write_slow_derivation(&slow_worker_death_file);
+    let binary = PathBuf::from(env!("CARGO_BIN_EXE_mantle"));
+    let wrapper = root.path().join("mantle-transport.sh");
+    fs::write(&wrapper, format!("#!/bin/sh\nexec {} \"$@\"\n", binary.display())).expect("transport wrapper");
+    fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).expect("wrapper mode");
+    let binary_digest = blake3::hash(&fs::read(&wrapper).expect("wrapper bytes")).to_hex().to_string();
+    // A transport that dies before the protocol starts models worker death.
+    let dead_wrapper = root.path().join("dead-transport.sh");
+    fs::write(&dead_wrapper, "#!/bin/sh\nexit 1\n").expect("dead transport wrapper");
+    fs::set_permissions(&dead_wrapper, fs::Permissions::from_mode(0o755)).expect("dead wrapper mode");
+    let dead_digest = blake3::hash(&fs::read(&dead_wrapper).expect("dead wrapper bytes")).to_hex().to_string();
+    // A worker that dies mid-exchange: start it, then SIGKILL it after a second.
+    let dead_worker_wrapper = root.path().join("dead-worker.sh");
+    fs::write(
+        &dead_worker_wrapper,
+        format!(
+            "#!/bin/sh\n{} \"$@\" &\nworker=$!\n( sleep 1; kill -9 \"$worker\" 2>/dev/null ) &\nwait \"$worker\"\n",
+            binary.display()
+        ),
+    )
+    .expect("dead worker wrapper");
+    fs::set_permissions(&dead_worker_wrapper, fs::Permissions::from_mode(0o755)).expect("dead worker mode");
+    let dead_worker_digest =
+        blake3::hash(&fs::read(&dead_worker_wrapper).expect("dead worker bytes")).to_hex().to_string();
+    let signing_material = RESULT_SIGNING_KEY.split_once(':').expect("signing key material").1;
+    let binding_config = remote_binding_config_path(&state_dir);
+    let worker_args = vec![
+        "--state-dir".to_string(),
+        state_dir.display().to_string(),
+        "--store".to_string(),
+        worker_store.display().to_string(),
+        "--store-prefix".to_string(),
+        STORE_PREFIX.to_string(),
+        "--store-backend".to_string(),
+        "snix".to_string(),
+        "--remote-binding-config".to_string(),
+        binding_config.display().to_string(),
+        "remote".to_string(),
+        "serve".to_string(),
+        "--endpoint-id".to_string(),
+        BUILDER_ID.to_string(),
+        "--binding".to_string(),
+        "stdio-once".to_string(),
+        "--executor".to_string(),
+        "local-build".to_string(),
+        "--execution-state-dir".to_string(),
+        worker_state.display().to_string(),
+    ];
+    let args_json = serde_json::to_string(&worker_args).expect("worker args JSON");
+    let pool_source = format!(
+        r#"{{
+  pools = [{{
+    pool_id = "native-pool",
+    endpoints = [{{
+      endpoint_id = "{builder}",
+      transport = 'stdio,
+      credential_reference = "pool-bearer",
+      transport_program = "{binary}",
+      transport_program_digest_blake3 = "{digest}",
+      transport_args = {args},
+      trusted_output_keys = [{{ public_key_name = "cache.example.com-1", public_key_base64 = "{material}" }}],
+    }}],
+    session = {{ max_concurrency = 1, job_count_max = 4, session_bytes_max = 1048576 }},
+  }}],
+}}
+"#,
+        builder = BUILDER_ID,
+        binary = wrapper.display(),
+        digest = binary_digest,
+        args = args_json,
+        material = signing_material,
+    );
+    fs::write(&pool_config, &pool_source).expect("pool configuration");
+    let dead_pool_source = pool_source
+        .replace(&format!("\"{binary}\"", binary = wrapper.display()), &format!("\"{}\"", dead_wrapper.display()))
+        .replace(&binary_digest, &dead_digest);
+    fs::write(&dead_pool_config, dead_pool_source).expect("dead pool configuration");
+    let wrong_key_pool_source = pool_source.replace("cache.example.com-1", WRONG_BUILDER_KEY);
+    fs::write(&wrong_key_pool_config, wrong_key_pool_source).expect("wrong-key pool configuration");
+    let dead_worker_pool_source = pool_source
+        .replace(
+            &format!("\"{binary}\"", binary = wrapper.display()),
+            &format!("\"{}\"", dead_worker_wrapper.display()),
+        )
+        .replace(&binary_digest, &dead_worker_digest);
+    fs::write(&dead_worker_pool_config, dead_worker_pool_source).expect("dead-worker pool configuration");
+    let run = |selected_pool: &Path, build_file: &Path, tamper_output: bool| -> (bool, Value) {
+        let mut command = Command::new(&binary);
+        configure_test_sandbox_command(&mut command);
+        command.args([
+            "--json",
+            "--state-dir",
+            state_dir.to_str().expect("UTF-8 state dir"),
+            "--store",
+            client_store.to_str().expect("UTF-8 client store"),
+            "--store-prefix",
+            STORE_PREFIX,
+            "build",
+            build_file.to_str().expect("UTF-8 build file"),
+            "--no-substitute",
+            "--builder-pool",
+            "native-pool",
+            "--builder-config",
+            selected_pool.to_str().expect("UTF-8 pool config"),
+            "--builder-ticket-fd",
+            &format!("{BUILDER_ID}={REMOTE_TICKET_INPUT_FD}"),
+            "--remote-build-time-secs",
+            &MAX_BUILD_TIME_SECS.to_string(),
+        ]);
+        command.arg("--remote-binding-config").arg(&binding_config);
+        command.env("CREDENTIALS_DIRECTORY", state_dir.join("credentials"));
+        let tamper_signal = root.path().join("tamper-fired");
+        if tamper_output {
+            let _ = fs::remove_file(&tamper_signal);
+            command.env("MANTLE_TEST_TAMPER_POOL_OUTPUT_NAR", "1");
+            command.env("MANTLE_TEST_TAMPER_POOL_OUTPUT_NAR_SIGNAL", &tamper_signal);
+        }
+        configure_ticket_input_fd(&mut command, &state_dir);
+        let output = command.output().expect("run pool build");
+        let report: Value = serde_json::from_slice(&output.stdout).unwrap_or(Value::Null);
+        (output.status.success(), report)
+    };
+    let (dead_ok, dead_report) = run(&dead_pool_config, &good_file, false);
+    assert!(!dead_ok, "a dead transport must fail the goal: {dead_report}");
+    assert!(dead_report["failed"].as_array().is_some_and(|failed| !failed.is_empty()));
+    let (failed_ok, failed_report) = run(&pool_config, &failing_file, false);
+    assert!(!failed_ok, "the failing goal must fail: {failed_report}");
+    assert!(failed_report["failed"].as_array().is_some_and(|failed| !failed.is_empty()));
+    let published_before = fs::read_dir(&client_store).expect("client store entries").count();
+    let (wrong_key_ok, wrong_key_report) = run(&wrong_key_pool_config, &third_good_file, false);
+    assert!(!wrong_key_ok, "an untrusted output key must fail the goal: {wrong_key_report}");
+    assert!(
+        wrong_key_report.to_string().contains("untrusted-output-key"),
+        "unexpected wrong-key failure: {wrong_key_report}"
+    );
+    assert_eq!(
+        fs::read_dir(&client_store).expect("client store entries").count(),
+        published_before,
+        "a rejected output must not publish to the client store"
+    );
+    let tampered_file = root.path().join("tampered.ncl");
+    write_named_replay_derivation(&tampered_file, "production-remote-tampered");
+    let published_before_tamper = fs::read_dir(&client_store).expect("client store entries").count();
+    let (tampered_ok, tampered_report) = run(&pool_config, &tampered_file, true);
+    assert!(
+        root.path().join("tamper-fired").is_file(),
+        "output-NAR tamper seam must actually fire when remote-pool-test-seams is enabled"
+    );
+    assert!(!tampered_ok, "a tampered output NAR must fail the goal: {tampered_report}");
+    let tampered_failure = tampered_report.to_string();
+    assert!(
+        tampered_failure.contains("output-nar-digest-mismatch") || tampered_failure.contains("output-nar-ingest"),
+        "unexpected tampered-output failure: {tampered_report}"
+    );
+    assert_eq!(
+        fs::read_dir(&client_store).expect("client store entries").count(),
+        published_before_tamper,
+        "a tampered output must not publish"
+    );
+    let published_after_wrong_key = fs::read_dir(&client_store).expect("client store entries").count();
+    let (missing_ok, missing_report) = run(&pool_config, &missing_input_file, false);
+    assert!(!missing_ok, "a missing source input must fail the goal: {missing_report}");
+    assert!(
+        missing_report.to_string().contains("source input not found in store"),
+        "unexpected missing-input failure: {missing_report}"
+    );
+    assert_eq!(
+        fs::read_dir(&client_store).expect("client store entries").count(),
+        published_after_wrong_key,
+        "a goal with a missing input must not publish"
+    );
+    let published_before_worker_death = fs::read_dir(&client_store).expect("client store entries").count();
+    let (worker_death_ok, worker_death_report) = run(&dead_worker_pool_config, &slow_worker_death_file, false);
+    assert!(!worker_death_ok, "a mid-exchange worker death must fail the goal: {worker_death_report}");
+    assert!(
+        worker_death_report.to_string().contains("stdio remote child")
+            || worker_death_report.to_string().contains("TransportSetup"),
+        "unexpected worker-death failure: {worker_death_report}"
+    );
+    assert_eq!(
+        fs::read_dir(&client_store).expect("client store entries").count(),
+        published_before_worker_death,
+        "a dead worker must not publish"
+    );
+    let (final_ok, final_report) = run(&pool_config, &second_good_file, false);
+    assert!(final_ok, "a later goal must be admitted after attempt settlement: {final_report}");
+    assert_eq!(final_report["outcomes"].as_array().map(Vec::len), Some(1));
+}
+
+/// Pool mode: a revoked durable binding fails selection before any dispatch.
+#[test]
+fn production_pool_rejects_revoked_endpoint_binding_before_dispatch() {
+    let _guard = serial_transfer_guard();
+    let root = tempfile::tempdir().expect("pool revoked tempdir");
+    let state_dir = root.path().join("state");
+    let client_store = root.path().join("client-store");
+    let build_file = root.path().join("goal.ncl");
+    let pool_config = root.path().join("pool.ncl");
+    fs::create_dir_all(&state_dir).expect("state dir");
+    fs::create_dir_all(&client_store).expect("client store");
+    write_ticket_state_full(&state_dir, MAX_UPLOAD_BYTES, 4, &[BUILDER_ID]);
+    remote_endpoint_binding::write_revoked_endpoint_binding(
+        &state_dir,
+        &remote_binding_config_path(&state_dir),
+        STORE_PREFIX,
+        BUILDER_ID,
+    );
+    write_replayable_derivation(&build_file);
+    let pool_source = format!(
+        r#"{{
+  pools = [{{
+    pool_id = "native-pool",
+    endpoints = [{{
+      endpoint_id = "{builder}",
+      transport = 'stdio,
+      credential_reference = "pool-bearer",
+      transport_program = "/bin/true",
+      transport_program_digest_blake3 = "{digest}",
+      transport_args = [],
+      trusted_output_keys = [{{ public_key_name = "cache.example.com-1", public_key_base64 = "AAAA" }}],
+    }}],
+    session = {{ max_concurrency = 1, job_count_max = 4, session_bytes_max = 1048576 }},
+  }}],
+}}
+"#,
+        builder = BUILDER_ID,
+        digest = "0".repeat(64),
+    );
+    fs::write(&pool_config, pool_source).expect("pool configuration");
+    let binary = PathBuf::from(env!("CARGO_BIN_EXE_mantle"));
+    let mut command = Command::new(&binary);
+    configure_test_sandbox_command(&mut command);
+    command.args([
+        "--json",
+        "--state-dir",
+        state_dir.to_str().expect("UTF-8 state dir"),
+        "--store",
+        client_store.to_str().expect("UTF-8 client store"),
+        "--store-prefix",
+        STORE_PREFIX,
+        "build",
+        build_file.to_str().expect("UTF-8 build file"),
+        "--no-substitute",
+        "--builder-pool",
+        "native-pool",
+        "--builder-config",
+        pool_config.to_str().expect("UTF-8 pool config"),
+        "--builder-ticket-fd",
+        &format!("{BUILDER_ID}={REMOTE_TICKET_INPUT_FD}"),
+        "--remote-build-time-secs",
+        &MAX_BUILD_TIME_SECS.to_string(),
+    ]);
+    command.arg("--remote-binding-config").arg(remote_binding_config_path(&state_dir));
+    command.env("CREDENTIALS_DIRECTORY", state_dir.join("credentials"));
+    configure_ticket_input_fd(&mut command, &state_dir);
+    let output = command.output().expect("run revoked pool build");
+    assert!(!output.status.success(), "a revoked binding must reject the pool");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("remote-pool"), "unexpected revocation failure: {stderr}");
+    assert_eq!(fs::read_dir(&client_store).expect("client store entries").count(), 0);
+}
+
+/// Pool mode: SIGINT during an admitted local fallback stops the local goal
+/// before it completes; the cancelled build publishes no output.
+#[test]
+fn production_pool_local_fallback_cancellation_stops_the_local_goal() {
+    let _guard = serial_transfer_guard();
+    let root = tempfile::tempdir().expect("fallback cancellation tempdir");
+    let state_dir = root.path().join("state");
+    let client_store = root.path().join("client-store");
+    let slow_file = root.path().join("slow.ncl");
+    let pool_config = root.path().join("pool.ncl");
+    fs::create_dir_all(&state_dir).expect("state dir");
+    fs::create_dir_all(&client_store).expect("client store");
+    write_ticket_state_full(&state_dir, MAX_UPLOAD_BYTES, 4, &[BUILDER_ID]);
+    write_slow_derivation(&slow_file);
+    let program = test_transport_program();
+    let digest = blake3::hash(&fs::read(&program).expect("program bytes")).to_hex().to_string();
+    let pool_source = format!(
+        r#"{{
+  pools = [{{
+    pool_id = "native-pool",
+    fallback_policy = 'always,
+    endpoints = [{{
+      endpoint_id = "{builder}",
+      transport = 'stdio,
+      credential_reference = "pool-bearer",
+      transport_program = "{}",
+      transport_program_digest_blake3 = "{}",
+      transport_args = [],
+      profile = {{ system = "aarch64-linux" }},
+      trusted_output_keys = [{{ public_key_name = "cache.example.com-1", public_key_base64 = "AAAA" }}],
+    }}],
+    session = {{ max_concurrency = 1, job_count_max = 4, session_bytes_max = 1048576 }},
+  }}],
+}}
+"#,
+        program.display(),
+        digest,
+        builder = BUILDER_ID,
+    );
+    fs::write(&pool_config, pool_source).expect("fallback pool configuration");
+    let binary = PathBuf::from(env!("CARGO_BIN_EXE_mantle"));
+    let stdout_path = root.path().join("stdout.log");
+    let stderr_path = root.path().join("stderr.log");
+    let stdout_file = fs::File::create(&stdout_path).expect("stdout file");
+    let stderr_file = fs::File::create(&stderr_path).expect("stderr file");
+    let started = Instant::now();
+    let mut child = pool_build_command(&binary, &state_dir, &client_store, &pool_config, &slow_file)
+        .stdout(Stdio::from(stdout_file))
+        .stderr(Stdio::from(stderr_file))
+        .spawn()
+        .expect("spawn fallback build");
+    // The fallback is admitted immediately and the local sandbox then runs the
+    // 20-second builder; 2 seconds is inside that build on every observed run.
+    std::thread::sleep(Duration::from_secs(2));
+    let killed = unsafe { libc::kill(child.id() as i32, libc::SIGINT) };
+    assert_eq!(killed, 0, "SIGINT must be delivered");
+    let stop_deadline = Instant::now() + Duration::from_secs(30);
+    let status = loop {
+        match child.try_wait().expect("poll cancelled fallback build") {
+            Some(status) => break status,
+            None if Instant::now() <= stop_deadline => std::thread::sleep(Duration::from_millis(50)),
+            None => {
+                let _ = child.kill();
+                panic!("cancelled fallback build did not exit");
+            }
+        }
+    };
+    let elapsed = started.elapsed();
+    assert!(!status.success(), "a cancelled fallback must not report success");
+    assert!(
+        elapsed < Duration::from_secs(15),
+        "the local goal must stop before its 20-second builder ends: {elapsed:?}"
+    );
+    let published = fs::read_dir(&client_store).expect("client store entries").flatten().count();
+    assert_eq!(published, 0, "a cancelled local goal must not publish an output");
+}
+
+/// Pool mode: SIGINT cancels the in-flight transport, the attempt is settled,
+/// and a later goal is admitted on the same endpoint.
+#[test]
+fn production_pool_cancellation_settles_the_attempt() {
+    let _guard = serial_transfer_guard();
+    let root = tempfile::tempdir().expect("pool cancellation tempdir");
+    let state_dir = root.path().join("state");
+    let client_store = root.path().join("client-store");
+    let worker_store = root.path().join("worker-store");
+    let worker_state = root.path().join("worker-state");
+    let slow_file = root.path().join("slow.ncl");
+    let followup_file = root.path().join("followup.ncl");
+    let pool_config = root.path().join("pool.ncl");
+    for dir in [&state_dir, &client_store, &worker_store, &worker_state] {
+        fs::create_dir_all(dir).expect("pool cancellation directory");
+    }
+    write_ticket_state_full(&state_dir, MAX_UPLOAD_BYTES, 8, &[BUILDER_ID]);
+    write_slow_derivation(&slow_file);
+    write_named_replay_derivation(&followup_file, "production-remote-cancel-followup");
+    let binary = PathBuf::from(env!("CARGO_BIN_EXE_mantle"));
+    let wrapper = root.path().join("mantle-transport.sh");
+    let worker_pid_file = root.path().join("worker-pid");
+    fs::write(
+        &wrapper,
+        format!("#!/bin/sh\necho $$ > {} \nexec {} \"$@\"\n", worker_pid_file.display(), binary.display()),
+    )
+    .expect("transport wrapper");
+    fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).expect("wrapper mode");
+    let binary_digest = blake3::hash(&fs::read(&wrapper).expect("wrapper bytes")).to_hex().to_string();
+    let signing_material = RESULT_SIGNING_KEY.split_once(':').expect("signing key material").1;
+    let binding_config = remote_binding_config_path(&state_dir);
+    let worker_args = vec![
+        "--state-dir".to_string(),
+        state_dir.display().to_string(),
+        "--store".to_string(),
+        worker_store.display().to_string(),
+        "--store-prefix".to_string(),
+        STORE_PREFIX.to_string(),
+        "--store-backend".to_string(),
+        "snix".to_string(),
+        "--remote-binding-config".to_string(),
+        binding_config.display().to_string(),
+        "remote".to_string(),
+        "serve".to_string(),
+        "--endpoint-id".to_string(),
+        BUILDER_ID.to_string(),
+        "--binding".to_string(),
+        "stdio-once".to_string(),
+        "--executor".to_string(),
+        "local-build".to_string(),
+        "--execution-state-dir".to_string(),
+        worker_state.display().to_string(),
+    ];
+    let args_json = serde_json::to_string(&worker_args).expect("worker args JSON");
+    let pool_source = format!(
+        r#"{{
+  pools = [{{
+    pool_id = "native-pool",
+    endpoints = [{{
+      endpoint_id = "{builder}",
+      transport = 'stdio,
+      credential_reference = "pool-bearer",
+      transport_program = "{binary}",
+      transport_program_digest_blake3 = "{digest}",
+      transport_args = {args},
+      trusted_output_keys = [{{ public_key_name = "cache.example.com-1", public_key_base64 = "{material}" }}],
+    }}],
+    session = {{ max_concurrency = 1, job_count_max = 4, session_bytes_max = 1048576 }},
+  }}],
+}}
+"#,
+        builder = BUILDER_ID,
+        binary = wrapper.display(),
+        digest = binary_digest,
+        args = args_json,
+        material = signing_material,
+    );
+    fs::write(&pool_config, pool_source).expect("pool configuration");
+    let cancel_stderr = root.path().join("cancel-stderr.log");
+    let cancel_stdout = root.path().join("cancel-stdout.log");
+    let stderr_file = fs::File::create(&cancel_stderr).expect("cancel stderr file");
+    let stdout_file = fs::File::create(&cancel_stdout).expect("cancel stdout file");
+    let mut child = pool_build_command(&binary, &state_dir, &client_store, &pool_config, &slow_file)
+        .stdout(Stdio::from(stdout_file))
+        .stderr(Stdio::from(stderr_file))
+        .spawn()
+        .expect("spawn cancelled pool build");
+    let state_path = state_dir.join("remote-coordinator-state.json");
+    let start_deadline = Instant::now() + Duration::from_secs(90);
+    loop {
+        let running = fs::read_to_string(&state_path)
+            .map(|state| state.contains("\"phase\": \"running\""))
+            .unwrap_or(false);
+        // The transport child writes its pid before exec; wait for it so the
+        // signal lands on a live process instead of the admission window.
+        if running && worker_pid_file.exists() {
+            break;
+        }
+        if Instant::now() > start_deadline {
+            let _ = child.kill();
+            let stderr = fs::read_to_string(&cancel_stderr).unwrap_or_default();
+            let stdout = fs::read_to_string(&cancel_stdout).unwrap_or_default();
+            let state = fs::read_to_string(&state_path).unwrap_or_default();
+            panic!("pool attempt never reached the running phase; stdout={stdout} stderr={stderr} state={state}");
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let killed = unsafe { libc::kill(child.id() as i32, libc::SIGINT) };
+    assert_eq!(killed, 0, "SIGINT must be delivered");
+    let stop_deadline = Instant::now() + Duration::from_secs(90);
+    let status = loop {
+        match child.try_wait().expect("poll cancelled build") {
+            Some(status) => break status,
+            None if Instant::now() <= stop_deadline => std::thread::sleep(Duration::from_millis(50)),
+            None => {
+                let _ = child.kill();
+                panic!("cancelled pool build did not exit");
+            }
+        }
+    };
+    assert!(!status.success(), "a cancelled build must not report success");
+    let settled = fs::read_to_string(&state_path).expect("coordinator state after cancellation");
+    assert!(!settled.contains("\"phase\": \"running\""), "the cancelled attempt must be settled: {settled}");
+    assert!(settled.contains("\"phase\": \"failed\""), "the attempt must be failed: {settled}");
+    let worker_pid: i32 = fs::read_to_string(&worker_pid_file)
+        .expect("transport child pid recorded")
+        .trim()
+        .parse()
+        .expect("transport child pid parses");
+    let teardown_deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        // SAFETY: signal 0 only probes whether the recorded pid still exists.
+        let alive = unsafe { libc::kill(worker_pid, 0) } == 0;
+        if !alive {
+            break;
+        }
+        if Instant::now() > teardown_deadline {
+            panic!("transport child {worker_pid} is still alive after cancellation");
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let output = pool_build_command(&binary, &state_dir, &client_store, &pool_config, &followup_file)
+        .output()
+        .expect("run follow-up pool build");
+    assert!(
+        output.status.success(),
+        "a follow-up goal must run after cancellation: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+fn pool_build_command(
+    binary: &Path,
+    state_dir: &Path,
+    client_store: &Path,
+    pool_config: &Path,
+    build_file: &Path,
+) -> Command {
+    let mut command = Command::new(binary);
+    configure_test_sandbox_command(&mut command);
+    command.args([
+        "--json",
+        "--state-dir",
+        state_dir.to_str().expect("UTF-8 state dir"),
+        "--store",
+        client_store.to_str().expect("UTF-8 client store"),
+        "--store-prefix",
+        STORE_PREFIX,
+        "build",
+        build_file.to_str().expect("UTF-8 build file"),
+        "--no-substitute",
+        "--builder-pool",
+        "native-pool",
+        "--builder-config",
+        pool_config.to_str().expect("UTF-8 pool config"),
+        "--builder-ticket-fd",
+        &format!("{BUILDER_ID}={REMOTE_TICKET_INPUT_FD}"),
+        "--remote-build-time-secs",
+        &MAX_BUILD_TIME_SECS.to_string(),
+    ]);
+    command.arg("--remote-binding-config").arg(remote_binding_config_path(state_dir));
+    command.env("CREDENTIALS_DIRECTORY", state_dir.join("credentials"));
+    configure_ticket_input_fd(&mut command, state_dir);
+    command
+}
+
+const POOL_WORKER_A: &str = "pool-builder-a";
+const POOL_WORKER_B: &str = "pool-builder-b";
+const POOL_TICKET_USES: u32 = 8;
+const POOL_TICKET_FD_A: i32 = 9;
+const POOL_TICKET_FD_B: i32 = 8;
+
+/// Pool mode: two admitted endpoints execute a real diamond through ordinary
+/// Worker scheduling: one shared dependency, two branches, one join.
+struct PoolDiamondOutcome {
+    // The worker stores live under this root; the outcome must retain it for as
+    // long as callers inspect the worker stores and reported outputs.
+    _root: tempfile::TempDir,
+    report: Value,
+    worker_a_store: PathBuf,
+    worker_b_store: PathBuf,
+}
+
+fn run_two_worker_pool_build(
+    _guard: std::sync::MutexGuard<'static, ()>,
+    write_build: impl FnOnce(&Path),
+    lifecycle_log: Option<&Path>,
+    max_jobs: Option<u32>,
+    session_concurrency: u32,
+) -> PoolDiamondOutcome {
+    let root = tempfile::tempdir().expect("pool diamond tempdir");
+    let state_dir = root.path().join("state");
+    let client_store = root.path().join("client-store");
+    let worker_a_store = root.path().join("worker-a-store");
+    let worker_b_store = root.path().join("worker-b-store");
+    let worker_a_state = root.path().join("worker-a-state");
+    let worker_b_state = root.path().join("worker-b-state");
+    let pool_config = root.path().join("pool.ncl");
+    let build_file = root.path().join("pool-diamond.ncl");
+    for dir in [
+        &state_dir,
+        &client_store,
+        &worker_a_store,
+        &worker_b_store,
+        &worker_a_state,
+        &worker_b_state,
+    ] {
+        fs::create_dir_all(dir).expect("pool diamond directory");
+    }
+    write_ticket_state_full(&state_dir, MAX_UPLOAD_BYTES, POOL_TICKET_USES, &[POOL_WORKER_A, POOL_WORKER_B]);
+    write_build(&build_file);
+    let binary = PathBuf::from(env!("CARGO_BIN_EXE_mantle"));
+    let wrapper = root.path().join("mantle-transport.sh");
+    let wrapper_source = match lifecycle_log {
+        Some(log) => format!(
+            "#!/bin/sh\nprintf 'start %s %s\\n' \"$(date +%s%N)\" \"$$\" >> {}\n{} \"$@\"\nstatus=$?\nprintf 'end %s %s\\n' \"$(date +%s%N)\" \"$$\" >> {}\nexit $status\n",
+            log.display(),
+            binary.display(),
+            log.display()
+        ),
+        None => format!("#!/bin/sh\nexec {} \"$@\"\n", binary.display()),
+    };
+    fs::write(&wrapper, wrapper_source).expect("transport wrapper");
+    fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).expect("wrapper mode");
+    let binary_digest = blake3::hash(&fs::read(&wrapper).expect("wrapper bytes")).to_hex().to_string();
+    let signing_material = RESULT_SIGNING_KEY.split_once(':').expect("signing key material").1;
+    let binding_config = remote_binding_config_path(&state_dir);
+    let worker_args = |endpoint: &str, store: &Path, execution: &Path| -> Vec<String> {
+        vec![
+            "--state-dir".to_string(),
+            state_dir.display().to_string(),
+            "--store".to_string(),
+            store.display().to_string(),
+            "--store-prefix".to_string(),
+            STORE_PREFIX.to_string(),
+            "--store-backend".to_string(),
+            "snix".to_string(),
+            "--remote-binding-config".to_string(),
+            binding_config.display().to_string(),
+            "remote".to_string(),
+            "serve".to_string(),
+            "--endpoint-id".to_string(),
+            endpoint.to_string(),
+            "--binding".to_string(),
+            "stdio-once".to_string(),
+            "--executor".to_string(),
+            "local-build".to_string(),
+            "--execution-state-dir".to_string(),
+            execution.display().to_string(),
+        ]
+    };
+    let args_a = serde_json::to_string(&worker_args(POOL_WORKER_A, &worker_a_store, &worker_a_state))
+        .expect("worker A args JSON");
+    let args_b = serde_json::to_string(&worker_args(POOL_WORKER_B, &worker_b_store, &worker_b_state))
+        .expect("worker B args JSON");
+    let endpoint = |name: &str, credential: &str, args: &str| {
+        format!(
+            r#"    {{
+      endpoint_id = "{name}",
+      transport = 'stdio,
+      credential_reference = "{credential}",
+      transport_program = "{binary}",
+      transport_program_digest_blake3 = "{digest}",
+      transport_args = {args},
+      profile = {{
+        resource_inventory = {{
+          total = {{ cpu_units = 4, memory_bytes = 8589934592, scratch_bytes = 10737418240 }},
+        }},
+      }},
+      trusted_output_keys = [{{ public_key_name = "cache.example.com-1", public_key_base64 = "{material}" }}],
+    }}"#,
+            binary = wrapper.display(),
+            digest = binary_digest,
+            material = signing_material,
+        )
+    };
+    let pool_source = format!(
+        r#"{{
+  pools = [{{
+    pool_id = "native-pool",
+    endpoints = [
+{endpoint_a},
+{endpoint_b},
+    ],
+    session = {{ max_concurrency = {session_concurrency}, job_count_max = 8, session_bytes_max = 1048576 }},
+  }}],
+}}
+"#,
+        endpoint_a = endpoint(POOL_WORKER_A, "pool-bearer-a", &args_a),
+        endpoint_b = endpoint(POOL_WORKER_B, "pool-bearer-b", &args_b),
+        session_concurrency = session_concurrency,
+    );
+    fs::write(&pool_config, pool_source).expect("pool configuration");
+
+    let mut command = Command::new(&binary);
+    configure_test_sandbox_command(&mut command);
+    command.args([
+        "--json",
+        "--state-dir",
+        state_dir.to_str().expect("UTF-8 state dir"),
+        "--store",
+        client_store.to_str().expect("UTF-8 client store"),
+        "--store-prefix",
+        STORE_PREFIX,
+        "build",
+        build_file.to_str().expect("UTF-8 build file"),
+        "--no-substitute",
+        "--builder-pool",
+        "native-pool",
+        "--builder-config",
+        pool_config.to_str().expect("UTF-8 pool config"),
+        "--builder-ticket-fd",
+        &format!("{POOL_WORKER_A}={POOL_TICKET_FD_A}"),
+        "--builder-ticket-fd",
+        &format!("{POOL_WORKER_B}={POOL_TICKET_FD_B}"),
+        "--remote-build-time-secs",
+        &MAX_BUILD_TIME_SECS.to_string(),
+    ]);
+    if let Some(jobs) = max_jobs {
+        command.args(["--jobs", &jobs.to_string()]);
+    }
+    command.arg("--remote-binding-config").arg(&binding_config);
+    command.env("CREDENTIALS_DIRECTORY", state_dir.join("credentials"));
+    configure_ticket_input_fds(&mut command, &state_dir, &[POOL_TICKET_FD_A, POOL_TICKET_FD_B]);
+    let output = command.output().expect("run pool diamond build");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    if !output.status.success() {
+        let report: Value = serde_json::from_slice(&output.stdout).unwrap_or(Value::Null);
+        let log = report["failed"][0]["saved_log_path"]
+            .as_str()
+            .and_then(|path| fs::read_to_string(path).ok())
+            .unwrap_or_default();
+        panic!("pool diamond status={:?} stderr={stderr} failed={} log={log}", output.status, report["failed"]);
+    }
+    PoolDiamondOutcome {
+        _root: root,
+        report: serde_json::from_slice(&output.stdout).expect("pool diamond JSON report"),
+        worker_a_store,
+        worker_b_store,
+    }
+}
+
+fn assert_pool_diamond(outcome: &PoolDiamondOutcome) {
+    let report = &outcome.report;
+    let outcomes = report["outcomes"].as_array().expect("outcomes array");
+    assert_eq!(outcomes.len(), 1, "one requested root outcome: {report}");
+    assert!(report["failed"].as_array().is_some_and(Vec::is_empty));
+    let outputs = outcomes[0]["outputs"].as_array().expect("root outputs");
+    assert_eq!(outputs.len(), 1, "one root output: {report}");
+    let result_path = Path::new(outputs[0]["path"].as_str().expect("root output path"));
+    let graph = fs::read_to_string(result_path.join("graph.txt")).expect("diamond graph output");
+    assert!(graph.contains("shared foundation"), "graph carries the shared dependency: {graph}");
+    assert!(graph.contains("left branch"), "graph carries the left branch: {graph}");
+    assert!(graph.contains("right branch"), "graph carries the right branch: {graph}");
+    for (label, store) in [
+        ("worker A", &outcome.worker_a_store),
+        ("worker B", &outcome.worker_b_store),
+    ] {
+        let entries = fs::read_dir(store).expect("worker store entries").count();
+        assert!(entries > 0, "{label} executed at least one goal");
+    }
+}
+
+#[test]
+fn production_pool_dispatches_a_diamond_across_two_workers() {
+    let outcome = run_two_worker_pool_build(
+        serial_transfer_guard(),
+        |path| write_pool_diamond_derivation(path, Some("input-addressed")),
+        None,
+        None,
+        2,
+    );
+    assert_pool_diamond(&outcome);
+}
+
+#[test]
+fn production_pool_diamond_worker_lifetimes_overlap() {
+    let root = tempfile::tempdir().expect("pool overlap tempdir");
+    let lifecycle_log = root.path().join("worker-lifecycle.log");
+    let outcome = run_two_worker_pool_build(
+        serial_transfer_guard(),
+        |path| write_pool_diamond_derivation(path, Some("input-addressed")),
+        Some(&lifecycle_log),
+        None,
+        2,
+    );
+    assert_pool_diamond(&outcome);
+    let log = fs::read_to_string(&lifecycle_log).expect("worker lifecycle log");
+    let starts = worker_lifetimes(&log);
+    assert_eq!(starts.len(), 4, "one transport lifetime per diamond goal: {log}");
+    assert!(starts[2].0 < starts[1].1, "the two branch workers must overlap: {starts:?}");
+}
+
+fn worker_lifetimes(log: &str) -> Vec<(u128, u128)> {
+    let mut starts: Vec<(u128, u128)> = Vec::new();
+    let mut open = std::collections::BTreeMap::<u128, u128>::new();
+    for line in log.lines() {
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        assert_eq!(fields.len(), 3, "unexpected lifecycle line: {line}");
+        let timestamp: u128 = fields[1].parse().expect("nanosecond timestamp");
+        let pid: u128 = fields[2].parse().expect("worker pid");
+        match fields[0] {
+            "start" => {
+                open.insert(pid, timestamp);
+            }
+            "end" => {
+                let start = open.remove(&pid).expect("end without start");
+                starts.push((start, timestamp));
+            }
+            other => panic!("unexpected lifecycle kind: {other}"),
+        }
+    }
+    assert!(open.is_empty(), "worker lifecycle log has unfinished entries");
+    starts.sort_unstable();
+    starts
+}
+
+#[test]
+fn production_pool_respects_the_global_job_limit() {
+    let root = tempfile::tempdir().expect("pool jobs tempdir");
+    let lifecycle_log = root.path().join("worker-lifecycle.log");
+    let outcome = run_two_worker_pool_build(
+        serial_transfer_guard(),
+        |path| write_pool_diamond_derivation(path, Some("input-addressed")),
+        Some(&lifecycle_log),
+        Some(1),
+        2,
+    );
+    let report = &outcome.report;
+    let outcomes = report["outcomes"].as_array().expect("outcomes array");
+    assert_eq!(outcomes.len(), 1, "one requested root outcome: {report}");
+    assert!(report["failed"].as_array().is_some_and(Vec::is_empty));
+    let outputs = outcomes[0]["outputs"].as_array().expect("root outputs");
+    let graph = fs::read_to_string(Path::new(outputs[0]["path"].as_str().expect("root path")).join("graph.txt"))
+        .expect("diamond graph output");
+    assert!(graph.contains("left branch") && graph.contains("right branch"), "{graph}");
+    let log = fs::read_to_string(&lifecycle_log).expect("worker lifecycle log");
+    let starts = worker_lifetimes(&log);
+    assert_eq!(starts.len(), 4, "one transport lifetime per diamond goal: {log}");
+    for pair in starts.windows(2) {
+        assert!(pair[1].0 >= pair[0].1, "--jobs 1 must serialize goal execution: {starts:?}");
+    }
+}
+
+#[test]
+fn production_pool_respects_the_session_concurrency_limit() {
+    let root = tempfile::tempdir().expect("pool session tempdir");
+    let lifecycle_log = root.path().join("worker-lifecycle.log");
+    let outcome = run_two_worker_pool_build(
+        serial_transfer_guard(),
+        |path| write_pool_diamond_derivation(path, Some("input-addressed")),
+        Some(&lifecycle_log),
+        None,
+        1,
+    );
+    let report = &outcome.report;
+    let outcomes = report["outcomes"].as_array().expect("outcomes array");
+    assert_eq!(outcomes.len(), 1, "one requested root outcome: {report}");
+    assert!(report["failed"].as_array().is_some_and(Vec::is_empty));
+    let log = fs::read_to_string(&lifecycle_log).expect("worker lifecycle log");
+    let starts = worker_lifetimes(&log);
+    assert_eq!(starts.len(), 4, "one transport lifetime per diamond goal: {log}");
+    for pair in starts.windows(2) {
+        assert!(pair[1].0 >= pair[0].1, "session max_concurrency 1 must serialize goal execution: {starts:?}");
+    }
+}
+
+#[test]
+fn production_pool_dispatches_a_content_addressed_diamond_across_two_workers() {
+    let outcome = run_two_worker_pool_build(
+        serial_transfer_guard(),
+        |path| write_pool_diamond_derivation(path, None),
+        None,
+        None,
+        2,
+    );
+    assert_pool_diamond(&outcome);
 }
 
 #[test]
@@ -1092,6 +3065,10 @@ fn write_ticket_state(state_dir: &Path) {
 }
 
 fn write_ticket_state_with_upload_limit(state_dir: &Path, max_upload_bytes: u64) {
+    write_ticket_state_full(state_dir, max_upload_bytes, TICKET_USES, &[BUILDER_ID]);
+}
+
+fn write_ticket_state_full(state_dir: &Path, max_upload_bytes: u64, uses_remaining: u32, builders: &[&str]) {
     let ticket_dir = state_dir.join("remote-builders");
     let created_unix_s = test_unix_time_now_s();
     let expires_unix_s = created_unix_s.checked_add(TEST_TICKET_TTL_SECS).unwrap();
@@ -1108,7 +3085,7 @@ fn write_ticket_state_with_upload_limit(state_dir: &Path, max_upload_bytes: u64)
                 "verifier": ticket_verifier(),
                 "created_unix_s": created_unix_s,
                 "expires_unix_s": expires_unix_s,
-                "uses_remaining": TICKET_USES,
+                "uses_remaining": uses_remaining,
                 "max_build_time_secs": MAX_BUILD_TIME_SECS,
                 "max_upload_bytes": max_upload_bytes,
                 "bound_client_endpoint": null,
@@ -1126,15 +3103,24 @@ fn write_ticket_state_with_upload_limit(state_dir: &Path, max_upload_bytes: u64)
         .expect("private ticket input file");
     write_service_credentials(state_dir);
     // The client and its generated local receiver both re-resolve this binding.
-    remote_endpoint_binding::write_endpoint_bindings(
-        state_dir,
-        &remote_binding_config_path(state_dir),
-        remote_endpoint_binding::Bindings {
-            store_prefix: STORE_PREFIX,
-            builder: Some(BUILDER_ID),
-            substituters: &[],
-        },
-    );
+    if builders.len() == 1 {
+        remote_endpoint_binding::write_endpoint_bindings(
+            state_dir,
+            &remote_binding_config_path(state_dir),
+            remote_endpoint_binding::Bindings {
+                store_prefix: STORE_PREFIX,
+                builder: builders.first().copied(),
+                substituters: &[],
+            },
+        );
+    } else {
+        remote_endpoint_binding::write_pool_endpoint_bindings(
+            state_dir,
+            &remote_binding_config_path(state_dir),
+            STORE_PREFIX,
+            builders,
+        );
+    }
 }
 
 fn remote_binding_config_path(state_dir: &Path) -> PathBuf {
@@ -1146,11 +3132,34 @@ fn test_unix_time_now_s() -> u64 {
 }
 
 fn configure_ticket_input_fd(command: &mut Command, state_dir: &Path) {
-    let ticket_file = fs::File::open(state_dir.join(REMOTE_TICKET_INPUT_FILENAME)).expect("ticket input file");
+    configure_ticket_input_fds(command, state_dir, &[REMOTE_TICKET_INPUT_FD]);
+}
+
+fn configure_ticket_input_fds(command: &mut Command, state_dir: &Path, fds: &[i32]) {
+    // Each target descriptor needs its own open file description: the reader
+    // consumes the ticket to EOF, so duplicated descriptors would share an
+    // offset and the second endpoint would observe an empty ticket.
+    let ticket_path = state_dir.join(REMOTE_TICKET_INPUT_FILENAME);
+    let ticket_files = fds.iter().map(|_| fs::File::open(&ticket_path).expect("ticket input file")).collect::<Vec<_>>();
+    let targets = fds.to_vec();
     unsafe {
         command.pre_exec(move || {
-            if libc::dup2(ticket_file.as_raw_fd(), REMOTE_TICKET_INPUT_FD) < 0 {
-                return Err(std::io::Error::last_os_error());
+            // Duplicate every source above the target range first: a parent fd
+            // that happens to equal another target would otherwise be
+            // overwritten before its own dup2 runs.
+            let mut sources = Vec::with_capacity(ticket_files.len());
+            for ticket_file in &ticket_files {
+                let high = libc::fcntl(ticket_file.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 64);
+                if high < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                sources.push(high);
+            }
+            for (source, fd) in sources.iter().zip(&targets) {
+                if libc::dup2(*source, *fd) < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                libc::close(*source);
             }
             Ok(())
         });
@@ -1194,6 +3203,180 @@ fn write_replayable_derivation(path: &Path) {
         lib.display(),
     );
     fs::write(path, source).expect("replayable derivation");
+}
+
+fn write_pool_diamond_derivation(path: &Path, addressing_mode: Option<&str>) {
+    let lib = Path::new(env!("CARGO_MANIFEST_DIR")).join("lib/lib.ncl");
+    let addressing = match addressing_mode {
+        Some(mode) => format!("addressing_mode = '{mode},\n  "),
+        None => String::new(),
+    };
+    let source = format!(
+        r#"let mantle = import "{}" in
+let shared = {{
+  name = "pool-diamond-shared",
+  builder = "/bin/sh",
+  args = ["-c", "printf '%s\n' 'shared foundation' > \"$out\""],
+  outputs = ["out"],
+  env = {{}},
+  inputs = [],
+  {addressing}sandbox = 'native,
+}} | mantle.Derivation in
+let branch = fun branch_name branch_message => {{
+  name = branch_name,
+  builder = "/bin/sh",
+  inputs = [shared],
+  args = [
+    "-c",
+    m%"
+      set -eu
+      BB=/bin/busybox
+      shared_input=""
+      for candidate in "$NIX_STORE"/*-pool-diamond-shared; do
+        if [ -f "$candidate" ]; then
+          shared_input="$candidate"
+          break
+        fi
+      done
+      if [ -z "$shared_input" ]; then
+        echo 'shared diamond input was not mounted' >&2
+        exit 1
+      fi
+      $BB cat "$shared_input" > "$out"
+      $BB printf '%s\n' '%{{branch_message}}' >> "$out"
+    "%
+  ],
+  outputs = ["out"],
+  env = {{}},
+  {addressing}sandbox = 'native,
+}} | mantle.Derivation in
+let left = branch "pool-diamond-left" "left branch" in
+let right = branch "pool-diamond-right" "right branch" in
+{{
+  name = "pool-diamond-result",
+  builder = "/bin/sh",
+  inputs = [left, right],
+  args = [
+    "-c",
+    m%"
+      set -eu
+      BB=/bin/busybox
+      left_input=""
+      right_input=""
+      for candidate in "$NIX_STORE"/*-pool-diamond-left; do
+        if [ -f "$candidate" ]; then
+          left_input="$candidate"
+          break
+        fi
+      done
+      for candidate in "$NIX_STORE"/*-pool-diamond-right; do
+        if [ -f "$candidate" ]; then
+          right_input="$candidate"
+          break
+        fi
+      done
+      if [ -z "$left_input" ] || [ -z "$right_input" ]; then
+        echo 'both diamond branches must be mounted' >&2
+        exit 1
+      fi
+      $BB mkdir -p "$out"
+      $BB cat "$left_input" > "$out/graph.txt"
+      $BB cat "$right_input" >> "$out/graph.txt"
+    "%
+  ],
+  outputs = ["out"],
+  env = {{}},
+  {addressing}sandbox = 'native,
+}} | mantle.Derivation
+"#,
+        lib.display(),
+    );
+    fs::write(path, source).expect("pool diamond derivation");
+}
+
+fn write_slow_derivation(path: &Path) {
+    let lib = Path::new(env!("CARGO_MANIFEST_DIR")).join("lib/lib.ncl");
+    let source = format!(
+        r#"let mantle = import "{}" in
+{{
+  name = "production-remote-slow",
+  builder = "/bin/sh",
+  system = 'x86_64-linux,
+  args = ["-c", "/bin/busybox sleep 20; printf slow-ok > $out"],
+  outputs = ["out"],
+  env = {{}},
+  inputs = [],
+  addressing_mode = 'input-addressed,
+  sandbox = 'native,
+}} | mantle.Derivation
+"#,
+        lib.display(),
+    );
+    fs::write(path, source).expect("slow derivation");
+}
+
+fn write_missing_input_derivation(path: &Path) {
+    let lib = Path::new(env!("CARGO_MANIFEST_DIR")).join("lib/lib.ncl");
+    let source = format!(
+        r#"let mantle = import "{}" in
+{{
+  name = "production-remote-missing-input",
+  builder = "/bin/sh",
+  system = 'x86_64-linux,
+  args = ["-c", "printf missing-input-ok > $out"],
+  outputs = ["out"],
+  env = {{}},
+  inputs = ["{}"],
+  addressing_mode = 'input-addressed,
+  sandbox = 'native,
+}} | mantle.Derivation
+"#,
+        lib.display(),
+        INPUT_STORE_PATH,
+    );
+    fs::write(path, source).expect("missing-input derivation");
+}
+
+fn write_named_replay_derivation(path: &Path, name: &str) {
+    let lib = Path::new(env!("CARGO_MANIFEST_DIR")).join("lib/lib.ncl");
+    let source = format!(
+        r#"let mantle = import "{}" in
+{{
+  name = "{}",
+  builder = "/bin/sh",
+  system = 'x86_64-linux,
+  args = ["-c", "printf replay-ok > $out"],
+  outputs = ["out"],
+  env = {{}},
+  inputs = [],
+  addressing_mode = 'input-addressed,
+  sandbox = 'native,
+}} | mantle.Derivation
+"#,
+        lib.display(),
+        name,
+    );
+    fs::write(path, source).expect("named replayable derivation");
+}
+
+fn write_content_addressed_derivation(path: &Path) {
+    let lib = Path::new(env!("CARGO_MANIFEST_DIR")).join("lib/lib.ncl");
+    let source = format!(
+        r#"let mantle = import "{}" in
+{{
+  name = "production-remote-ca-replay",
+  builder = "/bin/sh",
+  system = 'x86_64-linux,
+  args = ["-c", "printf ca-replay-ok > $out"],
+  outputs = ["out"],
+  env = {{}},
+  inputs = [],
+  sandbox = 'native,
+}} | mantle.Derivation
+"#,
+        lib.display(),
+    );
+    fs::write(path, source).expect("content-addressed derivation");
 }
 
 fn write_failing_capture_derivation(path: &Path) {

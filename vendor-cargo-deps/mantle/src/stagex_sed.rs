@@ -5,13 +5,13 @@ use std::path::PathBuf;
 
 use serde::Serialize;
 
+#[cfg(test)]
 use crate::source_bundle::SourceFileType;
 use crate::source_bundle::SourceRecord;
+#[cfg(test)]
 use crate::source_bundle::SourceRecordKind;
-use crate::source_bundle::materialize_source_record_for_offline_use;
-use crate::source_bundle::read_source_bundle;
+use crate::stagex_common::SourceMaterializationSpec;
 
-const SOURCE_RECORD_NAME_KEY: &str = "name";
 const SED_RECORD_NAME: &str = "sed-4.0.9-src";
 const SED_SOURCE_OUTPUT_NAME: &str = "sed-4.0.9";
 pub(crate) const SED_SOURCE_ARTIFACT_ID: &str = "sed-4.0.9-source";
@@ -45,7 +45,7 @@ const SED_COMMON_FLAGS: [&str; 9] = [
     "-Ilib",
     "-c",
 ];
-const SED_LIB_SOURCES: [&str; SED_LIB_COMPILE_COUNT as usize] = [
+const SED_LIB_SOURCES: [&str; 8] = [
     "getline",
     "getopt1",
     "getopt",
@@ -55,13 +55,9 @@ const SED_LIB_SOURCES: [&str; SED_LIB_COMPILE_COUNT as usize] = [
     "mkstemp",
     "regex",
 ];
-const SED_APP_SOURCES: [&str; SED_APP_COMPILE_COUNT as usize] = ["compile", "execute", "regexp", "fmt", "sed"];
+const SED_APP_SOURCES: [&str; 5] = ["compile", "execute", "regexp", "fmt", "sed"];
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct SedExpectedOutput {
-    pub artifact_id: &'static str,
-    pub digest_blake3: &'static str,
-}
+pub(crate) type SedExpectedOutput = crate::stagex_common::StagexExpectedOutput;
 
 pub(crate) const SED_EXPECTED_OUTPUTS: [SedExpectedOutput; SED_OUTPUT_COUNT] = [
     SedExpectedOutput {
@@ -74,25 +70,9 @@ pub(crate) const SED_EXPECTED_OUTPUTS: [SedExpectedOutput; SED_OUTPUT_COUNT] = [
     },
 ];
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub(crate) struct SedSourceMaterializationReport {
-    pub format: &'static str,
-    pub source_bundle_manifest_blake3: String,
-    pub artifact_id: &'static str,
-    pub record_name: &'static str,
-    pub record_identity: String,
-    pub record_content_blake3: String,
-    pub output_path: PathBuf,
-    pub non_claim: &'static str,
-}
+pub(crate) type SedSourceMaterializationReport = crate::stagex_common::StagexSourceMaterializationReport;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub(crate) struct SedOutputReport {
-    pub artifact_id: String,
-    pub path: PathBuf,
-    pub bytes_len: u64,
-    pub digest_blake3: String,
-}
+pub(crate) type SedOutputReport = crate::stagex_common::StagexOutputReport;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub(crate) struct SedInventoryReport {
@@ -107,44 +87,9 @@ pub(crate) struct SedInventoryReport {
     pub non_claim: &'static str,
 }
 
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct SedInventoryRequest<'a> {
-    pub source_root: &'a Path,
-    pub tinycc27_root: &'a Path,
-    pub scratch_dir: &'a Path,
-    pub protected_exec_enforced: bool,
-}
+pub(crate) type SedInventoryRequest<'a> = crate::stagex_common::StagexInventoryRequest<'a>;
 
-#[derive(Debug)]
-pub(crate) enum StagexSedError {
-    SourceRecordNotFound,
-    Materialization(String),
-    Runtime(crate::stagex_mes_lib::MesLibraryPlanError),
-}
-
-impl std::fmt::Display for StagexSedError {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::SourceRecordNotFound => write!(formatter, "GNU sed source record was not found"),
-            Self::Materialization(message) => write!(formatter, "GNU sed materialization failed: {message}"),
-            Self::Runtime(error) => write!(formatter, "GNU sed runtime failed: {error}"),
-        }
-    }
-}
-
-impl std::error::Error for StagexSedError {}
-
-impl From<crate::stagex_mes_lib::MesLibraryPlanError> for StagexSedError {
-    fn from(error: crate::stagex_mes_lib::MesLibraryPlanError) -> Self {
-        Self::Runtime(error)
-    }
-}
-
-impl From<crate::stagex_tinycc::TinyccError> for StagexSedError {
-    fn from(error: crate::stagex_tinycc::TinyccError) -> Self {
-        Self::Materialization(error.to_string())
-    }
-}
+pub(crate) type StagexSedError = crate::stagex_common::StagexPlanError;
 
 pub(crate) fn source_artifact_digests() -> [(&'static str, &'static str); SED_SOURCE_ARTIFACT_COUNT] {
     [(SED_SOURCE_ARTIFACT_ID, SED_SOURCE_CONTENT_BLAKE3)]
@@ -155,43 +100,32 @@ pub(crate) fn materialize_authenticated_sed_source(
     expected_manifest_blake3: &str,
     scratch_dir: &Path,
 ) -> Result<SedSourceMaterializationReport, StagexSedError> {
-    if !bundle_path.is_absolute() || !bundle_path.is_file() {
-        return Err(StagexSedError::Materialization(format!(
-            "source bundle is not an absolute file: {}",
-            bundle_path.display()
-        )));
-    }
-    let manifest = read_source_bundle(bundle_path)
-        .map_err(|error| StagexSedError::Materialization(format!("reading source bundle: {error}")))?;
-    if manifest.manifest_blake3 != expected_manifest_blake3 {
-        return Err(StagexSedError::Materialization(format!(
-            "source-bundle manifest mismatch: expected {expected_manifest_blake3}, observed {}",
-            manifest.manifest_blake3
-        )));
-    }
-    let record = find_source_record(&manifest.records)?;
-    validate_source_record(record)?;
-    fs::create_dir(scratch_dir)
-        .map_err(|error| StagexSedError::Materialization(format!("creating GNU sed source scratch: {error}")))?;
-    let output_path = scratch_dir.join(SED_SOURCE_OUTPUT_NAME);
-    materialize_source_record_for_offline_use(record, &output_path).map_err(|error| {
-        StagexSedError::Materialization(format!("materializing GNU sed source {}: {error}", record.identity))
-    })?;
-    if !output_path.join("sed/sed.c").is_file() || !output_path.join("lib/regex.c").is_file() {
-        return Err(StagexSedError::Materialization(
-            "materialized GNU sed tree lacks required source files".to_string(),
-        ));
-    }
-    assert!(output_path.is_absolute());
-    assert_eq!(record.content_blake3, SED_SOURCE_CONTENT_BLAKE3);
+    const SPEC: SourceMaterializationSpec<'static> =
+        SourceMaterializationSpec::absolute_file_first_match("GNU sed", SED_RECORD_NAME, SED_SOURCE_OUTPUT_NAME);
+    let materialized = crate::stagex_common::materialize_authenticated_source(
+        bundle_path,
+        expected_manifest_blake3,
+        scratch_dir,
+        &SPEC,
+        validate_source_record,
+        |_record, output_path| {
+            crate::stagex_common::validate_required_source_files(
+                &output_path,
+                &["sed/sed.c", "lib/regex.c"],
+                "materialized GNU sed tree lacks required source files",
+            )?;
+            Ok(output_path)
+        },
+    )?;
+    assert_eq!(materialized.record_content_blake3, SED_SOURCE_CONTENT_BLAKE3);
     Ok(SedSourceMaterializationReport {
         format: SED_SOURCE_REPORT_FORMAT,
-        source_bundle_manifest_blake3: manifest.manifest_blake3,
+        source_bundle_manifest_blake3: materialized.source_bundle_manifest_blake3,
         artifact_id: SED_SOURCE_ARTIFACT_ID,
         record_name: SED_RECORD_NAME,
-        record_identity: record.identity.clone(),
-        record_content_blake3: record.content_blake3.clone(),
-        output_path,
+        record_identity: materialized.record_identity,
+        record_content_blake3: materialized.record_content_blake3,
+        output_path: materialized.output_path,
         non_claim: SED_SOURCE_NON_CLAIM,
     })
 }
@@ -287,7 +221,7 @@ fn build_sed(
     )?;
     crate::stagex_tinycc::set_owner_executable(&output)?;
     validate_nonempty_file(&output, "GNU sed 4.0.9")?;
-    assert_eq!(object_names.len(), usize::try_from(SED_SOURCE_COMPILE_COUNT).unwrap());
+    assert_eq!(u32::try_from(object_names.len()), Ok(SED_SOURCE_COMPILE_COUNT));
     assert!(output.is_file());
     Ok(output)
 }
@@ -335,7 +269,8 @@ fn compile_args(tinycc27_root: &Path, output: &Path, source: &Path) -> Result<Ve
 }
 
 fn copy_link_objects(source_root: &Path, link_root: &Path) -> Result<Vec<String>, StagexSedError> {
-    let mut names = Vec::with_capacity(usize::try_from(SED_SOURCE_COMPILE_COUNT).unwrap());
+    let expected_count = SED_LIB_SOURCES.len() + SED_APP_SOURCES.len();
+    let mut names = Vec::with_capacity(expected_count);
     for (directory, sources) in [("lib", SED_LIB_SOURCES.as_slice()), ("sed", SED_APP_SOURCES.as_slice())] {
         for source_name in sources {
             let target_name = format!("{directory}-{source_name}.o");
@@ -350,7 +285,7 @@ fn copy_link_objects(source_root: &Path, link_root: &Path) -> Result<Vec<String>
     }
     names.sort();
     names.dedup();
-    if names.len() != usize::try_from(SED_SOURCE_COMPILE_COUNT).unwrap() {
+    if names.len() != expected_count {
         return Err(StagexSedError::Materialization("GNU sed object names collide or are incomplete".to_string()));
     }
     assert!(names.iter().all(|name| link_root.join(name).is_file()));
@@ -403,11 +338,12 @@ fn run_sed_smokes(request: &SedInventoryRequest<'_>, source_root: &Path, sed: &P
         &empty_env,
         &request.scratch_dir.join("sed-smoke.stderr.txt"),
     )?;
-    require_expected_process_failure(
+    crate::stagex_common::require_expected_process_failure(
         sed,
         &["-e", "s/[//", "smoke/smoke.txt"],
         source_root,
         &request.scratch_dir.join("sed-malformed.stderr.txt"),
+        "GNU sed accepted malformed substitution input",
     )?;
     let observed = fs::read(&smoke_file)
         .map_err(|error| StagexSedError::Materialization(format!("reading GNU sed smoke output: {error}")))?;
@@ -420,33 +356,6 @@ fn run_sed_smokes(request: &SedInventoryRequest<'_>, source_root: &Path, sed: &P
     assert_eq!(observed, SED_SMOKE_EXPECTED);
     assert!(smoke_file.is_file());
     Ok(())
-}
-
-fn require_expected_process_failure(
-    executable: &Path,
-    args: &[&str],
-    current_dir: &Path,
-    stderr_path: &Path,
-) -> Result<(), StagexSedError> {
-    match crate::stagex_mes_lib::run_bounded_process(
-        executable,
-        args,
-        current_dir,
-        &BTreeMap::<String, String>::new(),
-        stderr_path,
-    ) {
-        Err(crate::stagex_mes_lib::MesLibraryPlanError::ProcessFailure {
-            exit_code: Some(exit_code),
-            stderr,
-            ..
-        }) if exit_code != 0 && !stderr.trim().is_empty() => {
-            assert_ne!(exit_code, 0);
-            assert!(!stderr.trim().is_empty());
-            Ok(())
-        }
-        Ok(()) => Err(StagexSedError::Materialization("GNU sed accepted malformed substitution input".to_string())),
-        Err(error) => Err(StagexSedError::Runtime(error)),
-    }
 }
 
 fn collect_outputs(source_root: &Path, sed: &Path) -> Result<Vec<SedOutputReport>, StagexSedError> {
@@ -468,51 +377,15 @@ fn collect_outputs(source_root: &Path, sed: &Path) -> Result<Vec<SedOutputReport
 }
 
 fn validate_expected_outputs(outputs: &[SedOutputReport]) -> Result<(), StagexSedError> {
-    if outputs.len() != SED_EXPECTED_OUTPUTS.len() {
-        return Err(StagexSedError::Materialization(format!(
-            "GNU sed output count mismatch: expected {}, observed {}",
-            SED_EXPECTED_OUTPUTS.len(),
-            outputs.len()
-        )));
-    }
-    for expected in SED_EXPECTED_OUTPUTS {
-        let Some(output) = outputs.iter().find(|output| output.artifact_id == expected.artifact_id) else {
-            return Err(StagexSedError::Materialization(format!("GNU sed output {} is missing", expected.artifact_id)));
-        };
-        if output.digest_blake3 != expected.digest_blake3 {
-            return Err(StagexSedError::Materialization(format!(
-                "GNU sed output {} BLAKE3 mismatch: expected {}, observed {}",
-                expected.artifact_id, expected.digest_blake3, output.digest_blake3
-            )));
-        }
-    }
-    assert_eq!(outputs.len(), SED_EXPECTED_OUTPUTS.len());
-    assert!(outputs.iter().all(|output| output.bytes_len > 0));
-    Ok(())
-}
-
-fn find_source_record(records: &[SourceRecord]) -> Result<&SourceRecord, StagexSedError> {
-    records
-        .iter()
-        .find(|record| record.metadata.get(SOURCE_RECORD_NAME_KEY).map(String::as_str) == Some(SED_RECORD_NAME))
-        .ok_or(StagexSedError::SourceRecordNotFound)
+    crate::stagex_common::validate_expected_outputs(
+        outputs,
+        &SED_EXPECTED_OUTPUTS,
+        crate::stagex_common::ExpectedOutputsValidationSpec::fail_fast_non_empty("GNU sed"),
+    )
 }
 
 fn validate_source_record(record: &SourceRecord) -> Result<(), StagexSedError> {
-    if record.kind != SourceRecordKind::FixedUrl || record.content_blake3 != SED_SOURCE_CONTENT_BLAKE3 {
-        return Err(StagexSedError::Materialization(format!(
-            "GNU sed source record {} has substituted kind or content identity",
-            record.identity
-        )));
-    }
-    if record.files.len() != 1 || record.files.iter().any(|entry| entry.file_type != SourceFileType::Regular) {
-        return Err(StagexSedError::Materialization(
-            "GNU sed source record must contain exactly one archive payload".to_string(),
-        ));
-    }
-    assert_eq!(record.kind, SourceRecordKind::FixedUrl);
-    assert_eq!(record.content_blake3, SED_SOURCE_CONTENT_BLAKE3);
-    Ok(())
+    crate::stagex_common::validate_fixed_url_archive_record(record, SED_SOURCE_CONTENT_BLAKE3, "GNU sed")
 }
 
 fn configured_source_digest_blake3() -> String {
@@ -558,7 +431,8 @@ fn blake3_file_hex(path: &Path, label: &str) -> Result<String, StagexSedError> {
     validate_nonempty_file(path, label)?;
     let bytes =
         fs::read(path).map_err(|error| StagexSedError::Materialization(format!("reading {label} bytes: {error}")))?;
-    let bytes_len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+    let bytes_len = u64::try_from(bytes.len())
+        .map_err(|_| StagexSedError::Materialization(format!("{label} length does not fit u64")))?;
     if bytes_len > SED_FILE_BYTES_MAX {
         return Err(StagexSedError::Materialization(format!("{label} exceeds {SED_FILE_BYTES_MAX} bytes")));
     }
@@ -598,7 +472,7 @@ mod tests {
                 symlink_target: None,
                 chunk_index: None,
                 chunk_count: None,
-                blake3: blake3::hash(b"x").to_hex().to_string(),
+                blake3: crunch_store::Blake3Hex::from_bytes(blake3::hash(b"x").as_bytes()),
             }],
             store_path_attestation: None,
         }

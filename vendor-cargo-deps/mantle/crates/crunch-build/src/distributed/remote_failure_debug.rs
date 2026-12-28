@@ -15,6 +15,7 @@ use std::path::Path;
 use crunch_remote_core::attempt::RemoteAttemptId;
 use crunch_remote_core::attempt::RemoteFenceGeneration;
 use crunch_remote_core::attempt::RemoteJobId;
+use crunch_remote_core::is_canonical_blake3_hex as is_blake3_hex_digest;
 use serde::Deserialize;
 use serde::Serialize;
 
@@ -52,9 +53,10 @@ const REPLAY_COMPARISON_IDENTITY_DOMAIN: &str = "mantle-remote-failure-replay-co
 const SECRET_REDACTION: &str = "<redacted>";
 const _: () = assert!(usize::BITS <= u64::BITS);
 
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(transparent)]
-pub struct RemoteFailureDebugDigest(String);
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct RemoteFailureDebugDigestTag;
+
+pub type RemoteFailureDebugDigest = super::remote_transfer::RemoteTransferToken<RemoteFailureDebugDigestTag>;
 
 impl RemoteFailureDebugDigest {
     pub fn new(value: impl Into<String>) -> Result<Self, RemoteFailureDebugReasonCode> {
@@ -62,11 +64,7 @@ impl RemoteFailureDebugDigest {
         if !is_blake3_hex_digest(&value) {
             return Err(RemoteFailureDebugReasonCode::DigestInvalid);
         }
-        Ok(Self(value))
-    }
-
-    pub fn as_str(&self) -> &str {
-        &self.0
+        Ok(Self::from_raw(value))
     }
 }
 
@@ -1153,7 +1151,7 @@ fn domain_digest(domain: &str, bytes: &[u8]) -> RemoteFailureDebugDigest {
     let mut hasher = blake3::Hasher::new();
     hash_length_delimited(&mut hasher, domain.as_bytes());
     hash_length_delimited(&mut hasher, bytes);
-    RemoteFailureDebugDigest(hasher.finalize().to_hex().to_string())
+    RemoteFailureDebugDigest::from_raw(hasher.finalize().to_hex().to_string())
 }
 
 fn hash_length_delimited(hasher: &mut blake3::Hasher, bytes: &[u8]) {
@@ -1163,12 +1161,7 @@ fn hash_length_delimited(hasher: &mut blake3::Hasher, bytes: &[u8]) {
 }
 
 fn zero_digest() -> RemoteFailureDebugDigest {
-    RemoteFailureDebugDigest("0".repeat(BLAKE3_HEX_LENGTH_CHARS))
-}
-
-fn is_blake3_hex_digest(value: &str) -> bool {
-    value.len() == BLAKE3_HEX_LENGTH_CHARS
-        && value.bytes().all(|byte| byte.is_ascii_digit() || matches!(byte, b'a'..=b'f'))
+    RemoteFailureDebugDigest::from_raw("0".repeat(BLAKE3_HEX_LENGTH_CHARS))
 }
 
 fn text_looks_secret_bearing(value: &str) -> bool {
@@ -1186,8 +1179,7 @@ fn text_looks_host_path(value: &str) -> bool {
     lower.starts_with('/')
         || lower.contains("/home/")
         || lower.contains("/tmp/")
-        || lower.contains("/nix/store/")
-        || lower.contains("/mantle/store/")
+        || crunch_store::store_prefix::contains_canonical_store_prefix(&lower)
         || lower.contains("\\users\\")
 }
 
@@ -1485,5 +1477,12 @@ mod tests {
             CREATED_UNIX_S,
         );
         assert_eq!(result.unwrap_err(), RemoteFailureDebugReasonCode::OrdinaryOutputDeletionForbidden);
+    }
+
+    #[test]
+    fn host_path_detection_catches_both_mantle_and_nix_canonical_store_prefixes() {
+        assert!(text_looks_host_path("failed opening /mantle/store/00000000000000000000000000000000-pkg"));
+        assert!(text_looks_host_path("failed opening /nix/store/00000000000000000000000000000000-pkg"));
+        assert!(!text_looks_host_path("generic build error without host paths"));
     }
 }

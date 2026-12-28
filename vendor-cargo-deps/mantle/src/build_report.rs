@@ -9,6 +9,8 @@ use crunch_release_core::AstGrepStructuralEvidence;
 use nix_compat::store_path::StorePath;
 use serde::Deserialize;
 use serde::Serialize;
+use serde::ser::SerializeSeq as _;
+use serde::ser::SerializeStruct as _;
 use snix_store::path_info::PathInfo;
 
 use crate::ast_grep_evidence::AST_GREP_EVIDENCE_RELATIVE_PATH;
@@ -53,6 +55,10 @@ pub struct BuildJsonReport {
     pub store_layer_selections: Vec<BuildJsonStoreLayerSelection>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub remote_telemetry_events: Vec<crunch_build::distributed::RemoteTelemetryEvent>,
+    /// Bounded per-goal pool placement/attempt/trust observations; omitted for
+    /// ordinary local builds.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub pool_goal_observations: Vec<crunch_build::distributed::PoolGoalObservation>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub remote_observability: Option<Vec<BuildJsonRemoteObservability>>,
     pub frontend_artifact_attestations: Vec<FrontendArtifactAdmissionAttestation>,
@@ -64,15 +70,11 @@ pub struct BuildJsonReport {
     pub counts: BuildJsonCounts,
     pub outcomes: Vec<BuildJsonOutcome>,
     pub failed: Vec<BuildFailureEnvelope>,
+    #[serde(serialize_with = "serialize_fod_mismatches")]
     pub fod_mismatches: Vec<BuildJsonFodMismatch>,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
-pub struct BuildJsonOverlayBaseGeneration {
-    pub layer_index: usize,
-    pub descriptor_blake3: String,
-    pub generation_blake3: String,
-}
+pub type BuildJsonOverlayBaseGeneration = crate::realization_routing::RouteStoreOverlayBaseEvidence;
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct BuildJsonStoreLayerSelection {
@@ -114,6 +116,7 @@ pub struct BuildJsonEnvironmentReport {
     pub digest_algorithm: String,
     pub digest_blake3: Option<String>,
     pub variable_count: u32,
+    #[serde(serialize_with = "serialize_environment_rejections")]
     pub rejections: Vec<BuildJsonEnvironmentRejection>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub search_path: Option<BuildJsonSearchPathReport>,
@@ -121,13 +124,7 @@ pub struct BuildJsonEnvironmentReport {
     pub determinism: Option<BuildJsonDeterminismNormalizationReport>,
 }
 
-#[derive(Debug, Serialize)]
-pub struct BuildJsonEnvironmentRejection {
-    pub variable: String,
-    pub class: String,
-    pub diagnostic: String,
-    pub redacted: bool,
-}
+pub type BuildJsonEnvironmentRejection = crunch_build::BuildEnvironmentRejection;
 
 #[derive(Debug, Serialize)]
 pub struct BuildJsonSearchPathReport {
@@ -138,18 +135,9 @@ pub struct BuildJsonSearchPathReport {
     pub real_tool_refs: Vec<String>,
 }
 
-#[derive(Debug, Serialize)]
-pub struct BuildJsonSearchPathEntry {
-    pub path: String,
-    pub kind: String,
-    pub real_tool_ref: String,
-}
+pub type BuildJsonSearchPathEntry = crunch_build::BuildSearchPathEntry;
 
-#[derive(Debug, Serialize)]
-pub struct BuildJsonSearchPathAlias {
-    pub alias_path: String,
-    pub real_tool_ref: String,
-}
+pub type BuildJsonSearchPathAlias = crunch_build::BuildSearchPathAlias;
 
 #[derive(Debug, Serialize)]
 pub struct BuildJsonDeterminismNormalizationReport {
@@ -157,26 +145,14 @@ pub struct BuildJsonDeterminismNormalizationReport {
     pub policy_digest_blake3: String,
     pub controls: Vec<BuildJsonDeterminismControl>,
     pub unsupported_controls: Vec<String>,
+    #[serde(serialize_with = "serialize_output_divergence")]
     pub divergence: Option<BuildJsonOutputDivergenceDiagnostic>,
     pub strong_claim_blocked: bool,
 }
 
-#[derive(Debug, Serialize)]
-pub struct BuildJsonDeterminismControl {
-    pub surface: String,
-    pub policy: String,
-    pub value: String,
-    pub enforcement: String,
-}
+pub type BuildJsonDeterminismControl = crunch_build::BuildDeterminismControl;
 
-#[derive(Debug, Serialize)]
-pub struct BuildJsonOutputDivergenceDiagnostic {
-    pub status: String,
-    pub surface: String,
-    pub left_digest_blake3: String,
-    pub right_digest_blake3: String,
-    pub diagnostic: String,
-}
+pub type BuildJsonOutputDivergenceDiagnostic = crunch_build::BuildOutputDivergenceDiagnostic;
 
 #[derive(Debug, Serialize)]
 pub struct BuildJsonNetworkPolicyReport {
@@ -186,17 +162,12 @@ pub struct BuildJsonNetworkPolicyReport {
     pub capability: Option<String>,
     pub policy_basis: Option<String>,
     pub audit_class: Option<String>,
+    #[serde(serialize_with = "serialize_fixed_output_network_declaration")]
     pub fixed_output: Option<BuildJsonFixedOutputNetworkDeclaration>,
     pub diagnostic: Option<String>,
 }
 
-#[derive(Debug, Serialize)]
-pub struct BuildJsonFixedOutputNetworkDeclaration {
-    pub url: Option<String>,
-    pub hash: Option<String>,
-    pub mode: Option<String>,
-    pub retry_policy: String,
-}
+pub type BuildJsonFixedOutputNetworkDeclaration = crunch_build::FixedOutputNetworkDeclaration;
 
 #[derive(Debug, Serialize)]
 pub struct BuildJsonNativeDynamicPlan {
@@ -239,6 +210,58 @@ pub struct BuildJsonNativeSourceSlice {
     pub disposition: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct BuildJsonSandboxTiming {
+    pub admission_wait_ms: u64,
+    pub execution_ms: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct BuildJsonLiveCpuDiagnostics {
+    pub schema: String,
+    pub scope_label: String,
+    pub scope: String,
+    pub activity_class: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unknown_reason: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unavailable_reason: Option<String>,
+    pub allocated_cores: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub latest_cores_used_milli: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub average_cores_used_milli: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub peak_cores_used_milli: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub latest_utilization_per_mille: Option<u32>,
+    pub sample_count: u64,
+    pub window_elapsed_ms: u64,
+    pub sustained_duration_ms: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub retired_reason: Option<String>,
+    pub non_claim: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct BuildJsonLiveCpuSummary {
+    pub schema: String,
+    pub scope_label: String,
+    pub active_attempts_count: u32,
+    pub observed_attempts_count: u32,
+    pub unavailable_attempts_count: u32,
+    pub unknown_attempts_count: u32,
+    pub completed_attempts_count: u32,
+    pub normalization_denominator_cores: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub observed_cores_used_milli: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub observed_utilization_per_mille: Option<u32>,
+    pub aggregate_class: String,
+    pub dropped_samples_count: u64,
+    pub non_claim: String,
+}
+
 #[derive(Debug, Serialize)]
 pub struct BuildJsonOutcome {
     pub drv_key: String,
@@ -246,6 +269,10 @@ pub struct BuildJsonOutcome {
     pub cached: bool,
     pub log_file: Option<String>,
     pub outputs: Vec<BuildJsonOutput>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sandbox_timing: Option<BuildJsonSandboxTiming>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub live_cpu_diagnostics: Option<BuildJsonLiveCpuDiagnostics>,
 }
 
 #[derive(Debug, Serialize)]
@@ -282,12 +309,7 @@ pub struct BuildJsonAttestationReference {
     pub path: String,
 }
 
-#[derive(Debug, Serialize)]
-pub struct BuildJsonFodMismatch {
-    pub name: String,
-    pub expected_sri: String,
-    pub actual_sri: String,
-}
+pub type BuildJsonFodMismatch = crunch_pipeline::FodMismatch;
 
 #[derive(Debug, Serialize)]
 pub struct BuildJsonAstGrepStructuralEvidence {
@@ -300,7 +322,7 @@ pub struct BuildJsonAstGrepStructuralEvidence {
 }
 
 #[derive(Debug, Serialize)]
-pub struct BuildJsonAstGrepStructuralEvidenceDiagnostic {
+pub struct BuildJsonEvidenceDiagnostic {
     pub label: String,
     pub output_name: String,
     pub evidence_path: String,
@@ -308,6 +330,8 @@ pub struct BuildJsonAstGrepStructuralEvidenceDiagnostic {
     pub message: String,
     pub next_action: &'static str,
 }
+
+pub type BuildJsonAstGrepStructuralEvidenceDiagnostic = BuildJsonEvidenceDiagnostic;
 
 #[derive(Debug, Serialize)]
 pub struct BuildJsonCargoBuildEvidence {
@@ -338,15 +362,7 @@ pub struct BuildJsonCargoBuildEvidence {
     pub non_claims: Vec<String>,
 }
 
-#[derive(Debug, Serialize)]
-pub struct BuildJsonCargoBuildEvidenceDiagnostic {
-    pub label: String,
-    pub output_name: String,
-    pub evidence_path: String,
-    pub blocker_class: String,
-    pub message: String,
-    pub next_action: &'static str,
-}
+pub type BuildJsonCargoBuildEvidenceDiagnostic = BuildJsonEvidenceDiagnostic;
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct BuildJsonCargoSourceClosureEntry {
@@ -360,30 +376,96 @@ pub struct BuildJsonCargoSourceClosureEntry {
     pub identity_class: String,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
-pub struct BuildJsonCargoToolchainEvidence {
-    pub cargo: String,
-    pub rustc: String,
-    pub linker: String,
+pub type BuildJsonCargoToolchainEvidence = crate::offline_cargo::OfflineCargoEvidenceToolchain;
+
+pub type BuildJsonCargoCommandEvidence = crate::offline_cargo::OfflineCargoEvidenceCommand;
+
+pub type BuildJsonCargoNetworkPolicyEvidence = crate::offline_cargo::OfflineCargoEvidenceNetworkPolicy;
+
+pub type BuildJsonCargoOutputEvidence = crate::offline_cargo::OfflineCargoEvidenceOutput;
+
+enum BuildJsonBorrowed<'a> {
+    FodMismatch(&'a BuildJsonFodMismatch),
+    EnvironmentRejection(&'a BuildJsonEnvironmentRejection),
 }
 
-#[derive(Clone, Debug, Serialize)]
-pub struct BuildJsonCargoCommandEvidence {
-    pub program: String,
-    pub args: Vec<String>,
+impl Serialize for BuildJsonBorrowed<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::FodMismatch(item) => {
+                let mut state = serializer.serialize_struct("BuildJsonFodMismatch", 3)?;
+                state.serialize_field("name", &item.name)?;
+                state.serialize_field("expected_sri", &item.expected_sri)?;
+                state.serialize_field("actual_sri", &item.actual_sri)?;
+                state.end()
+            }
+            Self::EnvironmentRejection(item) => {
+                let mut state = serializer.serialize_struct("BuildJsonEnvironmentRejection", 4)?;
+                state.serialize_field("variable", &item.variable)?;
+                state.serialize_field("class", &item.class)?;
+                state.serialize_field("diagnostic", &item.diagnostic)?;
+                state.serialize_field("redacted", &item.redacted)?;
+                state.end()
+            }
+        }
+    }
 }
 
-#[derive(Clone, Debug, Serialize)]
-pub struct BuildJsonCargoNetworkPolicyEvidence {
-    pub mode: String,
-    pub result: String,
-    pub allow_undeclared_network: bool,
+fn serialize_fod_mismatches<S: serde::Serializer>(
+    items: &[BuildJsonFodMismatch],
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    let mut seq = serializer.serialize_seq(Some(items.len()))?;
+    for item in items {
+        seq.serialize_element(&BuildJsonBorrowed::FodMismatch(item))?;
+    }
+    seq.end()
 }
 
-#[derive(Clone, Debug, Serialize)]
-pub struct BuildJsonCargoOutputEvidence {
-    pub binary: String,
-    pub path: String,
+fn serialize_environment_rejections<S: serde::Serializer>(
+    items: &[BuildJsonEnvironmentRejection],
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    let mut seq = serializer.serialize_seq(Some(items.len()))?;
+    for item in items {
+        seq.serialize_element(&BuildJsonBorrowed::EnvironmentRejection(item))?;
+    }
+    seq.end()
+}
+
+fn serialize_output_divergence<S: serde::Serializer>(
+    value: &Option<BuildJsonOutputDivergenceDiagnostic>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    match value {
+        None => serializer.serialize_none(),
+        Some(item) => {
+            let mut state = serializer.serialize_struct("BuildJsonOutputDivergenceDiagnostic", 5)?;
+            state.serialize_field("status", &item.status)?;
+            state.serialize_field("surface", &item.surface)?;
+            state.serialize_field("left_digest_blake3", &item.left_digest_blake3)?;
+            state.serialize_field("right_digest_blake3", &item.right_digest_blake3)?;
+            state.serialize_field("diagnostic", &item.diagnostic)?;
+            state.end()
+        }
+    }
+}
+
+fn serialize_fixed_output_network_declaration<S: serde::Serializer>(
+    value: &Option<BuildJsonFixedOutputNetworkDeclaration>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    match value {
+        None => serializer.serialize_none(),
+        Some(item) => {
+            let mut state = serializer.serialize_struct("BuildJsonFixedOutputNetworkDeclaration", 4)?;
+            state.serialize_field("url", &item.url)?;
+            state.serialize_field("hash", &item.hash)?;
+            state.serialize_field("mode", &item.mode)?;
+            state.serialize_field("retry_policy", &item.retry_policy)?;
+            state.end()
+        }
+    }
 }
 
 pub fn render_build_json_report(
@@ -408,56 +490,159 @@ pub fn render_build_json_report_with_frontend_artifact_attestations(
     diagnostic_persistence_failures: &[DiagnosticPersistenceFailure],
     frontend_artifact_attestations: &[FrontendArtifactAdmissionAttestation],
 ) -> Result<String, serde_json::Error> {
-    let build_document =
-        build_json_report(config, result, logs_dir, diagnostic_persistence_failures, frontend_artifact_attestations);
+    if frontend_artifact_attestations.is_empty() {
+        return render_build_json_report_with_live_cpu_diagnostics(
+            config,
+            result,
+            logs_dir,
+            diagnostic_persistence_failures,
+            None,
+        );
+    }
+    let build_document = build_json_report(BuildJsonReportInput {
+        config,
+        result,
+        logs_dir,
+        diagnostic_persistence_failures,
+        frontend_artifact_attestations,
+        live_cpu_report: None,
+    });
     serde_json::to_string_pretty(&build_document)
 }
 
-fn build_json_report(
+pub fn render_build_json_report_with_live_cpu_diagnostics(
     config: &BuildConfig,
     result: &PipelineResult,
     logs_dir: &Path,
     diagnostic_persistence_failures: &[DiagnosticPersistenceFailure],
-    frontend_artifact_attestations: &[FrontendArtifactAdmissionAttestation],
-) -> BuildJsonReport {
-    debug_assert_eq!(config.hermeticity_mode, result.hermeticity_mode, "config/result hermeticity modes must match");
-    let outcome_rows = build_outcome_reports(config, result, logs_dir);
-    let (ast_grep_structural_evidence, ast_grep_structural_evidence_diagnostics) =
-        build_ast_grep_structural_evidence_reports(&outcome_rows);
-    let cargo_store_paths = OfflineCargoStorePaths {
-        logical_prefix: Path::new(&config.store_dir),
-        physical_root: &config.output_dir,
+    live_cpu_report: Option<&crunch_build::LiveCpuDiagnosticsReport>,
+) -> Result<String, serde_json::Error> {
+    let build_document = build_json_report(BuildJsonReportInput {
+        config,
+        result,
+        logs_dir,
+        diagnostic_persistence_failures,
+        frontend_artifact_attestations: &[],
+        live_cpu_report,
+    });
+    serde_json::to_string_pretty(&build_document)
+}
+
+pub fn build_json_live_cpu_summary(summary: &crunch_build::LiveCpuAggregateSummary) -> BuildJsonLiveCpuSummary {
+    debug_assert!(!summary.schema.is_empty());
+    debug_assert!(!summary.scope_label.is_empty());
+    BuildJsonLiveCpuSummary {
+        schema: summary.schema.clone(),
+        scope_label: summary.scope_label.clone(),
+        active_attempts_count: summary.active_attempts_count,
+        observed_attempts_count: summary.observed_attempts_count,
+        unavailable_attempts_count: summary.unavailable_attempts_count,
+        unknown_attempts_count: summary.unknown_attempts_count,
+        completed_attempts_count: summary.completed_attempts_count,
+        normalization_denominator_cores: summary.normalization_denominator_cores,
+        observed_cores_used_milli: summary.observed_cores_used_milli.map(|val| val.as_u32()),
+        observed_utilization_per_mille: summary.observed_utilization_per_mille.map(|val| val.as_u32()),
+        aggregate_class: summary.aggregate_class.as_str().to_string(),
+        dropped_samples_count: summary.dropped_samples_count,
+        non_claim: summary.non_claim.clone(),
+    }
+}
+
+pub fn format_live_cpu_human_summary(summary: &crunch_build::LiveCpuAggregateSummary) -> String {
+    const MILLI_SCALE: u32 = 1_000;
+    const PER_MILLE_TO_PERCENT_TENTHS: u32 = 10;
+
+    let dto = build_json_live_cpu_summary(summary);
+    debug_assert!(!dto.schema.is_empty());
+    debug_assert!(!dto.non_claim.is_empty());
+    let cores_text = match dto.observed_cores_used_milli {
+        Some(milli) => {
+            let whole = milli / MILLI_SCALE;
+            let frac = milli % MILLI_SCALE;
+            format!("{whole}.{frac:03}")
+        }
+        None => "unknown".to_string(),
     };
-    let (cargo_build_evidence, cargo_build_evidence_diagnostics) =
-        build_cargo_build_evidence_reports(&outcome_rows, cargo_store_paths);
-    let failure_rows = build_failure_envelopes(result, &config.store_dir, logs_dir);
-    let counts = build_counts(&outcome_rows, &failure_rows);
-    let hermeticity_audit_events = result
-        .hermeticity_audit_events
-        .iter()
-        .map(|event| BuildJsonHermeticityAuditEvent {
-            kind: event.kind.as_str().to_string(),
-            detail: event.detail.clone(),
-        })
-        .collect();
-    let fod_mismatches = result
-        .fod_mismatches
-        .iter()
-        .map(|mismatch| BuildJsonFodMismatch {
-            name: mismatch.name.clone(),
-            expected_sri: mismatch.expected_sri.clone(),
-            actual_sri: mismatch.actual_sri.clone(),
-        })
-        .collect();
-    let build_environment_rows = build_environment_reports(result);
-    let finish_gate_rows = result.finish_gate_reports.clone();
-    let network_policy_rows = build_network_policy_reports(result);
-    let workspace_rows = result.workspace_reports.clone();
-    let action_result_rows = result.action_result_reports.clone();
-    let native_dynamic_plans = build_native_dynamic_plan_reports(result, &config.store_dir);
-    let plan_output_bindings = build_plan_output_binding_reports(result, &config.store_dir);
-    let scheduler_priority_decisions = result.priority_decisions.clone();
-    let overlay_plan_blake3 = result.overlay_report.as_ref().map(|report| report.plan_blake3.clone());
+    let util_text = match dto.observed_utilization_per_mille {
+        Some(per_mille) => {
+            let pct_whole = per_mille / PER_MILLE_TO_PERCENT_TENTHS;
+            let pct_frac = per_mille % PER_MILLE_TO_PERCENT_TENTHS;
+            format!("{pct_whole}.{pct_frac}%")
+        }
+        None => "unknown".to_string(),
+    };
+    format!(
+        "live_cpu [{} scope={}]: class={} observed={}/{} active={} completed={} unavailable={} unknown={} cores_used={} norm_cores={} util={} dropped={} ({})",
+        dto.schema,
+        dto.scope_label,
+        dto.aggregate_class,
+        dto.observed_attempts_count,
+        dto.active_attempts_count,
+        dto.active_attempts_count,
+        dto.completed_attempts_count,
+        dto.unavailable_attempts_count,
+        dto.unknown_attempts_count,
+        cores_text,
+        dto.normalization_denominator_cores,
+        util_text,
+        dto.dropped_samples_count,
+        dto.non_claim,
+    )
+}
+
+fn build_json_live_cpu_attempt_dto(attempt: &crunch_build::LiveCpuAttemptStatus) -> BuildJsonLiveCpuDiagnostics {
+    let unavailable_reason = match &attempt.scope {
+        crunch_build::LiveCpuScopeAvailability::OwnedAttemptCgroupV2 { .. } => None,
+        crunch_build::LiveCpuScopeAvailability::Unavailable { reason } => Some(reason.as_str().to_string()),
+    };
+    debug_assert!(attempt.allocated_cores.as_u32() >= 1);
+    debug_assert!(!crunch_build::LIVE_CPU_DIAGNOSTICS_SCHEMA.is_empty());
+    BuildJsonLiveCpuDiagnostics {
+        schema: crunch_build::LIVE_CPU_DIAGNOSTICS_SCHEMA.to_string(),
+        scope_label: crunch_build::LIVE_CPU_SCOPE_LABEL.to_string(),
+        scope: attempt.scope.as_kind_str().to_string(),
+        activity_class: attempt.activity_class.as_str().to_string(),
+        unknown_reason: attempt.unknown_reason.map(|reason| reason.as_str().to_string()),
+        unavailable_reason,
+        allocated_cores: attempt.allocated_cores.as_u32(),
+        latest_cores_used_milli: attempt.latest_cores_used_milli.map(|val| val.as_u32()),
+        average_cores_used_milli: attempt.average_cores_used_milli.map(|val| val.as_u32()),
+        peak_cores_used_milli: attempt.peak_cores_used_milli.map(|val| val.as_u32()),
+        latest_utilization_per_mille: attempt.latest_utilization_per_mille.map(|val| val.as_u32()),
+        sample_count: attempt.sample_count,
+        window_elapsed_ms: attempt.window_elapsed_ms,
+        sustained_duration_ms: attempt.sustained_duration_ms,
+        retired_reason: attempt.retired_reason.map(|reason| reason.as_str().to_string()),
+        non_claim: crunch_build::LIVE_CPU_DIAGNOSTICS_NON_CLAIM.to_string(),
+    }
+}
+
+struct BuildJsonReportInput<'a> {
+    config: &'a BuildConfig,
+    result: &'a PipelineResult,
+    logs_dir: &'a Path,
+    diagnostic_persistence_failures: &'a [DiagnosticPersistenceFailure],
+    frontend_artifact_attestations: &'a [FrontendArtifactAdmissionAttestation],
+    live_cpu_report: Option<&'a crunch_build::LiveCpuDiagnosticsReport>,
+}
+
+fn attach_live_cpu_diagnostics(
+    outcome_rows: &mut [BuildJsonOutcome],
+    live_cpu_report: Option<&crunch_build::LiveCpuDiagnosticsReport>,
+) {
+    let Some(cpu_report) = live_cpu_report else {
+        return;
+    };
+    let human = format_live_cpu_human_summary(&cpu_report.aggregate);
+    tracing::debug!(summary = %human, "projected live CPU diagnostics into build report");
+    for outcome in outcome_rows {
+        if let Some(attempt) = cpu_report.attempts.iter().find(|row| row.drv_key == outcome.drv_key) {
+            outcome.live_cpu_diagnostics = Some(build_json_live_cpu_attempt_dto(attempt));
+        }
+    }
+}
+
+fn build_overlay_base_generations(result: &PipelineResult) -> Vec<BuildJsonOverlayBaseGeneration> {
     let overlay_base_generations = result.overlay_report.as_ref().map_or_else(Vec::new, |report| {
         report
             .bases
@@ -471,6 +656,10 @@ fn build_json_report(
     });
     debug_assert!(overlay_base_generations.len() <= MAX_OVERLAY_BASE_LAYERS);
     debug_assert!(overlay_base_generations.iter().all(|base| base.layer_index >= MIN_OVERLAY_BASE_LAYER_INDEX));
+    overlay_base_generations
+}
+
+fn build_store_layer_selections(result: &PipelineResult) -> Vec<BuildJsonStoreLayerSelection> {
     let store_layer_selections = result
         .store_layer_selections
         .iter()
@@ -490,6 +679,40 @@ fn build_json_report(
     debug_assert!(store_layer_selections.iter().all(|selection| {
         !selection.selected_layer.is_empty() && selection.selected_layer.len() <= MAX_STORE_LAYER_LABEL_BYTES
     }));
+    store_layer_selections
+}
+
+fn build_json_report(input: BuildJsonReportInput<'_>) -> BuildJsonReport {
+    let BuildJsonReportInput {
+        config,
+        result,
+        logs_dir,
+        diagnostic_persistence_failures,
+        frontend_artifact_attestations,
+        live_cpu_report,
+    } = input;
+    debug_assert_eq!(config.hermeticity_mode, result.hermeticity_mode, "config/result hermeticity modes must match");
+    let mut outcome_rows = build_outcome_reports(config, result, logs_dir);
+    attach_live_cpu_diagnostics(&mut outcome_rows, live_cpu_report);
+    let (ast_grep_structural_evidence, ast_grep_structural_evidence_diagnostics) =
+        build_ast_grep_structural_evidence_reports(&outcome_rows);
+    let cargo_store_paths = OfflineCargoStorePaths {
+        logical_prefix: Path::new(&config.store_dir),
+        physical_root: &config.output_dir,
+    };
+    let (cargo_build_evidence, cargo_build_evidence_diagnostics) =
+        build_cargo_build_evidence_reports(&outcome_rows, cargo_store_paths);
+    let failure_rows = build_failure_envelopes(result, &config.store_dir, logs_dir);
+    let counts = build_counts(&outcome_rows, &failure_rows);
+    let hermeticity_audit_events = result
+        .hermeticity_audit_events
+        .iter()
+        .map(|event| BuildJsonHermeticityAuditEvent {
+            kind: event.kind.as_str().to_string(),
+            detail: event.detail.clone(),
+        })
+        .collect();
+    let overlay_plan_blake3 = result.overlay_report.as_ref().map(|report| report.plan_blake3.clone());
     let remote_telemetry_events = result
         .priority_decisions
         .iter()
@@ -505,18 +728,19 @@ fn build_json_report(
         scheduler_policy: config.scheduling_policy.clone(),
         hermeticity_mode: result.hermeticity_mode.as_str().to_string(),
         hermeticity_audit_events,
-        build_environment_reports: build_environment_rows,
-        finish_gates: finish_gate_rows,
-        network_policy_reports: network_policy_rows,
-        workspace_reports: workspace_rows,
-        action_result_reports: action_result_rows,
-        native_dynamic_plans,
-        plan_output_bindings,
-        scheduler_priority_decisions,
-        overlay_base_generations,
+        build_environment_reports: build_environment_reports(result),
+        finish_gates: result.finish_gate_reports.clone(),
+        network_policy_reports: build_network_policy_reports(result),
+        workspace_reports: result.workspace_reports.clone(),
+        action_result_reports: result.action_result_reports.clone(),
+        native_dynamic_plans: build_native_dynamic_plan_reports(result, &config.store_dir),
+        plan_output_bindings: build_plan_output_binding_reports(result, &config.store_dir),
+        scheduler_priority_decisions: result.priority_decisions.clone(),
+        overlay_base_generations: build_overlay_base_generations(result),
         overlay_plan_blake3,
-        store_layer_selections,
+        store_layer_selections: build_store_layer_selections(result),
         remote_telemetry_events,
+        pool_goal_observations: result.pool_goal_observations.clone(),
         remote_observability: None,
         frontend_artifact_attestations: frontend_artifact_attestations.to_vec(),
         ast_grep_structural_evidence,
@@ -527,7 +751,7 @@ fn build_json_report(
         counts,
         outcomes: outcome_rows,
         failed: failure_rows,
-        fod_mismatches,
+        fod_mismatches: result.fod_mismatches.clone(),
     }
 }
 
@@ -540,59 +764,20 @@ fn build_environment_reports(result: &PipelineResult) -> Vec<BuildJsonEnvironmen
             digest_algorithm: crunch_pipeline::BUILD_ENVIRONMENT_DIGEST_ALGORITHM.to_string(),
             digest_blake3: row.digest_blake3.clone(),
             variable_count: row.variable_count,
-            rejections: row
-                .rejections
-                .iter()
-                .map(|rejection| BuildJsonEnvironmentRejection {
-                    variable: rejection.variable.clone(),
-                    class: rejection.class.clone(),
-                    diagnostic: rejection.diagnostic.clone(),
-                    redacted: rejection.redacted,
-                })
-                .collect(),
+            rejections: row.rejections.clone(),
             search_path: row.search_path.as_ref().map(|search_path| BuildJsonSearchPathReport {
                 digest_algorithm: crunch_pipeline::SEARCH_PATH_DIGEST_ALGORITHM.to_string(),
                 digest_blake3: search_path.digest_blake3.clone(),
-                entries: search_path
-                    .entries
-                    .iter()
-                    .map(|entry| BuildJsonSearchPathEntry {
-                        path: entry.path.clone(),
-                        kind: entry.kind.clone(),
-                        real_tool_ref: entry.real_tool_ref.clone(),
-                    })
-                    .collect(),
-                aliases: search_path
-                    .aliases
-                    .iter()
-                    .map(|alias| BuildJsonSearchPathAlias {
-                        alias_path: alias.alias_path.clone(),
-                        real_tool_ref: alias.real_tool_ref.clone(),
-                    })
-                    .collect(),
+                entries: search_path.entries.clone(),
+                aliases: search_path.aliases.clone(),
                 real_tool_refs: search_path.real_tool_refs.clone(),
             }),
             determinism: row.determinism.as_ref().map(|determinism| BuildJsonDeterminismNormalizationReport {
                 digest_algorithm: crunch_pipeline::DETERMINISM_NORMALIZATION_DIGEST_ALGORITHM.to_string(),
                 policy_digest_blake3: determinism.policy_digest_blake3.clone(),
-                controls: determinism
-                    .controls
-                    .iter()
-                    .map(|control| BuildJsonDeterminismControl {
-                        surface: control.surface.clone(),
-                        policy: control.policy.clone(),
-                        value: control.value.clone(),
-                        enforcement: control.enforcement.clone(),
-                    })
-                    .collect(),
+                controls: determinism.controls.clone(),
                 unsupported_controls: determinism.unsupported_controls.clone(),
-                divergence: determinism.divergence.as_ref().map(|divergence| BuildJsonOutputDivergenceDiagnostic {
-                    status: divergence.status.clone(),
-                    surface: divergence.surface.clone(),
-                    left_digest_blake3: divergence.left_digest_blake3.clone(),
-                    right_digest_blake3: divergence.right_digest_blake3.clone(),
-                    diagnostic: divergence.diagnostic.clone(),
-                }),
+                divergence: determinism.divergence.clone(),
                 strong_claim_blocked: determinism.strong_claim_blocked,
             }),
         })
@@ -610,12 +795,7 @@ fn build_network_policy_reports(result: &PipelineResult) -> Vec<BuildJsonNetwork
             capability: row.capability.clone(),
             policy_basis: row.policy_basis.clone(),
             audit_class: row.audit_class.clone(),
-            fixed_output: row.fixed_output.as_ref().map(|fixed| BuildJsonFixedOutputNetworkDeclaration {
-                url: fixed.url.clone(),
-                hash: fixed.hash.clone(),
-                mode: fixed.mode.clone(),
-                retry_policy: fixed.retry_policy.clone(),
-            }),
+            fixed_output: row.fixed_output.clone(),
             diagnostic: row.diagnostic.clone(),
         })
         .collect()
@@ -744,6 +924,11 @@ fn build_outcome_reports(config: &BuildConfig, result: &PipelineResult, logs_dir
                 cached: outcome.cached,
                 log_file,
                 outputs,
+                sandbox_timing: outcome.sandbox_timing.map(|timing| BuildJsonSandboxTiming {
+                    admission_wait_ms: timing.admission_wait_ms,
+                    execution_ms: timing.execution_ms,
+                }),
+                live_cpu_diagnostics: None,
             }
         })
         .collect();
@@ -763,7 +948,7 @@ fn build_ast_grep_structural_evidence_reports(
         for output in &outcome.outputs {
             match ast_grep_structural_evidence_for_output(outcome, output) {
                 AstGrepStructuralEvidenceOutcome::Absent => {}
-                AstGrepStructuralEvidenceOutcome::Valid(report) => evidence_rows.push(report),
+                AstGrepStructuralEvidenceOutcome::Valid(report) => evidence_rows.push(*report),
                 AstGrepStructuralEvidenceOutcome::Invalid(diagnostic) => diagnostics.push(diagnostic),
             }
         }
@@ -785,14 +970,14 @@ fn ast_grep_structural_evidence_for_output(
     debug_assert!(!output.name.is_empty());
     match read_ast_grep_evidence(&evidence_path) {
         Ok(None) => AstGrepStructuralEvidenceOutcome::Absent,
-        Ok(Some(loaded)) => AstGrepStructuralEvidenceOutcome::Valid(BuildJsonAstGrepStructuralEvidence {
+        Ok(Some(loaded)) => AstGrepStructuralEvidenceOutcome::Valid(Box::new(BuildJsonAstGrepStructuralEvidence {
             label: outcome.label.clone(),
             output_name: output.name.clone(),
             evidence_path: evidence_path.display().to_string(),
             sidecar_file_digest_blake3: loaded.sidecar_file_digest_blake3,
             sidecar_canonical_digest_blake3: loaded.sidecar_canonical_digest_blake3,
             evidence: loaded.evidence,
-        }),
+        })),
         Err(error) => AstGrepStructuralEvidenceOutcome::Invalid(BuildJsonAstGrepStructuralEvidenceDiagnostic {
             label: outcome.label.clone(),
             output_name: output.name.clone(),
@@ -817,9 +1002,9 @@ impl OfflineCargoStorePaths<'_> {
             return Ok(path.to_path_buf());
         };
         let mut components = relative.components();
-        let valid_root = matches!(components.next(), Some(std::path::Component::Normal(root))
+        let is_valid_root = matches!(components.next(), Some(std::path::Component::Normal(root))
             if nix_compat::store_path::StorePathRef::from_bytes(root.as_encoded_bytes()).is_ok());
-        if !valid_root
+        if !is_valid_root
             || !components.all(|component| matches!(component, std::path::Component::Normal(_)))
             || logical_path.split('/').any(|component| component == "." || component == "..")
         {
@@ -847,7 +1032,7 @@ fn build_cargo_build_evidence_reports(
         for output in &outcome.outputs {
             match cargo_build_evidence_for_output(outcome, output, store_paths) {
                 CargoBuildEvidenceOutcome::Absent => {}
-                CargoBuildEvidenceOutcome::Valid(report) => evidence_rows.push(report),
+                CargoBuildEvidenceOutcome::Valid(report) => evidence_rows.push(*report),
                 CargoBuildEvidenceOutcome::Invalid(diagnostic) => diagnostics.push(diagnostic),
             }
         }
@@ -870,26 +1055,29 @@ fn cargo_build_evidence_for_output(
     debug_assert!(!output.name.is_empty());
     match read_offline_cargo_evidence(&evidence_path, store_paths) {
         OfflineCargoEvidenceRead::Missing => CargoBuildEvidenceOutcome::Absent,
-        OfflineCargoEvidenceRead::Valid(evidence) => CargoBuildEvidenceOutcome::Valid(BuildJsonCargoBuildEvidence {
-            label: outcome.label.clone(),
-            output_name: output.name.clone(),
-            claim_class: evidence.claim_class,
-            project_build_status: evidence.project_build_status,
-            evidence_path: evidence_path.display().to_string(),
-            evidence_schema: evidence.evidence_schema,
-            evidence_version: evidence.evidence_version,
-            evidence_kind: evidence.evidence_kind,
-            target: evidence.target,
-            profile: evidence.profile,
-            binary: evidence.binary,
-            lockfile: evidence.lockfile,
-            cargo_command: evidence.cargo_command,
-            network_policy: evidence.network_policy,
-            output: evidence.output,
-            source_closure: evidence.source_closure,
-            toolchain: evidence.toolchain,
-            non_claims: evidence.non_claims,
-        }),
+        OfflineCargoEvidenceRead::Valid(evidence) => {
+            let evidence = *evidence;
+            CargoBuildEvidenceOutcome::Valid(Box::new(BuildJsonCargoBuildEvidence {
+                label: outcome.label.clone(),
+                output_name: output.name.clone(),
+                claim_class: evidence.claim_class,
+                project_build_status: evidence.project_build_status,
+                evidence_path: evidence_path.display().to_string(),
+                evidence_schema: evidence.evidence_schema,
+                evidence_version: evidence.evidence_version,
+                evidence_kind: evidence.evidence_kind,
+                target: evidence.target,
+                profile: evidence.profile,
+                binary: evidence.binary,
+                lockfile: evidence.lockfile,
+                cargo_command: evidence.cargo_command,
+                network_policy: evidence.network_policy,
+                output: evidence.output,
+                source_closure: evidence.source_closure,
+                toolchain: evidence.toolchain,
+                non_claims: evidence.non_claims,
+            }))
+        }
         OfflineCargoEvidenceRead::Invalid { blocker_class, message } => {
             CargoBuildEvidenceOutcome::Invalid(BuildJsonCargoBuildEvidenceDiagnostic {
                 label: outcome.label.clone(),
@@ -956,7 +1144,7 @@ fn read_legacy_offline_cargo_evidence(value: serde_json::Value) -> OfflineCargoE
     }
     debug_assert!(blockers.is_empty());
     debug_assert_eq!(evidence.schema, crate::offline_cargo::OFFLINE_CARGO_EVIDENCE_SCHEMA_V1);
-    OfflineCargoEvidenceRead::Valid(OfflineCargoEvidenceReport {
+    OfflineCargoEvidenceRead::Valid(Box::new(OfflineCargoEvidenceReport {
         claim_class: evidence.claim_class,
         project_build_status: evidence.project_build_status,
         evidence_schema: evidence.schema,
@@ -970,9 +1158,9 @@ fn read_legacy_offline_cargo_evidence(value: serde_json::Value) -> OfflineCargoE
         network_policy: None,
         output: None,
         source_closure: evidence.source_closure.into_iter().map(report_input).collect(),
-        toolchain: report_toolchain(evidence.toolchain),
+        toolchain: evidence.toolchain,
         non_claims: evidence.non_claims,
-    })
+    }))
 }
 
 fn read_digest_bound_offline_cargo_evidence(
@@ -997,7 +1185,7 @@ fn read_digest_bound_offline_cargo_evidence(
     }
     debug_assert!(blockers.is_empty());
     debug_assert_eq!(evidence.schema, crate::offline_cargo::OFFLINE_CARGO_EVIDENCE_SCHEMA_V2);
-    OfflineCargoEvidenceRead::Valid(OfflineCargoEvidenceReport {
+    OfflineCargoEvidenceRead::Valid(Box::new(OfflineCargoEvidenceReport {
         claim_class: evidence.claim_class,
         project_build_status: evidence.project_build_status,
         evidence_schema: evidence.schema,
@@ -1007,23 +1195,13 @@ fn read_digest_bound_offline_cargo_evidence(
         profile: Some(evidence.profile),
         binary: Some(evidence.binary),
         lockfile: Some(report_input(evidence.lockfile)),
-        cargo_command: Some(BuildJsonCargoCommandEvidence {
-            program: evidence.cargo_command.program,
-            args: evidence.cargo_command.args,
-        }),
-        network_policy: Some(BuildJsonCargoNetworkPolicyEvidence {
-            mode: evidence.network_policy.mode,
-            result: evidence.network_policy.result,
-            allow_undeclared_network: evidence.network_policy.allow_undeclared_network,
-        }),
-        output: Some(BuildJsonCargoOutputEvidence {
-            binary: evidence.output.binary,
-            path: evidence.output.path,
-        }),
+        cargo_command: Some(evidence.cargo_command),
+        network_policy: Some(evidence.network_policy),
+        output: Some(evidence.output),
         source_closure: evidence.source_closure.into_iter().map(report_input).collect(),
-        toolchain: report_toolchain(evidence.toolchain),
+        toolchain: evidence.toolchain,
         non_claims: evidence.non_claims,
-    })
+    }))
 }
 
 fn enrich_digest_bound_evidence(
@@ -1110,23 +1288,15 @@ fn report_input(input: crate::offline_cargo::OfflineCargoEvidenceInput) -> Build
     }
 }
 
-fn report_toolchain(toolchain: crate::offline_cargo::OfflineCargoEvidenceToolchain) -> BuildJsonCargoToolchainEvidence {
-    BuildJsonCargoToolchainEvidence {
-        cargo: toolchain.cargo,
-        rustc: toolchain.rustc,
-        linker: toolchain.linker,
-    }
-}
-
 enum AstGrepStructuralEvidenceOutcome {
     Absent,
-    Valid(BuildJsonAstGrepStructuralEvidence),
+    Valid(Box<BuildJsonAstGrepStructuralEvidence>),
     Invalid(BuildJsonAstGrepStructuralEvidenceDiagnostic),
 }
 
 enum CargoBuildEvidenceOutcome {
     Absent,
-    Valid(BuildJsonCargoBuildEvidence),
+    Valid(Box<BuildJsonCargoBuildEvidence>),
     Invalid(BuildJsonCargoBuildEvidenceDiagnostic),
 }
 
@@ -1150,7 +1320,7 @@ struct OfflineCargoEvidenceReport {
 
 enum OfflineCargoEvidenceRead {
     Missing,
-    Valid(OfflineCargoEvidenceReport),
+    Valid(Box<OfflineCargoEvidenceReport>),
     Invalid { blocker_class: String, message: String },
 }
 
@@ -1217,6 +1387,8 @@ mod tests {
                 cached: false,
                 log_file: None,
                 outputs: Vec::new(),
+                sandbox_timing: None,
+                live_cpu_diagnostics: None,
             },
             BuildJsonOutcome {
                 drv_key: "b".into(),
@@ -1224,6 +1396,8 @@ mod tests {
                 cached: true,
                 log_file: None,
                 outputs: Vec::new(),
+                sandbox_timing: None,
+                live_cpu_diagnostics: None,
             },
         ];
         let failed = vec![BuildFailureEnvelope {
@@ -1252,6 +1426,7 @@ mod tests {
             substitutions: std::collections::BTreeMap::new(),
             cached: false,
             log: Some("body".into()),
+            sandbox_timing: None,
         };
         let log_path = success_log_file(logs_dir.path(), &outcome);
         assert!(log_path.is_none());
@@ -1279,6 +1454,7 @@ mod tests {
             scheduling_policy: crunch_pipeline::SchedulingPolicy::default(),
             substituter_urls: Vec::new(),
             hermeticity_mode: crunch_pipeline::HermeticityMode::Practical,
+            build_cores: 1,
             keypair: signing_key,
             trusted_keys: Vec::new(),
             trust_unsigned: false,
@@ -1289,6 +1465,7 @@ mod tests {
             compile_driver_runtime: None,
             rust_wait_runtime: None,
             interchange_dir: None,
+            pool_executor_factory: None,
         };
         let drv_path = nix_compat::store_path::StorePath::from_name_and_digest_fixed("demo.drv", [9u8; 20]).unwrap();
         crate::build_log::write_log_file(logs_dir.path(), &drv_path, "demo", false, "failure body").unwrap();
@@ -1298,6 +1475,13 @@ mod tests {
             failed: vec![crunch_build::FailedGoal {
                 drv_key: drv_key.clone(),
                 origin_drv_key: drv_key.clone(),
+                phase: crunch_build::BuildFailurePhase::Build,
+                error_class: crunch_build::BuildFailureClass::FixedOutputHashMismatch,
+                fod_mismatch: Some(crunch_build::TypedFodMismatch {
+                    name: "demo".to_string(),
+                    expected_sri: "sha256-a".to_string(),
+                    actual_sri: "sha256-b".to_string(),
+                }),
                 error: "FOD hash mismatch for demo: expected sha256-a, got sha256-b".to_string(),
                 origin_error: "FOD hash mismatch for demo: expected sha256-a, got sha256-b".to_string(),
                 build_log: None,
@@ -1318,6 +1502,7 @@ mod tests {
             native_dynamic_plans: Vec::new(),
             plan_output_bindings: Vec::new(),
             priority_decisions: Vec::new(),
+            pool_goal_observations: Vec::new(),
             overlay_report: None,
             store_layer_selections: Vec::new(),
         };
@@ -1361,6 +1546,7 @@ mod tests {
             scheduling_policy: crunch_pipeline::SchedulingPolicy::default(),
             substituter_urls: Vec::new(),
             hermeticity_mode: crunch_pipeline::HermeticityMode::Practical,
+            build_cores: 1,
             keypair: signing_key,
             trusted_keys: Vec::new(),
             trust_unsigned: false,
@@ -1371,6 +1557,7 @@ mod tests {
             compile_driver_runtime: None,
             rust_wait_runtime: None,
             interchange_dir: None,
+            pool_executor_factory: None,
         };
         let drv_path = nix_compat::store_path::StorePath::from_name_and_digest_fixed("demo.drv", [10u8; 20]).unwrap();
         let drv_key = drv_key_for(&config.store_dir, &drv_path);
@@ -1379,6 +1566,9 @@ mod tests {
             failed: vec![crunch_build::FailedGoal {
                 drv_key: drv_key.clone(),
                 origin_drv_key: drv_key.clone(),
+                phase: crunch_build::BuildFailurePhase::Preflight,
+                error_class: crunch_build::BuildFailureClass::Preflight,
+                fod_mismatch: None,
                 error: "strict mode does not permit in-memory PathInfo fallback: broken redb".to_string(),
                 origin_error: "strict mode does not permit in-memory PathInfo fallback: broken redb".to_string(),
                 build_log: None,
@@ -1395,6 +1585,7 @@ mod tests {
             native_dynamic_plans: Vec::new(),
             plan_output_bindings: Vec::new(),
             priority_decisions: Vec::new(),
+            pool_goal_observations: Vec::new(),
             overlay_report: None,
             store_layer_selections: Vec::new(),
         };
@@ -1428,6 +1619,7 @@ mod tests {
             scheduling_policy: crunch_pipeline::SchedulingPolicy::default(),
             substituter_urls: Vec::new(),
             hermeticity_mode: crunch_pipeline::HermeticityMode::Practical,
+            build_cores: 1,
             keypair: signing_key,
             trusted_keys: Vec::new(),
             trust_unsigned: false,
@@ -1438,6 +1630,7 @@ mod tests {
             compile_driver_runtime: None,
             rust_wait_runtime: None,
             interchange_dir: None,
+            pool_executor_factory: None,
         };
         let drv_path = nix_compat::store_path::StorePath::from_name_and_digest_fixed("demo.drv", [1u8; 20]).unwrap();
         let output_path = nix_compat::store_path::StorePath::from_name_and_digest_fixed("demo", [2u8; 20]).unwrap();
@@ -1468,6 +1661,7 @@ mod tests {
             )]),
             cached: false,
             log: None,
+            sandbox_timing: None,
         };
         let result = PipelineResult {
             outcomes: vec![outcome],
@@ -1515,6 +1709,8 @@ mod tests {
                 capability: None,
                 policy_basis: Some("ordinary derivation network access is denied by default".to_string()),
                 audit_class: None,
+                dns_policy: None,
+                dns_nameservers: None,
                 fixed_output: None,
                 diagnostic: None,
             }],
@@ -1638,6 +1834,7 @@ mod tests {
                 },
             ],
             priority_decisions: vec![sample_priority_decision()],
+            pool_goal_observations: Vec::new(),
             overlay_report: Some(crunch_store::StoreOverlayReport {
                 schema: crunch_store::STORE_OVERLAY_REPORT_SCHEMA.to_string(),
                 policy_blake3: "a".repeat(TEST_WORKSPACE_DIGEST_HEX_LENGTH),
@@ -1667,7 +1864,14 @@ mod tests {
             }],
         };
 
-        let report = build_json_report(&config, &result, logs_dir.path(), &[], &[]);
+        let report = build_json_report(BuildJsonReportInput {
+            config: &config,
+            result: &result,
+            logs_dir: logs_dir.path(),
+            diagnostic_persistence_failures: &[],
+            frontend_artifact_attestations: &[],
+            live_cpu_report: None,
+        });
         let logical_path = output_path.to_absolute_path_with_prefix(&config.store_dir);
 
         assert_eq!(report.hermeticity_mode, "practical");
@@ -1811,6 +2015,7 @@ mod tests {
             scheduling_policy: crunch_pipeline::SchedulingPolicy::default(),
             substituter_urls: Vec::new(),
             hermeticity_mode: crunch_pipeline::HermeticityMode::Practical,
+            build_cores: 1,
             keypair: signing_key,
             trusted_keys: Vec::new(),
             trust_unsigned: false,
@@ -1821,6 +2026,7 @@ mod tests {
             compile_driver_runtime: None,
             rust_wait_runtime: None,
             interchange_dir: None,
+            pool_executor_factory: None,
         };
         let drv_path = nix_compat::store_path::StorePath::from_name_and_digest_fixed("demo.drv", [5u8; 20]).unwrap();
         let output_path = nix_compat::store_path::StorePath::from_name_and_digest_fixed("demo", [6u8; 20]).unwrap();
@@ -1872,6 +2078,7 @@ mod tests {
             )]),
             cached: false,
             log: None,
+            sandbox_timing: None,
         };
         let result = PipelineResult {
             outcomes: vec![outcome],
@@ -1888,11 +2095,19 @@ mod tests {
             native_dynamic_plans: Vec::new(),
             plan_output_bindings: Vec::new(),
             priority_decisions: Vec::new(),
+            pool_goal_observations: Vec::new(),
             overlay_report: None,
             store_layer_selections: Vec::new(),
         };
 
-        let report = build_json_report(&config, &result, logs_dir.path(), &[], &[]);
+        let report = build_json_report(BuildJsonReportInput {
+            config: &config,
+            result: &result,
+            logs_dir: logs_dir.path(),
+            diagnostic_persistence_failures: &[],
+            frontend_artifact_attestations: &[],
+            live_cpu_report: None,
+        });
 
         assert_eq!(report.cargo_build_evidence.len(), 1);
         assert_eq!(report.cargo_build_evidence[0].label, "demo");
@@ -2272,6 +2487,8 @@ mod tests {
             cached: false,
             log_file: None,
             outputs: vec![output],
+            sandbox_timing: None,
+            live_cpu_diagnostics: None,
         }
     }
 
@@ -2308,6 +2525,7 @@ mod tests {
             scheduling_policy: crunch_pipeline::SchedulingPolicy::default(),
             substituter_urls: Vec::new(),
             hermeticity_mode: crunch_pipeline::HermeticityMode::Practical,
+            build_cores: 1,
             keypair: signing_key,
             trusted_keys: Vec::new(),
             trust_unsigned: false,
@@ -2318,6 +2536,7 @@ mod tests {
             compile_driver_runtime: None,
             rust_wait_runtime: None,
             interchange_dir: None,
+            pool_executor_factory: None,
         };
         let result = PipelineResult {
             outcomes: Vec::new(),
@@ -2334,6 +2553,7 @@ mod tests {
             native_dynamic_plans: Vec::new(),
             plan_output_bindings: Vec::new(),
             priority_decisions: Vec::new(),
+            pool_goal_observations: Vec::new(),
             overlay_report: None,
             store_layer_selections: Vec::new(),
         };
@@ -2420,6 +2640,7 @@ mod tests {
             scheduling_policy: crunch_pipeline::SchedulingPolicy::default(),
             substituter_urls: Vec::new(),
             hermeticity_mode: crunch_pipeline::HermeticityMode::Impure,
+            build_cores: 1,
             keypair: signing_key,
             trusted_keys: Vec::new(),
             trust_unsigned: false,
@@ -2430,6 +2651,7 @@ mod tests {
             compile_driver_runtime: None,
             rust_wait_runtime: None,
             interchange_dir: None,
+            pool_executor_factory: None,
         };
         let drv_path = nix_compat::store_path::StorePath::from_name_and_digest_fixed("demo.drv", [3u8; 20]).unwrap();
         let output_path = nix_compat::store_path::StorePath::from_name_and_digest_fixed("demo", [4u8; 20]).unwrap();
@@ -2466,6 +2688,7 @@ mod tests {
             )]),
             cached: true,
             log: None,
+            sandbox_timing: None,
         };
         let result = PipelineResult {
             outcomes: vec![outcome],
@@ -2485,6 +2708,7 @@ mod tests {
             native_dynamic_plans: Vec::new(),
             plan_output_bindings: Vec::new(),
             priority_decisions: Vec::new(),
+            pool_goal_observations: Vec::new(),
             overlay_report: None,
             store_layer_selections: Vec::new(),
         };
@@ -2566,5 +2790,213 @@ mod tests {
                 "fod_mismatches": [],
             })
         );
+    }
+
+    #[test]
+    fn build_outcome_report_separates_sandbox_admission_wait_from_execution() {
+        use std::collections::HashMap;
+
+        let state_dir = tempfile::tempdir().unwrap();
+        let output_dir = tempfile::tempdir().unwrap();
+        let logs_dir = tempfile::tempdir().unwrap();
+        let signing_key = crate::signing_key::load_or_generate_signing_keypair(None, state_dir.path(), false).unwrap();
+        let config = BuildConfig {
+            file: output_dir.path().join("demo.ncl"),
+            import_paths: Vec::new(),
+            output_dir: output_dir.path().to_path_buf(),
+            state_dir: state_dir.path().to_path_buf(),
+            backend: crunch_store::StoreBackend::Snix,
+            base_state_dirs: Vec::new(),
+            source_admission: None,
+            store_dir: "/crunch/store".to_string(),
+            verbose: false,
+            max_jobs: 4,
+            scheduling_policy: crunch_pipeline::SchedulingPolicy::default(),
+            substituter_urls: Vec::new(),
+            hermeticity_mode: crunch_pipeline::HermeticityMode::Strict,
+            build_cores: 1,
+            keypair: signing_key,
+            trusted_keys: Vec::new(),
+            trust_unsigned: false,
+            root_retention_source: None,
+            root_registration: None,
+            source_fetch_overrides: Vec::new(),
+            remote_enabled: false,
+            compile_driver_runtime: None,
+            rust_wait_runtime: None,
+            interchange_dir: None,
+            pool_executor_factory: None,
+        };
+        let drv_path = nix_compat::store_path::StorePath::from_name_and_digest_fixed("timed.drv", [5u8; 20]).unwrap();
+        let outcome = crunch_build::BuildOutcome {
+            drv_path: drv_path.clone(),
+            outputs: std::collections::BTreeMap::new(),
+            substitutions: std::collections::BTreeMap::new(),
+            cached: false,
+            log: None,
+            sandbox_timing: Some(snix_build::buildservice::SandboxExecutionTiming {
+                admission_wait_ms: 42,
+                execution_ms: 175,
+            }),
+        };
+        let result = PipelineResult {
+            outcomes: vec![outcome],
+            failed: Vec::new(),
+            fod_mismatches: Vec::new(),
+            root_labels: HashMap::from([(drv_key_for(&config.store_dir, &drv_path), "timed".to_string())]),
+            hermeticity_mode: crunch_pipeline::HermeticityMode::Strict,
+            hermeticity_audit_events: Vec::new(),
+            build_environment_reports: Vec::new(),
+            finish_gate_reports: Vec::new(),
+            network_policy_reports: Vec::new(),
+            workspace_reports: Vec::new(),
+            action_result_reports: Vec::new(),
+            native_dynamic_plans: Vec::new(),
+            plan_output_bindings: Vec::new(),
+            priority_decisions: Vec::new(),
+            pool_goal_observations: Vec::new(),
+            overlay_report: None,
+            store_layer_selections: Vec::new(),
+        };
+
+        let json_report = render_build_json_report(&config, &result, logs_dir.path(), &[]).unwrap();
+        let json_value: serde_json::Value = serde_json::from_str(&json_report).unwrap();
+        assert_eq!(
+            json_value["outcomes"][0]["sandbox_timing"],
+            json!({
+                "admission_wait_ms": 42,
+                "execution_ms": 175,
+            })
+        );
+        assert!(json_value["outcomes"][0].get("live_cpu_diagnostics").is_none());
+    }
+
+    #[test]
+    fn render_build_json_report_with_live_cpu_diagnostics_and_human_summary_disclose_scope() {
+        use std::collections::HashMap;
+
+        let state_dir = tempfile::tempdir().unwrap();
+        let output_dir = tempfile::tempdir().unwrap();
+        let logs_dir = tempfile::tempdir().unwrap();
+        let signing_key = crate::signing_key::load_or_generate_signing_keypair(None, state_dir.path(), false).unwrap();
+        let config = BuildConfig {
+            file: output_dir.path().join("demo.ncl"),
+            import_paths: Vec::new(),
+            output_dir: output_dir.path().to_path_buf(),
+            state_dir: state_dir.path().to_path_buf(),
+            backend: crunch_store::StoreBackend::Snix,
+            base_state_dirs: Vec::new(),
+            source_admission: None,
+            store_dir: "/crunch/store".to_string(),
+            verbose: false,
+            max_jobs: 4,
+            scheduling_policy: crunch_pipeline::SchedulingPolicy::default(),
+            substituter_urls: Vec::new(),
+            hermeticity_mode: crunch_pipeline::HermeticityMode::Strict,
+            build_cores: 4,
+            keypair: signing_key,
+            trusted_keys: Vec::new(),
+            trust_unsigned: false,
+            root_retention_source: None,
+            root_registration: None,
+            source_fetch_overrides: Vec::new(),
+            remote_enabled: false,
+            compile_driver_runtime: None,
+            rust_wait_runtime: None,
+            interchange_dir: None,
+            pool_executor_factory: None,
+        };
+        let drv_path =
+            nix_compat::store_path::StorePath::from_name_and_digest_fixed("cpu-diag.drv", [6u8; 20]).unwrap();
+        let drv_key = drv_key_for(&config.store_dir, &drv_path);
+        let outcome = crunch_build::BuildOutcome {
+            drv_path,
+            outputs: std::collections::BTreeMap::new(),
+            substitutions: std::collections::BTreeMap::new(),
+            cached: false,
+            log: None,
+            sandbox_timing: None,
+        };
+        let result = PipelineResult {
+            outcomes: vec![outcome],
+            failed: Vec::new(),
+            fod_mismatches: Vec::new(),
+            root_labels: HashMap::from([(drv_key.clone(), "cpu-diag".to_string())]),
+            hermeticity_mode: crunch_pipeline::HermeticityMode::Strict,
+            hermeticity_audit_events: Vec::new(),
+            build_environment_reports: Vec::new(),
+            finish_gate_reports: Vec::new(),
+            network_policy_reports: Vec::new(),
+            workspace_reports: Vec::new(),
+            action_result_reports: Vec::new(),
+            native_dynamic_plans: Vec::new(),
+            plan_output_bindings: Vec::new(),
+            priority_decisions: Vec::new(),
+            pool_goal_observations: Vec::new(),
+            overlay_report: None,
+            store_layer_selections: Vec::new(),
+        };
+
+        let mut policy = crunch_build::LiveCpuClassifierPolicy::standard();
+        policy.sustained_window_ms = 500;
+        let mut tracker = crunch_build::LiveCpuTracker::new(policy).unwrap();
+        let meta = crunch_build::LiveCpuAttemptMeta {
+            attempt_id: 1,
+            drv_key: drv_key.clone(),
+            generation: crunch_build::AttemptGeneration::new(1).unwrap(),
+            allocated_cores: crunch_build::AllocatedCores::new(4).unwrap(),
+        };
+        tracker.ingest(&crunch_build::LiveCpuSampleEvent {
+            meta: meta.clone(),
+            measurement: crunch_build::LiveCpuRawMeasurement::Started {
+                observed_at_usec: crunch_build::MonotonicTimestampUsec::from_usec(1_000_000),
+                scope: crunch_build::LiveCpuScopeAvailability::OwnedAttemptCgroupV2 {
+                    rel_path: "/user.slice/attempt-1".to_string(),
+                },
+            },
+        });
+        tracker.ingest(&crunch_build::LiveCpuSampleEvent {
+            meta: meta.clone(),
+            measurement: crunch_build::LiveCpuRawMeasurement::Sampled {
+                observed_at_usec: crunch_build::MonotonicTimestampUsec::from_usec(1_000_000),
+                cumulative_cpu_usec: crunch_build::CumulativeCpuUsec::from_usec(0),
+            },
+        });
+        tracker.ingest(&crunch_build::LiveCpuSampleEvent {
+            meta: meta.clone(),
+            measurement: crunch_build::LiveCpuRawMeasurement::Sampled {
+                observed_at_usec: crunch_build::MonotonicTimestampUsec::from_usec(2_000_000),
+                cumulative_cpu_usec: crunch_build::CumulativeCpuUsec::from_usec(1_000_000),
+            },
+        });
+        let active_report = tracker.report(crunch_build::MonotonicTimestampUsec::from_usec(2_000_000));
+        let human = format_live_cpu_human_summary(&active_report.aggregate);
+        assert!(human.contains(crunch_build::LIVE_CPU_SCOPE_LABEL));
+        assert!(human.contains("observed=1/1"));
+        assert!(human.contains("norm_cores=4"));
+        assert!(human.contains("cores_used=1.000"));
+        assert!(human.contains("low-parallelism"));
+
+        assert!(tracker.retire_attempt(&drv_key, meta.generation, crunch_build::LiveCpuRetirementReason::Completed));
+        let final_report = tracker.report(crunch_build::MonotonicTimestampUsec::from_usec(2_000_000));
+
+        let json_report = render_build_json_report_with_live_cpu_diagnostics(
+            &config,
+            &result,
+            logs_dir.path(),
+            &[],
+            Some(&final_report),
+        )
+        .unwrap();
+        let json_value: serde_json::Value = serde_json::from_str(&json_report).unwrap();
+        let diag = &json_value["outcomes"][0]["live_cpu_diagnostics"];
+        assert_eq!(diag["schema"], crunch_build::LIVE_CPU_DIAGNOSTICS_SCHEMA);
+        assert_eq!(diag["scope_label"], crunch_build::LIVE_CPU_SCOPE_LABEL);
+        assert_eq!(diag["scope"], "owned-attempt-cgroup-v2");
+        assert_eq!(diag["activity_class"], "low-parallelism");
+        assert_eq!(diag["allocated_cores"], 4);
+        assert_eq!(diag["latest_cores_used_milli"], 1_000);
+        assert_eq!(diag["latest_utilization_per_mille"], 250);
+        assert_eq!(diag["retired_reason"], "completed");
     }
 }

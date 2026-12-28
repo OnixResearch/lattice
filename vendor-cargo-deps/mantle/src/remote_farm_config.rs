@@ -54,13 +54,7 @@ pub enum RemoteTransportMode {
 }
 
 /// Sandbox enforcement mode.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Default)]
-#[serde(rename_all = "kebab-case")]
-pub enum RemoteSandboxMode {
-    #[default]
-    Practical,
-    Strict,
-}
+pub type RemoteSandboxMode = crunch_release_core::GauntletMode;
 
 /// Network access policy during remote builds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Default)]
@@ -82,24 +76,7 @@ pub enum RemoteFallbackPolicy {
     TrustedOnly,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, Default)]
-#[serde(rename_all = "kebab-case")]
-pub enum RemoteWorkspaceMode {
-    #[default]
-    None,
-    ImmutableSnapshot,
-    MutableSession,
-}
-
-impl RemoteWorkspaceMode {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::None => "none",
-            Self::ImmutableSnapshot => "immutable-snapshot",
-            Self::MutableSession => "mutable-session",
-        }
-    }
-}
+pub type RemoteWorkspaceMode = crunch_build::workspace::WorkspaceMode;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RemoteWorkspacePolicy {
@@ -335,7 +312,32 @@ pub struct RemoteEndpoint {
     pub transport: RemoteTransportMode,
     #[serde(default)]
     pub profile: RemoteCapabilityProfile,
+    /// Shell-owned handle name for a caller-owned bearer; never a bearer value.
+    #[serde(default = "empty_string")]
+    pub credential_reference: String,
+    /// Separate full output-verification keys for this endpoint.
+    #[serde(default = "empty_trust_roots")]
+    pub trusted_output_keys: Vec<TrustRoot>,
+    /// Absolute transport executable for this endpoint.
+    #[serde(default = "empty_string")]
+    pub transport_program: String,
+    /// Declared BLAKE3 identity of the transport executable.
+    #[serde(default = "empty_string")]
+    pub transport_program_digest_blake3: String,
+    /// Bounded static transport arguments; credentials and shell syntax are forbidden.
+    #[serde(default = "empty_strings")]
+    pub transport_args: Vec<String>,
+    /// Iroh 1.5.0 QUIC worker endpoint URI (`iroh://<64-hex>[?addr=<ip:port>...]`) for `p2p`.
+    #[serde(default = "empty_string")]
+    pub p2p_endpoint_uri: String,
 }
+
+/// Maximum transport arguments one endpoint may declare.
+const MAX_ENDPOINT_TRANSPORT_ARGS: usize = 64;
+/// Maximum bytes of one endpoint transport argument.
+const MAX_ENDPOINT_TRANSPORT_ARGUMENT_BYTES: usize = 4_096;
+/// Maximum bytes of one endpoint transport program path.
+const MAX_ENDPOINT_TRANSPORT_PROGRAM_BYTES: usize = 4_096;
 
 fn default_transport() -> RemoteTransportMode {
     RemoteTransportMode::Stdio
@@ -385,6 +387,39 @@ pub struct RemoteBuilderPool {
     pub output_trust_roots: Vec<TrustRoot>,
     #[serde(default = "empty_publisher_profiles")]
     pub publishers: Vec<PublisherProfile>,
+    #[serde(default)]
+    pub session: RemotePoolSessionPolicy,
+}
+
+/// Bounded pool-session policy. Concurrency is a job bound, never capacity.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+pub struct RemotePoolSessionPolicy {
+    #[serde(default = "default_pool_session_concurrency")]
+    pub max_concurrency: u32,
+    #[serde(default = "default_pool_session_jobs")]
+    pub job_count_max: u32,
+    #[serde(default = "default_pool_session_bytes")]
+    pub session_bytes_max: u64,
+}
+
+impl Default for RemotePoolSessionPolicy {
+    fn default() -> Self {
+        Self {
+            max_concurrency: default_pool_session_concurrency(),
+            job_count_max: default_pool_session_jobs(),
+            session_bytes_max: default_pool_session_bytes(),
+        }
+    }
+}
+
+fn default_pool_session_concurrency() -> u32 {
+    DEFAULT_REMOTE_MAX_CONCURRENCY
+}
+fn default_pool_session_jobs() -> u32 {
+    crunch_remote_core::pool::MAX_SESSION_JOBS
+}
+fn default_pool_session_bytes() -> u64 {
+    DEFAULT_REMOTE_MAX_UPLOAD_BYTES
 }
 
 fn default_fallback_policy() -> RemoteFallbackPolicy {
@@ -492,6 +527,141 @@ pub struct RemoteBuildFarmConfig {
     pub failure_debug: RemoteFailureDebugPolicy,
 }
 
+fn validate_remote_pool_session(session: &RemotePoolSessionPolicy, pool_id: &str) -> Result<(), String> {
+    let is_concurrency_bounded =
+        session.max_concurrency >= 1 && session.max_concurrency <= crunch_remote_core::pool::MAX_POOL_CONCURRENCY;
+    if !is_concurrency_bounded {
+        return Err(format!(
+            "pool '{pool_id}' max_concurrency must be within 1..={}",
+            crunch_remote_core::pool::MAX_POOL_CONCURRENCY
+        ));
+    }
+    let is_jobs_bounded =
+        session.job_count_max >= 1 && session.job_count_max <= crunch_remote_core::pool::MAX_SESSION_JOBS;
+    if !is_jobs_bounded {
+        return Err(format!(
+            "pool '{pool_id}' job_count_max must be within 1..={}",
+            crunch_remote_core::pool::MAX_SESSION_JOBS
+        ));
+    }
+    let is_bytes_bounded =
+        session.session_bytes_max >= 1 && session.session_bytes_max <= crunch_remote_core::pool::MAX_SESSION_BYTES;
+    if !is_bytes_bounded {
+        return Err(format!(
+            "pool '{pool_id}' session_bytes_max must be within 1..={}",
+            crunch_remote_core::pool::MAX_SESSION_BYTES
+        ));
+    }
+    Ok(())
+}
+
+/// A configured endpoint may omit its transport command until it is selected,
+/// but a declared command must stay an absolute bounded secret-free argv.
+fn validate_remote_pool_transport_commands(pool: &RemoteBuilderPool) -> Result<(), String> {
+    for endpoint in &pool.endpoints {
+        if !endpoint.transport_program.is_empty() {
+            let is_absolute = std::path::Path::new(&endpoint.transport_program).is_absolute();
+            let is_bounded = endpoint.transport_program.len() <= MAX_ENDPOINT_TRANSPORT_PROGRAM_BYTES;
+            if !is_absolute || !is_bounded {
+                return Err(format!(
+                    "endpoint '{}' transport program must be an absolute bounded path",
+                    endpoint.endpoint_id
+                ));
+            }
+            let has_digest =
+                crunch_remote_core::output::is_blake3_hex_digest(&endpoint.transport_program_digest_blake3);
+            if !has_digest {
+                return Err(format!(
+                    "endpoint '{}' transport program needs a lowercase BLAKE3 identity",
+                    endpoint.endpoint_id
+                ));
+            }
+        } else if !endpoint.transport_program_digest_blake3.is_empty() {
+            return Err(format!("endpoint '{}' declares a transport digest without a program", endpoint.endpoint_id));
+        }
+        if endpoint.transport_args.len() > MAX_ENDPOINT_TRANSPORT_ARGS {
+            return Err(format!("endpoint '{}' declares too many transport arguments", endpoint.endpoint_id));
+        }
+        if !endpoint.p2p_endpoint_uri.is_empty() {
+            if endpoint.transport != RemoteTransportMode::P2p {
+                return Err(format!(
+                    "endpoint '{}' declares p2p_endpoint_uri for non-p2p transport",
+                    endpoint.endpoint_id
+                ));
+            }
+            crate::remote_build::iroh_p2p_transport::parse_p2p_worker_endpoint_uri(&endpoint.p2p_endpoint_uri)
+                .map_err(|reason| format!("endpoint '{}' p2p_endpoint_uri invalid: {reason}", endpoint.endpoint_id))?;
+        }
+        if endpoint.transport == RemoteTransportMode::P2p
+            && !crunch_remote_core::p2p_protocol::is_valid_target_triple(&endpoint.profile.system)
+        {
+            return Err(format!("endpoint '{}' p2p transport requires a valid target triple", endpoint.endpoint_id));
+        }
+        for arg in &endpoint.transport_args {
+            let is_bounded = !arg.is_empty() && arg.len() <= MAX_ENDPOINT_TRANSPORT_ARGUMENT_BYTES;
+            let normalized = arg.to_ascii_lowercase();
+            let has_secret = FORBIDDEN_REMOTE_BATCH_SECRET_MARKERS.iter().any(|marker| normalized.contains(marker));
+            let has_shell = FORBIDDEN_REMOTE_BATCH_SHELL_FRAGMENTS.iter().any(|fragment| arg.contains(fragment));
+            if !is_bounded || has_secret || has_shell {
+                return Err(format!(
+                    "endpoint '{}' transport arguments must be bounded, secret-free, and shell-syntax-free",
+                    endpoint.endpoint_id
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// A configured endpoint may omit its reference, but two endpoints sharing one
+/// caller-owned bearer would make selection ambiguous.
+fn validate_remote_pool_credential_references(pool: &RemoteBuilderPool) -> Result<(), String> {
+    let mut references = std::collections::BTreeSet::new();
+    for endpoint in &pool.endpoints {
+        let reference = &endpoint.credential_reference;
+        if reference.is_empty() {
+            continue;
+        }
+        let is_bounded = reference.len() <= crunch_remote_core::pool::MAX_CREDENTIAL_REFERENCE_BYTES;
+        if !is_bounded || reference.contains(char::is_whitespace) {
+            return Err(format!(
+                "endpoint '{}' credential reference must be a bounded non-whitespace handle name",
+                endpoint.endpoint_id
+            ));
+        }
+        if !references.insert(reference) {
+            return Err(format!("duplicate credential reference '{reference}' in pool '{}'", pool.pool_id));
+        }
+    }
+    Ok(())
+}
+
+/// Names alone are never output authority: each key carries its full material
+/// and one endpoint may not declare the same name or material twice.
+fn validate_remote_pool_output_keys(pool: &RemoteBuilderPool) -> Result<(), String> {
+    for endpoint in &pool.endpoints {
+        let mut names = std::collections::BTreeSet::new();
+        let mut materials = std::collections::BTreeSet::new();
+        for key in &endpoint.trusted_output_keys {
+            let has_full_material = !key.public_key_name.is_empty() && !key.public_key_base64.is_empty();
+            if !has_full_material {
+                return Err(format!(
+                    "endpoint '{}' trusted output key needs a name and full material",
+                    endpoint.endpoint_id
+                ));
+            }
+            let is_unique = names.insert(&key.public_key_name) && materials.insert(&key.public_key_base64);
+            if !is_unique {
+                return Err(format!(
+                    "endpoint '{}' trusted output keys must be unique by name and by material",
+                    endpoint.endpoint_id
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 impl RemoteBuildFarmConfig {
     /// Maximum number of configured pools.
     pub const MAX_POOLS: usize = 32;
@@ -551,6 +721,10 @@ impl RemoteBuildFarmConfig {
                     return Err(format!("duplicate endpoint_id '{}' in pool '{}'", endpoint.endpoint_id, pool.pool_id));
                 }
             }
+            validate_remote_pool_session(&pool.session, &pool.pool_id)?;
+            validate_remote_pool_transport_commands(pool)?;
+            validate_remote_pool_credential_references(pool)?;
+            validate_remote_pool_output_keys(pool)?;
         }
         validate_remote_telemetry_export_config(&self.telemetry)
             .map_err(|reason| format!("remote telemetry configuration: {reason}"))?;
@@ -568,6 +742,7 @@ impl RemoteBuildFarmConfig {
     }
 }
 
+#[cfg(test)]
 pub(crate) const fn remote_batch_command_arg_limit() -> usize {
     MAX_REMOTE_BATCH_COMMAND_ARGS
 }
@@ -575,7 +750,7 @@ pub(crate) const fn remote_batch_command_arg_limit() -> usize {
 fn validate_remote_batch_dispatchers(dispatchers: &[RemoteBatchDispatcherProfile]) -> Result<(), String> {
     let mut instance_ids = std::collections::BTreeSet::new();
     for dispatcher in dispatchers {
-        validate_remote_batch_identifier(ConfigField::new("instance", &dispatcher.instance_id))?;
+        validate_remote_batch_identifier("instance", &dispatcher.instance_id)?;
         if !instance_ids.insert(dispatcher.instance_id.clone()) {
             return Err(format!("duplicate remote batch dispatcher instance id {:?}", dispatcher.instance_id));
         }
@@ -589,8 +764,8 @@ fn validate_remote_batch_dispatchers(dispatchers: &[RemoteBatchDispatcherProfile
 pub(crate) fn validate_remote_batch_dispatcher_profile(
     dispatcher: &RemoteBatchDispatcherProfile,
 ) -> Result<(), String> {
-    validate_remote_batch_identifier(ConfigField::new("instance", &dispatcher.instance_id))?;
-    validate_remote_batch_identifier(ConfigField::new("provider class", &dispatcher.provider_class))?;
+    validate_remote_batch_identifier("instance", &dispatcher.instance_id)?;
+    validate_remote_batch_identifier("provider class", &dispatcher.provider_class)?;
     if dispatcher.generation == 0 {
         return Err(format!("remote batch dispatcher {:?} generation must be positive", dispatcher.instance_id));
     }
@@ -606,10 +781,10 @@ pub(crate) fn validate_remote_batch_dispatcher_profile(
     validate_remote_batch_command(RemoteBatchCommandValidation::new(dispatcher, "reconcile", &dispatcher.reconcile))?;
     let worker_context = RemoteBatchOperationContext::new(&dispatcher.instance_id, "worker");
     validate_absolute_program(worker_context, &dispatcher.worker_program)?;
-    validate_blake3_digest(ConfigField::new(
+    validate_blake3_digest(
         &format!("remote batch dispatcher {:?} worker executable", dispatcher.instance_id),
         &dispatcher.worker_program_digest_blake3,
-    ))?;
+    )?;
     validate_remote_batch_args(worker_context, &dispatcher.worker_args)?;
     validate_remote_batch_secret_free_args(worker_context, &dispatcher.worker_args)?;
     validate_remote_batch_environment_handles(dispatcher)?;
@@ -742,26 +917,14 @@ impl<'a> RemoteBatchCommandValidation<'a> {
     }
 }
 
-#[derive(Clone, Copy)]
-struct ConfigField<'a> {
-    label: &'a str,
-    value: &'a str,
-}
-
-impl<'a> ConfigField<'a> {
-    fn new(label: &'a str, value: &'a str) -> Self {
-        Self { label, value }
-    }
-}
-
 fn validate_remote_batch_command(request: RemoteBatchCommandValidation<'_>) -> Result<(), String> {
     let context = request.context;
     let command = request.command;
     validate_absolute_program(context, &command.program)?;
-    validate_blake3_digest(ConfigField::new(
+    validate_blake3_digest(
         &format!("remote batch dispatcher {:?} {} executable", context.instance_id, context.operation),
         &command.expected_digest_blake3,
-    ))?;
+    )?;
     validate_remote_batch_args(context, &command.args)?;
     validate_remote_batch_secret_free_args(context, &command.args)?;
     debug_assert!(command.program.is_absolute());
@@ -862,21 +1025,18 @@ fn validate_remote_batch_limits(dispatcher: &RemoteBatchDispatcherProfile) -> Re
     Ok(())
 }
 
-fn validate_remote_batch_identifier(field: ConfigField<'_>) -> Result<(), String> {
-    if field.value.is_empty()
-        || field.value.len() > MAX_REMOTE_BATCH_ARGUMENT_BYTES
-        || field.value.chars().any(char::is_control)
-    {
-        return Err(format!("remote batch dispatcher {} is invalid", field.label));
+fn validate_remote_batch_identifier(label: &str, value: &str) -> Result<(), String> {
+    if value.is_empty() || value.len() > MAX_REMOTE_BATCH_ARGUMENT_BYTES || value.chars().any(char::is_control) {
+        return Err(format!("remote batch dispatcher {label} is invalid"));
     }
     Ok(())
 }
 
-fn validate_blake3_digest(field: ConfigField<'_>) -> Result<(), String> {
-    let is_valid = field.value.len() == BLAKE3_HEX_LENGTH_CHARS
-        && field.value.bytes().all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase());
+fn validate_blake3_digest(label: &str, value: &str) -> Result<(), String> {
+    let is_valid = value.len() == BLAKE3_HEX_LENGTH_CHARS
+        && value.bytes().all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase());
     if !is_valid {
-        return Err(format!("{} digest is not lowercase BLAKE3 hex", field.label));
+        return Err(format!("{label} digest is not lowercase BLAKE3 hex"));
     }
     Ok(())
 }
@@ -1000,6 +1160,15 @@ mod tests {
                         transfer_policy: RemoteTransferPolicy::default(),
                         workspace_policy: RemoteWorkspacePolicy::default(),
                     },
+                    credential_reference: "mantle-builder-ticket-01".to_string(),
+                    trusted_output_keys: vec![TrustRoot {
+                        public_key_name: "builder-01".to_string(),
+                        public_key_base64: "dGVzdC1rZXk=".to_string(),
+                    }],
+                    transport_program: "/usr/bin/ssh".to_string(),
+                    transport_program_digest_blake3: "a".repeat(64),
+                    transport_args: vec!["builder-01.example".to_string()],
+                    p2p_endpoint_uri: String::new(),
                 }],
                 fallback_policy: RemoteFallbackPolicy::Always,
                 output_trust_roots: vec![TrustRoot {
@@ -1011,6 +1180,7 @@ mod tests {
                     target_url: "https://cache.example.com".to_string(),
                     trusted_public_keys: Vec::new(),
                 }],
+                session: RemotePoolSessionPolicy::default(),
             }],
             dispatchers: vec![sample_dispatcher(RemoteBatchDispatcherAdapter::DirectProcessV1)],
             telemetry: RemoteTelemetryExportConfig::default(),
@@ -1023,6 +1193,69 @@ mod tests {
     fn valid_config_passes_validation() {
         let config = sample_config();
         assert!(config.validate().is_ok());
+    }
+
+    #[test]
+    fn pool_session_bounds_and_credential_references_fail_closed() {
+        let mut unbounded = sample_config();
+        unbounded.pools[0].session.max_concurrency = 0;
+        let session_error = unbounded.validate().expect_err("unbounded pool session rejected");
+        assert!(session_error.contains("max_concurrency"));
+
+        let mut shared = sample_config();
+        let mut second = shared.pools[0].endpoints[0].clone();
+        second.endpoint_id = "builder-02".to_string();
+        shared.pools[0].endpoints.push(second);
+        let shared_error = shared.validate().expect_err("shared caller bearer rejected");
+        assert!(shared_error.contains("duplicate credential reference"));
+    }
+
+    #[test]
+    fn endpoint_transport_commands_stay_absolute_and_secret_free() {
+        let mut relative = sample_config();
+        relative.pools[0].endpoints[0].transport_program = "ssh".to_string();
+        let relative_error = relative.validate().expect_err("relative transport program rejected");
+        assert!(relative_error.contains("absolute bounded path"));
+
+        let mut undigested = sample_config();
+        undigested.pools[0].endpoints[0].transport_program_digest_blake3 = String::new();
+        let undigested_error = undigested.validate().expect_err("program without an identity rejected");
+        assert!(undigested_error.contains("lowercase BLAKE3 identity"));
+
+        let mut secret = sample_config();
+        secret.pools[0].endpoints[0].transport_args.push("--ticket=do-not-store".to_string());
+        let secret_error = secret.validate().expect_err("secret-bearing transport argument rejected");
+        assert!(secret_error.contains("secret-free"));
+
+        let mut shell = sample_config();
+        shell.pools[0].endpoints[0].transport_args.push("$(ambient)".to_string());
+        let shell_error = shell.validate().expect_err("shell syntax rejected");
+        assert!(shell_error.contains("shell-syntax-free"));
+    }
+
+    #[test]
+    fn endpoint_output_trust_requires_full_unique_material() {
+        let mut named_only = sample_config();
+        named_only.pools[0].endpoints[0].trusted_output_keys = vec![TrustRoot {
+            public_key_name: "builder-01".to_string(),
+            public_key_base64: String::new(),
+        }];
+        let named_error = named_only.validate().expect_err("name without material rejected");
+        assert!(named_error.contains("full material"));
+
+        let mut ambiguous = sample_config();
+        ambiguous.pools[0].endpoints[0].trusted_output_keys = vec![
+            TrustRoot {
+                public_key_name: "builder-01".to_string(),
+                public_key_base64: "dGVzdC1rZXk=".to_string(),
+            },
+            TrustRoot {
+                public_key_name: "builder-01".to_string(),
+                public_key_base64: "b3RoZXIta2V5".to_string(),
+            },
+        ];
+        let ambiguous_error = ambiguous.validate().expect_err("same-name different-key rejected");
+        assert!(ambiguous_error.contains("unique by name and by material"));
     }
 
     #[test]
@@ -1100,6 +1333,7 @@ mod tests {
                 fallback_policy: RemoteFallbackPolicy::Never,
                 output_trust_roots: Vec::new(),
                 publishers: Vec::new(),
+                session: RemotePoolSessionPolicy::default(),
             })
             .collect();
         let config = RemoteBuildFarmConfig {
@@ -1539,6 +1773,69 @@ let remote = import "remote-builders.ncl" in
         assert_eq!(endpoint.profile.transfer_policy, RemoteTransferPolicy::default());
         assert!(!config.failure_debug.capture.enabled);
         assert!(!config.failure_debug.replay_enabled);
+    }
+
+    #[test]
+    fn nickel_pool_session_and_endpoint_references_round_trip() {
+        let temp = tempfile::tempdir().expect("temporary Nickel pool config dir");
+        let config_path = temp.path().join("remote-pool-session.ncl");
+        std::fs::write(
+            &config_path,
+            r#"
+let remote = import "remote-builders.ncl" in {
+  pools = [({
+    pool_id = "session-pool",
+    endpoints = [{
+      endpoint_id = "session-worker",
+      credential_reference = "mantle-builder-ticket-a",
+      trusted_output_keys = [{ public_key_name = "session-worker-1", public_key_base64 = "dGVzdC1rZXk=" }],
+      transport_program = "/usr/bin/ssh",
+      transport_program_digest_blake3 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      transport_args = ["session-worker.example"],
+    }],
+    session = { max_concurrency = 2, job_count_max = 64, session_bytes_max = 1048576 },
+  } | remote.RemoteBuilderPool)],
+}
+"#,
+        )
+        .expect("Nickel pool session config writes");
+        let import_paths = vec![std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("lib").into_os_string()];
+        let config = crunch_eval::evaluate_and_deserialize::<RemoteBuildFarmConfig>(&config_path, &import_paths)
+            .expect("typed Nickel pool session deserializes");
+        let pool = &config.pools[0];
+        assert_eq!(pool.session.max_concurrency, 2);
+        assert_eq!(pool.session.job_count_max, 64);
+        assert_eq!(pool.session.session_bytes_max, 1_048_576);
+        assert_eq!(pool.endpoints[0].credential_reference, "mantle-builder-ticket-a");
+        assert_eq!(pool.endpoints[0].trusted_output_keys[0].public_key_base64, "dGVzdC1rZXk=");
+        assert_eq!(pool.endpoints[0].transport_program, "/usr/bin/ssh");
+        assert_eq!(pool.endpoints[0].transport_program_digest_blake3, "a".repeat(64));
+        assert_eq!(pool.endpoints[0].transport_args, vec!["session-worker.example".to_string()]);
+        assert!(config.validate().is_ok());
+    }
+
+    #[test]
+    fn nickel_pool_session_contract_rejects_type_mismatch() {
+        let temp = tempfile::tempdir().expect("temporary Nickel pool config dir");
+        let config_path = temp.path().join("invalid-pool-session.ncl");
+        std::fs::write(
+            &config_path,
+            r#"
+let remote = import "remote-builders.ncl" in {
+  pools = [({
+    pool_id = "invalid-session-pool",
+    endpoints = [{ endpoint_id = "invalid-session-worker" }],
+    session.max_concurrency = "two",
+  } | remote.RemoteBuilderPool)],
+}
+"#,
+        )
+        .expect("invalid Nickel pool session config writes");
+        let import_paths = vec![std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("lib").into_os_string()];
+        let error = crunch_eval::evaluate_and_deserialize::<RemoteBuildFarmConfig>(&config_path, &import_paths)
+            .expect_err("typed Nickel pool session rejects a string concurrency");
+        assert!(error.to_string().contains("contract"));
+        assert!(error.to_string().contains("max_concurrency"));
     }
 
     #[test]

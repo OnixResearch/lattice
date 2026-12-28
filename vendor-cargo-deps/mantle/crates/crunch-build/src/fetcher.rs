@@ -7,6 +7,7 @@
 use std::io::Read;
 use std::io::Seek;
 use std::io::SeekFrom;
+use std::io::Write;
 use std::io::{self};
 use std::path::Path;
 use std::path::PathBuf;
@@ -20,9 +21,46 @@ use tracing::info;
 use tracing::warn;
 use url::Url;
 
+use crate::trust_boundary_nominal::SHORT_REVISION_BYTES_MAX;
+use crate::trust_boundary_nominal::bounded_text_prefix;
+
 /// Maximum download size: 4 GiB. Prevents unbounded memory/disk use
 /// from a misbehaving or malicious server.
 const MAX_DOWNLOAD_BYTES: u64 = 4_294_967_296;
+
+/// Maximum decompressed archive size accepted before tar parsing.
+const MAX_DECOMPRESSED_ARCHIVE_BYTES: u64 = 16_106_127_360;
+/// Maximum bytes accepted from one expanded archive entry.
+const MAX_EXPANDED_FILE_BYTES: u64 = 8_589_934_592;
+/// Maximum bytes accepted across all expanded regular entries.
+const MAX_EXPANDED_TOTAL_BYTES: u64 = 32_212_254_720;
+
+const _: () = assert!(MAX_EXPANDED_TOTAL_BYTES >= MAX_EXPANDED_FILE_BYTES);
+const _: () = assert!(MAX_EXPANDED_TOTAL_BYTES >= MAX_DECOMPRESSED_ARCHIVE_BYTES);
+
+/// Explicit acquisition budgets. Each is enforced while consuming bytes.
+#[derive(Clone, Copy, Debug)]
+struct FetchLimits {
+    /// Compressed bytes accepted from the transport or local archive.
+    compressed_input_bytes: u64,
+    /// Bytes accepted after decompression before tar parsing.
+    decompressed_archive_bytes: u64,
+    /// Bytes accepted from one expanded regular archive entry.
+    expanded_file_bytes: u64,
+    /// Bytes accepted across all expanded regular archive entries.
+    expanded_total_bytes: u64,
+}
+
+impl Default for FetchLimits {
+    fn default() -> Self {
+        Self {
+            compressed_input_bytes: MAX_DOWNLOAD_BYTES,
+            decompressed_archive_bytes: MAX_DECOMPRESSED_ARCHIVE_BYTES,
+            expanded_file_bytes: MAX_EXPANDED_FILE_BYTES,
+            expanded_total_bytes: MAX_EXPANDED_TOTAL_BYTES,
+        }
+    }
+}
 
 /// One castore root node is added around the bounded archive entries.
 const CASTORE_ROOT_NODE_ALLOWANCE: u32 = 1;
@@ -47,16 +85,46 @@ pub enum Fetch {
     /// Download a tarball, decompress, extract, strip top-level dir.
     /// Hash is NAR of the unpacked tree.
     Tarball { url: Url, exp_nar_sha256: Option<[u8; 32]> },
-    /// Download a NAR archive and extract it.
-    Nar { url: Url, hash: NixHash },
-    /// Download a file and mark it executable.
-    Executable { url: Url, hash: NixHash },
+    /// Download a single file whose NAR is content-addressed. The executable
+    /// bit participates in that NAR identity.
+    Nar { url: Url, hash: NixHash, executable: bool },
     /// Clone a git repository at a specific revision.
     Git {
         url: String,
         rev: String,
         exp_hash: Option<NixHash>,
     },
+}
+
+/// Which transport deadline expired for an HTTP fetch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FetchTimeoutPhase {
+    /// DNS resolution did not finish inside the connect budget.
+    Resolve,
+    /// The connection or TLS handshake did not finish inside the connect budget.
+    Connect,
+    /// Response headers did not arrive inside the header budget.
+    ResponseHeaders,
+    /// No body bytes arrived inside the read-idle budget. Progress resets it.
+    BodyIdle,
+    /// The whole fetch exceeded the operator total budget.
+    BodyTotal,
+    /// A transport phase without a dedicated classification.
+    Other,
+}
+
+impl std::fmt::Display for FetchTimeoutPhase {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let name = match self {
+            Self::Resolve => "resolve",
+            Self::Connect => "connect",
+            Self::ResponseHeaders => "response-headers",
+            Self::BodyIdle => "body-idle",
+            Self::BodyTotal => "body-total",
+            Self::Other => "other",
+        };
+        write!(f, "{name}")
+    }
 }
 
 /// Errors specific to fetch operations.
@@ -86,6 +154,9 @@ pub enum FetchError {
     #[error("HTTP fetch failed for {url}: {reason}")]
     HttpError { url: String, reason: String },
 
+    #[error("HTTP fetch deadline expired for {url}: {phase}")]
+    Timeout { url: String, phase: FetchTimeoutPhase },
+
     #[error("tar extraction failed: {0}")]
     TarError(String),
 
@@ -94,6 +165,15 @@ pub enum FetchError {
 
     #[error("decompression failed: {0}")]
     DecompressError(String),
+
+    #[error("executable downloads require recursive/NAR addressing; declare ca_hash = Nar(...)")]
+    ExecutableRequiresNar,
+
+    #[error("executable downloads do not support unpack=1; declare a single-file NAR identity")]
+    ExecutableUnpackUnsupported,
+
+    #[error("{resource} exceeds the {limit_bytes}-byte limit")]
+    LimitExceeded { resource: String, limit_bytes: u64 },
 
     #[error("I/O error: {0}")]
     Io(#[from] io::Error),
@@ -145,14 +225,12 @@ pub fn parse_fetch(derivation: &Derivation) -> Result<Fetch, FetchError> {
     let ca_hash = derivation.outputs.get("out").and_then(|o| o.ca_hash.as_ref());
 
     match ca_hash {
-        Some(CAHash::Flat(hash)) if is_executable => Ok(Fetch::Executable {
-            url,
-            hash: hash.clone(),
-        }),
+        Some(CAHash::Flat(_)) if is_executable => Err(FetchError::ExecutableRequiresNar),
         Some(CAHash::Flat(hash)) => Ok(Fetch::Url {
             url,
             exp_hash: Some(hash.clone()),
         }),
+        Some(CAHash::Nar(_)) if should_unpack && is_executable => Err(FetchError::ExecutableUnpackUnsupported),
         Some(CAHash::Nar(hash)) if should_unpack => Ok(Fetch::Tarball {
             url,
             exp_nar_sha256: expected_nar_sha256(hash),
@@ -160,6 +238,7 @@ pub fn parse_fetch(derivation: &Derivation) -> Result<Fetch, FetchError> {
         Some(CAHash::Nar(hash)) => Ok(Fetch::Nar {
             url,
             hash: hash.clone(),
+            executable: is_executable,
         }),
         None => {
             // No ca_hash — treat as plain URL fetch without hash verification.
@@ -215,17 +294,15 @@ pub fn fetch_to_store(fetch: &Fetch, out_path: &str) -> Result<(), FetchError> {
             info!(url = %url, "fetching tarball");
             fetch_and_unpack(url.as_str(), out_path)?;
         }
-        Fetch::Nar { url, .. } => {
-            info!(url = %url, "fetching NAR");
+        Fetch::Nar { url, executable, .. } => {
+            info!(url = %url, "fetching NAR-addressed file");
             fetch_flat(url.as_str(), out_path)?;
-        }
-        Fetch::Executable { url, .. } => {
-            info!(url = %url, "fetching executable");
-            fetch_flat(url.as_str(), out_path)?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                std::fs::set_permissions(out_path, std::fs::Permissions::from_mode(0o755))?;
+            if *executable {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    std::fs::set_permissions(out_path, std::fs::Permissions::from_mode(0o755))?;
+                }
             }
         }
         Fetch::Git { url, rev, .. } => {
@@ -245,26 +322,99 @@ pub fn fetch_to_store(fetch: &Fetch, out_path: &str) -> Result<(), FetchError> {
 /// - Flat fetches: hash the raw file bytes.
 /// - Tarball/NAR/Git: hash the NAR serialization of the output tree.
 ///
+/// Fixed streaming buffer size for flat fixed-output hash verification (64 KiB).
+pub const FLAT_HASH_BUFFER_BYTES: usize = 64 * 1024;
+const _: () = assert!(FLAT_HASH_BUFFER_BYTES > 0);
+
 /// `nar_hash_fn` is called for recursive (NAR) hashes — the caller
 /// provides the NAR computation since it requires async castore services.
-/// For flat hashes, this function reads the file directly.
+/// For flat hashes, this function streams the file through a fixed-size buffer.
 pub fn verify_flat_hash(out_path: &str, expected: &NixHash, name: &str) -> Result<(), FetchError> {
+    verify_flat_hash_with_limit(out_path, expected, name, MAX_EXPANDED_FILE_BYTES)
+}
+
+/// Stream-verify a flat file's digest against `expected`, failing if the file
+/// exceeds `limit_bytes` without ever buffering the whole file in memory.
+pub fn verify_flat_hash_with_limit(
+    out_path: &str,
+    expected: &NixHash,
+    name: &str,
+    limit_bytes: u64,
+) -> Result<(), FetchError> {
     assert!(!out_path.is_empty(), "output path must not be empty");
     assert!(!name.is_empty(), "name must not be empty for hash verification");
+    assert!(limit_bytes > 0, "flat hash byte limit must be positive");
 
-    let content = std::fs::read(out_path)?;
-    let actual_bytes = flat_hash_bytes(&content, expected.algo());
+    let mut file = std::fs::File::open(out_path)?;
+    let actual_bytes = hash_reader_bounded(&mut file, expected.algo(), limit_bytes, name)?;
     verify_hash_bytes(out_path, expected, name, &actual_bytes)
 }
 
-fn flat_hash_bytes(content: &[u8], algo: HashAlgo) -> Vec<u8> {
-    use sha2::Digest;
+fn hash_reader_with_sink(
+    reader: &mut impl io::Read,
+    limit_bytes: u64,
+    resource: &str,
+    mut update: impl FnMut(&[u8]),
+) -> Result<(), FetchError> {
+    assert!(limit_bytes > 0, "hash byte limit must be positive");
+    assert!(!resource.is_empty(), "resource label must not be empty");
+
+    let mut buffer = vec![0u8; FLAT_HASH_BUFFER_BYTES];
+    let mut total_bytes: u64 = 0;
+
+    let max_iterations = limit_bytes.saturating_add(1_024);
+    for _ in 0..max_iterations {
+        let read_bytes = match reader.read(&mut buffer) {
+            Ok(0) => {
+                debug_assert!(total_bytes <= limit_bytes, "hashed bytes must stay within limit");
+                return Ok(());
+            }
+            Ok(count) => count,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(FetchError::Io(error)),
+        };
+        let next_total = total_bytes.saturating_add(read_bytes as u64);
+        if next_total > limit_bytes {
+            return Err(FetchError::LimitExceeded {
+                resource: resource.to_string(),
+                limit_bytes,
+            });
+        }
+        update(&buffer[..read_bytes]);
+        total_bytes = next_total;
+    }
+
+    Err(FetchError::Io(io::Error::other("hash reader exceeded iteration bound")))
+}
+
+fn hash_digest_reader<D: sha2::Digest>(
+    reader: &mut impl io::Read,
+    limit_bytes: u64,
+    resource: &str,
+) -> Result<Vec<u8>, FetchError> {
+    let mut hasher = D::new();
+    hash_reader_with_sink(reader, limit_bytes, resource, |chunk| hasher.update(chunk))?;
+    Ok(hasher.finalize().to_vec())
+}
+
+fn hash_reader_bounded(
+    reader: &mut impl io::Read,
+    algo: HashAlgo,
+    limit_bytes: u64,
+    resource: &str,
+) -> Result<Vec<u8>, FetchError> {
     match algo {
-        HashAlgo::Sha256 => sha2::Sha256::digest(content).to_vec(),
-        HashAlgo::Sha512 => sha2::Sha512::digest(content).to_vec(),
-        HashAlgo::Sha1 => sha1::Sha1::digest(content).to_vec(),
-        HashAlgo::Md5 => md5::Md5::digest(content).to_vec(),
-        HashAlgo::Blake3 => blake3::hash(content).as_bytes().to_vec(),
+        HashAlgo::Sha256 => hash_digest_reader::<sha2::Sha256>(reader, limit_bytes, resource),
+        HashAlgo::Sha512 => hash_digest_reader::<sha2::Sha512>(reader, limit_bytes, resource),
+        HashAlgo::Sha1 => hash_digest_reader::<sha1::Sha1>(reader, limit_bytes, resource),
+        HashAlgo::Md5 => hash_digest_reader::<md5::Md5>(reader, limit_bytes, resource),
+        HashAlgo::Blake3 => {
+            let mut hasher = blake3::Hasher::new();
+            hash_reader_with_sink(reader, limit_bytes, resource, |chunk| {
+                hasher.update(chunk);
+            })?;
+            Ok(hasher.finalize().as_bytes().to_vec())
+        }
     }
 }
 
@@ -327,9 +477,17 @@ fn hash_algo_prefix(algo: HashAlgo) -> &'static str {
 
 /// Connect timeout for HTTP fetches (seconds).
 const FETCH_CONNECT_TIMEOUT_SECS: u64 = 60;
-/// Total read timeout for HTTP fetches (seconds).
-const FETCH_READ_TIMEOUT_SECS: u64 = 600;
-/// Maximum attempts for transient HTTP transport/server failures.
+/// Response-header deadline for HTTP fetches (seconds).
+const FETCH_RESPONSE_HEADERS_TIMEOUT_SECS: u64 = 60;
+/// Default total fetch budget for HTTP fetches (seconds).
+const FETCH_TOTAL_DEADLINE_SECS_DEFAULT: u64 = 600;
+/// Read-idle budget for the response body (seconds); progress resets it.
+const FETCH_BODY_IDLE_TIMEOUT_SECS: u64 = 60;
+/// Largest accepted operator-selected total body budget (seconds).
+const FETCH_TOTAL_DEADLINE_SECS_MAX: u64 = 86_400;
+/// Operator override for the total body budget.
+const FETCH_TOTAL_DEADLINE_ENV: &str = "MANTLE_FETCH_TOTAL_DEADLINE_SECS";
+/// Attempts for transient HTTP transport/server failures: 5 total, 4 retries.
 const FETCH_MAX_ATTEMPTS: u32 = 5;
 /// Initial retry backoff for transient HTTP fetch failures.
 const FETCH_RETRY_BASE_DELAY_MS: u64 = 1_000;
@@ -353,20 +511,165 @@ const RETRYABLE_HTTP_STATUS_CODES: &[u16] = &[
     HTTP_STATUS_GATEWAY_TIMEOUT,
 ];
 
-fn fetch_agent() -> ureq::Agent {
+/// Transport deadlines for one HTTP fetch.
+///
+/// `total` is the end-to-end budget from resolve to the last body byte.
+/// `body_idle` is reset by every read that makes progress, so a steadily slow
+/// large transfer can outlive it while a stalled server cannot. Large-source
+/// callers raise the total with `MANTLE_FETCH_TOTAL_DEADLINE_SECS` (seconds,
+/// `1..=86400`, default 600).
+#[derive(Clone, Copy, Debug)]
+struct FetchTimeoutPolicy {
+    connect: std::time::Duration,
+    response_headers: std::time::Duration,
+    body_idle: std::time::Duration,
+    total: std::time::Duration,
+}
+
+impl FetchTimeoutPolicy {
+    const fn defaults() -> Self {
+        Self {
+            connect: std::time::Duration::from_secs(FETCH_CONNECT_TIMEOUT_SECS),
+            response_headers: std::time::Duration::from_secs(FETCH_RESPONSE_HEADERS_TIMEOUT_SECS),
+            body_idle: std::time::Duration::from_secs(FETCH_BODY_IDLE_TIMEOUT_SECS),
+            total: std::time::Duration::from_secs(FETCH_TOTAL_DEADLINE_SECS_DEFAULT),
+        }
+    }
+
+    fn from_environment() -> Self {
+        let mut policy = Self::defaults();
+        let Ok(raw) = std::env::var(FETCH_TOTAL_DEADLINE_ENV) else {
+            return policy;
+        };
+        match total_deadline_seconds(&raw) {
+            Some(seconds) => policy.total = std::time::Duration::from_secs(seconds),
+            None => warn!(
+                variable = FETCH_TOTAL_DEADLINE_ENV,
+                value = %raw,
+                max_seconds = FETCH_TOTAL_DEADLINE_SECS_MAX,
+                "ignoring invalid fetch total deadline; keeping the default"
+            ),
+        }
+        policy
+    }
+}
+
+/// Parse an operator total-deadline value without touching the environment.
+fn total_deadline_seconds(raw: &str) -> Option<u64> {
+    assert!(!raw.is_empty(), "deadline parsing expects a non-empty value");
+    let seconds = raw.trim().parse::<u64>().ok()?;
+    (1..=FETCH_TOTAL_DEADLINE_SECS_MAX).contains(&seconds).then_some(seconds)
+}
+
+fn fetch_agent(policy: FetchTimeoutPolicy) -> ureq::Agent {
+    // The transport's idle timeout is the only read deadline it reliably
+    // enforces, so cap it by the total: a stalled read then wakes no later than
+    // the total budget and our copy loop attributes and reports it.
     ureq::Agent::config_builder()
-        .timeout_global(Some(std::time::Duration::from_secs(FETCH_READ_TIMEOUT_SECS)))
-        .timeout_connect(Some(std::time::Duration::from_secs(FETCH_CONNECT_TIMEOUT_SECS)))
+        .timeout_resolve(Some(policy.connect))
+        .timeout_connect(Some(policy.connect))
+        .timeout_recv_response(Some(policy.response_headers))
+        .timeout_recv_body(Some(policy.body_idle.min(policy.total)))
         .build()
         .new_agent()
 }
 
-/// Download a URL and write the raw content to a file.
+/// Classify a transport failure without inspecting rendered text.
+fn http_transport_error(url: &str, error: ureq::Error) -> FetchError {
+    assert!(!url.is_empty(), "http transport error requires a non-empty URL");
+    let phase = match &error {
+        ureq::Error::Timeout(ureq::Timeout::Resolve) => Some(FetchTimeoutPhase::Resolve),
+        ureq::Error::Timeout(ureq::Timeout::Connect) => Some(FetchTimeoutPhase::Connect),
+        ureq::Error::Timeout(ureq::Timeout::RecvResponse) => Some(FetchTimeoutPhase::ResponseHeaders),
+        ureq::Error::Timeout(ureq::Timeout::RecvBody) => Some(FetchTimeoutPhase::BodyIdle),
+        ureq::Error::Timeout(ureq::Timeout::Global) => Some(FetchTimeoutPhase::BodyTotal),
+        ureq::Error::Timeout(_) => Some(FetchTimeoutPhase::Other),
+        _ => None,
+    };
+    debug_assert_eq!(phase.is_some(), matches!(error, ureq::Error::Timeout(_)));
+    match phase {
+        Some(phase) => FetchError::Timeout {
+            url: url.to_string(),
+            phase,
+        },
+        None => FetchError::HttpError {
+            url: url.to_string(),
+            reason: error.to_string(),
+        },
+    }
+}
+
+/// Build a distinct over-limit error naming the exhausted budget.
+fn limit_exceeded(resource: &str, limit_bytes: u64) -> FetchError {
+    assert!(!resource.is_empty(), "limit resource must be named");
+    FetchError::LimitExceeded {
+        resource: resource.to_string(),
+        limit_bytes,
+    }
+}
+
+/// Copy at most `limit_bytes`, probing one extra byte to distinguish an exact
+/// fit from an over-limit input.
+fn copy_bounded(
+    reader: &mut impl Read,
+    writer: &mut impl Write,
+    limit_bytes: u64,
+    resource: &str,
+) -> Result<u64, FetchError> {
+    let mut bounded_reader = reader.take(limit_bytes.saturating_add(1));
+    let copied = io::copy(&mut bounded_reader, writer)?;
+    if copied > limit_bytes {
+        return Err(limit_exceeded(resource, limit_bytes));
+    }
+    Ok(copied)
+}
+
+/// Writer that refuses to exceed a byte budget and records the attempted overrun.
+struct LimitedWriter<'a> {
+    inner: &'a mut dyn Write,
+    written_bytes: u64,
+    limit_bytes: u64,
+    exceeded: bool,
+}
+
+impl<'a> LimitedWriter<'a> {
+    fn new(inner: &'a mut dyn Write, limit_bytes: u64) -> Self {
+        assert!(limit_bytes > 0, "limited writer budget must be positive");
+        Self {
+            inner,
+            written_bytes: 0,
+            limit_bytes,
+            exceeded: false,
+        }
+    }
+
+    fn exceeded(&self) -> bool {
+        self.exceeded
+    }
+}
+
+impl Write for LimitedWriter<'_> {
+    fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
+        let Ok(requested) = u64::try_from(buffer.len()) else {
+            self.exceeded = true;
+            return Err(io::Error::other("decompressed write buffer overflow"));
+        };
+        if self.written_bytes.saturating_add(requested) > self.limit_bytes {
+            self.exceeded = true;
+            return Err(io::Error::other("decompressed byte budget exceeded"));
+        }
+        let written = self.inner.write(buffer)?;
+        let written_u64 = u64::try_from(written).map_err(|_| io::Error::other("written byte count overflow"))?;
+        self.written_bytes = self.written_bytes.saturating_add(written_u64);
+        Ok(written)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()
+    }
+}
+
 /// Tiger Style: bounded read — stops at MAX_DOWNLOAD_BYTES.
-#[allow(
-    tigerstyle::ambiguous_params,
-    reason = "stable compatibility wrapper admits URL and output path into distinct nominal roles"
-)]
 pub(crate) fn fetch_flat(url: &str, out: &str) -> Result<(), FetchError> {
     let url = crate::FetchUrl::new(url).map_err(|error| FetchError::InvalidBoundary(error.as_str().to_string()))?;
     let output = crate::FetchOutputDirectory::new(out)
@@ -393,28 +696,124 @@ struct FetchOnceRequest<'a> {
 }
 
 /// Download acquisition bytes without interpreting their archive format.
-#[allow(
-    tigerstyle::ambiguous_params,
-    reason = "stable compatibility wrapper delegates to typed fetch boundary admission"
-)]
 pub fn fetch_raw_to_file(url: &str, out: &str) -> Result<(), FetchError> {
     fetch_flat(url, out)
 }
 
 fn fetch_flat_once(request: FetchOnceRequest<'_>) -> Result<(), FetchError> {
-    let reader: Box<dyn Read + Send> = open_url_reader(request.url)?;
-    let mut bounded_reader = reader.take(MAX_DOWNLOAD_BYTES);
+    fetch_flat_once_with(request, FetchTimeoutPolicy::from_environment())
+}
+
+fn fetch_flat_once_with(request: FetchOnceRequest<'_>, policy: FetchTimeoutPolicy) -> Result<(), FetchError> {
+    fetch_flat_once_with_limit(request, policy, MAX_DOWNLOAD_BYTES)
+}
+
+fn fetch_flat_once_with_limit(
+    request: FetchOnceRequest<'_>,
+    policy: FetchTimeoutPolicy,
+    limit_bytes: u64,
+) -> Result<(), FetchError> {
+    fetch_flat_once_with_clock(request, policy, limit_bytes, std::time::Instant::now)
+}
+
+fn fetch_flat_once_with_clock(
+    request: FetchOnceRequest<'_>,
+    policy: FetchTimeoutPolicy,
+    limit_bytes: u64,
+    read_clock: fn() -> std::time::Instant,
+) -> Result<(), FetchError> {
+    let started = read_clock();
+    let reader: Box<dyn Read + Send> = open_url_reader_with(request.url, policy)?;
+    let mut bounded_reader = reader.take(limit_bytes.saturating_add(1));
     let mut file = std::fs::File::create(request.out)?;
-    let bytes_written = io::copy(&mut bounded_reader, &mut file)?;
-    debug_assert!(bytes_written <= MAX_DOWNLOAD_BYTES);
+    let bytes_written = copy_with_body_deadlines(&mut bounded_reader, &mut file, BodyCopyOptions {
+        url: request.url,
+        policy,
+        started,
+        read_clock,
+    })?;
+    if bytes_written > limit_bytes {
+        return Err(limit_exceeded("flat download", limit_bytes));
+    }
     Ok(())
 }
 
+/// Grace for transport timer granularity when attributing a wake-up to the idle
+/// budget rather than to an unrelated socket error.
+const FETCH_DEADLINE_GRACE_MS: u64 = 100;
+
+struct BodyCopyOptions<'a> {
+    url: &'a str,
+    policy: FetchTimeoutPolicy,
+    started: std::time::Instant,
+    read_clock: fn() -> std::time::Instant,
+}
+
+/// Copy the body while enforcing the idle and total budgets ourselves.
+///
+/// The pinned transport enforces its body idle timeout but does not terminate a
+/// progressing transfer at a global budget, and its timeout surfaces as an
+/// opaque I/O error. So the total is checked between reads, and a stalled read
+/// is attributed by elapsed time: total when the end-to-end budget is spent,
+/// otherwise idle when the last progress is older than the idle budget.
+fn copy_with_body_deadlines(
+    reader: &mut impl Read,
+    file: &mut std::fs::File,
+    options: BodyCopyOptions<'_>,
+) -> Result<u64, FetchError> {
+    assert!(!options.url.is_empty(), "body copy requires the fetch url for diagnostics");
+    assert!(options.policy.total > std::time::Duration::ZERO, "total fetch timeout must be positive");
+    let mut written: u64 = 0;
+    let mut last_progress = (options.read_clock)();
+    let mut buffer = [0_u8; 64 * 1024];
+    let grace = std::time::Duration::from_millis(FETCH_DEADLINE_GRACE_MS);
+    let max_iterations = MAX_DOWNLOAD_BYTES.saturating_add(1_024);
+    for _ in 0..max_iterations {
+        if (options.read_clock)().saturating_duration_since(options.started) >= options.policy.total {
+            return Err(FetchError::Timeout {
+                url: options.url.to_string(),
+                phase: FetchTimeoutPhase::BodyTotal,
+            });
+        }
+        match reader.read(&mut buffer) {
+            Ok(0) => return Ok(written),
+            Ok(count) => {
+                file.write_all(&buffer[..count])?;
+                written = written
+                    .checked_add(count as u64)
+                    .ok_or_else(|| FetchError::Io(io::Error::other("fetch byte count overflow")))?;
+                last_progress = (options.read_clock)();
+            }
+            Err(error) => {
+                let current_instant = (options.read_clock)();
+                let stalled = current_instant.saturating_duration_since(last_progress);
+                let is_socket_closed = matches!(
+                    error.kind(),
+                    io::ErrorKind::ConnectionReset
+                        | io::ErrorKind::ConnectionAborted
+                        | io::ErrorKind::UnexpectedEof
+                        | io::ErrorKind::BrokenPipe
+                );
+                return Err(if current_instant.saturating_duration_since(options.started) >= options.policy.total {
+                    FetchError::Timeout {
+                        url: options.url.to_string(),
+                        phase: FetchTimeoutPhase::BodyTotal,
+                    }
+                } else if !is_socket_closed && stalled.saturating_add(grace) >= options.policy.body_idle {
+                    FetchError::Timeout {
+                        url: options.url.to_string(),
+                        phase: FetchTimeoutPhase::BodyIdle,
+                    }
+                } else {
+                    FetchError::Io(error)
+                });
+            }
+        }
+    }
+    Err(FetchError::Io(io::Error::other("body copy exceeded iteration bound")))
+}
+
 /// Download a tarball, decompress, and extract to a directory.
-#[allow(
-    tigerstyle::ambiguous_params,
-    reason = "stable compatibility wrapper admits URL and output path into distinct nominal roles"
-)]
 pub fn fetch_and_unpack(url: &str, out: &str) -> Result<(), FetchError> {
     let url = crate::FetchUrl::new(url).map_err(|error| FetchError::InvalidBoundary(error.as_str().to_string()))?;
     let output = crate::FetchOutputDirectory::new(out)
@@ -436,17 +835,16 @@ pub fn fetch_and_unpack(url: &str, out: &str) -> Result<(), FetchError> {
 }
 
 fn fetch_and_unpack_once(request: FetchOnceRequest<'_>) -> Result<(), FetchError> {
+    fetch_and_unpack_once_with_limits(request, FetchLimits::default())
+}
+
+fn fetch_and_unpack_once_with_limits(request: FetchOnceRequest<'_>, limits: FetchLimits) -> Result<(), FetchError> {
     let reader = open_url_reader(request.url)?;
-    let decompressed = decompress_reader(request.url, reader)?;
-    extract_tar(decompressed, request.out)?;
-    Ok(())
+    let decompressed = decompress_reader_with_limits(request.url, reader, limits)?;
+    extract_tar_with_limits(decompressed, request.out, limits)
 }
 
 /// Unpack already-acquired archive bytes using the same bounded extractor as a live fetch.
-#[allow(
-    tigerstyle::ambiguous_params,
-    reason = "stable compatibility wrapper admits URL, archive input, and output into distinct nominal roles"
-)]
 pub fn unpack_archive_file(url: &str, archive_path: &Path, out: &str) -> Result<(), FetchError> {
     let url = crate::FetchUrl::new(url).map_err(|error| FetchError::InvalidBoundary(error.as_str().to_string()))?;
     let archive = crate::ArchiveInputPath::new(archive_path)
@@ -458,8 +856,13 @@ pub fn unpack_archive_file(url: &str, archive_path: &Path, out: &str) -> Result<
         .to_str()
         .ok_or_else(|| FetchError::InvalidBoundary("output-path-not-utf8".to_string()))?;
     let reader = std::fs::File::open(archive.as_path())?;
-    let decompressed = decompress_reader(url.as_str(), reader)?;
-    extract_tar(decompressed, output)
+    let fetch_bounds = FetchLimits::default();
+    let result = decompress_reader_with_limits(url.as_str(), reader, fetch_bounds)
+        .and_then(|decompressed| extract_tar_with_limits(decompressed, output, fetch_bounds));
+    if result.is_err() {
+        cleanup_fetch_output(output);
+    }
+    result
 }
 
 fn fetch_with_retry<F, S>(mut operation: F, mut sleep_ms: S) -> Result<(), FetchError>
@@ -490,12 +893,25 @@ where
 
 fn should_retry_fetch_error(error: &FetchError, attempt_number: u32) -> bool {
     assert!(attempt_number >= 1, "attempt numbers are one-based");
+    assert!(attempt_number <= FETCH_MAX_ATTEMPTS, "attempt number must stay within max attempts");
     if attempt_number >= FETCH_MAX_ATTEMPTS {
         return false;
     }
 
     match error {
         FetchError::HttpError { reason, .. } => is_transient_http_reason(reason),
+        FetchError::Timeout { phase, .. } => {
+            // A fresh attempt can plausibly clear resolve, connect, header and
+            // idle stalls. A total expiry already spent its budget; retrying
+            // repeats the same large transfer.
+            matches!(
+                phase,
+                FetchTimeoutPhase::Resolve
+                    | FetchTimeoutPhase::Connect
+                    | FetchTimeoutPhase::ResponseHeaders
+                    | FetchTimeoutPhase::BodyIdle
+            )
+        }
         FetchError::Io(err) => is_transient_io_error(err),
         _ => false,
     }
@@ -580,8 +996,13 @@ fn cleanup_fetch_output(path: &str) {
     }
 }
 
-/// Open a reader for a URL. Supports http(s):// and file:// schemes.
+/// Open a reader for a URL with the default transport deadlines.
 fn open_url_reader(url: &str) -> Result<Box<dyn Read + Send>, FetchError> {
+    open_url_reader_with(url, FetchTimeoutPolicy::from_environment())
+}
+
+/// Open a reader for a URL. Supports http(s):// and file:// schemes.
+fn open_url_reader_with(url: &str, policy: FetchTimeoutPolicy) -> Result<Box<dyn Read + Send>, FetchError> {
     if url.starts_with("file://") {
         // Project-local sources use file://./path relative to the caller's CWD.
         // Absolute file URLs still need percent decoding and a local-host check.
@@ -599,10 +1020,7 @@ fn open_url_reader(url: &str) -> Result<Box<dyn Read + Send>, FetchError> {
         })?;
         Ok(Box::new(io::BufReader::new(file)))
     } else {
-        let resp = fetch_agent().get(url).call().map_err(|e| FetchError::HttpError {
-            url: url.to_string(),
-            reason: e.to_string(),
-        })?;
+        let resp = fetch_agent(policy).get(url).call().map_err(|error| http_transport_error(url, error))?;
         Ok(Box::new(resp.into_body().into_reader()))
     }
 }
@@ -612,43 +1030,80 @@ fn open_url_reader(url: &str) -> Result<Box<dyn Read + Send>, FetchError> {
 /// Select a decompressor based on URL suffix. Falls back to gzip magic
 /// detection, then raw read.
 pub fn decompress_reader(url: &str, reader: impl Read + Send + 'static) -> Result<Box<dyn Read + Send>, FetchError> {
+    decompress_reader_with_limits(url, reader, FetchLimits::default())
+}
+
+fn decompress_reader_with_limits(
+    url: &str,
+    mut reader: impl Read + Send + 'static,
+    limits: FetchLimits,
+) -> Result<Box<dyn Read + Send>, FetchError> {
     assert!(!url.is_empty(), "url must not be empty for decompression");
     debug_assert!(url.contains('.') || url.contains('/'), "url should contain a path separator or extension");
+    // Validate the compressed stream under an explicit budget before any
+    // decoder can allocate from attacker-controlled input.
+    let mut compressed = tempfile::tempfile()?;
+    copy_bounded(&mut reader, &mut compressed, limits.compressed_input_bytes, "compressed fetch input")?;
+    compressed.seek(SeekFrom::Start(0))?;
     if url.ends_with(".gz") || url.ends_with(".tgz") {
-        return Ok(Box::new(flate2::read::GzDecoder::new(reader)));
+        return Ok(Box::new(flate2::read::GzDecoder::new(compressed)));
     }
     if url.ends_with(".xz") || url.ends_with(".txz") {
-        let mut input = io::BufReader::new(reader);
-        let mut output = Vec::new();
-        lzma_rs::xz_decompress(&mut input, &mut output).map_err(|e| FetchError::DecompressError(format!("xz: {e}")))?;
-        return Ok(Box::new(io::Cursor::new(output)));
+        return decompress_lzma_to_temp(compressed, true, limits);
     }
     if url.ends_with(".lzma") || url.ends_with(".tlz") {
-        let mut input = io::BufReader::new(reader);
-        let mut output = Vec::new();
-        lzma_rs::lzma_decompress(&mut input, &mut output)
-            .map_err(|e| FetchError::DecompressError(format!("lzma: {e}")))?;
-        return Ok(Box::new(io::Cursor::new(output)));
+        return decompress_lzma_to_temp(compressed, false, limits);
     }
     if url.ends_with(".bz2") || url.ends_with(".tbz2") {
-        return Ok(Box::new(bzip2_rs::DecoderReader::new(reader)));
+        return Ok(Box::new(bzip2_rs::DecoderReader::new(compressed)));
     }
     if url.ends_with(".zst") || url.ends_with(".zstd") {
         return Ok(Box::new(
-            ruzstd::decoding::StreamingDecoder::new(reader)
+            ruzstd::decoding::StreamingDecoder::new(compressed)
                 .map_err(|e| FetchError::DecompressError(format!("zstd: {e}")))?,
         ));
     }
     if url.ends_with(".tar") || url.ends_with(".nar") {
-        return Ok(Box::new(reader));
+        return Ok(Box::new(compressed));
     }
-    // Unknown suffix — try gzip magic, fall back to raw.
-    let mut compressed = Vec::new();
-    io::BufReader::new(reader).read_to_end(&mut compressed)?;
-    if compressed.len() >= 2 && compressed[0] == 0x1f && compressed[1] == 0x8b {
-        return Ok(Box::new(flate2::read::GzDecoder::new(io::Cursor::new(compressed))));
+    // Unknown suffix — inspect only the magic prefix, then rewind.
+    let mut magic = [0_u8; 2];
+    let magic_len = compressed.read(&mut magic)?;
+    compressed.seek(SeekFrom::Start(0))?;
+    if magic_len == 2 && magic == [0x1f, 0x8b] {
+        return Ok(Box::new(flate2::read::GzDecoder::new(compressed)));
     }
-    Ok(Box::new(io::Cursor::new(compressed)))
+    Ok(Box::new(compressed))
+}
+
+fn decompress_lzma_to_temp(
+    compressed: std::fs::File,
+    is_xz: bool,
+    limits: FetchLimits,
+) -> Result<Box<dyn Read + Send>, FetchError> {
+    assert!(limits.decompressed_archive_bytes > 0, "decompressed budget must be positive");
+    let mut input = io::BufReader::new(compressed);
+    let mut output = tempfile::tempfile()?;
+    {
+        let mut writer = LimitedWriter::new(&mut output, limits.decompressed_archive_bytes);
+        let result = if is_xz {
+            lzma_rs::xz_decompress(&mut input, &mut writer)
+        } else {
+            lzma_rs::lzma_decompress(&mut input, &mut writer)
+        };
+        if writer.exceeded() {
+            return Err(limit_exceeded("decompressed archive", limits.decompressed_archive_bytes));
+        }
+        let label = if is_xz { "xz" } else { "lzma" };
+        result.map_err(|e| FetchError::DecompressError(format!("{label}: {e}")))?;
+        writer.flush()?;
+    }
+    output.seek(SeekFrom::Start(0))?;
+    debug_assert!(
+        output.metadata().map(|meta| meta.len()).unwrap_or(0) <= limits.decompressed_archive_bytes,
+        "decompressed output must stay within archive budget"
+    );
+    Ok(Box::new(output))
 }
 
 // ── Tar extraction ─────────────────────────────────────────────────────
@@ -656,14 +1111,23 @@ pub fn decompress_reader(url: &str, reader: impl Read + Send + 'static) -> Resul
 /// Extract a tar archive to a directory, stripping the top-level path
 /// component (GitHub-style tarballs where all entries are under
 /// `project-v1.0/`).
-pub fn extract_tar<R: Read>(mut reader: R, out: &str) -> Result<(), FetchError> {
+pub fn extract_tar<R: Read>(reader: R, out: &str) -> Result<(), FetchError> {
+    extract_tar_with_limits(reader, out, FetchLimits::default())
+}
+
+struct ExtractionBudget {
+    limits: FetchLimits,
+    expanded_total_bytes: u64,
+}
+
+fn extract_tar_with_limits<R: Read>(mut reader: R, out: &str, limits: FetchLimits) -> Result<(), FetchError> {
     assert!(!out.is_empty(), "output path must not be empty");
     let out_path = Path::new(out);
     assert!(!out_path.as_os_str().is_empty(), "output path must not be empty");
     std::fs::create_dir_all(out_path)?;
 
     let mut staged_tar = tempfile::tempfile()?;
-    io::copy(&mut reader, &mut staged_tar)?;
+    copy_bounded(&mut reader, &mut staged_tar, limits.decompressed_archive_bytes, "decompressed archive")?;
     let prefix_to_strip = detect_common_tar_prefix(&mut staged_tar)?;
     staged_tar.seek(SeekFrom::Start(0))?;
 
@@ -671,6 +1135,10 @@ pub fn extract_tar<R: Read>(mut reader: R, out: &str) -> Result<(), FetchError> 
     archive.set_preserve_mtime(false);
     let mut entry_count: u32 = 0;
     let mut deferred_hardlinks: Vec<(std::path::PathBuf, std::path::PathBuf)> = Vec::new();
+    let mut budget = ExtractionBudget {
+        limits,
+        expanded_total_bytes: 0,
+    };
 
     for entry_result in archive.entries().map_err(|e| FetchError::TarError(e.to_string()))? {
         entry_count = entry_count.saturating_add(1);
@@ -678,9 +1146,14 @@ pub fn extract_tar<R: Read>(mut reader: R, out: &str) -> Result<(), FetchError> 
         let mut entry = entry_result.map_err(|e| FetchError::TarError(e.to_string()))?;
         let entry_path = entry.path().map_err(|e| FetchError::TarError(e.to_string()))?.into_owned();
         validate_entry_not_absolute(&entry_path)?;
-        extract_tar_entry(&mut entry, &entry_path, out_path, &prefix_to_strip, &mut deferred_hardlinks)?;
+        extract_tar_entry(&mut entry, &entry_path, &mut TarExtractionContext {
+            out_path,
+            prefix_to_strip: &prefix_to_strip,
+            deferred_hardlinks: &mut deferred_hardlinks,
+            budget: &mut budget,
+        })?;
     }
-    replay_deferred_hardlinks(&deferred_hardlinks)?;
+    replay_deferred_hardlinks(&deferred_hardlinks, &mut budget)?;
     Ok(())
 }
 
@@ -699,8 +1172,11 @@ fn detect_common_tar_prefix<R: Read + Seek>(reader: &mut R) -> Result<Option<std
 
     let mut common_prefix: Option<std::path::PathBuf> = None;
     let mut has_multi_component_entry = false;
+    let mut entry_count: u32 = 0;
 
     for entry_result in archive.entries().map_err(|e| FetchError::TarError(e.to_string()))? {
+        entry_count = entry_count.saturating_add(1);
+        validate_tar_entry_count(entry_count)?;
         let entry = entry_result.map_err(|e| FetchError::TarError(e.to_string()))?;
         let entry_path = entry.path().map_err(|e| FetchError::TarError(e.to_string()))?.into_owned();
         validate_entry_not_absolute(&entry_path)?;
@@ -728,46 +1204,83 @@ fn detect_common_tar_prefix<R: Read + Seek>(reader: &mut R) -> Result<Option<std
     Ok(None)
 }
 
+struct TarExtractionContext<'a> {
+    out_path: &'a Path,
+    prefix_to_strip: &'a Option<std::path::PathBuf>,
+    deferred_hardlinks: &'a mut Vec<(std::path::PathBuf, std::path::PathBuf)>,
+    budget: &'a mut ExtractionBudget,
+}
+
 fn extract_tar_entry<R: Read>(
     entry: &mut tar::Entry<'_, R>,
     entry_path: &Path,
-    out_path: &Path,
-    prefix_to_strip: &Option<std::path::PathBuf>,
-    deferred_hardlinks: &mut Vec<(std::path::PathBuf, std::path::PathBuf)>,
+    context: &mut TarExtractionContext<'_>,
 ) -> Result<(), FetchError> {
-    let relative = strip_tar_prefix(entry_path, prefix_to_strip);
+    let relative = strip_tar_prefix(entry_path, context.prefix_to_strip);
     if relative.as_os_str().is_empty() || relative == Path::new(".") {
         return Ok(());
     }
     validate_relative_path(&relative)?;
     let entry_context = format!("tar entry path {}", relative.display());
-    let resolved_dest = resolve_entry_destination_path(out_path, &relative, &entry_context)?;
-    discard_shadowed_deferred_hardlinks(deferred_hardlinks, &resolved_dest);
-    debug_assert!(resolved_dest.starts_with(out_path), "dest {resolved_dest:?} escapes out_path {out_path:?}");
+    let resolved_dest = resolve_entry_destination_path(context.out_path, &relative, &entry_context)?;
+    discard_shadowed_deferred_hardlinks(context.deferred_hardlinks, &resolved_dest);
+    debug_assert!(
+        resolved_dest.starts_with(context.out_path),
+        "dest {resolved_dest:?} escapes out_path {:?}",
+        context.out_path
+    );
     match entry.header().entry_type() {
-        tar::EntryType::Regular | tar::EntryType::GNUSparse => write_regular_tar_entry(entry, &resolved_dest),
-        tar::EntryType::Directory => prepare_directory_entry_dest(&resolved_dest),
-        tar::EntryType::Symlink => create_tar_symlink(entry, &resolved_dest, out_path, prefix_to_strip, &relative),
-        tar::EntryType::Link => {
-            copy_tar_hardlink(entry, &resolved_dest, out_path, prefix_to_strip, &relative, deferred_hardlinks)
+        tar::EntryType::Regular | tar::EntryType::GNUSparse => {
+            write_regular_tar_entry(entry, &resolved_dest, context.budget)
         }
+        tar::EntryType::Directory => prepare_directory_entry_dest(&resolved_dest),
+        tar::EntryType::Symlink => {
+            create_tar_symlink(entry, &resolved_dest, context.out_path, context.prefix_to_strip, &relative)
+        }
+        tar::EntryType::Link => copy_tar_hardlink(entry, &resolved_dest, &relative, context),
         _ => Ok(()),
     }
 }
 
-fn write_regular_tar_entry<R: Read>(entry: &mut tar::Entry<'_, R>, dest: &Path) -> Result<(), FetchError> {
+/// Map an archive-declared mode to safe, deterministic ordinary permissions.
+///
+/// NAR identity encodes only whether a regular file is executable. Setuid,
+/// setgid, and sticky bits are never materialized from untrusted archive input.
+fn sanitized_tar_mode(declared_mode: u32) -> u32 {
+    let ordinary_mode = declared_mode & 0o7777;
+    if ordinary_mode & 0o111 != 0 { 0o755 } else { 0o644 }
+}
+
+fn write_regular_tar_entry<R: Read>(
+    entry: &mut tar::Entry<'_, R>,
+    dest: &Path,
+    budget: &mut ExtractionBudget,
+) -> Result<(), FetchError> {
+    assert!(budget.limits.expanded_file_bytes > 0, "expanded file byte budget must be positive");
+    let declared_bytes = entry.size();
+    if declared_bytes > budget.limits.expanded_file_bytes {
+        return Err(limit_exceeded("expanded file", budget.limits.expanded_file_bytes));
+    }
+    let remaining_total = budget.limits.expanded_total_bytes.saturating_sub(budget.expanded_total_bytes);
+    if declared_bytes > remaining_total {
+        return Err(limit_exceeded("expanded tree", budget.limits.expanded_total_bytes));
+    }
+
     prepare_non_directory_entry_dest(dest)?;
     let mut file = std::fs::File::create(dest)?;
-    io::copy(entry, &mut file)?;
+    let copied = copy_bounded(entry, &mut file, declared_bytes, "expanded file")?;
+    budget.expanded_total_bytes = budget.expanded_total_bytes.saturating_add(copied);
+    if budget.expanded_total_bytes > budget.limits.expanded_total_bytes {
+        return Err(limit_exceeded("expanded tree", budget.limits.expanded_total_bytes));
+    }
+    debug_assert!(budget.expanded_total_bytes <= budget.limits.expanded_total_bytes);
 
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        if let Ok(mode) = entry.header().mode()
-            && let Err(e) = std::fs::set_permissions(dest, std::fs::Permissions::from_mode(mode))
-        {
-            tracing::debug!(path = ?dest, error = %e, "set_permissions on tar entry failed");
-        }
+        let declared_mode = entry.header().mode().unwrap_or(0o644);
+        std::fs::set_permissions(dest, std::fs::Permissions::from_mode(sanitized_tar_mode(declared_mode)))
+            .map_err(|error| FetchError::TarError(format!("setting permissions on {}: {error}", dest.display())))?;
     }
     Ok(())
 }
@@ -790,27 +1303,56 @@ fn create_tar_symlink<R: Read>(
     Ok(())
 }
 
-#[allow(tigerstyle::too_many_parameters)] // tar extraction context: entry, destination, and prefix state
 fn copy_tar_hardlink<R: Read>(
     entry: &mut tar::Entry<'_, R>,
     dest: &Path,
-    out_path: &Path,
-    prefix_to_strip: &Option<std::path::PathBuf>,
     relative: &Path,
-    deferred_hardlinks: &mut Vec<(std::path::PathBuf, std::path::PathBuf)>,
+    context: &mut TarExtractionContext<'_>,
 ) -> Result<(), FetchError> {
     prepare_non_directory_entry_dest(dest)?;
     if let Some(link_target) = entry.link_name().map_err(|e| FetchError::TarError(e.to_string()))? {
-        let stripped_target = match prefix_to_strip {
+        let stripped_target = match context.prefix_to_strip {
             Some(pfx) => link_target.strip_prefix(pfx.as_path()).unwrap_or(link_target.as_ref()).to_path_buf(),
             None => link_target.into_owned(),
         };
-        let target_path = validate_hardlink_target(out_path, &stripped_target, relative)?;
+        let target_path = validate_hardlink_target(context.out_path, &stripped_target, relative)?;
         if target_path.exists() {
-            std::fs::copy(&target_path, dest)?;
+            copy_existing_file_bounded(&target_path, dest, context.budget, "expanded hardlink")?;
         } else {
-            deferred_hardlinks.push((target_path, dest.to_path_buf()));
+            context.deferred_hardlinks.push((target_path, dest.to_path_buf()));
         }
+    }
+    Ok(())
+}
+
+/// Copy an already-extracted file while charging the expansion budget.
+fn copy_existing_file_bounded(
+    source: &Path,
+    dest: &Path,
+    budget: &mut ExtractionBudget,
+    resource: &str,
+) -> Result<(), FetchError> {
+    assert!(!resource.is_empty(), "bounded copy resource label must not be empty");
+    let mut input = std::fs::File::open(source)?;
+    let declared_bytes = input.metadata()?.len();
+    if declared_bytes > budget.limits.expanded_file_bytes {
+        return Err(limit_exceeded(resource, budget.limits.expanded_file_bytes));
+    }
+    let remaining_total = budget.limits.expanded_total_bytes.saturating_sub(budget.expanded_total_bytes);
+    if declared_bytes > remaining_total {
+        return Err(limit_exceeded("expanded tree", budget.limits.expanded_total_bytes));
+    }
+    prepare_non_directory_entry_dest(dest)?;
+    let mut output = std::fs::File::create(dest)?;
+    let copied = copy_bounded(&mut input, &mut output, declared_bytes, resource)?;
+    budget.expanded_total_bytes = budget.expanded_total_bytes.saturating_add(copied);
+    debug_assert!(budget.expanded_total_bytes <= budget.limits.expanded_total_bytes);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let declared_mode = input.metadata()?.permissions().mode();
+        std::fs::set_permissions(dest, std::fs::Permissions::from_mode(sanitized_tar_mode(declared_mode)))
+            .map_err(|error| FetchError::TarError(format!("setting permissions on {}: {error}", dest.display())))?;
     }
     Ok(())
 }
@@ -825,6 +1367,7 @@ fn discard_shadowed_deferred_hardlinks(
 
 fn replay_deferred_hardlinks(
     deferred_hardlinks: &[(std::path::PathBuf, std::path::PathBuf)],
+    budget: &mut ExtractionBudget,
 ) -> Result<(), FetchError> {
     let deferred_count_u32 = u32::try_from(deferred_hardlinks.len())
         .map_err(|_| FetchError::TarError("too many deferred tar hardlinks".to_owned()))?;
@@ -839,7 +1382,7 @@ fn replay_deferred_hardlinks(
         if rounds_remaining == 0 {
             return Err(missing_deferred_hardlink_target_error(&pending_hardlinks[0].0));
         }
-        pending_hardlinks = replay_deferred_hardlink_round(pending_hardlinks)?;
+        pending_hardlinks = replay_deferred_hardlink_round(pending_hardlinks, budget)?;
         rounds_remaining = rounds_remaining.saturating_sub(1);
     }
     Ok(())
@@ -847,6 +1390,7 @@ fn replay_deferred_hardlinks(
 
 fn replay_deferred_hardlink_round(
     pending_hardlinks: Vec<(std::path::PathBuf, std::path::PathBuf)>,
+    budget: &mut ExtractionBudget,
 ) -> Result<Vec<(std::path::PathBuf, std::path::PathBuf)>, FetchError> {
     assert!(!pending_hardlinks.is_empty(), "deferred hardlink round must have work");
     let pending_len = pending_hardlinks.len();
@@ -858,7 +1402,7 @@ fn replay_deferred_hardlink_round(
             unresolved_hardlinks.push((target_path, dest_path));
             continue;
         }
-        copy_replayed_hardlink(&target_path, &dest_path)?;
+        copy_replayed_hardlink(&target_path, &dest_path, budget)?;
         copied_count = copied_count.saturating_add(1);
     }
 
@@ -869,14 +1413,17 @@ fn replay_deferred_hardlink_round(
     Ok(unresolved_hardlinks)
 }
 
-fn copy_replayed_hardlink(target_path: &Path, dest_path: &Path) -> Result<(), FetchError> {
+fn copy_replayed_hardlink(
+    target_path: &Path,
+    dest_path: &Path,
+    budget: &mut ExtractionBudget,
+) -> Result<(), FetchError> {
     assert!(target_path.exists(), "replayed hardlink target must exist before copy");
     assert!(!dest_path.as_os_str().is_empty(), "replayed hardlink destination must not be empty");
     if let Some(parent) = dest_path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    std::fs::copy(target_path, dest_path)?;
-    Ok(())
+    copy_existing_file_bounded(target_path, dest_path, budget, "expanded hardlink")
 }
 
 fn missing_deferred_hardlink_target_error(target_path: &Path) -> FetchError {
@@ -1248,10 +1795,6 @@ const MAX_GIT_PATH_COMPONENTS: u32 = 1024;
 
 /// Clone a git repository and materialize a specific revision without using
 /// any host `git` binary.
-#[allow(
-    tigerstyle::ambiguous_params,
-    reason = "stable compatibility wrapper admits URL, revision, and output into a typed Git fetch request"
-)]
 pub(crate) fn fetch_git(url: &str, rev: &str, out: &str) -> Result<(), FetchError> {
     let request = crate::GitFetchRequest::new(url, rev, out)
         .map_err(|error| FetchError::InvalidBoundary(error.as_str().to_string()))?;
@@ -1282,7 +1825,7 @@ pub(crate) fn fetch_git(url: &str, rev: &str, out: &str) -> Result<(), FetchErro
     }
     std::fs::rename(&staged_out, out_path)?;
 
-    let short_rev = &rev[..rev.len().min(12)];
+    let short_rev = bounded_text_prefix(rev, SHORT_REVISION_BYTES_MAX);
     info!(url = url, rev = short_rev, out = out, "git fetch complete");
     Ok(())
 }
@@ -1297,7 +1840,6 @@ fn local_git_repo_path(url: &str) -> Result<Option<PathBuf>, FetchError> {
     Ok(Some(local_path))
 }
 
-#[allow(tigerstyle::ambiguous_params)] // url vs git rev: distinct domains
 fn stage_local_git_tree(local_repo_path: &Path, url: &str, rev: &str, staged_out: &Path) -> Result<(), FetchError> {
     assert!(staged_out.file_name().is_some(), "staged output path must be named");
     let repo = gix::open_opts(local_repo_path, gix::open::Options::isolated())
@@ -1328,7 +1870,6 @@ fn fetch_git_repo(url: &str, repo_dir: &Path) -> Result<gix::Repository, FetchEr
     Ok(repo)
 }
 
-#[allow(tigerstyle::ambiguous_params)] // url vs git rev: distinct domains
 fn resolve_git_tree_id(repo: &gix::Repository, url: &str, rev: &str) -> Result<gix::hash::ObjectId, FetchError> {
     assert!(!url.is_empty(), "git url must not be empty");
     assert!(!rev.is_empty(), "git rev must not be empty");
@@ -1444,15 +1985,17 @@ fn write_git_symlink(dest: &Path, entry: &mut gix::worktree::stream::Entry<'_>) 
     #[cfg(unix)]
     {
         std::os::unix::fs::symlink(&target_path, dest)?;
-        return Ok(());
+        Ok(())
     }
     #[cfg(windows)]
     {
         std::os::windows::fs::symlink_file(&target_path, dest)?;
-        return Ok(());
+        Ok(())
     }
-    #[allow(unreachable_code)]
-    Err(FetchError::GitError("git symlink materialization is unsupported on this platform".to_string()))
+    #[cfg(not(any(unix, windows)))]
+    {
+        Err(FetchError::GitError("git symlink materialization is unsupported on this platform".to_string()))
+    }
 }
 
 fn read_git_entry_bytes(entry: &mut gix::worktree::stream::Entry<'_>) -> Result<Vec<u8>, FetchError> {
@@ -1684,15 +2227,14 @@ mod tests {
         log_path: &Path,
         stop: &AtomicBool,
     ) -> Result<(), String> {
-        use std::os::fd::FromRawFd;
-        use std::os::fd::IntoRawFd;
+        use std::os::fd::OwnedFd;
 
         const MAX_CHILD_WAIT_ATTEMPTS: u32 = 400;
         const CHILD_WAIT_SLEEP_MS: u64 = 25;
 
         let stdout_stream = stream.try_clone().map_err(|err| format!("failed to clone git socket: {err}"))?;
-        let stdin_file = unsafe { std::fs::File::from_raw_fd(stream.into_raw_fd()) };
-        let stdout_file = unsafe { std::fs::File::from_raw_fd(stdout_stream.into_raw_fd()) };
+        let stdin_file = std::fs::File::from(OwnedFd::from(stream));
+        let stdout_file = std::fs::File::from(OwnedFd::from(stdout_stream));
         let stderr_log = std::fs::OpenOptions::new()
             .create(true)
             .append(true)
@@ -1908,6 +2450,204 @@ mod tests {
         assert!(observed_delays.is_empty(), "permanent failures must not sleep before returning");
     }
 
+    #[test]
+    fn fetch_total_deadline_parsing_is_bounded() {
+        assert_eq!(total_deadline_seconds("1"), Some(1));
+        assert_eq!(total_deadline_seconds(" 600 "), Some(600));
+        assert_eq!(total_deadline_seconds("86400"), Some(86_400));
+        assert_eq!(total_deadline_seconds("0"), None);
+        assert_eq!(total_deadline_seconds("86401"), None);
+        assert_eq!(total_deadline_seconds("soon"), None);
+        assert_eq!(FetchTimeoutPolicy::defaults().total, std::time::Duration::from_secs(600));
+        assert_eq!(FetchTimeoutPolicy::defaults().body_idle, std::time::Duration::from_secs(60));
+    }
+
+    #[test]
+    fn fetch_timeout_phases_are_typed_and_retried_only_where_a_retry_can_help() {
+        let timeout = |phase| FetchError::Timeout {
+            url: "https://mirror.example/src.tar.gz".to_string(),
+            phase,
+        };
+
+        assert!(timeout(FetchTimeoutPhase::Resolve).to_string().contains("resolve"));
+        assert!(timeout(FetchTimeoutPhase::Connect).to_string().contains("connect"));
+        assert!(timeout(FetchTimeoutPhase::ResponseHeaders).to_string().contains("response-headers"));
+        assert!(timeout(FetchTimeoutPhase::BodyIdle).to_string().contains("body-idle"));
+        assert!(timeout(FetchTimeoutPhase::BodyTotal).to_string().contains("body-total"));
+        for phase in [
+            FetchTimeoutPhase::Resolve,
+            FetchTimeoutPhase::Connect,
+            FetchTimeoutPhase::ResponseHeaders,
+            FetchTimeoutPhase::BodyIdle,
+        ] {
+            assert!(should_retry_fetch_error(&timeout(phase), 1), "phase {phase} is retryable");
+        }
+        for phase in [FetchTimeoutPhase::BodyTotal, FetchTimeoutPhase::Other] {
+            assert!(!should_retry_fetch_error(&timeout(phase), 1), "phase {phase} must not repeat a spent budget");
+        }
+    }
+
+    #[test]
+    fn fetch_retry_core_exhausts_attempts_without_hiding_the_failure() {
+        let mut calls: u32 = 0;
+        let mut observed_delays = Vec::new();
+
+        let result = fetch_with_retry(
+            || {
+                calls = calls.checked_add(1).unwrap();
+                Err(FetchError::HttpError {
+                    url: "https://mirror.example/src.tar.gz".to_string(),
+                    reason: "status: 503".to_string(),
+                })
+            },
+            |delay_ms| observed_delays.push(delay_ms),
+        );
+
+        assert!(result.is_err(), "retry exhaustion must surface the failure");
+        assert_eq!(calls, FETCH_MAX_ATTEMPTS, "attempts stay bounded at 5 total (4 retries)");
+        assert_eq!(observed_delays.len(), (FETCH_MAX_ATTEMPTS - 1) as usize);
+    }
+
+    fn spawn_http_server(
+        handler: impl FnOnce(std::net::TcpStream) + Send + 'static,
+    ) -> (String, std::thread::JoinHandle<()>) {
+        use std::io::Read;
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let addr = listener.local_addr().unwrap();
+        assert_ne!(addr.port(), 0, "test server must bind a real port");
+        let thread = std::thread::spawn(move || {
+            if let Ok((mut stream, _peer)) = listener.accept() {
+                let mut request = [0_u8; 1024];
+                let _ = stream.read(&mut request);
+                handler(stream);
+            }
+        });
+        (format!("http://{addr}/source.bin"), thread)
+    }
+
+    fn trickle_response(mut stream: std::net::TcpStream) {
+        use std::io::Write;
+        let body = b"0123456789";
+        let header = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+        if stream.write_all(header.as_bytes()).is_err() {
+            return;
+        }
+        for byte in body {
+            if stream.write_all(&[*byte]).is_err() || stream.flush().is_err() {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(150));
+        }
+    }
+
+    fn test_policy(body_idle: std::time::Duration, total: std::time::Duration) -> FetchTimeoutPolicy {
+        FetchTimeoutPolicy {
+            connect: std::time::Duration::from_secs(5),
+            response_headers: std::time::Duration::from_secs(5),
+            body_idle,
+            total,
+        }
+    }
+
+    #[test]
+    fn fetch_steady_transfer_outlives_the_idle_budget_but_obeys_the_total() {
+        let root = tempfile::tempdir().unwrap();
+
+        // 150 ms per byte is inside a 400 ms idle budget but needs ~1.5 s total.
+        let steady = root.path().join("steady.bin");
+        let (url, server) = spawn_http_server(trickle_response);
+        fetch_flat_once_with(
+            FetchOnceRequest {
+                url: &url,
+                out: steady.to_str().unwrap(),
+            },
+            test_policy(std::time::Duration::from_millis(400), std::time::Duration::from_secs(10)),
+        )
+        .expect("progress must reset the idle budget until the total");
+        server.join().unwrap();
+        assert_eq!(std::fs::read(&steady).unwrap(), b"0123456789");
+
+        let tight = root.path().join("tight.bin");
+        let (url, server) = spawn_http_server(trickle_response);
+        let error = fetch_flat_once_with(
+            FetchOnceRequest {
+                url: &url,
+                out: tight.to_str().unwrap(),
+            },
+            test_policy(std::time::Duration::from_secs(10), std::time::Duration::from_millis(300)),
+        )
+        .expect_err("the total budget must bound a slow transfer");
+        assert!(
+            matches!(error, FetchError::Timeout {
+                phase: FetchTimeoutPhase::BodyTotal,
+                ..
+            }),
+            "total expiry must be typed, got {error}"
+        );
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn fetch_stalled_body_fails_inside_the_idle_budget() {
+        let root = tempfile::tempdir().unwrap();
+        let out = root.path().join("stalled-body.bin");
+        let (url, server) = spawn_http_server(|mut stream| {
+            use std::io::Write;
+            let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\nConnection: close\r\n\r\n01");
+            let _ = stream.flush();
+            std::thread::sleep(std::time::Duration::from_millis(900));
+        });
+        let started = std::time::Instant::now();
+        let error = fetch_flat_once_with(
+            FetchOnceRequest {
+                url: &url,
+                out: out.to_str().unwrap(),
+            },
+            test_policy(std::time::Duration::from_millis(200), std::time::Duration::from_secs(10)),
+        )
+        .expect_err("a body stall must expire the idle budget");
+        assert!(
+            matches!(error, FetchError::Timeout {
+                phase: FetchTimeoutPhase::BodyIdle,
+                ..
+            }),
+            "idle expiry must be typed, got {error}"
+        );
+        assert!(
+            started.elapsed() < std::time::Duration::from_millis(900),
+            "the idle budget must fail before the stalled server finishes"
+        );
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn fetch_response_header_stall_is_typed() {
+        let root = tempfile::tempdir().unwrap();
+        let out = root.path().join("stalled.bin");
+        let (url, server) = spawn_http_server(|stream| {
+            std::thread::sleep(std::time::Duration::from_millis(900));
+            drop(stream);
+        });
+        let mut policy = test_policy(std::time::Duration::from_secs(10), std::time::Duration::from_secs(10));
+        policy.response_headers = std::time::Duration::from_millis(200);
+        let error = fetch_flat_once_with(
+            FetchOnceRequest {
+                url: &url,
+                out: out.to_str().unwrap(),
+            },
+            policy,
+        )
+        .expect_err("a stalled header phase must expire");
+        assert!(
+            matches!(error, FetchError::Timeout {
+                phase: FetchTimeoutPhase::ResponseHeaders,
+                ..
+            }),
+            "header stall must be typed, got {error}"
+        );
+        server.join().unwrap();
+    }
+
     // ── parse_fetch tests ──────────────────────────────────────────
 
     #[test]
@@ -1940,14 +2680,25 @@ mod tests {
     }
 
     #[test]
-    fn parse_fetch_executable() {
+    fn parse_fetch_executable_requires_nar_addressing() {
         let drv = make_drv(
             "builtin:fetchurl",
             vec![("url", "https://example.com/run"), ("executable", "1")],
             Some(CAHash::Flat(NixHash::Sha256([0xCC; 32]))),
         );
-        let fetch = parse_fetch(&drv).unwrap();
-        assert!(matches!(fetch, Fetch::Executable { .. }));
+        let error = parse_fetch(&drv).expect_err("flat executable fetch is rejected");
+        assert!(matches!(error, FetchError::ExecutableRequiresNar));
+    }
+
+    #[test]
+    fn parse_fetch_executable_nar() {
+        let drv = make_drv(
+            "builtin:fetchurl",
+            vec![("url", "https://example.com/run"), ("executable", "1")],
+            Some(CAHash::Nar(NixHash::Sha256([0xCC; 32]))),
+        );
+        let fetch = parse_fetch(&drv).expect("NAR executable fetch parses");
+        assert!(matches!(fetch, Fetch::Nar { executable: true, .. }));
     }
 
     #[test]
@@ -2007,6 +2758,25 @@ mod tests {
         let drv = make_drv("builtin:fetchurl", vec![("url", "https://example.com/file.txt")], None);
         let fetch = parse_fetch(&drv).unwrap();
         assert!(matches!(fetch, Fetch::Url { exp_hash: None, .. }));
+    }
+
+    #[test]
+    fn fetch_git_accepts_a_non_ascii_reference_without_splitting_its_log_field() {
+        let _path_lock = PATH_MUTEX.lock().unwrap();
+        let (_tempdir, repo, first_rev, _second_rev) = create_git_repo_with_history();
+        let reference = "refs/heads/ééééééééé";
+        run_git(&repo, &["update-ref", reference, &first_rev]);
+        // `refs/heads/` is 11 bytes, so the former byte slice at 12 split the first `é`.
+        assert!(!reference.is_char_boundary(SHORT_REVISION_BYTES_MAX));
+        let out_root = tempfile::tempdir().unwrap();
+        let out = out_root.path().join("git-checkout");
+
+        fetch_git(&file_url(&repo), reference, out.to_str().unwrap()).unwrap();
+
+        assert_eq!(std::fs::read_to_string(out.join("hello.txt")).unwrap(), "first revision\n");
+        let logged = bounded_text_prefix(reference, SHORT_REVISION_BYTES_MAX);
+        assert!(reference.starts_with(logged), "log field must be a prefix of the admitted revision");
+        assert!(!logged.is_empty() && logged.len() <= SHORT_REVISION_BYTES_MAX);
     }
 
     #[test]
@@ -2256,6 +3026,140 @@ mod tests {
 
         assert!(matches!(error, FetchError::TarError(_)));
         assert!(!out.join("payload.txt").exists());
+    }
+
+    fn generous_limits() -> FetchLimits {
+        FetchLimits {
+            compressed_input_bytes: 1_048_576,
+            decompressed_archive_bytes: 1_048_576,
+            expanded_file_bytes: 1_048_576,
+            expanded_total_bytes: 1_048_576,
+        }
+    }
+
+    #[test]
+    fn extract_tar_rejects_decompressed_archive_over_budget() {
+        let tar_data = build_raw_tar(&[RawTarEntry::file("pkg/payload.txt", b"payload")]);
+        let mut limits = generous_limits();
+        limits.decompressed_archive_bytes = u64::try_from(tar_data.len()).unwrap() - 1;
+        let tmp = tempfile::tempdir().unwrap();
+        let out = tmp.path().join("out");
+
+        let error = extract_tar_with_limits(io::Cursor::new(tar_data), out.to_str().unwrap(), limits).unwrap_err();
+        assert!(matches!(error, FetchError::LimitExceeded { .. }), "expected a limit error: {error}");
+        assert!(error.to_string().contains("decompressed archive"));
+        assert!(!out.join("payload.txt").exists());
+    }
+
+    #[test]
+    fn extract_tar_rejects_single_entry_over_file_budget_before_creating_it() {
+        let tar_data = build_raw_tar(&[RawTarEntry::file("pkg/payload.txt", b"0123456789")]);
+        let mut limits = generous_limits();
+        limits.expanded_file_bytes = 4;
+        let tmp = tempfile::tempdir().unwrap();
+        let out = tmp.path().join("out");
+
+        let error = extract_tar_with_limits(io::Cursor::new(tar_data), out.to_str().unwrap(), limits).unwrap_err();
+        assert!(error.to_string().contains("expanded file"));
+        assert!(!out.join("payload.txt").exists(), "over-budget entry must not be materialized");
+    }
+
+    #[test]
+    fn extract_tar_rejects_cumulative_expansion_over_total_budget() {
+        let tar_data = build_raw_tar(&[
+            RawTarEntry::file("pkg/a.txt", b"01234567"),
+            RawTarEntry::file("pkg/b.txt", b"89abcdef"),
+        ]);
+        let mut limits = generous_limits();
+        limits.expanded_total_bytes = 12;
+        let tmp = tempfile::tempdir().unwrap();
+        let out = tmp.path().join("out");
+
+        let error = extract_tar_with_limits(io::Cursor::new(tar_data), out.to_str().unwrap(), limits).unwrap_err();
+        assert!(error.to_string().contains("expanded tree"));
+        assert!(out.join("a.txt").exists(), "entries below the total budget remain valid");
+        assert!(!out.join("b.txt").exists(), "the entry crossing the total budget must not be created");
+    }
+
+    #[test]
+    fn extract_tar_accepts_exact_byte_budgets() {
+        let tar_data = build_raw_tar(&[RawTarEntry::file("pkg/payload.txt", b"payload")]);
+        let mut limits = generous_limits();
+        limits.decompressed_archive_bytes = u64::try_from(tar_data.len()).unwrap();
+        limits.expanded_file_bytes = 7;
+        limits.expanded_total_bytes = 7;
+        let tmp = tempfile::tempdir().unwrap();
+        let out = tmp.path().join("out");
+
+        extract_tar_with_limits(io::Cursor::new(tar_data), out.to_str().unwrap(), limits).unwrap();
+        assert_eq!(std::fs::read_to_string(out.join("payload.txt")).unwrap(), "payload");
+    }
+
+    #[test]
+    fn flat_download_probes_one_byte_past_the_limit() {
+        let tmp = tempfile::tempdir().unwrap();
+        let input = tmp.path().join("input.bin");
+        let output = tmp.path().join("output.bin");
+        std::fs::write(&input, b"0123456789").unwrap();
+        let url = Url::from_file_path(&input).unwrap().to_string();
+        let request = || FetchOnceRequest {
+            url: &url,
+            out: output.to_str().unwrap(),
+        };
+
+        let error =
+            fetch_flat_once_with_limit(request(), FetchTimeoutPolicy::defaults(), 9).expect_err("overflow must fail");
+        assert!(error.to_string().contains("flat download"), "expected flat download limit: {error}");
+        std::fs::remove_file(&output).unwrap();
+        fetch_flat_once_with_limit(request(), FetchTimeoutPolicy::defaults(), 10).expect("exact limit succeeds");
+        assert_eq!(std::fs::read(&output).unwrap(), b"0123456789");
+    }
+
+    #[test]
+    fn unpack_rejects_compressed_input_over_budget() {
+        let tar_data = build_raw_tar(&[RawTarEntry::file("pkg/payload.txt", b"payload")]);
+        let tmp = tempfile::tempdir().unwrap();
+        let archive = tmp.path().join("source.tar");
+        let out = tmp.path().join("out");
+        std::fs::write(&archive, &tar_data).unwrap();
+        let url = Url::from_file_path(&archive).unwrap().to_string();
+        let request = FetchOnceRequest {
+            url: &url,
+            out: out.to_str().unwrap(),
+        };
+        let mut limits = generous_limits();
+        limits.compressed_input_bytes = u64::try_from(tar_data.len()).unwrap() - 1;
+
+        let error = fetch_and_unpack_once_with_limits(request, limits).unwrap_err();
+        assert!(error.to_string().contains("compressed fetch input"), "expected compressed input limit: {error}");
+        assert!(!out.join("payload.txt").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn extract_tar_strips_setuid_setgid_and_sticky_bits() {
+        use std::os::unix::fs::PermissionsExt;
+
+        for (declared_mode, expected_mode) in [
+            (0o4755_u32, 0o755_u32),
+            (0o2755, 0o755),
+            (0o1777, 0o755),
+            (0o4644, 0o644),
+        ] {
+            let tar_data = build_raw_tar(&[RawTarEntry {
+                path: "pkg/payload.txt",
+                typeflag: b'0',
+                mode: declared_mode,
+                linkname: None,
+                data: b"payload",
+            }]);
+            let tmp = tempfile::tempdir().unwrap();
+            let out = tmp.path().join("out");
+            extract_tar(io::Cursor::new(tar_data), out.to_str().unwrap()).unwrap();
+            let mode = std::fs::metadata(out.join("payload.txt")).unwrap().permissions().mode() & 0o7777;
+            assert_eq!(mode, expected_mode, "declared mode {declared_mode:o} must be sanitized");
+            assert_eq!(mode & 0o7000, 0, "special permission bits must not survive extraction");
+        }
     }
 
     #[test]
@@ -2540,6 +3444,177 @@ mod tests {
         assert!(result.is_err());
         let err = result.unwrap_err();
         assert!(matches!(err, FetchError::HashMismatch { .. }));
+    }
+
+    #[test]
+    fn verify_flat_hash_streaming_matches_known_vectors_across_all_algorithms_and_sizes() {
+        use sha2::Digest;
+
+        // Well-known empty-input vectors (FIPS / RFC / BLAKE3 reference).
+        let empty_cases = [
+            NixHash::Sha256(
+                data_encoding::HEXLOWER
+                    .decode(b"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855")
+                    .unwrap()
+                    .try_into()
+                    .unwrap(),
+            ),
+            NixHash::Sha512(Box::new(
+                data_encoding::HEXLOWER
+                    .decode(b"cf83e1357eefb8bdf1542850d66d8007d620e4050b5715dc83f4a921d36ce9ce47d0d13c5d85f2b0ff8318d2877eec2f63b931bd47417a81a538327af927da3e")
+                    .unwrap()
+                    .try_into()
+                    .unwrap(),
+            )),
+            NixHash::Sha1(
+                data_encoding::HEXLOWER
+                    .decode(b"da39a3ee5e6b4b0d3255bfef95601890afd80709")
+                    .unwrap()
+                    .try_into()
+                    .unwrap(),
+            ),
+            NixHash::Md5(
+                data_encoding::HEXLOWER
+                    .decode(b"d41d8cd98f00b204e9800998ecf8427e")
+                    .unwrap()
+                    .try_into()
+                    .unwrap(),
+            ),
+            NixHash::Blake3(
+                data_encoding::HEXLOWER
+                    .decode(b"af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262")
+                    .unwrap()
+                    .try_into()
+                    .unwrap(),
+            ),
+        ];
+
+        let dir = tempfile::tempdir().unwrap();
+        let empty_path = dir.path().join("empty.bin");
+        std::fs::write(&empty_path, b"").unwrap();
+        for expected in &empty_cases {
+            verify_flat_hash(empty_path.to_str().unwrap(), expected, "empty").unwrap();
+        }
+
+        // Small and multi-buffer (> 2 * FLAT_HASH_BUFFER_BYTES) payloads.
+        let small = b"mantle-streaming-vector-small".to_vec();
+        let multi_buffer: Vec<u8> = (0..(FLAT_HASH_BUFFER_BYTES * 2 + 137))
+            .map(|index| (index.wrapping_mul(31).wrapping_add(7) & 0xff) as u8)
+            .collect();
+
+        for (label, payload) in [("small", small), ("multi-buffer", multi_buffer)] {
+            let path = dir.path().join(format!("{label}.bin"));
+            std::fs::write(&path, &payload).unwrap();
+            let vectors = [
+                NixHash::Sha256(sha2::Sha256::digest(&payload).into()),
+                NixHash::Sha512(Box::new(sha2::Sha512::digest(&payload).into())),
+                NixHash::Sha1(sha1::Sha1::digest(&payload).into()),
+                NixHash::Md5(md5::Md5::digest(&payload).into()),
+                NixHash::Blake3(*blake3::hash(&payload).as_bytes()),
+            ];
+            for expected in &vectors {
+                verify_flat_hash(path.to_str().unwrap(), expected, label).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn hash_reader_bounded_never_requests_full_file_and_handles_short_reads_and_eintr() {
+        struct ChunkedReader<'a> {
+            data: &'a [u8],
+            offset: usize,
+            max_chunk: usize,
+            calls: usize,
+            max_requested_buf: usize,
+        }
+
+        impl io::Read for ChunkedReader<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                self.calls += 1;
+                self.max_requested_buf = self.max_requested_buf.max(buf.len());
+                if self.calls == 2 {
+                    return Err(io::Error::new(io::ErrorKind::Interrupted, "simulated EINTR"));
+                }
+                if self.offset >= self.data.len() {
+                    return Ok(0);
+                }
+                let remaining = self.data.len() - self.offset;
+                let count = remaining.min(self.max_chunk).min(buf.len());
+                buf[..count].copy_from_slice(&self.data[self.offset..self.offset + count]);
+                self.offset += count;
+                Ok(count)
+            }
+        }
+
+        let payload: Vec<u8> = (0..(FLAT_HASH_BUFFER_BYTES * 3 + 99)).map(|i| (i % 251) as u8).collect();
+        let mut reader = ChunkedReader {
+            data: &payload,
+            offset: 0,
+            max_chunk: 4093,
+            calls: 0,
+            max_requested_buf: 0,
+        };
+
+        let digest = hash_reader_bounded(&mut reader, HashAlgo::Blake3, payload.len() as u64, "chunked").unwrap();
+        assert_eq!(digest.as_slice(), blake3::hash(&payload).as_bytes());
+        assert_eq!(reader.max_requested_buf, FLAT_HASH_BUFFER_BYTES);
+        assert!(reader.max_requested_buf < payload.len(), "reader must never request the entire payload");
+        assert!(reader.calls > 3, "short chunks and EINTR must iterate multiple reads");
+    }
+
+    #[test]
+    fn hash_reader_bounded_propagates_io_errors_and_enforces_exact_byte_limit() {
+        struct FailingReader;
+        impl io::Read for FailingReader {
+            fn read(&mut self, _buf: &mut [u8]) -> io::Result<usize> {
+                Err(io::Error::new(io::ErrorKind::BrokenPipe, "simulated read failure"))
+            }
+        }
+
+        let err = hash_reader_bounded(&mut FailingReader, HashAlgo::Sha256, 1024, "failing").unwrap_err();
+        assert!(matches!(err, FetchError::Io(ref io_err) if io_err.kind() == io::ErrorKind::BrokenPipe));
+
+        let payload = vec![0xABu8; FLAT_HASH_BUFFER_BYTES + 17];
+        let exact =
+            hash_reader_bounded(&mut io::Cursor::new(&payload), HashAlgo::Sha256, payload.len() as u64, "exact");
+        assert!(exact.is_ok());
+
+        let over = hash_reader_bounded(
+            &mut io::Cursor::new(&payload),
+            HashAlgo::Sha256,
+            (payload.len() as u64) - 1,
+            "over-limit",
+        )
+        .unwrap_err();
+        assert!(
+            matches!(over, FetchError::LimitExceeded { limit_bytes, .. } if limit_bytes == (payload.len() as u64) - 1)
+        );
+    }
+
+    #[test]
+    fn verify_flat_hash_removes_tampered_multi_buffer_file_and_reports_sri_mismatch() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("large-source.bin");
+        let original: Vec<u8> = (0..(FLAT_HASH_BUFFER_BYTES * 2 + 512)).map(|i| (i & 0xff) as u8).collect();
+        let expected = NixHash::Blake3(*blake3::hash(&original).as_bytes());
+
+        std::fs::write(&path, &original).unwrap();
+        verify_flat_hash(path.to_str().unwrap(), &expected, "large-source").unwrap();
+        assert!(path.is_file(), "valid file must remain on disk");
+
+        let mut tampered = original;
+        tampered[FLAT_HASH_BUFFER_BYTES + 10] ^= 0x01;
+        std::fs::write(&path, &tampered).unwrap();
+        let err = verify_flat_hash(path.to_str().unwrap(), &expected, "large-source").unwrap_err();
+        assert!(matches!(
+            err,
+            FetchError::HashMismatch {
+                ref expected,
+                ref actual,
+                ..
+            } if expected.starts_with("blake3-") && actual.starts_with("blake3-") && expected != actual
+        ));
+        assert!(!path.exists(), "tampered file must be removed by mismatch cleanup");
     }
 
     #[test]

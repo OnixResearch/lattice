@@ -4,15 +4,14 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::path::PathBuf;
 
-use serde::Serialize;
-
-use crate::source_bundle::SourceFileType;
 use crate::source_bundle::SourceRecord;
-use crate::source_bundle::SourceRecordKind;
-use crate::source_bundle::materialize_source_record_for_offline_use;
+#[cfg(test)]
 use crate::source_bundle::read_source_bundle;
+use crate::stagex_common::FetchUrlArchiveSpec;
+#[cfg(test)]
+use crate::stagex_common::RecordLookupPolicy;
+use crate::stagex_common::SourceMaterializationSpec;
 
-const SOURCE_RECORD_NAME_KEY: &str = "name";
 const BISON_RECORD_NAME: &str = "bison-2.3-src";
 const BISON_RECORD_IDENTITY: &str = "fixed-url-eb9a2eda57a4defe597f3db08ec664c41d9db4dcbf20674e7d34f47fd5114cf8";
 const BISON_SOURCE_OUTPUT_NAME: &str = "bison-2.3";
@@ -129,11 +128,7 @@ pub(crate) const BISON_PROGRAM_SOURCES: &[&str] = &[
     "vcg",
 ];
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct BisonExpectedOutput {
-    pub artifact_id: &'static str,
-    pub digest_blake3: &'static str,
-}
+pub(crate) type BisonExpectedOutput = crate::stagex_common::StagexExpectedOutput;
 
 pub(crate) const BISON_EXPECTED_OUTPUTS: [BisonExpectedOutput; BISON_OUTPUT_COUNT] = [
     BisonExpectedOutput {
@@ -162,74 +157,15 @@ pub(crate) const BISON_EXPECTED_OUTPUTS: [BisonExpectedOutput; BISON_OUTPUT_COUN
     },
 ];
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub(crate) struct BisonSourceMaterializationReport {
-    pub format: &'static str,
-    pub source_bundle_manifest_blake3: String,
-    pub artifact_id: &'static str,
-    pub record_name: &'static str,
-    pub record_identity: String,
-    pub record_content_blake3: String,
-    pub output_path: PathBuf,
-    pub non_claim: &'static str,
-}
+pub(crate) type BisonSourceMaterializationReport = crate::stagex_common::StagexSourceMaterializationReport;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub(crate) struct BisonOutputReport {
-    pub artifact_id: String,
-    pub path: PathBuf,
-    pub bytes_len: u64,
-    pub digest_blake3: String,
-}
+pub(crate) type BisonOutputReport = crate::stagex_common::StagexOutputReport;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub(crate) struct BisonInventoryReport {
-    pub format: &'static str,
-    pub configured_source_digest_blake3: String,
-    pub source_compile_count: u32,
-    pub build_command_count: u32,
-    pub smoke_command_count: u32,
-    pub negative_exit_code: i32,
-    pub outputs: Vec<BisonOutputReport>,
-    pub protected_exec_enforced: bool,
-    pub fallback_events: Vec<String>,
-    pub non_claim: &'static str,
-}
+pub(crate) type BisonInventoryReport = crate::stagex_common::StagexNegativeSmokeInventoryReport;
 
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct BisonInventoryRequest<'a> {
-    pub source_root: &'a Path,
-    pub tcc_musl_v2_root: &'a Path,
-    pub musl_native_root: &'a Path,
-    pub m4_root: &'a Path,
-    pub scratch_dir: &'a Path,
-    pub protected_exec_enforced: bool,
-}
+pub(crate) type BisonInventoryRequest<'a> = crate::stagex_common::StagexM4MuslInventoryRequest<'a>;
 
-#[derive(Debug)]
-pub(crate) enum StagexBisonError {
-    SourceRecordNotFound,
-    Materialization(String),
-    Runtime(crate::stagex_mes_lib::MesLibraryPlanError),
-}
-
-impl std::fmt::Display for StagexBisonError {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::SourceRecordNotFound => write!(formatter, "GNU Bison source record was not found"),
-            Self::Materialization(message) => write!(formatter, "GNU Bison materialization failed: {message}"),
-            Self::Runtime(error) => write!(formatter, "GNU Bison runtime failed: {error}"),
-        }
-    }
-}
-
-impl std::error::Error for StagexBisonError {}
-
-impl From<crate::stagex_mes_lib::MesLibraryPlanError> for StagexBisonError {
-    fn from(error: crate::stagex_mes_lib::MesLibraryPlanError) -> Self {
-        Self::Runtime(error)
-    }
-}
+pub(crate) type StagexBisonError = crate::stagex_common::StagexPlanError;
 
 pub(crate) fn source_artifact_digests() -> [(&'static str, &'static str); BISON_SOURCE_ARTIFACT_COUNT] {
     [
@@ -243,31 +179,27 @@ pub(crate) fn materialize_authenticated_bison_source(
     expected_manifest_blake3: &str,
     scratch_dir: &Path,
 ) -> Result<BisonSourceMaterializationReport, StagexBisonError> {
-    validate_bundle_path(bundle_path)?;
-    let manifest = read_source_bundle(bundle_path)
-        .map_err(|error| StagexBisonError::Materialization(format!("reading source bundle: {error}")))?;
-    if manifest.manifest_blake3 != expected_manifest_blake3 {
-        return Err(StagexBisonError::Materialization(format!(
-            "source-bundle manifest mismatch: expected {expected_manifest_blake3}, observed {}",
-            manifest.manifest_blake3
-        )));
-    }
-    let record = find_source_record(&manifest.records)?;
-    validate_source_record(record)?;
-    fs::create_dir(scratch_dir)
-        .map_err(|error| StagexBisonError::Materialization(format!("creating Bison source scratch: {error}")))?;
-    let output_path = scratch_dir.join(BISON_SOURCE_OUTPUT_NAME);
-    materialize_source_record_for_offline_use(record, &output_path)
-        .map_err(|error| StagexBisonError::Materialization(format!("materializing Bison source: {error}")))?;
-    validate_materialized_source(&output_path)?;
+    const SPEC: SourceMaterializationSpec<'static> =
+        SourceMaterializationSpec::regular_file_unique_match("Bison", BISON_RECORD_NAME, BISON_SOURCE_OUTPUT_NAME);
+    let materialized = crate::stagex_common::materialize_authenticated_source(
+        bundle_path,
+        expected_manifest_blake3,
+        scratch_dir,
+        &SPEC,
+        validate_source_record,
+        |_record, output_path| {
+            validate_materialized_source(&output_path)?;
+            Ok(output_path)
+        },
+    )?;
     let materialization = BisonSourceMaterializationReport {
         format: BISON_SOURCE_REPORT_FORMAT,
-        source_bundle_manifest_blake3: manifest.manifest_blake3,
+        source_bundle_manifest_blake3: materialized.source_bundle_manifest_blake3,
         artifact_id: BISON_SOURCE_ARTIFACT_ID,
         record_name: BISON_RECORD_NAME,
-        record_identity: record.identity.clone(),
-        record_content_blake3: record.content_blake3.clone(),
-        output_path,
+        record_identity: materialized.record_identity,
+        record_content_blake3: materialized.record_content_blake3,
+        output_path: materialized.output_path,
         non_claim: BISON_SOURCE_NON_CLAIM,
     };
     assert_eq!(materialization.record_identity, BISON_RECORD_IDENTITY);
@@ -275,76 +207,22 @@ pub(crate) fn materialize_authenticated_bison_source(
     Ok(materialization)
 }
 
-fn validate_bundle_path(path: &Path) -> Result<(), StagexBisonError> {
-    if !path.is_absolute() || !path.is_file() {
-        return Err(StagexBisonError::Materialization(format!(
-            "source bundle must be an absolute regular file: {}",
-            path.display()
-        )));
-    }
-    let bytes_len = path
-        .metadata()
-        .map_err(|error| StagexBisonError::Materialization(format!("reading source-bundle metadata: {error}")))?
-        .len();
-    if bytes_len == 0 {
-        return Err(StagexBisonError::Materialization("source bundle is empty".to_string()));
-    }
-    assert!(path.is_absolute());
-    assert!(bytes_len > 0);
-    Ok(())
-}
-
+#[cfg(test)]
 fn find_source_record(records: &[SourceRecord]) -> Result<&SourceRecord, StagexBisonError> {
-    let matches = records
-        .iter()
-        .filter(|record| record.metadata.get(SOURCE_RECORD_NAME_KEY).map(String::as_str) == Some(BISON_RECORD_NAME))
-        .collect::<Vec<_>>();
-    if matches.len() != 1 {
-        return Err(StagexBisonError::SourceRecordNotFound);
-    }
-    assert_eq!(matches.len(), 1);
-    assert_eq!(matches[0].metadata.get(SOURCE_RECORD_NAME_KEY).map(String::as_str), Some(BISON_RECORD_NAME));
-    Ok(matches[0])
+    crate::stagex_common::find_source_record(records, BISON_RECORD_NAME, RecordLookupPolicy::UniqueMatch)
 }
 
 fn validate_source_record(record: &SourceRecord) -> Result<(), StagexBisonError> {
-    require_record_fact(record.identity == BISON_RECORD_IDENTITY, "source record identity")?;
-    require_record_fact(record.kind == SourceRecordKind::FixedUrl, "source record kind")?;
-    require_metadata(record, "builder", "builtin:fetchurl")?;
-    require_metadata(record, "hash", BISON_RECORD_HASH)?;
-    require_metadata(record, "hash_algo", "sha256")?;
-    require_metadata(record, "hash_mode", "recursive")?;
-    require_metadata(record, "payload_encoding", BISON_RECORD_PAYLOAD_ENCODING)?;
-    require_metadata(record, "unpack", BISON_RECORD_UNPACK)?;
-    require_metadata(record, "url", BISON_RECORD_URL)?;
-    require_record_fact(record.content_blake3 == BISON_SOURCE_CONTENT_BLAKE3, "source content BLAKE3")?;
-    require_record_fact(record.files.len() == 1, "source record file count")?;
-    let archive = &record.files[0];
-    require_record_fact(archive.path == "archive", "source archive path")?;
-    require_record_fact(archive.file_type == SourceFileType::Regular, "source archive file type")?;
-    require_record_fact(!archive.executable, "source archive mode")?;
-    require_record_fact(archive.size > 0, "source archive size")?;
-    require_record_fact(archive.content_hex.is_some(), "source archive bytes")?;
-    assert_eq!(record.identity, BISON_RECORD_IDENTITY);
-    assert_eq!(record.files.len(), 1);
-    Ok(())
-}
-
-fn require_record_fact(condition: bool, label: &str) -> Result<(), StagexBisonError> {
-    if !condition {
-        return Err(StagexBisonError::Materialization(format!("unexpected Bison {label}")));
-    }
-    Ok(())
-}
-
-fn require_metadata(record: &SourceRecord, key: &str, expected: &str) -> Result<(), StagexBisonError> {
-    let observed = record.metadata.get(key).map(String::as_str);
-    if observed != Some(expected) {
-        return Err(StagexBisonError::Materialization(format!(
-            "unexpected Bison source metadata {key}: expected {expected}, observed {observed:?}"
-        )));
-    }
-    Ok(())
+    const SPEC: FetchUrlArchiveSpec<'static> = FetchUrlArchiveSpec {
+        label: "Bison",
+        identity: BISON_RECORD_IDENTITY,
+        hash: BISON_RECORD_HASH,
+        payload_encoding: BISON_RECORD_PAYLOAD_ENCODING,
+        unpack: BISON_RECORD_UNPACK,
+        url: BISON_RECORD_URL,
+        content_blake3: BISON_SOURCE_CONTENT_BLAKE3,
+    };
+    crate::stagex_common::validate_fetchurl_archive_record(record, &SPEC)
 }
 
 fn validate_materialized_source(path: &Path) -> Result<(), StagexBisonError> {
@@ -722,12 +600,18 @@ fn build_bison(
         format!("-I{include}"),
         "-DHAVE_CONFIG_H".to_string(),
     ];
+    let compile_context = BisonCompileContext {
+        request,
+        source_root,
+        compiler: &compiler,
+        common_args: &common_args,
+    };
     let mut objects = Vec::with_capacity(BISON_OBJECT_COUNT);
     for source_name in BISON_LIBRARY_SOURCES {
-        objects.push(compile_bison_source(request, source_root, &compiler, &common_args, "lib", source_name)?);
+        objects.push(compile_bison_source(&compile_context, "lib", source_name)?);
     }
     for source_name in BISON_PROGRAM_SOURCES {
-        objects.push(compile_bison_source(request, source_root, &compiler, &common_args, "src", source_name)?);
+        objects.push(compile_bison_source(&compile_context, "src", source_name)?);
     }
     let bison = link_bison(request, source_root, output_bin, &compiler, &objects)?;
     assert_eq!(objects.len(), BISON_OBJECT_COUNT);
@@ -735,31 +619,35 @@ fn build_bison(
     Ok(bison)
 }
 
+struct BisonCompileContext<'a> {
+    request: &'a BisonInventoryRequest<'a>,
+    source_root: &'a Path,
+    compiler: &'a Path,
+    common_args: &'a [String],
+}
+
 fn compile_bison_source(
-    request: &BisonInventoryRequest<'_>,
-    source_root: &Path,
-    compiler: &Path,
-    common_args: &[String],
+    context: &BisonCompileContext<'_>,
     directory: &str,
     source_name: &str,
 ) -> Result<String, StagexBisonError> {
     let source = format!("{directory}/{source_name}.c");
     let object = format!("{directory}/{source_name}.o");
     let mut args = vec!["-c".to_string()];
-    args.extend_from_slice(common_args);
+    args.extend_from_slice(context.common_args);
     args.push(source.clone());
     args.push("-o".to_string());
     args.push(object.clone());
     crate::stagex_mes_lib::run_bounded_process(
-        compiler,
+        context.compiler,
         &args,
-        source_root,
+        context.source_root,
         &BTreeMap::<String, String>::new(),
-        &request.scratch_dir.join(format!("bison-{directory}-{source_name}-compile.stderr.txt")),
+        &context.request.scratch_dir.join(format!("bison-{directory}-{source_name}-compile.stderr.txt")),
     )?;
-    validate_nonempty_artifact(&source_root.join(&object), "Bison object")?;
-    assert!(source_root.join(source).is_file());
-    assert!(source_root.join(&object).is_file());
+    validate_nonempty_artifact(&context.source_root.join(&object), "Bison object")?;
+    assert!(context.source_root.join(source).is_file());
+    assert!(context.source_root.join(&object).is_file());
     Ok(object)
 }
 
@@ -819,12 +707,12 @@ fn run_checked_smokes(
     fs::create_dir(&smoke)
         .map_err(|error| StagexBisonError::Materialization(format!("creating Bison smoke root: {error}")))?;
     let environment = bison_environment(request, runtime_data)?;
-    let version = run_bison_success(bison, &smoke, "version", &["--version"], b"", &environment)?;
+    let version = run_bison_success(bison, &smoke, "version", &["--version"], &environment)?;
     require_contains(&version, b"bison", "Bison version observation")?;
     let positive_y = smoke.join("positive.y");
     crate::stagex_mes_lib::write_create_new(&positive_y, b"%token WORD\n%%\ninput: WORD ;\n%%\n")?;
     let positive_stdout =
-        run_bison_success(bison, &smoke, "positive", &["-d", "-o", "positive.c", "positive.y"], b"", &environment)?;
+        run_bison_success(bison, &smoke, "positive", &["-d", "-o", "positive.c", "positive.y"], &environment)?;
     require_exact_bytes(&positive_stdout, b"", "Bison positive stdout")?;
     let positive_c = smoke.join("positive.c");
     let positive_h = smoke.join("positive.h");
@@ -847,24 +735,25 @@ fn run_bison_success(
     smoke: &Path,
     label: &str,
     arguments: &[&str],
-    stdin_bytes: &[u8],
     environment: &BTreeMap<String, String>,
 ) -> Result<PathBuf, StagexBisonError> {
     let stdin_path = smoke.join(format!("{label}.in"));
     let stdout_path = smoke.join(format!("{label}.out"));
     let stderr_path = smoke.join(format!("{label}.stderr.txt"));
-    crate::stagex_mes_lib::write_create_new(&stdin_path, stdin_bytes)?;
+    crate::stagex_mes_lib::write_create_new(&stdin_path, b"")?;
     let args = arguments.iter().map(|argument| (*argument).to_string()).collect::<Vec<_>>();
     crate::stagex_mes_lib::run_bounded_process_with_stdin_capturing_stdout(
         bison,
         &args,
         smoke,
         environment,
-        &stdin_path,
-        BISON_OBSERVATION_BYTES_MAX,
-        &stdout_path,
-        BISON_OBSERVATION_BYTES_MAX,
-        &stderr_path,
+        &crate::stagex_mes_lib::BoundedStdinStdoutCapture {
+            stdin_path: &stdin_path,
+            stdin_bytes_max: BISON_OBSERVATION_BYTES_MAX,
+            stdout_path: &stdout_path,
+            stdout_bytes_max: BISON_OBSERVATION_BYTES_MAX,
+            stderr_path: &stderr_path,
+        },
     )?;
     assert!(stdout_path.is_file());
     assert!(stderr_path.is_file());
@@ -888,11 +777,13 @@ fn run_negative_smoke(
         &args,
         smoke,
         environment,
-        &stdin_path,
-        BISON_OBSERVATION_BYTES_MAX,
-        &stdout_path,
-        BISON_OBSERVATION_BYTES_MAX,
-        &stderr_path,
+        &crate::stagex_mes_lib::BoundedStdinStdoutCapture {
+            stdin_path: &stdin_path,
+            stdin_bytes_max: BISON_OBSERVATION_BYTES_MAX,
+            stdout_path: &stdout_path,
+            stdout_bytes_max: BISON_OBSERVATION_BYTES_MAX,
+            stderr_path: &stderr_path,
+        },
     )?;
     if exit_code == 0 || smoke.join("negative.c").exists() {
         return Err(StagexBisonError::Materialization(
@@ -943,27 +834,11 @@ fn collect_outputs(
 }
 
 fn validate_expected_outputs(outputs: &[BisonOutputReport]) -> Result<(), StagexBisonError> {
-    if outputs.len() != BISON_EXPECTED_OUTPUTS.len() {
-        return Err(StagexBisonError::Materialization(format!(
-            "expected {} Bison outputs, observed {}",
-            BISON_EXPECTED_OUTPUTS.len(),
-            outputs.len()
-        )));
-    }
-    for expected in BISON_EXPECTED_OUTPUTS {
-        let observed = outputs.iter().find(|output| output.artifact_id == expected.artifact_id).ok_or_else(|| {
-            StagexBisonError::Materialization(format!("Bison output is missing: {}", expected.artifact_id))
-        })?;
-        if observed.digest_blake3 != expected.digest_blake3 {
-            return Err(StagexBisonError::Materialization(format!(
-                "Bison output {} BLAKE3 mismatch: expected {}, observed {}",
-                expected.artifact_id, expected.digest_blake3, observed.digest_blake3
-            )));
-        }
-    }
-    assert_eq!(outputs.len(), BISON_EXPECTED_OUTPUTS.len());
-    assert!(outputs.iter().all(|output| output.digest_blake3.len() == BLAKE3_HEX_CHAR_COUNT));
-    Ok(())
+    crate::stagex_common::validate_expected_outputs(
+        outputs,
+        &BISON_EXPECTED_OUTPUTS,
+        crate::stagex_common::ExpectedOutputsValidationSpec::fail_fast_blake3_hex("Bison"),
+    )
 }
 
 fn output_report(artifact_id: &str, path: &Path, is_tree: bool) -> Result<BisonOutputReport, StagexBisonError> {
@@ -1003,7 +878,7 @@ fn require_exact_bytes(path: &Path, expected: &[u8], label: &str) -> Result<(), 
     if observed != expected {
         return Err(StagexBisonError::Materialization(format!("{label} bytes differ")));
     }
-    assert_eq!(u64::try_from(observed.len()).unwrap_or(u64::MAX), metadata.len());
+    assert_eq!(u64::try_from(observed.len()), Ok(metadata.len()));
     assert_eq!(observed, expected);
     Ok(())
 }

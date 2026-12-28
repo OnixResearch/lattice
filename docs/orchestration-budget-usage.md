@@ -170,7 +170,7 @@ in-flight overshoot, so no envelope is a billing ceiling. See
 
 ### Producer source boundary
 
-- Aspen `aac7b5ba974cc9660749dab6d8ef4b7db04e3cb4` compute-capacity records are
+- Aspen `830486cbb46db9f74644b91ff1a4746790e963a2` compute-capacity records are
   consumed as a specification through `lattice.compute-allocation-observation.v1`
   (`bind-worker-compute-allocations`).
 - Animus `1c370d5029a2667051c46bdfa1919e78e65e2f4b` supplies the pure

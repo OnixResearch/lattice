@@ -7,13 +7,13 @@ use std::path::PathBuf;
 
 use serde::Serialize;
 
+#[cfg(test)]
 use crate::source_bundle::SourceFileType;
 use crate::source_bundle::SourceRecord;
+#[cfg(test)]
 use crate::source_bundle::SourceRecordKind;
-use crate::source_bundle::materialize_source_record_for_offline_use;
-use crate::source_bundle::read_source_bundle;
+use crate::stagex_common::SourceMaterializationSpec;
 
-const SOURCE_RECORD_NAME_KEY: &str = "name";
 const M4_RECORD_NAME: &str = "m4-1.4.7-src";
 const M4_SOURCE_OUTPUT_NAME: &str = "m4-1.4.7";
 pub(crate) const M4_SOURCE_ARTIFACT_ID: &str = "m4-1.4.7-source";
@@ -68,7 +68,7 @@ const M4_COMMON_FLAGS: [&str; 6] = [
     "-c",
     "-o",
 ];
-const M4_LIB_SOURCES: [&str; M4_LIB_COMPILE_COUNT as usize] = [
+const M4_LIB_SOURCES: [&str; 18] = [
     "cloexec",
     "close-stream",
     "dup-safer",
@@ -88,7 +88,7 @@ const M4_LIB_SOURCES: [&str; M4_LIB_COMPILE_COUNT as usize] = [
     "xmalloc",
     "xvasprintf",
 ];
-const M4_APP_SOURCES: [&str; M4_APP_COMPILE_COUNT as usize] = [
+const M4_APP_SOURCES: [&str; 11] = [
     "m4", "builtin", "debug", "eval", "format", "freeze", "input", "macro", "output", "path", "symtab",
 ];
 const M4_MACRO_INPUT: &[u8] =
@@ -109,11 +109,7 @@ const M4_MACRO_BLAKE3: &str = "f737ffa0d1bffb14295a97110f43d0f9cf059d5cbffc7ff61
 const M4_PREFIX_BLAKE3: &str = "6277dd4b0cbd4b080f3a4c4e561d05f128ffee445dadefa2116cc8e3b079e26c";
 const M4_REJECTION_BLAKE3: &str = "675bd6ec5c382c78909a394f1f5a59e8b51e7e617f9ad9537e466fd799553420";
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct M4ExpectedOutput {
-    pub artifact_id: &'static str,
-    pub digest_blake3: &'static str,
-}
+pub(crate) type M4ExpectedOutput = crate::stagex_common::StagexExpectedOutput;
 
 pub(crate) const M4_EXPECTED_OUTPUTS: [M4ExpectedOutput; M4_OUTPUT_COUNT] = [
     M4ExpectedOutput {
@@ -138,25 +134,9 @@ pub(crate) const M4_EXPECTED_OUTPUTS: [M4ExpectedOutput; M4_OUTPUT_COUNT] = [
     },
 ];
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub(crate) struct M4SourceMaterializationReport {
-    pub format: &'static str,
-    pub source_bundle_manifest_blake3: String,
-    pub artifact_id: &'static str,
-    pub record_name: &'static str,
-    pub record_identity: String,
-    pub record_content_blake3: String,
-    pub output_path: PathBuf,
-    pub non_claim: &'static str,
-}
+pub(crate) type M4SourceMaterializationReport = crate::stagex_common::StagexSourceMaterializationReport;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub(crate) struct M4OutputReport {
-    pub artifact_id: String,
-    pub path: PathBuf,
-    pub bytes_len: u64,
-    pub digest_blake3: String,
-}
+pub(crate) type M4OutputReport = crate::stagex_common::StagexOutputReport;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub(crate) struct M4InventoryReport {
@@ -171,45 +151,9 @@ pub(crate) struct M4InventoryReport {
     pub non_claim: &'static str,
 }
 
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct M4InventoryRequest<'a> {
-    pub source_root: &'a Path,
-    pub tcc_musl_v2_root: &'a Path,
-    pub musl_native_root: &'a Path,
-    pub scratch_dir: &'a Path,
-    pub protected_exec_enforced: bool,
-}
+pub(crate) type M4InventoryRequest<'a> = crate::stagex_common::StagexMuslNativeInventoryRequest<'a>;
 
-#[derive(Debug)]
-pub(crate) enum StagexM4Error {
-    SourceRecordNotFound,
-    Materialization(String),
-    Runtime(crate::stagex_mes_lib::MesLibraryPlanError),
-}
-
-impl std::fmt::Display for StagexM4Error {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::SourceRecordNotFound => write!(formatter, "GNU M4 source record was not found"),
-            Self::Materialization(message) => write!(formatter, "GNU M4 materialization failed: {message}"),
-            Self::Runtime(error) => write!(formatter, "GNU M4 runtime failed: {error}"),
-        }
-    }
-}
-
-impl std::error::Error for StagexM4Error {}
-
-impl From<crate::stagex_mes_lib::MesLibraryPlanError> for StagexM4Error {
-    fn from(error: crate::stagex_mes_lib::MesLibraryPlanError) -> Self {
-        Self::Runtime(error)
-    }
-}
-
-impl From<crate::stagex_tinycc::TinyccError> for StagexM4Error {
-    fn from(error: crate::stagex_tinycc::TinyccError) -> Self {
-        Self::Materialization(error.to_string())
-    }
-}
+pub(crate) type StagexM4Error = crate::stagex_common::StagexPlanError;
 
 pub(crate) fn source_artifact_digests() -> [(&'static str, &'static str); M4_SOURCE_ARTIFACT_COUNT] {
     [
@@ -223,32 +167,27 @@ pub(crate) fn materialize_authenticated_m4_source(
     expected_manifest_blake3: &str,
     scratch_dir: &Path,
 ) -> Result<M4SourceMaterializationReport, StagexM4Error> {
-    validate_bundle_path(bundle_path)?;
-    let manifest = read_source_bundle(bundle_path)
-        .map_err(|error| StagexM4Error::Materialization(format!("reading source bundle: {error}")))?;
-    if manifest.manifest_blake3 != expected_manifest_blake3 {
-        return Err(StagexM4Error::Materialization(format!(
-            "source-bundle manifest mismatch: expected {expected_manifest_blake3}, observed {}",
-            manifest.manifest_blake3
-        )));
-    }
-    let record = find_source_record(&manifest.records)?;
-    validate_source_record(record)?;
-    fs::create_dir(scratch_dir)
-        .map_err(|error| StagexM4Error::Materialization(format!("creating GNU M4 source scratch: {error}")))?;
-    let output_path = scratch_dir.join(M4_SOURCE_OUTPUT_NAME);
-    materialize_source_record_for_offline_use(record, &output_path).map_err(|error| {
-        StagexM4Error::Materialization(format!("materializing GNU M4 source {}: {error}", record.identity))
-    })?;
-    validate_materialized_source(&output_path)?;
+    const SPEC: SourceMaterializationSpec<'static> =
+        SourceMaterializationSpec::absolute_file_first_match("GNU M4", M4_RECORD_NAME, M4_SOURCE_OUTPUT_NAME);
+    let materialized = crate::stagex_common::materialize_authenticated_source(
+        bundle_path,
+        expected_manifest_blake3,
+        scratch_dir,
+        &SPEC,
+        validate_source_record,
+        |_record, output_path| {
+            validate_materialized_source(&output_path)?;
+            Ok(output_path)
+        },
+    )?;
     Ok(M4SourceMaterializationReport {
         format: M4_SOURCE_REPORT_FORMAT,
-        source_bundle_manifest_blake3: manifest.manifest_blake3,
+        source_bundle_manifest_blake3: materialized.source_bundle_manifest_blake3,
         artifact_id: M4_SOURCE_ARTIFACT_ID,
         record_name: M4_RECORD_NAME,
-        record_identity: record.identity.clone(),
-        record_content_blake3: record.content_blake3.clone(),
-        output_path,
+        record_identity: materialized.record_identity,
+        record_content_blake3: materialized.record_content_blake3,
+        output_path: materialized.output_path,
         non_claim: M4_SOURCE_NON_CLAIM,
     })
 }
@@ -309,18 +248,6 @@ fn write_inventory(scratch_dir: &Path, report: &M4InventoryReport) -> Result<(),
     Ok(())
 }
 
-fn validate_bundle_path(bundle_path: &Path) -> Result<(), StagexM4Error> {
-    if !bundle_path.is_absolute() || !bundle_path.is_file() {
-        return Err(StagexM4Error::Materialization(format!(
-            "source bundle is not an absolute file: {}",
-            bundle_path.display()
-        )));
-    }
-    assert!(bundle_path.is_absolute());
-    assert!(bundle_path.is_file());
-    Ok(())
-}
-
 fn validate_materialized_source(output_path: &Path) -> Result<(), StagexM4Error> {
     for relative in ["lib/cloexec.c", "src/m4.c", "src/builtin.c"] {
         if !output_path.join(relative).is_file() {
@@ -368,7 +295,9 @@ fn validate_native_musl_inputs(root: &Path) -> Result<(), StagexM4Error> {
         let expected = crate::stagex_musl_native::EXPECTED_OUTPUTS
             .iter()
             .find(|output| output.artifact_id == artifact_id)
-            .expect("native musl input identity is fixed")
+            .ok_or_else(|| {
+                StagexM4Error::Materialization(format!("missing fixed native musl output expectation: {artifact_id}"))
+            })?
             .digest_blake3;
         validate_file_digest(&root.join(relative), expected, artifact_id)?;
     }
@@ -433,7 +362,8 @@ fn has_builtin_table_entry(line: &str, name: &str) -> bool {
 fn validate_compile_source_set(source_root: &Path) -> Result<(), StagexM4Error> {
     let paths = compile_source_paths();
     let unique = paths.iter().collect::<BTreeSet<_>>();
-    if paths.len() != usize::try_from(M4_SOURCE_COMPILE_COUNT).unwrap() || unique.len() != paths.len() {
+    let expected_count = M4_LIB_SOURCES.len() + M4_APP_SOURCES.len();
+    if paths.len() != expected_count || unique.len() != paths.len() {
         return Err(StagexM4Error::Materialization(
             "GNU M4 compile source set is incomplete or contains duplicates".to_string(),
         ));
@@ -449,10 +379,11 @@ fn validate_compile_source_set(source_root: &Path) -> Result<(), StagexM4Error> 
 }
 
 fn compile_source_paths() -> Vec<String> {
-    let mut paths = Vec::with_capacity(usize::try_from(M4_SOURCE_COMPILE_COUNT).unwrap());
+    let expected_count = M4_LIB_SOURCES.len() + M4_APP_SOURCES.len();
+    let mut paths = Vec::with_capacity(expected_count);
     paths.extend(M4_LIB_SOURCES.iter().map(|name| format!("lib/{name}.c")));
     paths.extend(M4_APP_SOURCES.iter().map(|name| format!("src/{name}.c")));
-    assert_eq!(paths.len(), usize::try_from(M4_SOURCE_COMPILE_COUNT).unwrap());
+    assert_eq!(paths.len(), expected_count);
     assert!(!paths.is_empty());
     paths
 }
@@ -475,7 +406,7 @@ fn build_m4(
     )?;
     crate::stagex_tinycc::set_owner_executable(&output)?;
     validate_nonempty_file(&output, "GNU M4 1.4.7")?;
-    assert_eq!(object_paths.len(), usize::try_from(M4_SOURCE_COMPILE_COUNT).unwrap());
+    assert_eq!(u32::try_from(object_paths.len()), Ok(M4_SOURCE_COMPILE_COUNT));
     assert!(output.is_file());
     Ok(output)
 }
@@ -488,7 +419,10 @@ fn compile_m4_objects(
     let source_paths = compile_source_paths();
     let mut object_paths = Vec::with_capacity(source_paths.len());
     for (index, source) in source_paths.iter().enumerate() {
-        let object = source.strip_suffix(".c").expect("source suffix is fixed").to_string() + ".o";
+        let stem = source
+            .strip_suffix(".c")
+            .ok_or_else(|| StagexM4Error::Materialization(format!("GNU M4 source lacks .c suffix: {source}")))?;
+        let object = format!("{stem}.o");
         let args = compile_args(request.musl_native_root, source, &object)?;
         crate::stagex_mes_lib::run_bounded_process(
             compiler,
@@ -608,7 +542,16 @@ fn run_version_smoke(
     smoke_root: &Path,
 ) -> Result<PathBuf, StagexM4Error> {
     let stdout = smoke_root.join("version.txt");
-    run_capture(request, m4, &["--version"], source_root, &stdout, "version")?;
+    run_capture(
+        request,
+        &crate::stagex_mes_lib::BoundedCapturedCommand {
+            executable: m4,
+            current_dir: source_root,
+            stdout: &stdout,
+            label: "version",
+        },
+        &["--version"],
+    )?;
     let bytes = read_bounded_file(&stdout, "GNU M4 version output")?;
     if !bytes.windows(b"GNU M4 1.4.7".len()).any(|window| window == b"GNU M4 1.4.7") {
         return Err(StagexM4Error::Materialization("GNU M4 version output mismatch".to_string()));
@@ -631,7 +574,7 @@ fn run_exact_smoke(
     smoke_root: &Path,
     kind: MacroSmokeKind,
 ) -> Result<PathBuf, StagexM4Error> {
-    let (name, input_bytes, expected, prefixed) = match kind {
+    let (name, input_bytes, expected, is_prefixed) = match kind {
         MacroSmokeKind::Ordinary => ("macro", M4_MACRO_INPUT, M4_MACRO_EXPECTED, false),
         MacroSmokeKind::Prefixed => ("prefix", M4_PREFIX_INPUT, M4_PREFIX_EXPECTED, true),
     };
@@ -639,11 +582,20 @@ fn run_exact_smoke(
     let output = smoke_root.join(format!("{name}.out"));
     crate::stagex_mes_lib::write_create_new(&input, input_bytes)?;
     let mut args = Vec::with_capacity(M4_INVOCATION_ARG_COUNT_MAX);
-    if prefixed {
+    if is_prefixed {
         args.push("-P");
     }
     args.push(crate::stagex_mes_lib::utf8_absolute(&input, "GNU M4 smoke input")?);
-    run_capture(request, m4, &args, source_root, &output, name)?;
+    run_capture(
+        request,
+        &crate::stagex_mes_lib::BoundedCapturedCommand {
+            executable: m4,
+            current_dir: source_root,
+            stdout: &output,
+            label: name,
+        },
+        &args,
+    )?;
     require_exact_bytes(&output, expected, name)?;
     assert!(output.is_file());
     assert!(!args.is_empty());
@@ -660,7 +612,16 @@ fn run_prefix_negative_smoke(
     let output = smoke_root.join("prefix-negative.out");
     crate::stagex_mes_lib::write_create_new(&input, M4_PREFIX_NEGATIVE_INPUT)?;
     let input_arg = crate::stagex_mes_lib::utf8_absolute(&input, "GNU M4 prefix-negative input")?;
-    run_capture(request, m4, &["-P", input_arg], source_root, &output, "prefix-negative")?;
+    run_capture(
+        request,
+        &crate::stagex_mes_lib::BoundedCapturedCommand {
+            executable: m4,
+            current_dir: source_root,
+            stdout: &output,
+            label: "prefix-negative",
+        },
+        &["-P", input_arg],
+    )?;
     let observed = read_bounded_file(&output, "GNU M4 prefix-negative output")?;
     if observed == M4_PREFIX_NEGATIVE_FORBIDDEN {
         return Err(StagexM4Error::Materialization("GNU M4 -P accepted the unprefixed define builtin".to_string()));
@@ -680,7 +641,16 @@ fn run_malformed_smoke(
     let output = smoke_root.join("malformed.out");
     crate::stagex_mes_lib::write_create_new(&input, M4_MALFORMED_INPUT)?;
     let input_arg = crate::stagex_mes_lib::utf8_absolute(&input, "GNU M4 malformed input")?;
-    let result = run_capture(request, m4, &[input_arg], source_root, &output, "malformed");
+    let result = run_capture(
+        request,
+        &crate::stagex_mes_lib::BoundedCapturedCommand {
+            executable: m4,
+            current_dir: source_root,
+            stdout: &output,
+            label: "malformed",
+        },
+        &[input_arg],
+    );
     require_rejected_process(result)?;
     let receipt = smoke_root.join("malformed-rejection.json");
     crate::stagex_mes_lib::write_create_new(&receipt, M4_REJECTION_RECEIPT)?;
@@ -691,23 +661,23 @@ fn run_malformed_smoke(
 
 fn run_capture<S: AsRef<std::ffi::OsStr>>(
     request: &M4InventoryRequest<'_>,
-    executable: &Path,
+    spec: &crate::stagex_mes_lib::BoundedCapturedCommand<'_>,
     args: &[S],
-    current_dir: &Path,
-    stdout: &Path,
-    label: &str,
 ) -> Result<(), StagexM4Error> {
+    let stderr_path = request.scratch_dir.join(format!("m4-{}.stderr.txt", spec.label));
     crate::stagex_mes_lib::run_bounded_process_capturing_stdout(
-        executable,
+        spec.executable,
         args,
-        current_dir,
+        spec.current_dir,
         &BTreeMap::<String, String>::new(),
-        stdout,
-        M4_FILE_BYTES_MAX,
-        &request.scratch_dir.join(format!("m4-{label}.stderr.txt")),
+        &crate::stagex_mes_lib::BoundedStdoutCapture {
+            stdout_path: spec.stdout,
+            stdout_bytes_max: M4_FILE_BYTES_MAX,
+            stderr_path: &stderr_path,
+        },
     )?;
-    assert!(executable.is_file());
-    assert!(stdout.is_file());
+    assert!(spec.executable.is_file());
+    assert!(spec.stdout.is_file());
     Ok(())
 }
 
@@ -752,50 +722,20 @@ fn collect_outputs(m4: &Path, observations: &M4SmokeObservations) -> Result<Vec<
 }
 
 fn validate_expected_outputs(outputs: &[M4OutputReport]) -> Result<(), StagexM4Error> {
-    let observed = outputs
-        .iter()
-        .map(|output| (output.artifact_id.as_str(), output.digest_blake3.as_str()))
-        .collect::<BTreeMap<_, _>>();
-    let mismatches = M4_EXPECTED_OUTPUTS
-        .iter()
-        .filter_map(|expected| {
-            let actual = observed.get(expected.artifact_id).copied().unwrap_or("missing");
-            (actual != expected.digest_blake3).then(|| format!("{}={actual}", expected.artifact_id))
-        })
-        .collect::<Vec<_>>();
-    if !mismatches.is_empty() {
-        return Err(StagexM4Error::Materialization(format!(
-            "GNU M4 output BLAKE3 mismatches: {}",
-            mismatches.join(", ")
-        )));
-    }
-    assert_eq!(outputs.len(), M4_EXPECTED_OUTPUTS.len());
-    assert!(mismatches.is_empty());
-    Ok(())
-}
-
-fn find_source_record(records: &[SourceRecord]) -> Result<&SourceRecord, StagexM4Error> {
-    records
-        .iter()
-        .find(|record| record.metadata.get(SOURCE_RECORD_NAME_KEY).map(String::as_str) == Some(M4_RECORD_NAME))
-        .ok_or(StagexM4Error::SourceRecordNotFound)
+    crate::stagex_common::validate_expected_outputs(
+        outputs,
+        &M4_EXPECTED_OUTPUTS,
+        crate::stagex_common::ExpectedOutputsValidationSpec::collect_map_mismatches(
+            "GNU M4",
+            crate::stagex_common::OutputCountCheck::None,
+            ", ",
+            crate::stagex_common::OutputPostCheck::OutputCountOnly,
+        ),
+    )
 }
 
 fn validate_source_record(record: &SourceRecord) -> Result<(), StagexM4Error> {
-    if record.kind != SourceRecordKind::FixedUrl || record.content_blake3 != M4_SOURCE_CONTENT_BLAKE3 {
-        return Err(StagexM4Error::Materialization(format!(
-            "GNU M4 source record {} has substituted kind or content identity",
-            record.identity
-        )));
-    }
-    if record.files.len() != 1 || record.files.iter().any(|entry| entry.file_type != SourceFileType::Regular) {
-        return Err(StagexM4Error::Materialization(
-            "GNU M4 source record must contain exactly one archive payload".to_string(),
-        ));
-    }
-    assert_eq!(record.kind, SourceRecordKind::FixedUrl);
-    assert_eq!(record.content_blake3, M4_SOURCE_CONTENT_BLAKE3);
-    Ok(())
+    crate::stagex_common::validate_fixed_url_archive_record(record, M4_SOURCE_CONTENT_BLAKE3, "GNU M4")
 }
 
 pub(crate) fn configured_source_digest_blake3() -> String {
@@ -863,11 +803,13 @@ fn read_bounded_file(path: &Path, label: &str) -> Result<Vec<u8>, StagexM4Error>
     validate_nonempty_file(path, label)?;
     let bytes =
         fs::read(path).map_err(|error| StagexM4Error::Materialization(format!("reading {label} bytes: {error}")))?;
-    if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > M4_FILE_BYTES_MAX {
+    let bytes_len = u64::try_from(bytes.len())
+        .map_err(|_| StagexM4Error::Materialization(format!("{label} length does not fit u64")))?;
+    if bytes_len > M4_FILE_BYTES_MAX {
         return Err(StagexM4Error::Materialization(format!("{label} exceeds {M4_FILE_BYTES_MAX} bytes")));
     }
     assert!(!bytes.is_empty());
-    assert!(u64::try_from(bytes.len()).unwrap() <= M4_FILE_BYTES_MAX);
+    assert!(bytes_len <= M4_FILE_BYTES_MAX);
     Ok(bytes)
 }
 
@@ -908,7 +850,7 @@ mod tests {
                 symlink_target: None,
                 chunk_index: None,
                 chunk_count: None,
-                blake3: blake3::hash(b"x").to_hex().to_string(),
+                blake3: crunch_store::Blake3Hex::from_bytes(blake3::hash(b"x").as_bytes()),
             }],
             store_path_attestation: None,
         }

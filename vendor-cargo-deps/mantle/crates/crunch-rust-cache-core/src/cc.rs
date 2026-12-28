@@ -301,107 +301,97 @@ fn safe_macro(value: &str) -> bool {
     !value.is_empty() && !value.contains(['/', '\\', '@']) && !volatile_input(value.as_bytes())
 }
 
+const LITERAL_CODEGEN_OPTIONS: &[&str] = &[
+    "-O0",
+    "-O1",
+    "-O2",
+    "-O3",
+    "-Os",
+    "-Oz",
+    "-Og",
+    "-Ofast",
+    "-g0",
+    "-pipe",
+    "-pthread",
+    "-fPIC",
+    "-fpic",
+    "-fPIE",
+    "-fpie",
+    "-fno-pic",
+    "-fno-pie",
+    "-fno-strict-aliasing",
+    "-fstrict-aliasing",
+    "-fno-omit-frame-pointer",
+    "-fomit-frame-pointer",
+    "-ffunction-sections",
+    "-fdata-sections",
+];
+
+const LITERAL_DIAGNOSTIC_OPTIONS: &[&str] = &[
+    "-pedantic",
+    "-pedantic-errors",
+    "-Wall",
+    "-Wextra",
+    "-Werror",
+    "-Wno-error",
+    "-Wno-unused-parameter",
+    "-Wno-unused-function",
+    "-Wno-unused-variable",
+    "-Wno-sign-compare",
+];
+
+const LITERAL_RUNTIME_OPTIONS: &[&str] = &[
+    "-fno-builtin",
+    "-ffreestanding",
+    "-fno-common",
+    "-fcommon",
+    "-fno-exceptions",
+    "-fexceptions",
+    "-fno-rtti",
+    "-frtti",
+    "-funsigned-char",
+    "-fsigned-char",
+];
+
+const LITERAL_TARGET_OPTIONS: &[&str] = &["-m32", "-m64", "-nostdinc", "-nostdinc++"];
+
+const LITERAL_STANDARD_OPTIONS: &[&str] = &[
+    "-std=c89",
+    "-std=c90",
+    "-std=c99",
+    "-std=c11",
+    "-std=c17",
+    "-std=c23",
+    "-std=gnu89",
+    "-std=gnu90",
+    "-std=gnu99",
+    "-std=gnu11",
+    "-std=gnu17",
+    "-std=gnu23",
+    "-std=c++98",
+    "-std=c++11",
+    "-std=c++14",
+    "-std=c++17",
+    "-std=c++20",
+    "-std=c++23",
+    "-std=gnu++98",
+    "-std=gnu++11",
+    "-std=gnu++14",
+    "-std=gnu++17",
+    "-std=gnu++20",
+    "-std=gnu++23",
+];
+
+const LITERAL_OPTION_GROUPS: &[&[&str]] = &[
+    LITERAL_CODEGEN_OPTIONS,
+    LITERAL_DIAGNOSTIC_OPTIONS,
+    LITERAL_RUNTIME_OPTIONS,
+    LITERAL_TARGET_OPTIONS,
+    LITERAL_STANDARD_OPTIONS,
+];
+
 fn literal_option(value: &str) -> bool {
-    literal_codegen_option(value)
-        || literal_diagnostic_option(value)
-        || literal_runtime_option(value)
-        || literal_target_option(value)
-        || literal_standard_option(value)
-}
-
-fn literal_codegen_option(value: &str) -> bool {
-    matches!(
-        value,
-        "-O0"
-            | "-O1"
-            | "-O2"
-            | "-O3"
-            | "-Os"
-            | "-Oz"
-            | "-Og"
-            | "-Ofast"
-            | "-g0"
-            | "-pipe"
-            | "-pthread"
-            | "-fPIC"
-            | "-fpic"
-            | "-fPIE"
-            | "-fpie"
-            | "-fno-pic"
-            | "-fno-pie"
-            | "-fno-strict-aliasing"
-            | "-fstrict-aliasing"
-            | "-fno-omit-frame-pointer"
-            | "-fomit-frame-pointer"
-            | "-ffunction-sections"
-            | "-fdata-sections"
-    )
-}
-
-fn literal_diagnostic_option(value: &str) -> bool {
-    matches!(
-        value,
-        "-pedantic"
-            | "-pedantic-errors"
-            | "-Wall"
-            | "-Wextra"
-            | "-Werror"
-            | "-Wno-error"
-            | "-Wno-unused-parameter"
-            | "-Wno-unused-function"
-            | "-Wno-unused-variable"
-            | "-Wno-sign-compare"
-    )
-}
-
-fn literal_runtime_option(value: &str) -> bool {
-    matches!(
-        value,
-        "-fno-builtin"
-            | "-ffreestanding"
-            | "-fno-common"
-            | "-fcommon"
-            | "-fno-exceptions"
-            | "-fexceptions"
-            | "-fno-rtti"
-            | "-frtti"
-            | "-funsigned-char"
-            | "-fsigned-char"
-    )
-}
-
-fn literal_target_option(value: &str) -> bool {
-    matches!(value, "-m32" | "-m64" | "-nostdinc" | "-nostdinc++")
-}
-
-fn literal_standard_option(value: &str) -> bool {
-    matches!(
-        value,
-        "-std=c89"
-            | "-std=c90"
-            | "-std=c99"
-            | "-std=c11"
-            | "-std=c17"
-            | "-std=c23"
-            | "-std=gnu89"
-            | "-std=gnu90"
-            | "-std=gnu99"
-            | "-std=gnu11"
-            | "-std=gnu17"
-            | "-std=gnu23"
-            | "-std=c++98"
-            | "-std=c++11"
-            | "-std=c++14"
-            | "-std=c++17"
-            | "-std=c++20"
-            | "-std=c++23"
-            | "-std=gnu++98"
-            | "-std=gnu++11"
-            | "-std=gnu++14"
-            | "-std=gnu++17"
-            | "-std=gnu++20"
-            | "-std=gnu++23"
-    )
+    LITERAL_OPTION_GROUPS.iter().any(|group| group.contains(&value))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -450,10 +440,6 @@ fn bounded_text(text: &str) -> bool {
     !text.is_empty() && text.len() <= MAX_STRING_BYTES && !text.chars().any(char::is_control)
 }
 
-fn valid_digest(text: &str) -> bool {
-    text.len() == 64 && text.bytes().all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-}
-
 fn clean_path(path: &str) -> bool {
     bounded_text(path)
         && !path.contains('\\')
@@ -495,7 +481,7 @@ fn valid_dependency(item: &DependencyIdentity) -> bool {
     if item.name == "." {
         return false;
     }
-    valid_digest(&item.digest_blake3)
+    crate::is_valid_lower_hex64(&item.digest_blake3)
 }
 
 fn validate_key_inputs(inputs: &KeyInputs) -> Result<(), Bypass> {
@@ -509,11 +495,11 @@ fn validate_key_inputs(inputs: &KeyInputs) -> Result<(), Bypass> {
         &inputs.environment_blake3,
         &inputs.toolchain_blake3,
     ] {
-        if !valid_digest(digest) {
+        if !crate::is_valid_lower_hex64(digest) {
             return Err(Bypass::InvalidIdentity);
         }
     }
-    if inputs.probe_blake3.as_deref().is_some_and(|value| !valid_digest(value)) {
+    if inputs.probe_blake3.as_deref().is_some_and(|value| !crate::is_valid_lower_hex64(value)) {
         return Err(Bypass::InvalidIdentity);
     }
     if inputs.roots.is_empty() || inputs.roots.len() > MAX_ROOTS {
@@ -521,7 +507,7 @@ fn validate_key_inputs(inputs: &KeyInputs) -> Result<(), Bypass> {
     }
     let mut paths = BTreeSet::new();
     for root in &inputs.roots {
-        if !clean_path(&root.path) || !valid_digest(&root.digest_blake3) || !paths.insert(&root.path) {
+        if !clean_path(&root.path) || !crate::is_valid_lower_hex64(&root.digest_blake3) || !paths.insert(&root.path) {
             return Err(Bypass::InvalidIdentity);
         }
     }

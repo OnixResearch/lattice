@@ -19,7 +19,13 @@ use crate::error::Error;
 
 /// Maximum number of goals a Worker can track. Prevents runaway
 /// graphs from pathological inputs.
-pub const MAX_GOALS: u32 = 10_000;
+///
+/// `Worker::want` creates one goal per reachable derivation up front, so this
+/// bounds total planned units, not concurrently live goals. It therefore matches
+/// the producer tool-graph contract (`MAX_TOOL_DERIVATIONS` = 32,768 in
+/// `crunch-verification-bridge-core`), which the frozen Octet producer export
+/// (11,565 derivations) and every admitted foreign plan must fit (ADR 0166).
+pub const MAX_GOALS: u32 = 32_768;
 
 /// Lifecycle state of a build goal.
 ///
@@ -233,6 +239,25 @@ impl Goal {
             )));
         }
         self.state = GoalState::Done;
+        Ok(())
+    }
+
+    /// Reopen a completed goal when a later consumer demands outputs not yet
+    /// satisfied by the prior outcome. Transitions from `Done` to `Pending`
+    /// and clears stale `waitees` so `inspect()` can re-wire dependencies.
+    pub(crate) fn reopen_for_demand(&mut self) -> Result<(), Error> {
+        if self.state != GoalState::Done {
+            return Err(Error::Store(format!(
+                "goal {}: reopen_for_demand() in {:?}, expected Done",
+                self.drv_path.name(),
+                self.state,
+            )));
+        }
+        assert!(self.derivation.is_some(), "Done goal must carry a derivation");
+        self.waitees.clear();
+        self.state = GoalState::Pending;
+        debug_assert_eq!(self.state, GoalState::Pending);
+        debug_assert!(self.waitees.is_empty());
         Ok(())
     }
 
@@ -766,6 +791,16 @@ mod tests {
     }
 
     #[test]
+    fn max_goals_admits_the_producer_tool_graph_contract() {
+        // One goal per reachable derivation, so the bound is total units, not live goals.
+        const PRODUCER_TOOL_DERIVATIONS: u32 = 32_768;
+        const FROZEN_PRODUCER_DERIVATIONS: u32 = 11_565;
+
+        assert_eq!(MAX_GOALS, PRODUCER_TOOL_DERIVATIONS);
+        const { assert!(FROZEN_PRODUCER_DERIVATIONS <= MAX_GOALS) };
+    }
+
+    #[test]
     fn registry_get_or_insert_respects_limit() {
         let mut reg = GoalRegistry::new();
 
@@ -843,6 +878,28 @@ mod tests {
         assert!(g.mark_building().is_err());
         assert!(g.mark_done().is_err());
         assert!(g.mark_build_failed().is_err());
+    }
+
+    #[test]
+    fn reopen_for_demand_transitions_done_to_pending_and_rejects_other_states() {
+        let mut g = Goal::new(fake_sp("reopen.drv"), make_drv());
+        assert!(g.reopen_for_demand().is_err());
+
+        g.inspect(vec![]).unwrap();
+        assert!(g.reopen_for_demand().is_err());
+
+        g.mark_building().unwrap();
+        assert!(g.reopen_for_demand().is_err());
+
+        g.mark_done().unwrap();
+        g.waitees.push("stale-dep.drv".into());
+        g.reopen_for_demand().unwrap();
+        assert_eq!(g.state, GoalState::Pending);
+        assert!(g.waitees.is_empty());
+
+        g.inspect(vec![]).unwrap();
+        g.mark_build_failed().unwrap();
+        assert!(g.reopen_for_demand().is_err());
     }
 
     // ── Registry: root tracking ─────────────────────────────────

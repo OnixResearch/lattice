@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 #![no_std]
 //! Bounded pnpm input contract. pnpm, not Mantle, owns dependency resolution.
 extern crate alloc;
@@ -17,6 +18,7 @@ use crunch_source_core::SourceObservation;
 use crunch_source_core::SourceObservationRequest;
 use crunch_source_core::admit_source_observation;
 use crunch_source_core::domain_digest;
+use mantle_store_contract::GitRevision;
 use serde::Deserialize;
 use serde::Serialize;
 
@@ -71,7 +73,7 @@ pub struct Package {
     /// Non-secret observational mirror locator; never a download instruction.
     pub mirror: String,
     /// Optional immutable Git archive provenance. Raw Git resolution is rejected.
-    pub git_revision: Option<String>,
+    pub git_revision: Option<GitRevision>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

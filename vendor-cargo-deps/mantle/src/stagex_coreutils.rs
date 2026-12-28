@@ -1,16 +1,19 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
-use std::path::PathBuf;
 
 use serde::Serialize;
 
+#[cfg(test)]
 use crate::source_bundle::SourceFileType;
 use crate::source_bundle::SourceRecord;
+#[cfg(test)]
 use crate::source_bundle::SourceRecordKind;
-use crate::source_bundle::materialize_source_record_for_offline_use;
+#[cfg(test)]
 use crate::source_bundle::read_source_bundle;
+use crate::stagex_common::SourceMaterializationSpec;
 
+#[cfg(test)]
 const SOURCE_RECORD_NAME_KEY: &str = "name";
 const COREUTILS_RECORD_NAME: &str = "coreutils-5.0-src";
 const COREUTILS_SOURCE_OUTPUT_NAME: &str = "coreutils-5.0";
@@ -31,7 +34,7 @@ struct CoreutilsPatchSpec {
     bytes: &'static [u8],
 }
 
-const COREUTILS_PATCHES: [CoreutilsPatchSpec; COREUTILS_PATCH_COUNT as usize] = [
+const COREUTILS_PATCHES: [CoreutilsPatchSpec; 8] = [
     CoreutilsPatchSpec {
         artifact_id: "coreutils-modechange-patch-source",
         file_name: "coreutils-5.0-modechange.patch",
@@ -98,7 +101,7 @@ const COREUTILS_BUILD_COMMAND_COUNT: u32 = COREUTILS_LIBRARY_COMPILE_COUNT
 const COREUTILS_SMOKE_COMMAND_COUNT: u32 = 6;
 const COREUTILS_BINARY_COUNT: usize = 26;
 const COREUTILS_OUTPUT_COUNT: usize = COREUTILS_BINARY_COUNT + 1;
-const COREUTILS_SOURCE_ARTIFACT_COUNT: usize = 2 + COREUTILS_PATCH_COUNT as usize;
+const COREUTILS_SOURCE_ARTIFACT_COUNT: usize = 2 + 8;
 const COREUTILS_SMOKE_INPUT: &[u8] = b"coreutils-50-ok\n";
 pub(crate) const COREUTILS_CONFIGURED_SOURCE_BLAKE3: &str =
     "232ccf0c23c2e8a028c5ca42cbb46f3afa1aad664a5d5187e11fecdcb04334d4";
@@ -112,7 +115,7 @@ const COMMON_FLAGS: [&str; 6] = [
     "-c",
 ];
 const LINK_FLAGS: [&str; 5] = ["-I.", "-Ilib", "-Isrc", "-DHAVE_CONFIG_H", "-D_FILE_OFFSET_BITS=64"];
-const LIBRARY_SOURCES: [&str; COREUTILS_LIBRARY_COMPILE_COUNT as usize] = [
+const LIBRARY_SOURCES: [&str; 96] = [
     "lib/acl.c",
     "lib/posixtm.c",
     "lib/posixver.c",
@@ -217,7 +220,7 @@ struct UtilitySpec {
     sources: &'static [&'static str],
 }
 
-const UTILITY_SPECS: [UtilitySpec; COREUTILS_UTILITY_LINK_COUNT as usize] = [
+const UTILITY_SPECS: [UtilitySpec; 25] = [
     UtilitySpec {
         name: "cat",
         sources: &["src/cat.c"],
@@ -320,11 +323,7 @@ const UTILITY_SPECS: [UtilitySpec; COREUTILS_UTILITY_LINK_COUNT as usize] = [
     },
 ];
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct CoreutilsExpectedOutput {
-    pub artifact_id: &'static str,
-    pub digest_blake3: &'static str,
-}
+pub(crate) type CoreutilsExpectedOutput = crate::stagex_common::StagexExpectedOutput;
 
 pub(crate) const COREUTILS_EXPECTED_OUTPUTS: [CoreutilsExpectedOutput; COREUTILS_OUTPUT_COUNT] = [
     CoreutilsExpectedOutput {
@@ -437,25 +436,9 @@ pub(crate) const COREUTILS_EXPECTED_OUTPUTS: [CoreutilsExpectedOutput; COREUTILS
     },
 ];
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub(crate) struct CoreutilsSourceMaterializationReport {
-    pub format: &'static str,
-    pub source_bundle_manifest_blake3: String,
-    pub artifact_id: &'static str,
-    pub record_name: &'static str,
-    pub record_identity: String,
-    pub record_content_blake3: String,
-    pub output_path: PathBuf,
-    pub non_claim: &'static str,
-}
+pub(crate) type CoreutilsSourceMaterializationReport = crate::stagex_common::StagexSourceMaterializationReport;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub(crate) struct CoreutilsOutputReport {
-    pub artifact_id: String,
-    pub path: PathBuf,
-    pub bytes_len: u64,
-    pub digest_blake3: String,
-}
+pub(crate) type CoreutilsOutputReport = crate::stagex_common::StagexOutputReport;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub(crate) struct CoreutilsInventoryReport {
@@ -474,45 +457,9 @@ pub(crate) struct CoreutilsInventoryReport {
     pub non_claim: &'static str,
 }
 
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct CoreutilsInventoryRequest<'a> {
-    pub source_root: &'a Path,
-    pub tinycc27_root: &'a Path,
-    pub patch_root: &'a Path,
-    pub scratch_dir: &'a Path,
-    pub protected_exec_enforced: bool,
-}
+pub(crate) type CoreutilsInventoryRequest<'a> = crate::stagex_common::StagexPatchedInventoryRequest<'a>;
 
-#[derive(Debug)]
-pub(crate) enum StagexCoreutilsError {
-    SourceRecordNotFound,
-    Materialization(String),
-    Runtime(crate::stagex_mes_lib::MesLibraryPlanError),
-}
-
-impl std::fmt::Display for StagexCoreutilsError {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::SourceRecordNotFound => write!(formatter, "coreutils source record was not found"),
-            Self::Materialization(message) => write!(formatter, "coreutils materialization failed: {message}"),
-            Self::Runtime(error) => write!(formatter, "coreutils runtime failed: {error}"),
-        }
-    }
-}
-
-impl std::error::Error for StagexCoreutilsError {}
-
-impl From<crate::stagex_mes_lib::MesLibraryPlanError> for StagexCoreutilsError {
-    fn from(error: crate::stagex_mes_lib::MesLibraryPlanError) -> Self {
-        Self::Runtime(error)
-    }
-}
-
-impl From<crate::stagex_tinycc::TinyccError> for StagexCoreutilsError {
-    fn from(error: crate::stagex_tinycc::TinyccError) -> Self {
-        Self::Materialization(error.to_string())
-    }
-}
+pub(crate) type StagexCoreutilsError = crate::stagex_common::StagexPlanError;
 
 pub(crate) fn source_artifact_digests() -> Vec<(&'static str, &'static str)> {
     let mut artifacts = Vec::with_capacity(COREUTILS_SOURCE_ARTIFACT_COUNT);
@@ -529,44 +476,35 @@ pub(crate) fn materialize_authenticated_coreutils_source(
     expected_manifest_blake3: &str,
     scratch_dir: &Path,
 ) -> Result<CoreutilsSourceMaterializationReport, StagexCoreutilsError> {
-    if !bundle_path.is_absolute() || !bundle_path.is_file() {
-        return Err(StagexCoreutilsError::Materialization(format!(
-            "source bundle is not an absolute file: {}",
-            bundle_path.display()
-        )));
-    }
-    let manifest = read_source_bundle(bundle_path)
-        .map_err(|error| StagexCoreutilsError::Materialization(format!("reading source bundle: {error}")))?;
-    if manifest.manifest_blake3 != expected_manifest_blake3 {
-        return Err(StagexCoreutilsError::Materialization(format!(
-            "source-bundle manifest mismatch: expected {expected_manifest_blake3}, observed {}",
-            manifest.manifest_blake3
-        )));
-    }
-    let record = find_source_record(&manifest.records)?;
-    validate_source_record(record)?;
-    fs::create_dir(scratch_dir).map_err(|error| {
-        StagexCoreutilsError::Materialization(format!("creating coreutils source scratch: {error}"))
-    })?;
-    let output_path = scratch_dir.join(COREUTILS_SOURCE_OUTPUT_NAME);
-    materialize_source_record_for_offline_use(record, &output_path).map_err(|error| {
-        StagexCoreutilsError::Materialization(format!("materializing coreutils source {}: {error}", record.identity))
-    })?;
-    if !output_path.join("src/cat.c").is_file() || !output_path.join("lib/error.c").is_file() {
-        return Err(StagexCoreutilsError::Materialization(
-            "materialized coreutils tree lacks required source files".to_string(),
-        ));
-    }
-    assert!(output_path.is_absolute());
-    assert_eq!(record.content_blake3, COREUTILS_SOURCE_CONTENT_BLAKE3);
+    const SPEC: SourceMaterializationSpec<'static> = SourceMaterializationSpec::absolute_file_first_match(
+        "coreutils",
+        COREUTILS_RECORD_NAME,
+        COREUTILS_SOURCE_OUTPUT_NAME,
+    );
+    let materialized = crate::stagex_common::materialize_authenticated_source(
+        bundle_path,
+        expected_manifest_blake3,
+        scratch_dir,
+        &SPEC,
+        validate_source_record,
+        |_record, output_path| {
+            crate::stagex_common::validate_required_source_files(
+                &output_path,
+                &["src/cat.c", "lib/error.c"],
+                "materialized coreutils tree lacks required source files",
+            )?;
+            Ok(output_path)
+        },
+    )?;
+    assert_eq!(materialized.record_content_blake3, COREUTILS_SOURCE_CONTENT_BLAKE3);
     Ok(CoreutilsSourceMaterializationReport {
         format: COREUTILS_SOURCE_REPORT_FORMAT,
-        source_bundle_manifest_blake3: manifest.manifest_blake3,
+        source_bundle_manifest_blake3: materialized.source_bundle_manifest_blake3,
         artifact_id: COREUTILS_SOURCE_ARTIFACT_ID,
         record_name: COREUTILS_RECORD_NAME,
-        record_identity: record.identity.clone(),
-        record_content_blake3: record.content_blake3.clone(),
-        output_path,
+        record_identity: materialized.record_identity,
+        record_content_blake3: materialized.record_content_blake3,
+        output_path: materialized.output_path,
         non_claim: COREUTILS_SOURCE_NON_CLAIM,
     })
 }
@@ -678,7 +616,7 @@ fn apply_source_patches(
             &request.scratch_dir.join(format!("coreutils-patch-{index:02}.stderr.txt")),
         )?;
     }
-    assert_eq!(COREUTILS_PATCHES.len(), usize::try_from(COREUTILS_PATCH_COUNT).unwrap());
+    assert_eq!(u32::try_from(COREUTILS_PATCHES.len()), Ok(COREUTILS_PATCH_COUNT));
     assert!(source_root.join("lib/mbstate_t.h").is_file());
     Ok(())
 }
@@ -710,15 +648,21 @@ fn build_coreutils(
     output_root: &Path,
 ) -> Result<(), StagexCoreutilsError> {
     let compiler = request.tinycc27_root.join("bin/tcc");
+    let build_context = CoreutilsBuildContext {
+        request,
+        compiler: &compiler,
+        source_root,
+        output_root,
+    };
     let mut objects = Vec::with_capacity(LIBRARY_SOURCES.len());
     for (index, source_name) in LIBRARY_SOURCES.iter().enumerate() {
         let object_name = source_name.trim_end_matches(".c").to_string() + ".o";
-        compile_library_source(request, &compiler, source_root, source_name, &object_name, index)?;
+        compile_library_source(&build_context, source_name, &object_name, index)?;
         objects.push(object_name);
     }
     archive_library(request, &compiler, source_root, &objects)?;
     for (index, utility) in UTILITY_SPECS.iter().enumerate() {
-        link_utility(request, &compiler, source_root, output_root, utility, index)?;
+        link_utility(&build_context, utility, index)?;
     }
     let test = output_root.join("test");
     let bracket = output_root.join("[");
@@ -731,25 +675,30 @@ fn build_coreutils(
     Ok(())
 }
 
+struct CoreutilsBuildContext<'a> {
+    request: &'a CoreutilsInventoryRequest<'a>,
+    compiler: &'a Path,
+    source_root: &'a Path,
+    output_root: &'a Path,
+}
+
 fn compile_library_source(
-    request: &CoreutilsInventoryRequest<'_>,
-    compiler: &Path,
-    source_root: &Path,
+    context: &CoreutilsBuildContext<'_>,
     source_name: &str,
     object_name: &str,
     index: usize,
 ) -> Result<(), StagexCoreutilsError> {
-    let mut args = compiler_prefix(request.tinycc27_root)?;
+    let mut args = compiler_prefix(context.request.tinycc27_root)?;
     args.extend(COMMON_FLAGS.iter().map(|flag| (*flag).to_string()));
     args.extend([source_name.to_string(), "-o".to_string(), object_name.to_string()]);
     crate::stagex_mes_lib::run_bounded_process(
-        compiler,
+        context.compiler,
         &args,
-        source_root,
+        context.source_root,
         &BTreeMap::<String, String>::new(),
-        &request.scratch_dir.join(format!("coreutils-library-{index:02}.stderr.txt")),
+        &context.request.scratch_dir.join(format!("coreutils-library-{index:02}.stderr.txt")),
     )?;
-    validate_nonempty_file(&source_root.join(object_name), object_name)?;
+    validate_nonempty_file(&context.source_root.join(object_name), object_name)?;
     assert!(source_name.starts_with("lib/"));
     assert!(object_name.ends_with(".o"));
     Ok(())
@@ -777,16 +726,13 @@ fn archive_library(
 }
 
 fn link_utility(
-    request: &CoreutilsInventoryRequest<'_>,
-    compiler: &Path,
-    source_root: &Path,
-    output_root: &Path,
+    context: &CoreutilsBuildContext<'_>,
     utility: &UtilitySpec,
     index: usize,
 ) -> Result<(), StagexCoreutilsError> {
-    let output = output_root.join(utility.name);
-    let objects = compile_utility_sources(request, compiler, source_root, utility, index)?;
-    let libdir = request.tinycc27_root.join("lib/mes");
+    let output = context.output_root.join(utility.name);
+    let objects = compile_utility_sources(context.request, context.compiler, context.source_root, utility, index)?;
+    let libdir = context.request.tinycc27_root.join("lib/mes");
     let runtime = libdir.join("tcc");
     let mut args = vec![
         "-static".to_string(),
@@ -794,7 +740,7 @@ fn link_utility(
         "-B".to_string(),
         crate::stagex_mes_lib::utf8_absolute(&runtime, "TinyCC runtime")?.to_string(),
     ];
-    args.extend(compiler_prefix(request.tinycc27_root)?);
+    args.extend(compiler_prefix(context.request.tinycc27_root)?);
     args.extend(LINK_FLAGS.iter().map(|flag| (*flag).to_string()));
     args.extend([
         "-o".to_string(),
@@ -809,11 +755,11 @@ fn link_utility(
         crate::stagex_mes_lib::utf8_absolute(&runtime.join("libtcc1.a"), "TinyCC libtcc1")?.to_string(),
     ]);
     crate::stagex_mes_lib::run_bounded_process(
-        compiler,
+        context.compiler,
         &args,
-        source_root,
+        context.source_root,
         &BTreeMap::<String, String>::new(),
-        &request.scratch_dir.join(format!("coreutils-link-{index:02}-{}.stderr.txt", utility.name)),
+        &context.request.scratch_dir.join(format!("coreutils-link-{index:02}-{}.stderr.txt", utility.name)),
     )?;
     crate::stagex_tinycc::set_owner_executable(&output)?;
     validate_nonempty_file(&output, utility.name)?;
@@ -885,11 +831,12 @@ fn run_coreutils_smokes(
             &request.scratch_dir.join(format!("coreutils-smoke-{index:02}-{name}.stderr.txt")),
         )?;
     }
-    require_expected_process_failure(
+    crate::stagex_common::require_expected_process_failure(
         &output_root.join("cp"),
         &["smoke/missing", "smoke/dir/rejected"],
         source_root,
         &request.scratch_dir.join("coreutils-negative-cp.stderr.txt"),
+        "coreutils cp accepted a missing source",
     )?;
     let output = fs::read(smoke_root.join("dir/output"))
         .map_err(|error| StagexCoreutilsError::Materialization(format!("reading coreutils smoke output: {error}")))?;
@@ -898,36 +845,9 @@ fn run_coreutils_smokes(
             "coreutils positive or negative smoke observation mismatch".to_string(),
         ));
     }
-    assert_eq!(commands.len() + 1, usize::try_from(COREUTILS_SMOKE_COMMAND_COUNT).unwrap());
+    assert_eq!(u32::try_from(commands.len() + 1), Ok(COREUTILS_SMOKE_COMMAND_COUNT));
     assert_eq!(output, COREUTILS_SMOKE_INPUT);
     Ok(())
-}
-
-fn require_expected_process_failure(
-    executable: &Path,
-    args: &[&str],
-    current_dir: &Path,
-    stderr_path: &Path,
-) -> Result<(), StagexCoreutilsError> {
-    match crate::stagex_mes_lib::run_bounded_process(
-        executable,
-        args,
-        current_dir,
-        &BTreeMap::<String, String>::new(),
-        stderr_path,
-    ) {
-        Err(crate::stagex_mes_lib::MesLibraryPlanError::ProcessFailure {
-            exit_code: Some(exit_code),
-            stderr,
-            ..
-        }) if exit_code != 0 && !stderr.trim().is_empty() => {
-            assert_ne!(exit_code, 0);
-            assert!(!stderr.trim().is_empty());
-            Ok(())
-        }
-        Ok(()) => Err(StagexCoreutilsError::Materialization("coreutils cp accepted a missing source".to_string())),
-        Err(error) => Err(StagexCoreutilsError::Runtime(error)),
-    }
 }
 
 fn collect_outputs(source_root: &Path, output_root: &Path) -> Result<Vec<CoreutilsOutputReport>, StagexCoreutilsError> {
@@ -961,55 +881,19 @@ fn push_output(
 }
 
 fn validate_expected_outputs(outputs: &[CoreutilsOutputReport]) -> Result<(), StagexCoreutilsError> {
-    if outputs.len() != COREUTILS_EXPECTED_OUTPUTS.len() {
-        return Err(StagexCoreutilsError::Materialization(format!(
-            "coreutils output count mismatch: expected {}, observed {}",
-            COREUTILS_EXPECTED_OUTPUTS.len(),
-            outputs.len()
-        )));
-    }
-    let mut mismatches = Vec::new();
-    for expected in COREUTILS_EXPECTED_OUTPUTS {
-        let observed = outputs.iter().find(|output| output.artifact_id == expected.artifact_id).ok_or_else(|| {
-            StagexCoreutilsError::Materialization(format!("coreutils output {} is missing", expected.artifact_id))
-        })?;
-        if observed.digest_blake3 != expected.digest_blake3 {
-            mismatches.push(format!("{}={}", expected.artifact_id, observed.digest_blake3));
-        }
-    }
-    if !mismatches.is_empty() {
-        return Err(StagexCoreutilsError::Materialization(format!(
-            "coreutils output BLAKE3 mismatches: {}",
-            mismatches.join(",")
-        )));
-    }
-    assert_eq!(outputs.len(), COREUTILS_EXPECTED_OUTPUTS.len());
-    assert!(outputs.iter().all(|output| output.digest_blake3.len() == blake3::OUT_LEN * 2));
-    Ok(())
-}
-
-fn find_source_record(records: &[SourceRecord]) -> Result<&SourceRecord, StagexCoreutilsError> {
-    records
-        .iter()
-        .find(|record| record.metadata.get(SOURCE_RECORD_NAME_KEY).map(String::as_str) == Some(COREUTILS_RECORD_NAME))
-        .ok_or(StagexCoreutilsError::SourceRecordNotFound)
+    crate::stagex_common::validate_expected_outputs(
+        outputs,
+        &COREUTILS_EXPECTED_OUTPUTS,
+        crate::stagex_common::ExpectedOutputsValidationSpec::collect_missing_immediate(
+            "coreutils",
+            crate::stagex_common::OutputCountCheck::LabelPrefix,
+            crate::stagex_common::MissingOutputStyle::OutputIsMissing,
+        ),
+    )
 }
 
 fn validate_source_record(record: &SourceRecord) -> Result<(), StagexCoreutilsError> {
-    if record.kind != SourceRecordKind::FixedUrl || record.content_blake3 != COREUTILS_SOURCE_CONTENT_BLAKE3 {
-        return Err(StagexCoreutilsError::Materialization(format!(
-            "coreutils source record {} has substituted kind or content identity",
-            record.identity
-        )));
-    }
-    if record.files.len() != 1 || record.files.iter().any(|entry| entry.file_type != SourceFileType::Regular) {
-        return Err(StagexCoreutilsError::Materialization(
-            "coreutils source record must contain exactly one archive payload".to_string(),
-        ));
-    }
-    assert_eq!(record.kind, SourceRecordKind::FixedUrl);
-    assert_eq!(record.content_blake3, COREUTILS_SOURCE_CONTENT_BLAKE3);
-    Ok(())
+    crate::stagex_common::validate_fixed_url_archive_record(record, COREUTILS_SOURCE_CONTENT_BLAKE3, "coreutils")
 }
 
 fn configured_source_digest_blake3() -> String {
@@ -1069,7 +953,7 @@ fn blake3_file_hex(path: &Path, label: &str) -> Result<String, StagexCoreutilsEr
     }
     let bytes =
         fs::read(path).map_err(|error| StagexCoreutilsError::Materialization(format!("reading {label}: {error}")))?;
-    assert_eq!(u64::try_from(bytes.len()).unwrap(), metadata.len());
+    assert_eq!(u64::try_from(bytes.len()), Ok(metadata.len()));
     assert!(!bytes.is_empty());
     Ok(blake3::hash(&bytes).to_hex().to_string())
 }
@@ -1090,6 +974,8 @@ fn validate_nonempty_file(path: &Path, label: &str) -> Result<(), StagexCoreutil
 
 #[cfg(test)]
 mod tests {
+    use std::path::PathBuf;
+
     use super::*;
 
     const RETAINED_SOURCE_BUNDLE_ENV: &str = "MANTLE_STAGE_X_SOURCE_BUNDLE";
@@ -1135,7 +1021,7 @@ mod tests {
                 symlink_target: None,
                 chunk_index: None,
                 chunk_count: None,
-                blake3: "a".repeat(blake3::OUT_LEN * 2),
+                blake3: crunch_store::Blake3Hex::from_bytes(&[0xaa; 32]),
             }],
             store_path_attestation: None,
         };

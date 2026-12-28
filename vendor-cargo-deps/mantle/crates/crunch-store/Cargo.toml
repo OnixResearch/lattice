@@ -16,11 +16,16 @@ async-trait = "0.1"
 casita = { git = "https://github.com/cachix/casita", rev = "90404fcb1cfb3d83f2233715448dfefe913f5fd1", default-features = false, features = ["native", "experimental"] }
 crunch-action-result-core = { path = "../crunch-action-result-core" }
 crunch-attestation = { path = "../crunch-attestation" }
+crunch-attestation-core = { path = "../crunch-attestation-core" }
 crunch-composition-core = { path = "../crunch-composition-core" }
+crunch-delta-core = { path = "../crunch-delta-core" }
 crunch-gc-core = { path = "../crunch-gc-core" }
 crunch-nar = { path = "../crunch-nar" }
 crunch-overlay-core = { path = "../crunch-overlay-core" }
 crunch-repair-core = { path = "../crunch-repair-core" }
+mantle-build-contract = { path = "../mantle-build-contract" }
+mantle-platform = { path = "../mantle-platform" }
+mantle-store-contract = { workspace = true }
 ed25519-dalek = "2.1.1"
 md-5 = "0.10.6"
 nix-compat = { path = "../../vendor/nix-compat", features = ["serde", "wire"] }
@@ -29,9 +34,10 @@ sha2 = "0.10.8"
 snix-build = { path = "../../vendor/snix-build" }
 snix-castore = { path = "../../vendor/snix-castore" }
 snix-store = { path = "../../vendor/snix-store" }
-blake3 = "=1.8.5"
+blake3 = { version = "=1.8.5", features = ["rayon", "mmap"] }
 data-encoding = "2.6"
 postcard = { version = "1", default-features = false, features = ["use-std"] }
+prost = "0.14"
 digest = "=0.10.7"
 futures = "0.3"
 fs2 = "0.4"
@@ -42,12 +48,22 @@ serde_json = "1.0"
 thiserror = "2.0"
 reqwest = { version = "0.13.1", default-features = true, features = ["json", "stream"] }
 tokio = { version = "1", features = ["fs", "rt"] }
+tokio-stream = { version = "0.1", features = ["net"] }
 tokio-util = { version = "0.7", features = ["io"] }
+tonic = "0.14"
+tonic-prost = "0.14"
 tar = "0.4"
 tempfile = "3"
 tracing = "0.1"
 url = "2"
 zstd = "0.13"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+fuse-backend-rs = { path = "../../vendor/fuse-backend-rs" }
+libc = "0.2"
+
+[build-dependencies]
+tonic-prost-build = "0.14"
 
 [dev-dependencies]
 bzip2 = "0.6"
@@ -58,6 +74,5 @@ parking_lot = "0.12"
 pretty_assertions = "1.0"
 proptest = "1.11"
 tokio = { version = "1", features = ["full"] }
-tokio-stream = "0.1"
 xz2 = "0.1"
 

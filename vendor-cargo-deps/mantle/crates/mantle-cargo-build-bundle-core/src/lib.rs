@@ -1,11 +1,7 @@
+#![forbid(unsafe_code)]
 #![no_std]
 #![feature(register_tool)]
 #![register_tool(tigerstyle)]
-// HARDENING-BACKLOG 2026-10-22: pre-existing tigerstyle findings in this file are
-// recorded in .cairn/archive/2026-10-22-schedule-tigerstyle-hardening-backlog/evidence/
-// tigerstyle-backlog-2026-10-22.log and scheduled for the standalone hardening
-// pass. Scoped to the lint categories present at recording time.
-#![allow(tigerstyle::ambiguous_params)]
 
 //! Cargo handoff identity and compatibility, without source, plan, or trust authority.
 extern crate alloc;
@@ -19,6 +15,7 @@ use alloc::vec::Vec;
 use mantle_rust_plan_core::NativeInputDeclaration;
 use mantle_rust_plan_core::ResolvedNativeInputs;
 use mantle_rust_plan_core::resolve_native_inputs;
+pub use mantle_store_contract::Blake3Hex;
 use serde::Deserialize;
 use serde::Serialize;
 pub mod application;
@@ -122,7 +119,7 @@ impl core::fmt::Display for BundleError {
 pub struct Artifact {
     /// Relative transport name, never a producer filesystem path.
     pub file: String,
-    pub blake3: String,
+    pub blake3: Blake3Hex,
     pub bytes: u64,
 }
 
@@ -349,7 +346,7 @@ fn validate_oracle_evidence(m: &Manifest) -> Result<(), BundleError> {
         "cargo-unit-bindings",
     ] {
         let artifact = m.provenance.evidence.get(name).ok_or(BundleError::OracleProvenanceMissing { name })?;
-        if m.provenance.oracle_inputs.get(name) != Some(&artifact.blake3) {
+        if m.provenance.oracle_inputs.get(name).map(String::as_str) != Some(artifact.blake3.as_str()) {
             return Err(BundleError::OracleInputIdentityMismatch);
         }
     }
@@ -705,7 +702,8 @@ fn require_covered(path: &str, m: &Manifest) -> Result<(), BundleError> {
     Ok(())
 }
 
-pub fn store_root<'a>(path: &'a str, prefix: &str) -> Result<&'a str, BundleError> {
+pub fn store_root(path: &str, prefix: impl AsRef<str>) -> Result<&str, BundleError> {
+    let prefix = prefix.as_ref();
     let tail = path
         .strip_prefix(prefix)
         .and_then(|tail| tail.strip_prefix('/'))

@@ -1,13 +1,3 @@
-// HARDENING-BACKLOG 2026-10-22: pre-existing tigerstyle findings in this file are
-// recorded in .cairn/archive/2026-10-22-schedule-tigerstyle-hardening-backlog/evidence/
-// tigerstyle-backlog-2026-10-22.log and scheduled for the standalone hardening
-// pass. Scoped to the lint categories present at recording time.
-//
-// The spawned-process deadline is a real scheduling decision: the caller passes
-// the timeout and this shell boundary reads the clock to enforce it, so the
-// clock read cannot be replaced by an injected time source without changing
-// the timeout, cancellation and teardown behaviour of a spawned test.
-#![allow(tigerstyle::ambient_clock, tigerstyle::contradictory_time)]
 #![feature(register_tool)]
 #![register_tool(tigerstyle)]
 //! Std adapter for a libtest derivation builder. Not a sandbox or store authority.
@@ -220,13 +210,20 @@ fn expected_attempt_count(selected: &[String], invocation: &Invocation) -> Resul
 }
 fn check_attempt_completeness(result_document: &Report, expected: usize) -> Result<()> {
     let attempt_count = result_document.attempts.len();
-    let is_complete = attempt_count == expected;
-    let is_cancelled = result_document.outcome == Outcome::Cancelled;
-    let is_failure_absent = result_document.collection_failure.is_none();
-    let is_partial_allowed = is_cancelled || is_failure_absent;
-    if attempt_count > expected || (!is_complete && !is_partial_allowed) {
+    if attempt_count > expected {
         return Err("test-result-incomplete".into());
     }
+    let is_complete = attempt_count == expected;
+    let is_cancelled = result_document.outcome == Outcome::Cancelled;
+    let is_collection_failed = result_document.collection_failure.is_some();
+    let is_empty_collection_failure = is_collection_failed && attempt_count == 0;
+    let is_partial_allowed = is_cancelled || is_empty_collection_failure;
+    let is_attempt_count_valid = is_complete || is_partial_allowed;
+    if !is_attempt_count_valid {
+        return Err("test-result-incomplete".into());
+    }
+    debug_assert!(attempt_count <= expected);
+    debug_assert!(is_attempt_count_valid);
     Ok(())
 }
 fn check_attempt_order(result_document: &Report, selected: &[String]) -> Result<()> {
@@ -351,7 +348,8 @@ impl Runner {
         let stdout = OpenOptions::new().create_new(true).write(true).open(&stdout_path).map_err(err)?;
         let stderr = OpenOptions::new().create_new(true).write(true).open(&stderr_path).map_err(err)?;
         command.stdin(Stdio::null()).stdout(stdout).stderr(stderr);
-        let deadline = Instant::now().checked_add(Duration::from_millis(timeout_ms)).ok_or("test-deadline-overflow")?;
+        let started = Instant::now();
+        let timeout = Duration::from_millis(timeout_ms);
         let child = command.spawn().map_err(err)?;
         let mut owned = OwnedChild(child, false);
         // The deadline bounds the poll count; one extra poll observes the exit status.
@@ -362,7 +360,7 @@ impl Runner {
                 decision = Some((None, Some(Outcome::Cancelled)));
                 break;
             }
-            if Instant::now() >= deadline {
+            if started.elapsed() >= timeout {
                 decision = Some((None, Some(Outcome::Timeout)));
                 break;
             }
@@ -402,7 +400,8 @@ impl OwnedChild {
             return Err("test-process-group-kill".into());
         }
         self.0.wait().map_err(err)?;
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let teardown_started = Instant::now();
+        let teardown_timeout = Duration::from_secs(5);
         let mut is_reaped = false;
         for _ in 0..TEARDOWN_POLL_LIMIT {
             let reaped = unsafe { libc::waitpid(-pid, std::ptr::null_mut(), libc::WNOHANG) };
@@ -413,7 +412,7 @@ impl OwnedChild {
                 }
                 return Err("test-descendant-reap".into());
             }
-            if Instant::now() >= deadline {
+            if teardown_started.elapsed() >= teardown_timeout {
                 return Err("test-descendant-teardown-deadline".into());
             }
             if reaped == 0 {
@@ -549,8 +548,8 @@ impl TestPort for Runner {
             cohort: target.cohort.clone(),
             source_root: coverage.source_root.clone(),
             source_blake3: coverage.source_blake3.clone(),
-            profdata_blake3: coverage.profdata.blake3.clone(),
-            cov_blake3: coverage.cov.blake3.clone(),
+            profdata_blake3: coverage.profdata.blake3.as_str().to_owned(),
+            cov_blake3: coverage.cov.blake3.as_str().to_owned(),
             export_blake3: blake3::hash(capture.stdout.as_bytes()).to_hex().to_string(),
             covered_lines,
             total_lines,

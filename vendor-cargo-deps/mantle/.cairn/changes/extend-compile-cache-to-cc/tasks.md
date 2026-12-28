@@ -1,9 +1,10 @@
 # Tasks: Extend the compile cache to C and C++ builders
 
-Source implementation and selected native runtime fixtures are present. Checked
-tasks identify delivered source and fixtures, not a representative bootstrap
-rebuild, protected-exec audit, performance result, or final gate. The retained
-`evidence/gates-2026-09-10.md` is proposal-stage evidence only.
+Source implementation and selected native cache/protected-inventory fixtures
+are present. Checked tasks identify delivered source and bounded fixtures, not
+a representative bootstrap rebuild, production protected-build integration,
+performance result, or final gate. `evidence/gates-2026-09-10.md` remains
+proposal-stage evidence only.
 
 The scoped native runtime retry passed with the retained immutable driver and
 daemon: 20 cache cases, real C/C++ compilation, FIFO-gated contention,
@@ -14,6 +15,56 @@ This does not close protected-bootstrap integration or T3.2/T4.2's chain and
 cache-off fixed-point obligations. Repeat with `scripts/prove-cc-cache-slots.py`
 and fresh private roots; compile-cache maintainers own this rail.
 
+The 2026-10-27 proof-runner continuation closes an inherited-environment gap in
+`prove-self-hosting.sh` and `prove-real-release-determinism.sh`. Native checks
+reproduce cache bindings passing the original self-hosting preflight, then
+observe 32 refusals before attempt creation, clean/near-prefix preflight
+success, and cache-exclusion reporting after the fix. The real-release clean
+control still requires a content-bound toolchain archive; no release or
+self-hosting proof runs. Exact captures and earlier harness blockers are in
+`evidence/proof-exclusion-2026-10-27.json`. The strict receipt/transcript source
+continuation completes T3.3: direct Cargo-free admission rejects inherited
+authority before creating an attempt, proof reports persist the excluded mode,
+and public receipt consumers reject cache-only rebuild citations. Focused
+regressions and a native first-stage compile with an explicitly refused second
+build are bounded observations, not an admitted proof. Representative-chain
+identity/timing, the cache-off fixed point, and an owner-admitted cold
+source-built cohort remain unaccepted. Compile-cache and proof-admission
+maintainers own these report/guard surfaces and their regression rails.
+
+The declared-driver continuation completes T2.2. The final frozen-subject run
+observes real protected C/C++ compilation, space-bearing argument forwarding
+matching the direct compiler's streams/status, and an identical-object cache
+hit without a compiler execution. Four controls deny the undeclared driver or
+compiler and their wrong-digest variants. Exact 1 MiB inventory input is
+accepted; oversized and malformed inputs fail before audit creation.
+`evidence/protected-driver-2026-10-27.json` retains the selected checks, raw
+audits/streams, source and executable identities, and failed predecessors.
+The inventoried BusyBox seed constructs the exact child environment with
+`env -i`; driver admission still rejects undeclared bindings such as bwrap's
+implicit `PWD`. Compile-cache and protected-exec maintainers own this rail.
+
+The T3.1 continuation passes the production endpoint/inventory seam. Pueue 124
+observes seven real `mantle build` cases over the frozen binaries: plain and
+protected cold builds, an object hit that executes no compiler or helper, an
+absent-daemon fallback, and undeclared-driver, wrong-compiler-digest, and
+output-overlapping-audit refusals. Cold, warm, absent-daemon, and plain runs
+retain one derivation key, logical output path, object BLAKE3, object mode, and
+recipe identity. Every protected case records `proof_evidence: false`.
+
+The predecessor run exposed a supervisor defect: it opened the guest
+executable through `/proc/<pid>/root`, discarded the handle, then hashed the
+reported pathname in the supervisor namespace. A guest-only driver therefore
+failed with ENOENT. The supervisor now hashes the retained file for policy and
+diagnostic reads; the regression pairs guest-byte admission with refusal of
+different host bytes at the same pathname. Binaries share the library
+supervisor instead of compiling a second private copy. Exact captures, frozen
+artifact identities, and failed predecessors are in
+`evidence/protected-build-shell-2026-10-27.json`.
+
+This closes T3.1 only. T3.2/T4.2's representative chain and cache-off fixed
+point, T4.3's full Nix-check execution, and T4.4's specs/archive remain open.
+
 ## Phase 1: Baseline and contract
 
 - [ ] [serial] T1.1 Create an isolated worktree from current `origin/main`. Record the current cache seam (`crunch-rust-cache`, `crunch-rustc-wrapper`, daemon, strict lanes), a timed uncached baseline of one representative bootstrap chain rebuild, and focused test output. r[mantle.cc_compile_cache.proof_exclusion]
@@ -23,16 +74,16 @@ and fresh private roots; compile-cache maintainers own this rail.
 ## Phase 2: Core and driver
 
 - [x] [serial] T2.1 Implement pure key normalization, manifest comparison, and typed admission decisions in a new core module beside `crunch-rust-cache-core`. r[mantle.cc_compile_cache.content_keyed_identity]
-- [ ] [serial] T2.2 Implement the driver seam with forward-unchanged behavior for unclassifiable invocations and protected-inventory compatibility. r[mantle.cc_compile_cache.driver_boundary]
+- [x] [serial] T2.2 Implement the driver seam with forward-unchanged behavior for unclassifiable invocations and protected-inventory compatibility. r[mantle.cc_compile_cache.driver_boundary]
 - [x] [serial] T2.3 Extend the daemon with compile-object serving and depfile manifest storage. r[mantle.cc_compile_cache.content_keyed_identity]
 - [x] [parallel] T2.4 Add positive fixtures: identical-content hit, rebuilt-identical dependency hit, forward-unchanged receipt. r[mantle.cc_compile_cache.content_keyed_identity] r[mantle.cc_compile_cache.driver_boundary]
 - [x] [parallel] T2.5 Add negative fixtures: changed source, argument, tool, or manifest input misses; unknown-manifest failure replay refusal; daemon-unavailable degradation. r[mantle.cc_compile_cache.content_keyed_identity] r[mantle.cc_compile_cache.non_input_cache_boundary]
 
 ## Phase 3: Build integration and proof lanes
 
-- [ ] [serial] T3.1 Wire execution-time endpoint mapping into the build shell for protected bootstrap builds without derivation input changes. r[mantle.cc_compile_cache.non_input_cache_boundary]
+- [x] [serial] T3.1 Wire execution-time endpoint mapping into the build shell for protected bootstrap builds without derivation input changes. r[mantle.cc_compile_cache.non_input_cache_boundary]
 - [ ] [serial] T3.2 Prove byte-identical outputs with cache on and off on the representative chain rebuild, with disposition records. r[mantle.cc_compile_cache.non_input_cache_boundary]
-- [ ] [serial] T3.3 Extend strict evidence lanes to reject cache receipts as rebuild evidence and record cache mode in proof transcripts. r[mantle.cc_compile_cache.proof_exclusion]
+- [x] [serial] T3.3 Extend strict evidence lanes to reject cache receipts as rebuild evidence and record cache mode in proof transcripts. r[mantle.cc_compile_cache.proof_exclusion]
 - [x] [serial] T3.4 Implement bounded probe-result and failure caching with per-read dispositions. r[mantle.cc_compile_cache.probe_and_failure_cache]
 
 ## Phase 4: Verification

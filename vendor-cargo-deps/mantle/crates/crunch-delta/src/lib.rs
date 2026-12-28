@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 #![feature(register_tool)]
 #![register_tool(tigerstyle)]
 
@@ -5,22 +6,44 @@
 //! This crate still owns manifest probing, substitution orchestration, and
 //! runtime/store/network conversion while the no-std core crate grows under it.
 
-#[allow(tigerstyle::platform_dependent_cast)] // fixture code: all values are known-bounded fixture constants
-#[allow(tigerstyle::raw_arithmetic_overflow)] // fixture wire-size calculations with known-valid ordering
-#[allow(tigerstyle::no_panic)] // fixture construction panics on programmer error
-#[allow(tigerstyle::no_unwrap)] // fixture construction with hardcoded valid values
-#[allow(tigerstyle::no_recursion)] // fixture tree walks: bounded by fixture tree depth
-#[allow(tigerstyle::ambiguous_params)] // fixture functions: param names are descriptive
+pub mod fastcdc;
 mod fixtures;
-#[allow(tigerstyle::no_recursion)] // tree-walking traversals bounded by castore node depth
-#[allow(tigerstyle::no_unwrap)] // fixture seed construction with hardcoded valid values
 mod manifest;
 mod model;
 mod negotiation;
 mod planner;
-#[allow(tigerstyle::no_recursion)] // tree-walking traversals bounded by castore node depth
+pub mod store_transfer;
+pub mod streaming_sync;
 mod substitution;
 
+pub use crunch_delta_core::ChunkDeltaPlan;
+pub use crunch_delta_core::ChunkDeltaStats;
+pub use crunch_delta_core::ChunkDeltaStep;
+pub use crunch_delta_core::ChunkDigestEntry;
+pub use crunch_delta_core::ChunkSpan;
+pub use crunch_delta_core::FastCdcChunk;
+pub use crunch_delta_core::FastCdcChunkSource;
+pub use crunch_delta_core::FastCdcConfig;
+pub use crunch_delta_core::FastCdcConfigError;
+pub use crunch_delta_core::FastCdcDeltaVerifier;
+pub use crunch_delta_core::FastCdcRecipe;
+pub use crunch_delta_core::FastCdcVerifyError;
+pub use crunch_delta_core::MissingChunkPlan;
+pub use crunch_delta_core::MissingChunkSpec;
+pub use crunch_delta_core::VerifiedFastCdcDelta;
+pub use crunch_delta_core::chunk_bytes_fastcdc;
+pub use crunch_delta_core::find_fastcdc_cut_point;
+pub use crunch_delta_core::plan_chunk_delta;
+pub use crunch_delta_core::plan_missing_chunks;
+pub use crunch_delta_core::verify_and_reconstruct_fastcdc_delta;
+pub use fastcdc::ChunkRecipeEntry;
+pub use fastcdc::DeltaVerifyError;
+pub use fastcdc::FastCdcChunker;
+pub use fastcdc::TransmittedChunk;
+pub use fastcdc::VerifiedChunkDelta;
+pub use fastcdc::chunk_and_diff_bytes;
+pub use fastcdc::compute_chunk_merkle_root;
+pub use fastcdc::reconstruct_and_verify;
 pub use fixtures::BenchCase;
 pub use fixtures::BenchSuite;
 pub use fixtures::ReceiverFrontierSummary;
@@ -55,6 +78,31 @@ pub use negotiation::chunk_profile_wire_v1;
 pub use negotiation::negotiate_protocol;
 pub use planner::PlanError;
 pub use planner::plan_transfer;
+pub use store_transfer::FastCdcStoreTransfer;
+pub use store_transfer::MAX_STORE_DELTA_PAYLOAD_BYTES;
+pub use store_transfer::StoreBlobDeltaPlanRequest;
+pub use store_transfer::StoreDeltaTransferEnvelope;
+pub use store_transfer::StoreDeltaTransferError;
+pub use store_transfer::StoreDeltaTransferRequest;
+pub use store_transfer::StoreDeltaTransferResult;
+pub use store_transfer::StoreDeltaTransferTelemetry;
+pub use store_transfer::apply_store_delta_transfer;
+pub use store_transfer::plan_store_delta_transfer;
+pub use streaming_sync::BasisChunkSpan;
+pub use streaming_sync::DEFAULT_MAX_BATCH_BUFFER_BYTES;
+pub use streaming_sync::DEFAULT_PIPELINE_BATCH_CHUNKS;
+pub use streaming_sync::FileWireChunkSource;
+pub use streaming_sync::InMemoryWireChunkSource;
+pub use streaming_sync::MAX_PIPELINE_BATCH_CHUNKS;
+pub use streaming_sync::StreamingDeltaSyncOutcome;
+pub use streaming_sync::StreamingDeltaSyncRequest;
+pub use streaming_sync::StreamingFileIndex;
+pub use streaming_sync::StreamingSyncConfig;
+pub use streaming_sync::StreamingSyncError;
+pub use streaming_sync::WireChunkBatchSource;
+pub use streaming_sync::WireChunkFrame;
+pub use streaming_sync::index_file_fastcdc_streaming;
+pub use streaming_sync::sync_file_delta_streaming;
 pub use substitution::ContentCatalog;
 pub use substitution::DeltaAcceptanceMode;
 pub use substitution::DeltaCandidateResponse;

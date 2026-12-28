@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 #![no_std]
 #![feature(register_tool)]
 #![register_tool(tigerstyle)]
@@ -24,6 +25,7 @@ mod generated;
 mod manifest;
 mod model;
 mod report;
+pub mod unikernel_npkg_seam;
 mod virtualization;
 
 pub use admission::AOT_ADMISSION_SCHEMA;
@@ -52,6 +54,7 @@ pub use bundle::MATERIALIZATION_BUNDLE_SCHEMA;
 pub use bundle::MaterializationBundle;
 pub use bundle::MaterializationBundleRequest;
 pub use bundle::MaterializationBundleResult;
+pub use bundle::RuntimeValidation;
 pub use bundle::StageReceiptReference;
 pub use bundle::build_materialization_bundle;
 pub use bundle::verify_materialization_bundle;
@@ -150,6 +153,7 @@ pub use report::StageReportNode;
 pub use report::build_component_report;
 pub use report::stage_report_identity;
 pub use report::verify_component_report;
+pub use virtualization::ObservedImport;
 pub use virtualization::RemainingImportValidation;
 pub use virtualization::VIRTUALIZATION_PLAN_SCHEMA;
 pub use virtualization::VirtualizationAction;
@@ -158,6 +162,7 @@ pub use virtualization::VirtualizationPlan;
 pub use virtualization::VirtualizationPlanResult;
 pub use virtualization::WASI_SUBSYSTEM_COUNT;
 pub use virtualization::plan_virtualization;
+pub use virtualization::requires_wasi_virtualization;
 pub use virtualization::validate_remaining_imports;
 
 #[cfg(test)]

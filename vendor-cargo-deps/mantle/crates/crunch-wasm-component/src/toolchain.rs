@@ -193,12 +193,61 @@ fn verify_octet_identity(root: &Path, manifest: &ToolchainManifest) -> Result<()
     if octet.wasm_tools_cohort_identity_blake3 != expected_cohort {
         return Err(octet_identity_drift());
     }
+    verify_octet_profiles(octet)?;
     let config_path = root.join(&octet.config_path);
     if hash_file_bounded(&config_path)? != octet.config_digest_blake3 {
         return Err(Error::Invalid("Octet Wasm artifact profile configuration digest drifted".to_string()));
     }
     debug_assert_eq!(octet.source_revision.len(), OCTET_SOURCE_REVISION.len());
     debug_assert_eq!(octet.profile_id, OCTET_PROFILE_ID);
+    Ok(())
+}
+// r[impl mantle.wasm_component.profile_selection]
+// r[impl mantle.wasm_component.effects_cohort]
+fn verify_octet_profiles(octet: &crate::model::OctetRailIdentity) -> Result<(), Error> {
+    let expected = [
+        OCTET_PROFILE_ID,
+        crate::model::OCTET_MOLTEN_PROFILE_ID,
+        crate::model::OCTET_MOLTEN_EFFECTS_PROFILE_ID,
+        crate::model::OCTET_WRPC_REFERENCE_PROFILE_ID,
+        crate::model::OCTET_WRPC_TELEMETRY_PROFILE_ID,
+    ];
+    if octet.profiles.len() != expected.len() {
+        return Err(Error::Invalid(
+            "Octet toolchain must declare exactly the five pinned artifact profiles".to_string(),
+        ));
+    }
+    for (index, profile) in octet.profiles.iter().enumerate() {
+        if !expected.contains(&profile.profile_id.as_str()) {
+            return Err(Error::Invalid("Octet toolchain declares an unknown artifact profile".to_string()));
+        }
+        let expected_identity = match profile.profile_id.as_str() {
+            OCTET_PROFILE_ID => OCTET_PROFILE_IDENTITY_BLAKE3,
+            crate::model::OCTET_MOLTEN_PROFILE_ID => crate::model::OCTET_MOLTEN_PROFILE_IDENTITY_BLAKE3,
+            crate::model::OCTET_MOLTEN_EFFECTS_PROFILE_ID => crate::model::OCTET_MOLTEN_EFFECTS_PROFILE_IDENTITY_BLAKE3,
+            crate::model::OCTET_WRPC_REFERENCE_PROFILE_ID => crate::model::OCTET_WRPC_REFERENCE_PROFILE_IDENTITY_BLAKE3,
+            crate::model::OCTET_WRPC_TELEMETRY_PROFILE_ID => crate::model::OCTET_WRPC_TELEMETRY_PROFILE_IDENTITY_BLAKE3,
+            _ => return Err(octet_identity_drift()),
+        };
+        if profile.profile_identity_blake3 != pinned_identity(expected_identity, OctetPinnedRole::Profile)? {
+            return Err(Error::Invalid("Octet selectable artifact profile identity drifted".to_string()));
+        }
+        if octet.profiles[..index].iter().any(|previous| {
+            previous.profile_id == profile.profile_id
+                || previous.profile_identity_blake3 == profile.profile_identity_blake3
+        }) {
+            return Err(Error::Invalid(
+                "Octet toolchain declares duplicate artifact profiles or identities".to_string(),
+            ));
+        }
+    }
+    if !octet.profiles.iter().any(|profile| {
+        profile.profile_id == octet.profile_id && profile.profile_identity_blake3 == octet.profile_identity_blake3
+    }) {
+        return Err(Error::Invalid("Octet toolchain default artifact profile identity drifted".to_string()));
+    }
+    debug_assert_eq!(octet.profiles.len(), expected.len());
+    debug_assert!(expected.iter().all(|name| octet.profiles.iter().any(|profile| profile.profile_id == *name)));
     Ok(())
 }
 

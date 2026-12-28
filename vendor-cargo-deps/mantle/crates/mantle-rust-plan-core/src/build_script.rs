@@ -142,11 +142,20 @@ impl fmt::Display for BuildScriptDirectiveError {
     }
 }
 
-#[allow(tigerstyle::ambiguous_params)] // directive name vs failure reason: distinct fields
-fn unsupported(line: u32, directive: &str, reason: &str) -> BuildScriptDirectiveError {
+struct DirectiveName<'a>(&'a str);
+
+struct DirectiveEntry<'a> {
+    key: &'a str,
+    value: &'a str,
+    line: u32,
+}
+
+struct OptionPrefix<'a>(&'a str);
+
+fn unsupported(line: u32, directive: DirectiveName<'_>, reason: &str) -> BuildScriptDirectiveError {
     BuildScriptDirectiveError::Unsupported {
         line,
-        directive: directive.to_string(),
+        directive: directive.0.to_string(),
         reason: reason.to_string(),
     }
 }
@@ -203,7 +212,7 @@ fn apply_directive(
     line: u32,
 ) -> Result<(), BuildScriptDirectiveError> {
     let Some((key, raw_value)) = payload.split_once('=') else {
-        return Err(unsupported(line, payload, "directive has no `=`"));
+        return Err(unsupported(line, DirectiveName(payload), "directive has no `=`"));
     };
     let value = raw_value.strip_suffix('\r').unwrap_or(raw_value);
     if value.len() > MAX_BUILD_SCRIPT_DIRECTIVE_BYTES {
@@ -211,7 +220,8 @@ fn apply_directive(
     }
     debug_assert!(line > 0);
     debug_assert!(!payload.is_empty());
-    if apply_compile_directive(directives, key, value, line)? {
+    let entry = DirectiveEntry { key, value, line };
+    if apply_compile_directive(directives, &entry)? {
         return Ok(());
     }
     match key {
@@ -225,53 +235,67 @@ fn apply_directive(
         "rerun-if-changed" | "rerun-if-env-changed" => directives.rerun.push(format!("{key}={value}")),
         "metadata" if syntax == Syntax::Current => {
             let Some((name, metadata)) = value.split_once('=') else {
-                return Err(unsupported(line, key, "metadata must be KEY=VALUE"));
+                return Err(unsupported(line, DirectiveName(key), "metadata must be KEY=VALUE"));
             };
-            push_metadata(directives, name, metadata, line)?;
+            push_metadata(directives, &DirectiveEntry {
+                key: name,
+                value: metadata,
+                line,
+            })?;
         }
-        _ if syntax == Syntax::Legacy && !is_reserved_legacy_key(key) => push_metadata(directives, key, value, line)?,
-        _ => return Err(unsupported(line, key, "directive is outside the supported set")),
+        _ if syntax == Syntax::Legacy && !is_reserved_legacy_key(key) => push_metadata(directives, &entry)?,
+        _ => return Err(unsupported(line, DirectiveName(key), "directive is outside the supported set")),
     }
     Ok(())
 }
 
 /// Directives that change the package's compilation. Returns whether `key` matched.
-#[allow(tigerstyle::ambiguous_params)] // directive key vs directive value: distinct grammar parts
 fn apply_compile_directive(
     directives: &mut BuildScriptDirectives,
-    key: &str,
-    value: &str,
-    line: u32,
+    entry: &DirectiveEntry<'_>,
 ) -> Result<bool, BuildScriptDirectiveError> {
+    let key = entry.key;
+    let value = entry.value;
+    let line = entry.line;
     debug_assert!(!key.contains('='));
     debug_assert!(value.len() <= MAX_BUILD_SCRIPT_DIRECTIVE_BYTES);
     match key {
-        "rustc-cfg" => push_scoped(directives, ArgScope::All, "--cfg=", require_value(line, key, value)?),
-        "rustc-check-cfg" => push_scoped(directives, ArgScope::All, "--check-cfg=", require_value(line, key, value)?),
+        "rustc-cfg" => push_scoped(
+            directives,
+            ArgScope::All,
+            OptionPrefix("--cfg="),
+            require_value(line, DirectiveName(key), value)?,
+        ),
+        "rustc-check-cfg" => push_scoped(
+            directives,
+            ArgScope::All,
+            OptionPrefix("--check-cfg="),
+            require_value(line, DirectiveName(key), value)?,
+        ),
         "rustc-env" => {
             let Some((name, env_value)) = value.split_once('=') else {
-                return Err(unsupported(line, key, "rustc-env must be KEY=VALUE"));
+                return Err(unsupported(line, DirectiveName(key), "rustc-env must be KEY=VALUE"));
             };
             if !is_env_name(name) {
-                return Err(unsupported(line, key, "rustc-env key must be an environment name"));
+                return Err(unsupported(line, DirectiveName(key), "rustc-env key must be an environment name"));
             }
             directives.env.push((name.to_string(), env_value.to_string()));
         }
         "rustc-link-lib" => push_link_lib(directives, value, line)?,
         "rustc-link-search" => push_link_search(directives, value, line)?,
         "rustc-flags" => push_rustc_flags(directives, value, line)?,
-        _ => return apply_link_arg_directive(directives, key, value, line),
+        _ => return apply_link_arg_directive(directives, entry),
     }
     Ok(true)
 }
 
-#[allow(tigerstyle::ambiguous_params)] // directive key vs directive value: distinct grammar parts
 fn apply_link_arg_directive(
     directives: &mut BuildScriptDirectives,
-    key: &str,
-    value: &str,
-    line: u32,
+    entry: &DirectiveEntry<'_>,
 ) -> Result<bool, BuildScriptDirectiveError> {
+    let key = entry.key;
+    let value = entry.value;
+    let line = entry.line;
     let scope = match key {
         "rustc-link-arg" => ArgScope::Link,
         "rustc-link-arg-bins" => ArgScope::Bins,
@@ -281,54 +305,59 @@ fn apply_link_arg_directive(
         "rustc-link-arg-benches" => ArgScope::Benches,
         "rustc-link-arg-bin" => {
             let Some((bin, flag)) = value.split_once('=') else {
-                return Err(unsupported(line, key, "rustc-link-arg-bin must be BIN=FLAG"));
+                return Err(unsupported(line, DirectiveName(key), "rustc-link-arg-bin must be BIN=FLAG"));
             };
             if !is_safe_token(bin) {
-                return Err(unsupported(line, key, "binary name must be a safe token"));
+                return Err(unsupported(line, DirectiveName(key), "binary name must be a safe token"));
             }
-            push_scoped(directives, ArgScope::Bin(bin.to_string()), "-Clink-arg=", require_value(line, key, flag)?);
+            push_scoped(
+                directives,
+                ArgScope::Bin(bin.to_string()),
+                OptionPrefix("-Clink-arg="),
+                require_value(line, DirectiveName(key), flag)?,
+            );
             return Ok(true);
         }
         _ => return Ok(false),
     };
     debug_assert!(key.starts_with("rustc-"));
     debug_assert!(scope != ArgScope::All);
-    push_scoped(directives, scope, "-Clink-arg=", require_value(line, key, value)?);
+    push_scoped(directives, scope, OptionPrefix("-Clink-arg="), require_value(line, DirectiveName(key), value)?);
     Ok(true)
 }
 
-#[allow(tigerstyle::ambiguous_params)] // directive key (diagnostic) vs directive value
-fn require_value<'a>(line: u32, key: &str, value: &'a str) -> Result<&'a str, BuildScriptDirectiveError> {
+fn require_value<'a>(line: u32, key: DirectiveName<'_>, value: &'a str) -> Result<&'a str, BuildScriptDirectiveError> {
     if value.is_empty() {
         return Err(unsupported(line, key, "directive value must not be empty"));
     }
     Ok(value)
 }
 
-#[allow(tigerstyle::ambiguous_params)] // rustc option prefix vs directive value: distinct domains
-fn push_scoped(directives: &mut BuildScriptDirectives, scope: ArgScope, prefix: &str, value: &str) {
-    debug_assert!(!prefix.is_empty());
+fn push_scoped(directives: &mut BuildScriptDirectives, scope: ArgScope, prefix: OptionPrefix<'_>, value: &str) {
+    debug_assert!(!prefix.0.is_empty());
     debug_assert!(!value.is_empty());
     directives.immediate_args.push(ScopedArg {
         scope,
-        arg: format!("{prefix}{value}"),
+        arg: format!("{}{value}", prefix.0),
     });
 }
 
-#[allow(tigerstyle::ambiguous_params)] // metadata key vs metadata value: distinct grammar parts
 fn push_metadata(
     directives: &mut BuildScriptDirectives,
-    key: &str,
-    value: &str,
-    line: u32,
+    entry: &DirectiveEntry<'_>,
 ) -> Result<(), BuildScriptDirectiveError> {
+    let key = entry.key;
     let is_key_valid =
         !key.is_empty() && key.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-');
     if !is_key_valid {
-        return Err(unsupported(line, key, "metadata key must be ASCII alphanumeric, `_`, or `-`"));
+        return Err(unsupported(
+            entry.line,
+            DirectiveName(key),
+            "metadata key must be ASCII alphanumeric, `_`, or `-`",
+        ));
     }
     debug_assert!(!key.contains('='));
-    directives.metadata.push((key.to_string(), value.to_string()));
+    directives.metadata.push((key.to_string(), entry.value.to_string()));
     Ok(())
 }
 
@@ -341,7 +370,7 @@ fn push_link_lib(
     value: &str,
     line: u32,
 ) -> Result<(), BuildScriptDirectiveError> {
-    let directive = "rustc-link-lib";
+    let directive = DirectiveName("rustc-link-lib");
     if value.is_empty() || value.chars().any(char::is_whitespace) {
         return Err(unsupported(line, directive, "link library must be a non-empty token"));
     }
@@ -362,7 +391,7 @@ fn push_link_lib(
         return Err(unsupported(line, directive, "link library name must be a safe token without renames"));
     }
     debug_assert!(!name.contains(':'));
-    push_scoped(directives, ArgScope::All, "-l", value);
+    push_scoped(directives, ArgScope::All, OptionPrefix("-l"), value);
     Ok(())
 }
 
@@ -371,7 +400,7 @@ fn push_link_search(
     value: &str,
     line: u32,
 ) -> Result<(), BuildScriptDirectiveError> {
-    let directive = "rustc-link-search";
+    let directive = DirectiveName("rustc-link-search");
     if value.is_empty() || value.chars().any(char::is_whitespace) {
         return Err(unsupported(line, directive, "link search path must be a non-empty token"));
     }
@@ -386,7 +415,7 @@ fn push_link_search(
         return Err(unsupported(line, directive, "link search path must be non-empty without parent traversal"));
     }
     debug_assert!(!path.is_empty());
-    push_scoped(directives, ArgScope::All, "-L", value);
+    push_scoped(directives, ArgScope::All, OptionPrefix("-L"), value);
     directives.transitive_args.push(format!("-L{value}"));
     Ok(())
 }
@@ -413,7 +442,7 @@ fn push_rustc_flags(
         match flag {
             "-l" => push_link_lib(directives, operand, line)?,
             "-L" => push_link_search(directives, operand, line)?,
-            _ => return Err(unsupported(line, "rustc-flags", "only -l and -L flags are supported")),
+            _ => return Err(unsupported(line, DirectiveName("rustc-flags"), "only -l and -L flags are supported")),
         }
     }
     debug_assert!(word_count <= value.len());
@@ -630,20 +659,17 @@ fn bounded_lines(file: &str) -> Result<Vec<&str>, BuildScriptDirectiveError> {
 /// Merge the `flags/links` files of a script's direct `links` dependencies into
 /// `DEP_*` environment entries. Within one file the last value wins; the same
 /// key from two dependencies is a `links` conflict.
-#[allow(tigerstyle::unbounded_collection_growth)] // BTree maps cannot reserve; MAX_LINKS_DEPENDENCIES bounds the files.
 pub fn merge_links_env(files: &[&str]) -> Result<BTreeMap<String, String>, BuildScriptDirectiveError> {
     if files.len() > MAX_LINKS_DEPENDENCIES {
         return Err(output_limit("links dependencies exceed 256"));
     }
     let mut merged = BTreeMap::new();
     for (index, file) in files.iter().enumerate() {
-        let mut own = BTreeMap::new();
-        for (key, value) in parse_flags_env(file)? {
-            if !key.starts_with("DEP_") {
-                return Err(output_limit("links file admits only DEP_* keys"));
-            }
-            own.insert(key, value);
+        let entries = parse_flags_env(file)?;
+        if entries.iter().any(|(key, _)| !key.starts_with("DEP_")) {
+            return Err(output_limit("links file admits only DEP_* keys"));
         }
+        let own = entries.into_iter().collect::<BTreeMap<_, _>>();
         for (key, value) in own {
             if merged.insert(key.clone(), value).is_some() {
                 return Err(BuildScriptDirectiveError::LinksConflict {
@@ -660,21 +686,22 @@ pub fn merge_links_env(files: &[&str]) -> Result<BTreeMap<String, String>, Build
 
 /// Two packages in one plan may not declare the same `links` key. Entries are
 /// `(package_id, links)`; one package listed twice (host and target) is allowed.
-#[allow(tigerstyle::unbounded_collection_growth)] // BTree maps cannot reserve; one entry per lowered build script.
 pub fn check_links_unique(entries: &[(&str, &str)]) -> Result<(), BuildScriptDirectiveError> {
-    let mut owners = BTreeMap::<&str, &str>::new();
+    let mut sorted = Vec::with_capacity(entries.len());
     for &(package, links) in entries {
-        if let Some(owner) = owners.insert(links, package)
-            && owner != package
-        {
+        sorted.push((links, package));
+    }
+    sorted.sort_unstable();
+    for pair in sorted.windows(2) {
+        if pair[0].0 == pair[1].0 && pair[0].1 != pair[1].1 {
             return Err(BuildScriptDirectiveError::LinksConflict {
-                key: links.to_string(),
-                detail: format!("declared by {owner} and {package}"),
+                key: pair[0].0.to_string(),
+                detail: format!("declared by {} and {}", pair[0].1, pair[1].1),
             });
         }
     }
-    debug_assert!(owners.len() <= entries.len());
-    debug_assert!(owners.values().all(|package| !package.is_empty()));
+    debug_assert!(sorted.len() == entries.len());
+    debug_assert!(sorted.iter().all(|(_, package)| !package.is_empty()));
     Ok(())
 }
 
@@ -694,7 +721,7 @@ pub fn check_link_search_roots(
         if !is_admitted {
             return Err(unsupported(
                 0,
-                "rustc-link-search",
+                DirectiveName("rustc-link-search"),
                 "search path is outside OUT_DIR, source, and native inputs",
             ));
         }
@@ -709,8 +736,6 @@ pub fn check_link_search_roots(
 /// join repeated cfg names with `,` in rustc order. `debug_assertions` is a
 /// profile fact and `feature` a package fact, so neither is a target fact.
 // r[impl mantle.rust_unit_plan.build_scripts.target_facts]
-#[allow(tigerstyle::unbounded_collection_growth)] // BTree maps cannot reserve; MAX_TARGET_FACT_LINES bounds entries.
-#[allow(tigerstyle::ambiguous_params)] // rustc cfg output vs target triple vs host triple: distinct domains
 pub fn render_target_facts(cfg_output: &str, target: &str, host: &str) -> Result<String, BuildScriptDirectiveError> {
     if !is_safe_token(target) || !is_safe_token(host) {
         return Err(target_facts_error("target and host must be triple tokens"));
@@ -839,7 +864,6 @@ fn native_invalid(reason: &str) -> NativeInputError {
 /// Resolve every marker of one declaration. Store-prefix admission of the role
 /// paths themselves belongs to the adapter that knows the store.
 // r[impl mantle.rust_unit_plan.build_scripts.native_inputs]
-#[allow(tigerstyle::unbounded_collection_growth)] // BTree collections cannot reserve; MAX_NATIVE_INPUT_ENTRIES was checked.
 pub fn resolve_native_inputs(declaration: &NativeInputDeclaration) -> Result<ResolvedNativeInputs, NativeInputError> {
     let counts = [declaration.inputs.len(), declaration.env.len(), declaration.path.len()];
     if counts.iter().any(|count| *count > MAX_NATIVE_INPUT_ENTRIES) {
@@ -856,11 +880,12 @@ pub fn resolve_native_inputs(declaration: &NativeInputDeclaration) -> Result<Res
             return Err(NativeInputError::HostPath { value: path.clone() });
         }
     }
-    let mut env = BTreeMap::new();
+    let mut env_entries = Vec::with_capacity(declaration.env.len());
     for (key, template) in &declaration.env {
         check_native_env_key(key)?;
-        env.insert(key.clone(), resolve_native_value(template, &declaration.inputs)?);
+        env_entries.push((key.clone(), resolve_native_value(template, &declaration.inputs)?));
     }
+    let env = env_entries.into_iter().collect::<BTreeMap<_, _>>();
     let mut path = Vec::with_capacity(declaration.path.len());
     for template in &declaration.path {
         let resolved = resolve_native_value(template, &declaration.inputs)?;

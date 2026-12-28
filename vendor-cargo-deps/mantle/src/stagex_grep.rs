@@ -10,10 +10,12 @@ use serde::Serialize;
 use crate::source_bundle::SourceFileType;
 use crate::source_bundle::SourceRecord;
 use crate::source_bundle::SourceRecordKind;
-use crate::source_bundle::materialize_source_record_for_offline_use;
+#[cfg(test)]
 use crate::source_bundle::read_source_bundle;
+use crate::stagex_common::BundlePathCheck;
+use crate::stagex_common::RecordLookupPolicy;
+use crate::stagex_common::SourceMaterializationSpec;
 
-const SOURCE_RECORD_NAME_KEY: &str = "name";
 const GREP_RECORD_NAME: &str = "grep-2.4-src";
 const GREP_RECORD_IDENTITY: &str = "fixed-url-55d3b8c817bb1fe5fda738e69dfbc6b2985166f020ab2c5d7ff56e208e96c821";
 const GREP_SOURCE_OUTPUT_NAME: &str = "grep-2.4";
@@ -65,11 +67,7 @@ const GREP_LITERAL_OBSERVATION_BLAKE3: &str = "8e4c7c1b99dbfd50e7a95185fead5ee14
 const GREP_QUIET_OBSERVATION_BLAKE3: &str = "af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262";
 const GREP_ANCHORED_OBSERVATION_BLAKE3: &str = "aa95faeede7041e63c6056bdcf10e6fbf709a355e539259da51a067e5dd27802";
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct GrepExpectedOutput {
-    pub artifact_id: &'static str,
-    pub digest_blake3: &'static str,
-}
+pub(crate) type GrepExpectedOutput = crate::stagex_common::StagexExpectedOutput;
 
 pub(crate) const GREP_EXPECTED_OUTPUTS: [GrepExpectedOutput; GREP_OUTPUT_COUNT] = [
     GrepExpectedOutput {
@@ -102,25 +100,9 @@ pub(crate) const GREP_EXPECTED_OUTPUTS: [GrepExpectedOutput; GREP_OUTPUT_COUNT] 
     },
 ];
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub(crate) struct GrepSourceMaterializationReport {
-    pub format: &'static str,
-    pub source_bundle_manifest_blake3: String,
-    pub artifact_id: &'static str,
-    pub record_name: &'static str,
-    pub record_identity: String,
-    pub record_content_blake3: String,
-    pub output_path: PathBuf,
-    pub non_claim: &'static str,
-}
+pub(crate) type GrepSourceMaterializationReport = crate::stagex_common::StagexSourceMaterializationReport;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub(crate) struct GrepOutputReport {
-    pub artifact_id: String,
-    pub path: PathBuf,
-    pub bytes_len: u64,
-    pub digest_blake3: String,
-}
+pub(crate) type GrepOutputReport = crate::stagex_common::StagexOutputReport;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub(crate) struct GrepInventoryReport {
@@ -134,39 +116,9 @@ pub(crate) struct GrepInventoryReport {
     pub non_claim: &'static str,
 }
 
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct GrepInventoryRequest<'a> {
-    pub source_root: &'a Path,
-    pub tcc_musl_v2_root: &'a Path,
-    pub musl_native_root: &'a Path,
-    pub scratch_dir: &'a Path,
-    pub protected_exec_enforced: bool,
-}
+pub(crate) type GrepInventoryRequest<'a> = crate::stagex_common::StagexMuslNativeInventoryRequest<'a>;
 
-#[derive(Debug)]
-pub(crate) enum StagexGrepError {
-    SourceRecordNotFound,
-    Materialization(String),
-    Runtime(crate::stagex_mes_lib::MesLibraryPlanError),
-}
-
-impl std::fmt::Display for StagexGrepError {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::SourceRecordNotFound => write!(formatter, "GNU grep source record was not found"),
-            Self::Materialization(message) => write!(formatter, "GNU grep materialization failed: {message}"),
-            Self::Runtime(error) => write!(formatter, "GNU grep runtime failed: {error}"),
-        }
-    }
-}
-
-impl std::error::Error for StagexGrepError {}
-
-impl From<crate::stagex_mes_lib::MesLibraryPlanError> for StagexGrepError {
-    fn from(error: crate::stagex_mes_lib::MesLibraryPlanError) -> Self {
-        Self::Runtime(error)
-    }
-}
+pub(crate) type StagexGrepError = crate::stagex_common::StagexPlanError;
 
 pub(crate) fn source_artifact_digests() -> [(&'static str, &'static str); GREP_SOURCE_ARTIFACT_COUNT] {
     [
@@ -181,31 +133,33 @@ pub(crate) fn materialize_authenticated_grep_source(
     expected_manifest_blake3: &str,
     scratch_dir: &Path,
 ) -> Result<GrepSourceMaterializationReport, StagexGrepError> {
-    validate_bundle_path(bundle_path)?;
-    let manifest = read_source_bundle(bundle_path)
-        .map_err(|error| StagexGrepError::Materialization(format!("reading source bundle: {error}")))?;
-    if manifest.manifest_blake3 != expected_manifest_blake3 {
-        return Err(StagexGrepError::Materialization(format!(
-            "source-bundle manifest mismatch: expected {expected_manifest_blake3}, observed {}",
-            manifest.manifest_blake3
-        )));
-    }
-    let record = find_source_record(&manifest.records)?;
-    validate_source_record(record)?;
-    fs::create_dir(scratch_dir)
-        .map_err(|error| StagexGrepError::Materialization(format!("creating grep source scratch: {error}")))?;
-    let output_path = scratch_dir.join(GREP_SOURCE_OUTPUT_NAME);
-    materialize_source_record_for_offline_use(record, &output_path)
-        .map_err(|error| StagexGrepError::Materialization(format!("materializing grep source: {error}")))?;
-    validate_materialized_source(&output_path)?;
+    const SPEC: SourceMaterializationSpec<'static> = SourceMaterializationSpec {
+        label: "grep",
+        record_name: GREP_RECORD_NAME,
+        output_name: GREP_SOURCE_OUTPUT_NAME,
+        bundle_check: BundlePathCheck::AbsoluteFile,
+        record_lookup: RecordLookupPolicy::FirstMatch,
+        include_identity_in_error: false,
+    };
+    let materialized = crate::stagex_common::materialize_authenticated_source(
+        bundle_path,
+        expected_manifest_blake3,
+        scratch_dir,
+        &SPEC,
+        validate_source_record,
+        |_record, output_path| {
+            validate_materialized_source(&output_path)?;
+            Ok(output_path)
+        },
+    )?;
     let materialization = GrepSourceMaterializationReport {
         format: GREP_SOURCE_REPORT_FORMAT,
-        source_bundle_manifest_blake3: manifest.manifest_blake3,
+        source_bundle_manifest_blake3: materialized.source_bundle_manifest_blake3,
         artifact_id: GREP_SOURCE_ARTIFACT_ID,
         record_name: GREP_RECORD_NAME,
-        record_identity: record.identity.clone(),
-        record_content_blake3: record.content_blake3.clone(),
-        output_path,
+        record_identity: materialized.record_identity,
+        record_content_blake3: materialized.record_content_blake3,
+        output_path: materialized.output_path,
         non_claim: GREP_SOURCE_NON_CLAIM,
     };
     assert_eq!(materialization.record_identity, GREP_RECORD_IDENTITY);
@@ -366,11 +320,13 @@ fn run_smoke(
         &args,
         smoke,
         &BTreeMap::<String, String>::new(),
-        &stdin_path,
-        GREP_OBSERVATION_BYTES_MAX,
-        &stdout_path,
-        GREP_OBSERVATION_BYTES_MAX,
-        &stderr_path,
+        &crate::stagex_mes_lib::BoundedStdinStdoutCapture {
+            stdin_path: &stdin_path,
+            stdin_bytes_max: GREP_OBSERVATION_BYTES_MAX,
+            stdout_path: &stdout_path,
+            stdout_bytes_max: GREP_OBSERVATION_BYTES_MAX,
+            stderr_path: &stderr_path,
+        },
     )?;
     assert!(stdout_path.is_file());
     assert!(stderr_path.is_file());
@@ -435,18 +391,6 @@ fn validate_inventory_inputs(request: &GrepInventoryRequest<'_>) -> Result<(), S
     Ok(())
 }
 
-fn validate_bundle_path(path: &Path) -> Result<(), StagexGrepError> {
-    if !path.is_absolute() || !path.is_file() {
-        return Err(StagexGrepError::Materialization(format!(
-            "source-bundle path is not an absolute file: {}",
-            path.display()
-        )));
-    }
-    assert!(path.is_absolute());
-    assert!(path.is_file());
-    Ok(())
-}
-
 fn validate_materialized_source(path: &Path) -> Result<(), StagexGrepError> {
     if !path.is_absolute() || !path.join("src/grep.c").is_file() || !path.join("src/dfa.c").is_file() {
         return Err(StagexGrepError::Materialization(format!("grep source lacks required files: {}", path.display())));
@@ -454,13 +398,6 @@ fn validate_materialized_source(path: &Path) -> Result<(), StagexGrepError> {
     assert!(path.join("src/grep.c").is_file());
     assert!(path.join("src/dfa.c").is_file());
     Ok(())
-}
-
-fn find_source_record(records: &[SourceRecord]) -> Result<&SourceRecord, StagexGrepError> {
-    records
-        .iter()
-        .find(|record| record.metadata.get(SOURCE_RECORD_NAME_KEY).map(String::as_str) == Some(GREP_RECORD_NAME))
-        .ok_or(StagexGrepError::SourceRecordNotFound)
 }
 
 fn validate_source_record(record: &SourceRecord) -> Result<(), StagexGrepError> {
@@ -474,13 +411,13 @@ fn validate_source_record(record: &SourceRecord) -> Result<(), StagexGrepError> 
         ("unpack", GREP_RECORD_UNPACK),
         ("url", GREP_RECORD_URL),
     ];
-    let metadata_matches = expected_metadata
+    let is_metadata_matching = expected_metadata
         .iter()
         .all(|(key, value)| record.metadata.get(*key).map(String::as_str) == Some(*value));
     if record.kind != SourceRecordKind::FixedUrl
         || record.identity != GREP_RECORD_IDENTITY
         || record.content_blake3 != GREP_SOURCE_CONTENT_BLAKE3
-        || !metadata_matches
+        || !is_metadata_matching
     {
         return Err(StagexGrepError::Materialization(format!(
             "grep source record {} has substituted authority",
@@ -579,33 +516,16 @@ pub(crate) fn configured_source_digest_blake3() -> Result<String, StagexGrepErro
 }
 
 fn validate_expected_outputs(outputs: &[GrepOutputReport]) -> Result<(), StagexGrepError> {
-    if outputs.len() != GREP_EXPECTED_OUTPUTS.len() {
-        return Err(StagexGrepError::Materialization(format!(
-            "expected {} grep outputs, observed {}",
-            GREP_EXPECTED_OUTPUTS.len(),
-            outputs.len()
-        )));
-    }
-    let observed = outputs
-        .iter()
-        .map(|output| (output.artifact_id.as_str(), output.digest_blake3.as_str()))
-        .collect::<BTreeMap<_, _>>();
-    let mismatches = GREP_EXPECTED_OUTPUTS
-        .iter()
-        .filter_map(|expected| {
-            let actual = observed.get(expected.artifact_id).copied().unwrap_or("missing");
-            (actual != expected.digest_blake3).then(|| format!("{}={actual}", expected.artifact_id))
-        })
-        .collect::<Vec<_>>();
-    if !mismatches.is_empty() {
-        return Err(StagexGrepError::Materialization(format!(
-            "grep output BLAKE3 mismatches: {}",
-            mismatches.join(", ")
-        )));
-    }
-    assert!(mismatches.is_empty());
-    assert_eq!(outputs.len(), GREP_OUTPUT_COUNT);
-    Ok(())
+    crate::stagex_common::validate_expected_outputs(
+        outputs,
+        &GREP_EXPECTED_OUTPUTS,
+        crate::stagex_common::ExpectedOutputsValidationSpec::collect_map_mismatches(
+            "grep",
+            crate::stagex_common::OutputCountCheck::ExpectedFirst,
+            ", ",
+            crate::stagex_common::OutputPostCheck::OutputCountOnly,
+        ),
+    )
 }
 
 fn output_report(artifact_id: &str, path: &Path) -> Result<GrepOutputReport, StagexGrepError> {
@@ -729,7 +649,7 @@ mod tests {
                 symlink_target: None,
                 chunk_index: None,
                 chunk_count: None,
-                blake3: blake3::hash(b"x").to_hex().to_string(),
+                blake3: crunch_store::Blake3Hex::from_bytes(blake3::hash(b"x").as_bytes()),
             }],
             store_path_attestation: None,
         }

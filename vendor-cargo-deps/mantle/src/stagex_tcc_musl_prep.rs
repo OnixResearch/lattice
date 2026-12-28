@@ -25,11 +25,7 @@ const POSITIVE_SMOKE_SOURCE: &[u8] = b"int bridge_value(void) { return 24; }\n";
 const MALFORMED_SMOKE_SOURCE: &[u8] = b"int broken( {\n";
 const FIXED_WIDTH_ALIAS_INSERTION: &str = "#include <inttypes.h>\n#define uint8_t unsigned char\n#define uint16_t unsigned short\n#define uint32_t unsigned int\n#define uint64_t unsigned long long\n#define int32_t int\n#define int64_t long long\n#define CRUNCH_TCC_ELF_FIXED_WIDTH_ALIASES 1\n";
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct TccMuslPrepExpectedOutput {
-    pub artifact_id: &'static str,
-    pub digest_blake3: &'static str,
-}
+pub(crate) type TccMuslPrepExpectedOutput = crate::stagex_common::StagexExpectedOutput;
 
 pub(crate) const TCC_MUSL_PREP_EXPECTED_OUTPUTS: [TccMuslPrepExpectedOutput; TCC_MUSL_PREP_OUTPUT_COUNT] = [
     TccMuslPrepExpectedOutput {
@@ -62,13 +58,7 @@ pub(crate) const TCC_MUSL_PREP_EXPECTED_OUTPUTS: [TccMuslPrepExpectedOutput; TCC
     },
 ];
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub(crate) struct TccMuslPrepOutputReport {
-    pub artifact_id: String,
-    pub path: PathBuf,
-    pub bytes_len: u64,
-    pub digest_blake3: String,
-}
+pub(crate) type TccMuslPrepOutputReport = crate::stagex_common::StagexOutputReport;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub(crate) struct TccMuslPrepInventoryReport {
@@ -90,40 +80,7 @@ pub(crate) struct TccMuslPrepInventoryRequest<'a> {
     pub protected_exec_enforced: bool,
 }
 
-#[derive(Debug)]
-pub(crate) enum TccMuslPrepError {
-    Materialization(String),
-    Runtime(crate::stagex_mes_lib::MesLibraryPlanError),
-}
-
-impl std::fmt::Display for TccMuslPrepError {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Materialization(message) => write!(formatter, "TinyCC musl prep materialization failed: {message}"),
-            Self::Runtime(error) => write!(formatter, "TinyCC musl prep runtime failed: {error}"),
-        }
-    }
-}
-
-impl std::error::Error for TccMuslPrepError {}
-
-impl From<crate::stagex_mes_lib::MesLibraryPlanError> for TccMuslPrepError {
-    fn from(error: crate::stagex_mes_lib::MesLibraryPlanError) -> Self {
-        Self::Runtime(error)
-    }
-}
-
-impl From<crate::stagex_tinycc::TinyccError> for TccMuslPrepError {
-    fn from(error: crate::stagex_tinycc::TinyccError) -> Self {
-        Self::Materialization(error.to_string())
-    }
-}
-
-impl From<crate::stagex_tinycc27::Tinycc27Error> for TccMuslPrepError {
-    fn from(error: crate::stagex_tinycc27::Tinycc27Error) -> Self {
-        Self::Materialization(error.to_string())
-    }
-}
+pub(crate) type TccMuslPrepError = crate::stagex_common::StagexRuntimeError;
 
 pub(crate) fn source_artifact_digests() -> [(&'static str, &'static str); 1] {
     [(TCC_MUSL_PREP_RECIPE_ARTIFACT_ID, TCC_MUSL_PREP_RECIPE_BLAKE3)]
@@ -376,11 +333,12 @@ fn run_smokes(
         &empty_env,
         &smoke_root.join("positive.stderr.txt"),
     )?;
-    require_expected_compile_failure(
+    crate::stagex_common::require_expected_process_failure(
         compiler,
         &["-I", &include, "-c", "-o", "malformed.o", "malformed.c"],
         &smoke_root,
         &smoke_root.join("malformed.stderr.txt"),
+        "TinyCC musl prep accepted malformed smoke source",
     )?;
     let positive = smoke_root.join("positive.o");
     validate_nonempty_file(&positive, "TinyCC musl prep positive object")?;
@@ -392,35 +350,6 @@ fn run_smokes(
     assert!(positive.is_file());
     assert!(!smoke_root.join("malformed.o").exists());
     Ok(positive)
-}
-
-fn require_expected_compile_failure(
-    compiler: &Path,
-    args: &[&str],
-    current_dir: &Path,
-    stderr_path: &Path,
-) -> Result<(), TccMuslPrepError> {
-    match crate::stagex_mes_lib::run_bounded_process(
-        compiler,
-        args,
-        current_dir,
-        &BTreeMap::<String, String>::new(),
-        stderr_path,
-    ) {
-        Err(crate::stagex_mes_lib::MesLibraryPlanError::ProcessFailure {
-            exit_code: Some(exit_code),
-            stderr,
-            ..
-        }) if exit_code != 0 && !stderr.trim().is_empty() => {
-            assert_ne!(exit_code, 0);
-            assert!(!stderr.trim().is_empty());
-            Ok(())
-        }
-        Ok(()) => {
-            Err(TccMuslPrepError::Materialization("TinyCC musl prep accepted malformed smoke source".to_string()))
-        }
-        Err(error) => Err(TccMuslPrepError::Runtime(error)),
-    }
 }
 
 fn collect_outputs(
@@ -463,24 +392,11 @@ fn collect_outputs(
 }
 
 fn validate_expected_outputs(outputs: &[TccMuslPrepOutputReport]) -> Result<(), TccMuslPrepError> {
-    let mut mismatches = Vec::new();
-    for expected in TCC_MUSL_PREP_EXPECTED_OUTPUTS {
-        let output = outputs.iter().find(|output| output.artifact_id == expected.artifact_id).ok_or_else(|| {
-            TccMuslPrepError::Materialization(format!("TinyCC musl prep report lacks {}", expected.artifact_id))
-        })?;
-        if output.digest_blake3 != expected.digest_blake3 {
-            mismatches.push(format!("{}={}", expected.artifact_id, output.digest_blake3));
-        }
-    }
-    if !mismatches.is_empty() {
-        return Err(TccMuslPrepError::Materialization(format!(
-            "TinyCC musl prep output BLAKE3 mismatches: {}",
-            mismatches.join(",")
-        )));
-    }
-    assert_eq!(outputs.len(), TCC_MUSL_PREP_EXPECTED_OUTPUTS.len());
-    assert!(outputs.iter().all(|output| output.digest_blake3.len() == blake3::OUT_LEN * 2));
-    Ok(())
+    crate::stagex_common::validate_expected_outputs(
+        outputs,
+        &TCC_MUSL_PREP_EXPECTED_OUTPUTS,
+        crate::stagex_common::ExpectedOutputsValidationSpec::collect_report_lacks("TinyCC musl prep"),
+    )
 }
 
 fn configured_source_digest_blake3() -> String {
@@ -560,7 +476,7 @@ fn tree_bytes_len(root: &Path) -> Result<u64, TccMuslPrepError> {
 
 fn bounded_tree_paths(root: &Path) -> Result<Vec<PathBuf>, TccMuslPrepError> {
     let mut pending = vec![root.to_path_buf()];
-    let mut paths = Vec::new();
+    let mut paths = Vec::with_capacity(TCC_MUSL_PREP_TREE_ENTRY_COUNT_MAX.min(256));
     while let Some(directory) = pending.pop() {
         let mut children = fs::read_dir(&directory)
             .map_err(|error| {

@@ -1,8 +1,3 @@
-// HARDENING-BACKLOG 2026-09-09: pre-existing tigerstyle findings in this file are
-// recorded in the store-capability-migration change evidence and scheduled for the
-// standalone hardening pass. Scoped to the lint categories present at recording time.
-#![allow(tigerstyle::too_many_parameters)]
-
 //! Build-time derivation registry.
 //!
 //! `DerivationRegistry` holds all derivations the build engine needs
@@ -27,8 +22,10 @@ use crate::dynamic::RegistryReadyDynamicDerivation;
 use crate::validate_execution_profile;
 use crate::verify_execution_profile_binding;
 
-/// Maximum registry entries. Matches `goal::MAX_GOALS`.
-pub(crate) const MAX_ENTRIES: u32 = 16_384;
+/// Maximum registry entries. Matches `goal::MAX_GOALS`: every admitted plan registers one
+/// derivation per planned unit before goals are created, so a plan that fits the goal bound must
+/// also fit the registry.
+pub(crate) const MAX_ENTRIES: u32 = crate::goal::MAX_GOALS;
 
 /// A derivation registered for building.
 pub struct RegistryEntry {
@@ -70,8 +67,8 @@ struct RegistryInsert {
 /// Build-time derivation lookup for the Worker and Builder.
 ///
 /// Indexed by absolute derivation store path (e.g.,
-/// "/nix/store/abc...-foo.drv"). No conversion-time state lives
-/// here -- no ATerm dedup, no cycle detection.
+/// "/mantle/store/abc...-foo.drv" or "/nix/store/abc...-foo.drv"). No
+/// conversion-time state lives here -- no ATerm dedup, no cycle detection.
 pub struct DerivationRegistry {
     /// drv absolute path -> entry.
     entries: HashMap<String, RegistryEntry>,
@@ -79,7 +76,7 @@ pub struct DerivationRegistry {
     /// `hash_derivation_modulo` callbacks during dynamic drv
     /// registration).
     hdm_by_drv_path: HashMap<String, [u8; 32]>,
-    /// Store directory prefix (e.g., "/nix/store").
+    /// Store directory prefix (e.g., "/mantle/store" or "/nix/store").
     store_dir: String,
 }
 
@@ -208,7 +205,6 @@ impl DerivationRegistry {
     /// Register an already admitted static/evaluation derivation carrying plan outputs.
     /// Native dynamic-plan units instead enter through `insert_registry_ready_dynamic`,
     /// which retains their complete staged identity and refuses collisions.
-    #[allow(tigerstyle::too_many_parameters)] // Stable evaluation registration boundary.
     pub fn insert_with_dynamic_plan_outputs(
         &mut self,
         drv_path: StorePath<String>,
@@ -413,7 +409,7 @@ impl DerivationRegistry {
 
 impl Default for DerivationRegistry {
     fn default() -> Self {
-        Self::new(nix_compat::store_path::STORE_DIR)
+        Self::new(crunch_store::store_prefix::NIX_STORE_ROOT)
     }
 }
 

@@ -1,11 +1,7 @@
+#![forbid(unsafe_code)]
 #![no_std]
 #![feature(register_tool)]
 #![register_tool(tigerstyle)]
-// HARDENING-BACKLOG 2026-10-22: pre-existing tigerstyle findings in this file are
-// recorded in .cairn/archive/2026-10-22-schedule-tigerstyle-hardening-backlog/evidence/
-// tigerstyle-backlog-2026-10-22.log and scheduled for the standalone hardening
-// pass. Scoped to the lint categories present at recording time.
-#![allow(tigerstyle::explicit_defaults)]
 
 //! Pure adapter from admitted Rust-plan effects to the generic mantle-plan-v2 wire ABI.
 //! Binding facts are supplied by the producer; this crate performs no store or host I/O.
@@ -86,15 +82,19 @@ pub struct UnitBinding {
     pub build_script_run: Option<BuildScriptRunBinding>,
 }
 
+fn no_target_linker() -> Option<TargetLinkerBinding> {
+    None
+}
+
 /// Target-only linker and its declared tool/sysroot roots. Host units always
 /// retain `PlanBindings::linker`, even when host and target triples coincide.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TargetLinkerBinding {
     pub executable: String,
-    #[serde(default)]
+    #[serde(default = "Vec::new")]
     pub arguments: Vec<String>,
-    #[serde(default)]
+    #[serde(default = "Vec::new")]
     pub inputs: Vec<String>,
 }
 
@@ -111,7 +111,7 @@ pub struct PlanBindings {
     /// Whole producer-only Cargo/oracle roots, excluded from execution inputs.
     pub oracle_inputs: Vec<String>,
     pub linker: String,
-    #[serde(default)]
+    #[serde(default = "no_target_linker")]
     pub target_linker: Option<TargetLinkerBinding>,
     /// Explicit store roots required by the tools' ELF loaders and libraries.
     pub runtime_inputs: Vec<String>,
@@ -204,14 +204,15 @@ struct UnitPolicy {
     host_paths: &'static str,
 }
 
-#[allow(tigerstyle::ambiguous_params)] // stable code vs subject vs detail: distinct blocker fields
 fn blocked(code: &'static str, subject: &str, detail: &str) -> Vec<Blocker> {
     vec![Blocker::new(code, subject, detail)]
 }
 
-#[allow(tigerstyle::ambiguous_params)] // candidate path vs declared store prefix: distinct domains
-fn validated_store_root<'a>(path: &'a str, prefix: &str) -> Option<&'a str> {
-    let rest = path.strip_prefix(prefix)?.strip_prefix('/')?;
+#[derive(Clone, Copy)]
+pub(crate) struct StorePrefix<'a>(pub(crate) &'a str);
+
+fn validated_store_root<'a>(path: &'a str, prefix: StorePrefix<'_>) -> Option<&'a str> {
+    let rest = path.strip_prefix(prefix.0)?.strip_prefix('/')?;
     let mut parts = rest.splitn(2, '/');
     let root = parts.next()?;
     if root.len() < 34 || root.as_bytes().get(32) != Some(&b'-') {
@@ -225,7 +226,7 @@ fn validated_store_root<'a>(path: &'a str, prefix: &str) -> Option<&'a str> {
     if root_checks.contains(&false) {
         return None;
     }
-    let root_end = prefix.len().saturating_add(1).saturating_add(root.len());
+    let root_end = prefix.0.len().saturating_add(1).saturating_add(root.len());
     debug_assert!(root_end <= path.len());
     debug_assert!(root.len() >= 34);
     Some(&path[..root_end])
@@ -269,7 +270,7 @@ fn source_token(id: &str) -> String {
     format!("{{{{mantle-source:{id}}}}}")
 }
 fn output_token(id: &str) -> String {
-    build_script::named_output_token(id, "out")
+    build_script::named_output_token(id, build_script::OutputSlot::Out)
 }
 /// Cargo unit identities can exceed the generic plan's 128-byte identifier bound.
 pub fn plan_id(id: &str) -> String {
@@ -434,7 +435,6 @@ type UnitInputs<'a> = (Vec<Input>, BTreeSet<&'a str>);
 /// Direct inputs only: declared tool roots, the owning source slice, and the
 /// outputs of direct dependency units. Transitive reachability is carried by
 /// dependency manifests, not by additional unit inputs.
-#[allow(tigerstyle::unbounded_collection_growth)] // BTree sets cannot reserve; MAX_INPUTS_PER_UNIT bounds the result.
 fn unit_inputs<'a>(
     effect: &'a ExistingUnitEffect,
     binding: &UnitBinding,
@@ -455,11 +455,13 @@ fn unit_inputs<'a>(
     if effect.execution_kind == "target"
         && let Some(linker) = &context.plan.target_linker
     {
+        let mut linker_roots = Vec::with_capacity(linker.inputs.len().saturating_add(1));
         for path in core::iter::once(&linker.executable).chain(linker.inputs.iter()) {
-            let root = validated_store_root(path, &context.plan.store_prefix)
+            let root = validated_store_root(path, StorePrefix(&context.plan.store_prefix))
                 .ok_or_else(|| blocked("unit-plan-host-path", id, path))?;
-            inputs.insert(Input::StorePath { path: root.to_string() });
+            linker_roots.push(root);
         }
+        inputs.extend(linker_roots.into_iter().map(|root| Input::StorePath { path: root.to_string() }));
     }
     let mut deps = BTreeSet::new();
     for dep in &effect.dependency_unit_ids {
@@ -486,7 +488,6 @@ fn unit_inputs<'a>(
     Ok((inputs, deps))
 }
 
-#[allow(tigerstyle::unbounded_collection_growth)] // BTree maps cannot reserve; extern names are unique direct edges.
 fn unit_externs(binding: &UnitBinding, deps: &BTreeSet<&str>) -> Result<BTreeMap<String, String>, Vec<Blocker>> {
     let mut externs = BTreeMap::new();
     for ext in &binding.externs {
@@ -635,16 +636,21 @@ fn wait_provenance(plan: &PlanBindings) -> BTreeMap<String, String> {
     if table.len() > MAX_PLAN_BYTES {
         return BTreeMap::new();
     }
-    let mut provenance = BTreeMap::new();
-    for (index, chunk) in table.chunks(WAIT_PROVENANCE_CHUNK_BYTES).enumerate() {
-        if provenance.len() >= MAX_WAIT_PROVENANCE_CHUNKS {
-            return BTreeMap::new();
-        }
-        let Ok(text) = core::str::from_utf8(chunk) else {
-            return BTreeMap::new();
-        };
-        provenance.insert(format!("mantle-rust-wait-units-v1.{index:04}"), text.to_string());
+    let chunks = table
+        .chunks(WAIT_PROVENANCE_CHUNK_BYTES)
+        .take(MAX_WAIT_PROVENANCE_CHUNKS.saturating_add(1))
+        .collect::<Vec<_>>();
+    if chunks.len() > MAX_WAIT_PROVENANCE_CHUNKS {
+        return BTreeMap::new();
     }
+    let Ok(texts) = chunks.into_iter().map(core::str::from_utf8).collect::<Result<Vec<_>, _>>() else {
+        return BTreeMap::new();
+    };
+    let provenance = texts
+        .into_iter()
+        .enumerate()
+        .map(|(index, text)| (format!("mantle-rust-wait-units-v1.{index:04}"), text.to_string()))
+        .collect::<BTreeMap<_, _>>();
     debug_assert!(provenance.len() <= MAX_WAIT_PROVENANCE_CHUNKS);
     debug_assert!(!provenance.values().any(|chunk| chunk.is_empty() || chunk.len() > WAIT_PROVENANCE_CHUNK_BYTES));
     provenance
@@ -690,7 +696,7 @@ fn check_execution_root(plan: &PlanBindings, root: &str) -> Result<(), Vec<Block
     if plan
         .oracle_inputs
         .iter()
-        .any(|oracle| validated_store_root(oracle, &plan.store_prefix) == Some(root))
+        .any(|oracle| validated_store_root(oracle, StorePrefix(&plan.store_prefix)) == Some(root))
     {
         return Err(blocked("unit-plan-oracle-execution-overlap", "execution_inputs", root));
     }
@@ -699,7 +705,6 @@ fn check_execution_root(plan: &PlanBindings, root: &str) -> Result<(), Vec<Block
     Ok(())
 }
 
-#[allow(tigerstyle::unbounded_collection_growth)] // BTree sets cannot reserve; slice and unit counts were checked.
 fn lowering_context<'a>(
     effects: &'a [ExistingUnitEffect],
     plan: &'a PlanBindings,
@@ -710,18 +715,18 @@ fn lowering_context<'a>(
         return Err(blocked("unit-plan-limit", "oracle_inputs", "declare 1 to 64 producer-only store roots"));
     }
     for root in &plan.oracle_inputs {
-        if validated_store_root(root, &plan.store_prefix) != Some(root.as_str()) {
+        if validated_store_root(root, StorePrefix(&plan.store_prefix)) != Some(root.as_str()) {
             return Err(blocked("unit-plan-host-path", "oracle_inputs", root));
         }
     }
-    let oracle_toolchain = validated_store_root(&plan.toolchain, &plan.store_prefix)
+    let oracle_toolchain = validated_store_root(&plan.toolchain, StorePrefix(&plan.store_prefix))
         .ok_or_else(|| blocked("unit-plan-host-path", "toolchain", &plan.toolchain))?;
     if !plan.oracle_inputs.iter().any(|root| root == oracle_toolchain) {
         return Err(blocked("unit-plan-host-path", "oracle_inputs", "oracle toolchain root is not declared"));
     }
     let mut tool_roots = BTreeSet::new();
     for path in [&plan.helper, &plan.rustc, &plan.linker] {
-        let root = validated_store_root(path, &plan.store_prefix)
+        let root = validated_store_root(path, StorePrefix(&plan.store_prefix))
             .ok_or_else(|| blocked("unit-plan-host-path", "toolchain", path))?;
         tool_roots.insert(root);
         check_execution_root(plan, root)?;
@@ -731,7 +736,7 @@ fn lowering_context<'a>(
     }
     let mut declared_runtime = BTreeSet::new();
     for path in &plan.runtime_inputs {
-        let root = validated_store_root(path, &plan.store_prefix)
+        let root = validated_store_root(path, StorePrefix(&plan.store_prefix))
             .ok_or_else(|| blocked("unit-plan-host-path", "runtime_inputs", path))?;
         if root != path || !declared_runtime.insert(root) {
             return Err(blocked("unit-plan-host-path", "runtime_inputs", "runtime input must be a unique store root"));
@@ -766,11 +771,11 @@ fn validate_target_linker(plan: &PlanBindings) -> Result<(), Vec<Blocker>> {
     if linker.inputs.len() > 64 || linker.arguments.len() > 256 {
         return Err(blocked("unit-plan-limit", "target_linker", "linker inputs/arguments exceed bounds"));
     }
-    let executable_root = validated_store_root(&linker.executable, &plan.store_prefix)
+    let executable_root = validated_store_root(&linker.executable, StorePrefix(&plan.store_prefix))
         .ok_or_else(|| blocked("unit-plan-host-path", "target_linker", &linker.executable))?;
     check_execution_root(plan, executable_root)?;
     for input in &linker.inputs {
-        if validated_store_root(input, &plan.store_prefix) != Some(input.as_str()) {
+        if validated_store_root(input, StorePrefix(&plan.store_prefix)) != Some(input.as_str()) {
             return Err(blocked("unit-plan-host-path", "target_linker", input));
         }
         check_execution_root(plan, input)?;
@@ -797,7 +802,7 @@ fn validate_target_linker(plan: &PlanBindings) -> Result<(), Vec<Blocker>> {
                 return Err(blocked("unit-plan-host-path", "target_linker", argument));
             }
             if path.starts_with('/') {
-                let root = validated_store_root(path, &plan.store_prefix)
+                let root = validated_store_root(path, StorePrefix(&plan.store_prefix))
                     .ok_or_else(|| blocked("unit-plan-host-path", "target_linker", argument))?;
                 if root != executable_root && !linker.inputs.iter().any(|input| input == root) {
                     return Err(blocked("unit-plan-host-path", "target_linker", "linker path has no declared input"));
@@ -810,7 +815,6 @@ fn validate_target_linker(plan: &PlanBindings) -> Result<(), Vec<Blocker>> {
     Ok(())
 }
 
-#[allow(tigerstyle::unbounded_collection_growth)] // BTree maps cannot reserve; the binding count must equal effects.
 fn unit_bindings<'a>(
     effects: &[ExistingUnitEffect],
     plan: &'a PlanBindings,

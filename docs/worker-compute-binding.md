@@ -14,14 +14,14 @@ compute provenance of [Lattice #13](https://github.com/OnixResearch/lattice/issu
 
 ## Producer specification
 
-The producer is Aspen at `aac7b5ba974cc9660749dab6d8ef4b7db04e3cb4`
+The producer is Aspen at `830486cbb46db9f74644b91ff1a4746790e963a2`
 ([Aspen/Molten #42](https://github.com/brittonr/aspen/issues/42)). Lattice reads
 these sources as a specification only:
 
 - `docs/compute-capacity.md`
 - `config/compute-capacity/contracts.ncl`, `config/compute-capacity/profile.ncl` and the positive `agent-a-serving-b` fixture
-- `crates/molten-core/src/compute_capacity/mod.rs`
-- `src/compute_capacity/canonical/{allocations,readbacks,offers,enums}.rs`
+- `crates/molten-core/src/compute_capacity/`
+- `crates/molten-compute-capacity/src/canonical/{allocations,readbacks,offers,enums}.rs`
 
 Lattice adds no Aspen crate, Preserves codec, Cargo or Nix input, or
 sibling-relative path for this boundary.

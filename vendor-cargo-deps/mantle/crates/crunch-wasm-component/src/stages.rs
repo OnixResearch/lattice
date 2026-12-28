@@ -8,12 +8,14 @@ use crunch_wasm_component_core::BoundedComponentClaim;
 use crunch_wasm_component_core::BuildValidationBinding;
 use crunch_wasm_component_core::ComponentStageKind;
 use crunch_wasm_component_core::ComponentStageStatus;
+use crunch_wasm_component_core::ObservedImport;
 use crunch_wasm_component_core::StoreObject;
 use crunch_wasm_component_core::ValidationDecision;
 use crunch_wasm_component_core::VirtualizationAction;
 use crunch_wasm_component_core::VirtualizationPlan;
 use crunch_wasm_component_core::WasiSubsystem;
 use crunch_wasm_component_core::plan_virtualization;
+use crunch_wasm_component_core::requires_wasi_virtualization;
 use crunch_wasm_component_core::validate_remaining_imports;
 
 use crate::CompositionDependencySource;
@@ -35,6 +37,8 @@ const GENERATED_WKG_CONFIG: &str = ".mantle/wasm-component/wkg-config.toml";
 const GENERATED_WAC_SOURCE: &str = ".mantle/wasm-component/composition.wac";
 const MAX_EXPECTED_RUNTIME_STDOUT_BYTES: usize = 1024 * 1024;
 const MAX_WKG_LOCK_BYTES: u64 = 1024 * 1024;
+/// Printed package interfaces one WIT inspection may classify; more fails the inspection.
+const MAX_PRINTED_INTERFACES: u32 = 1024;
 
 pub(crate) struct StageWorkspace {
     pub root: PathBuf,
@@ -415,15 +419,16 @@ pub(crate) fn run_virtualization_stage(
     composed_path: &Path,
 ) -> Result<Option<(PathBuf, StoreObject)>, Error> {
     let plan = validated_virtualization_plan(prepared)?;
-    let output = workspace.root.join("virtualized.wasm");
     let Some(input_imports) =
         read_component_imports(prepared, workspace, state, "virtualization-input-inspection", composed_path)?
     else {
         return Ok(None);
     };
-    if input_imports.is_empty() {
-        return copy_import_free_virtualization(workspace, state, plan, composed_path, output);
+    if !requires_wasi_virtualization(&input_imports) {
+        let names = input_imports.into_iter().map(|import| import.name).collect();
+        return copy_non_wasi_virtualization(workspace, state, plan, names, composed_path);
     }
+    let output = workspace.root.join("virtualized.wasm");
     let args = virtualization_args(&plan, composed_path, &output)?;
     let run = invoke(prepared, workspace, StageInvocation {
         stage_key: "virtualization",
@@ -469,27 +474,29 @@ pub(crate) fn run_virtualization_stage(
     Ok(Some((output, object)))
 }
 
-fn copy_import_free_virtualization(
+fn copy_non_wasi_virtualization(
     workspace: &StageWorkspace,
     state: &mut ExecutionState,
     plan: VirtualizationPlan,
+    observed_imports: Vec<String>,
     composed_path: &Path,
-    output: PathBuf,
 ) -> Result<Option<(PathBuf, StoreObject)>, Error> {
-    let validation = validate_remaining_imports(plan.clone(), Vec::new());
+    let output = workspace.root.join("virtualized.wasm");
+    let plan_identity = plan.identity_blake3.clone();
+    let validation = validate_remaining_imports(plan, observed_imports);
     if !validation.matches_plan {
         for blocker in validation.blockers {
             state.block(&blocker.code, "virtualization", blocker.message);
         }
         return Ok(None);
     }
-    copy_regular_file_new(composed_path, &output, "import-free virtualization output")?;
+    copy_regular_file_new(composed_path, &output, "non-WASI virtualization output")?;
     let object = measure_artifact(&output, "virtualized.wasm", workspace)?;
     state.push_stage(
         "virtualization",
         ComponentStageKind::Virtualization,
         ComponentStageStatus::Succeeded,
-        StageEvidence::new(Some(object.clone()), None, Some(plan.identity_blake3), vec![
+        StageEvidence::new(Some(object.clone()), None, Some(plan_identity), vec![
             BoundedComponentClaim::DenyAllVirtualizationPlanned,
         ]),
     )?;
@@ -555,11 +562,12 @@ pub(crate) fn run_runtime_smoke(
     artifact_path: &Path,
     artifact: &StoreObject,
 ) -> Result<bool, Error> {
+    let runtime_path = crate::runtime::compose_runtime(prepared, workspace, state, artifact_path)?;
     let mut args = vec!["run".to_string()];
     if let Some(runtime_invoke) = &prepared.request.runtime_invoke {
         args.extend(["--invoke".to_string(), runtime_invoke.clone()]);
     }
-    args.push(artifact_path.display().to_string());
+    args.push(runtime_path.display().to_string());
     let run = invoke(prepared, workspace, StageInvocation {
         stage_key: "runtime-smoke",
         tool_name: "wasmtime",
@@ -617,7 +625,7 @@ fn inspect_remaining_imports(
     else {
         return Ok(false);
     };
-    let validation = validate_remaining_imports(plan.clone(), observed);
+    let validation = validate_remaining_imports(plan.clone(), observed.into_iter().map(|import| import.name).collect());
     if !validation.matches_plan {
         for blocker in validation.blockers {
             state.block(&blocker.code, "virtualization", blocker.message);
@@ -632,7 +640,7 @@ fn read_component_imports(
     state: &mut ExecutionState,
     stage_key: &str,
     component: &Path,
-) -> Result<Option<Vec<String>>, Error> {
+) -> Result<Option<Vec<ObservedImport>>, Error> {
     let args = vec![
         "component".to_string(),
         "wit".to_string(),
@@ -653,19 +661,121 @@ fn read_component_imports(
     }
     let wit = String::from_utf8(run.stdout)
         .map_err(|error| Error::Tool(format!("wasm-tools WIT inspection was not UTF-8: {error}")))?;
-    let observed_interfaces = wit.lines().filter_map(parse_import_line).collect();
+    let observed = parse_component_imports(&wit)?;
     debug_assert!(stage_key.starts_with("virtualization-"));
     debug_assert!(component.is_absolute());
-    Ok(Some(observed_interfaces))
+    Ok(Some(observed))
 }
 
-fn parse_import_line(line: &str) -> Option<String> {
-    let trimmed = line.trim();
-    let value = trimmed.strip_prefix("import ")?.strip_suffix(';')?;
-    if value.is_empty() || value.contains(char::is_whitespace) {
+fn parse_import_line(line: &str) -> Result<Option<String>, Error> {
+    let Some(value) = line.trim().strip_prefix("import ") else {
+        return Ok(None);
+    };
+    // wasm-tools renders root functions/named instances as `name: type` and
+    // qualified interface imports as `namespace:package/interface@version;`.
+    let name = if let Some((name, _)) = value.split_once(": ") {
+        name
+    } else {
+        value
+            .strip_suffix(';')
+            .ok_or_else(|| Error::Invalid("unrecognized wasm-tools WIT import syntax".to_string()))?
+    };
+    if name.is_empty() || name.contains(char::is_whitespace) {
+        return Err(Error::Invalid("invalid wasm-tools WIT import name".to_string()));
+    }
+    debug_assert!(!name.is_empty());
+    debug_assert!(!name.contains(char::is_whitespace));
+    Ok(Some(name.to_string()))
+}
+
+/// Imports in `wasm-tools component wit` output. An import is type-only when its printed package
+/// interface declares no function or resource; an import without a printed interface stays
+/// callable.
+fn parse_component_imports(wit: &str) -> Result<Vec<ObservedImport>, Error> {
+    let type_only = type_only_interfaces(wit)?;
+    let names = wit.lines().filter_map(|line| parse_import_line(line).transpose()).collect::<Result<Vec<_>, _>>()?;
+    let classified: Vec<_> = names
+        .into_iter()
+        .map(|name| ObservedImport {
+            is_type_only: type_only.contains(&name),
+            name,
+        })
+        .collect();
+    debug_assert!(classified.iter().filter(|entry| entry.is_type_only).all(|entry| type_only.contains(&entry.name)));
+    debug_assert!(classified.iter().all(|entry| !entry.name.contains(char::is_whitespace)));
+    Ok(classified)
+}
+
+/// Qualified `namespace:package/interface@version` names of printed package interfaces that declare
+/// no function or resource. Comment lines are skipped so their braces cannot shift the depth.
+fn type_only_interfaces(wit: &str) -> Result<BTreeSet<String>, Error> {
+    let mut type_only = BTreeSet::new();
+    let mut interfaces_seen: u32 = 0;
+    let mut package = None;
+    let mut interface: Option<(String, bool)> = None;
+    let mut depth: u32 = 0;
+    for line in wit.lines().map(str::trim) {
+        if line.starts_with("//") {
+            continue;
+        }
+        if depth == 0 {
+            package = line.strip_suffix(" {").and_then(|header| header.strip_prefix("package "));
+        } else if depth == 1 {
+            interface = opened_interface(package, line);
+            interfaces_seen = interfaces_seen.saturating_add(u32::from(interface.is_some()));
+        } else if let Some((_, is_callable)) = interface.as_mut() {
+            *is_callable |= declares_callable(line);
+        }
+        if interfaces_seen > MAX_PRINTED_INTERFACES {
+            return Err(Error::Invalid("printed WIT exceeds the interface bound".to_string()));
+        }
+        depth = depth.saturating_add(char_count(line, '{')?).saturating_sub(char_count(line, '}')?);
+        if let Some(name) = closed_type_only(depth, &mut interface) {
+            type_only.insert(name);
+        }
+    }
+    debug_assert!(u32::try_from(type_only.len()).is_ok_and(|count| count <= interfaces_seen));
+    debug_assert!(type_only.iter().all(|name| name.contains('/')));
+    Ok(type_only)
+}
+
+/// The qualified interface a package-level `interface <name> {` line opens, not yet seen to be
+/// callable. A `namespace:package@version` header yields `namespace:package/name@version`.
+fn opened_interface(package: Option<&str>, line: &str) -> Option<(String, bool)> {
+    let package = package?;
+    let name = line.strip_suffix(" {")?.strip_prefix("interface ")?;
+    let qualified = match package.split_once('@') {
+        Some((package_name, version)) => format!("{package_name}/{name}@{version}"),
+        None => format!("{package}/{name}"),
+    };
+    debug_assert!(qualified.contains('/'));
+    debug_assert!(qualified.len() > name.len());
+    Some((qualified, false))
+}
+
+/// Whether a printed interface line declares a function or resource.
+fn declares_callable(line: &str) -> bool {
+    if line.starts_with("resource ") {
+        return true;
+    }
+    if line.contains(": func(") {
+        return true;
+    }
+    line.contains(": async func(")
+}
+
+/// The open interface's name once `depth` closes it, when it declared nothing callable.
+fn closed_type_only(depth: u32, interface: &mut Option<(String, bool)>) -> Option<String> {
+    if depth > 1 {
         return None;
     }
-    Some(value.to_string())
+    interface.take().and_then(|(name, is_callable)| (!is_callable).then_some(name))
+}
+
+/// Occurrences of `needle` in one printed line.
+fn char_count(line: &str, needle: char) -> Result<u32, Error> {
+    u32::try_from(line.matches(needle).count())
+        .map_err(|_| Error::Invalid("printed WIT line exceeds the brace bound".to_string()))
 }
 
 fn virtualization_args(plan: &VirtualizationPlan, input: &Path, output: &Path) -> Result<Vec<String>, Error> {
@@ -780,7 +890,7 @@ fn verify_wkg_outputs(
             return Ok(false);
         }
     }
-    debug_assert!(!prepared.request.package_materializations.is_empty());
+    debug_assert_eq!(prepared.source_plan.requests.len(), prepared.request.package_materializations.len());
     debug_assert!(state.blockers.is_empty());
     Ok(true)
 }
@@ -827,7 +937,8 @@ fn read_only_inputs(prepared: &PreparedPipeline) -> Vec<PathBuf> {
             paths.insert(PathBuf::from(root));
         }
     }
-    for dependency in &prepared.request.composition_dependencies {
+    let runtime_dependencies = prepared.request.runtime_composition.iter().flat_map(|plan| &plan.dependencies);
+    for dependency in prepared.request.composition_dependencies.iter().chain(runtime_dependencies) {
         if let CompositionDependencySource::StoreObject { path, .. } = &dependency.source {
             paths.insert(PathBuf::from(path));
         }
@@ -930,5 +1041,99 @@ fn stderr_summary(stderr: &[u8]) -> String {
         "tool exited unsuccessfully without stderr".to_string()
     } else {
         summary
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_component_imports;
+    use super::parse_import_line;
+    use super::requires_wasi_virtualization;
+
+    /// The standalone emitter's actual inventory shape: an approved effect plus type-only OTel and
+    /// clock dependencies, with braces inside a documentation comment.
+    const EMITTER_WIT: &str = "package root:component;
+world root {
+  import wasi:otel/types@0.2.0-rc.2;
+  import wasi:clocks/wall-clock@0.2.3;
+  import wasi:otel/tracing@0.2.0-rc.2;
+  export run: func(mode: u32) -> u32;
+}
+package wasi:clocks@0.2.3 {
+  interface wall-clock {
+    record datetime {
+      seconds: u64,
+      nanoseconds: u32,
+    }
+  }
+}
+package wasi:otel@0.2.0-rc.2 {
+  interface types {
+    use wasi:clocks/wall-clock@0.2.3.{datetime};
+    /// Braces in docs, such as {a span}, do not move the scan.
+    record span-data {
+      start-time: datetime,
+    }
+  }
+  interface tracing {
+    use types.{span-data};
+    on-start: func(span: span-data);
+  }
+}
+";
+
+    #[test]
+    fn remaining_host_surface_includes_root_functions_and_named_instances() {
+        assert_eq!(
+            parse_import_line("  import effect-request: func(request: list<u8>) -> result<list<u8>, string>;")
+                .unwrap()
+                .as_deref(),
+            Some("effect-request")
+        );
+        assert_eq!(
+            parse_import_line("import wasi:cli/stdout@0.2.3;").unwrap().as_deref(),
+            Some("wasi:cli/stdout@0.2.3")
+        );
+        assert_eq!(parse_import_line("import named-port: interface {").unwrap().as_deref(), Some("named-port"));
+        assert!(parse_import_line("import ambiguous declaration;").is_err());
+        assert!(parse_import_line("import missing-terminator").is_err());
+        assert_eq!(parse_import_line("type preserves-payload = list<u8>;").unwrap(), None);
+    }
+
+    #[test]
+    fn type_only_wasi_dependencies_are_distinguished_from_callable_imports() {
+        let imports = parse_component_imports(EMITTER_WIT).unwrap();
+        let flags: Vec<_> = imports.iter().map(|import| (import.name.as_str(), import.is_type_only)).collect();
+        assert_eq!(flags, vec![
+            ("wasi:otel/types@0.2.0-rc.2", true),
+            ("wasi:clocks/wall-clock@0.2.3", true),
+            ("wasi:otel/tracing@0.2.0-rc.2", false),
+        ]);
+        assert!(!requires_wasi_virtualization(&imports));
+
+        let clock_reader =
+            EMITTER_WIT.replace("    record datetime {", "    now: func() -> datetime;\n    record datetime {");
+        let imports = parse_component_imports(&clock_reader).unwrap();
+        assert!(!imports[1].is_type_only, "a clock function makes the import callable");
+        assert!(requires_wasi_virtualization(&imports));
+    }
+
+    #[test]
+    fn resources_and_unprinted_interfaces_stay_callable() {
+        let wit = "world root {\n  import wasi:io/streams@0.2.3;\n  import wasi:random/random@0.2.3;\n}\n\
+                   package wasi:io@0.2.3 {\n  interface streams {\n    resource output-stream;\n  }\n}\n";
+        let imports = parse_component_imports(wit).unwrap();
+        assert!(imports.iter().all(|import| !import.is_type_only));
+        assert!(requires_wasi_virtualization(&imports));
+    }
+
+    #[test]
+    fn printed_interfaces_past_the_bound_fail_the_inspection() {
+        let package = |count: u32| {
+            let interfaces: String = (0..count).map(|index| format!("  interface i{index} {{\n  }}\n")).collect();
+            format!("package wasi:clocks@0.2.3 {{\n{interfaces}}}\n")
+        };
+        assert!(parse_component_imports(&package(super::MAX_PRINTED_INTERFACES)).is_ok());
+        assert!(parse_component_imports(&package(super::MAX_PRINTED_INTERFACES + 1)).is_err());
     }
 }

@@ -79,17 +79,17 @@ Layering facts an assistant must not get wrong:
 | Directory | Purpose |
 |---|---|
 | `src/` | Binary crate (package `mantle`). One `*_cmd.rs` module per command family; `main.rs` holds only clap defs + thin dispatch. `src/lib.rs` re-exports shell modules for integration tests. |
-| `crates/` | 37 library crates: crunch-pipeline, crunch-build (scheduler/sandbox), crunch-store, crunch-eval, crunch-glue, crunch-nar, crunch-delta, crunch-project, crunch-attestation, crunch-shell + their `*-core` pairs; mantlepkgs-core, mantle-build-contract, wasm/hardware-simulation research crates. |
+| `crates/` | First-party library crates: crunch-pipeline, crunch-build (scheduler/sandbox), crunch-store, crunch-eval, crunch-glue, crunch-nar, crunch-delta, crunch-project, crunch-attestation, crunch-shell + their `*-core` pairs; mantlepkgs-core, mantle-build-contract, wasm/hardware-simulation research crates. |
 | `vendor/` | Vendored snix fork — workspace members (`nix-compat`(+derive), `snix-build`, `snix-castore`, `snix-store`, `snix-tracing`) plus `fuse-backend-rs` via `[patch.crates-io]`. Modified (BLAKE3 support in nix-compat), `publish=false`, excluded from first-party gates. |
 | `vendor-deps/` | Full crates.io + git vendored registry; consumed only through `.cargo/vendor-config.toml`. Never merge or hand-edit. |
-| `lib/` | Nickel stdlib (18 files), embedded at compile time via `include_str!` in `crates/crunch-eval/src/stdlib.rs`. Editing `lib/` changes the binary. |
+| `lib/` | Nickel stdlib, embedded at compile time via `include_str!` in `crates/crunch-eval/src/stdlib.rs`. Editing `lib/` changes the binary. |
 | `builders/` | `mk_derivation.ncl` / mkStdenv Nickel builders — eval-time imports, not embedded. |
 | `config/` | Typed Nickel policy sources + `generated/*.json` embedded via `include_str!` in crunch-store/crunch-build. Regenerate with `nix run nixpkgs#nickel -- export --format json config/<area>/default.ncl > config/<area>/generated/<policy>.json`. Never edit generated JSON directly. |
-| `bootstrap/` | ~200 self-hosting bootstrap recipes (`.ncl`) + `evidence/`, `seeds/`, `patches/`. |
-| `tests/` | 55 integration suites + `support/` helpers + `fixtures/` tree. |
+| `bootstrap/` | Self-hosting bootstrap recipes (`.ncl`) + `evidence/`, `seeds/`, `patches/`. |
+| `tests/` | Root integration suites + `support/` helpers + `fixtures/` tree. |
 | `scripts/` | Proof drivers (bash), single-file `cargo -Zscript` guard rails, quality wrappers. |
-| `docs/` | ~57 guides + `generated/` (checked-in, drift-gated) + release-notes. Root `README.md` is the documentation index. |
-| `adr/` | Numbered decision records 0001–0082; ADR 0082 (explicit store backends, Casita) is Proposed; index in `adr/README.md`. |
+| `docs/` | Guides + `generated/` (checked-in, drift-gated) + release-notes. Root `README.md` is the documentation index. |
+| `adr/` | Numbered decision records; ADR 0082 (explicit store backends, Casita) is Proposed; index in `adr/README.md`. |
 | `.cairn/` | Active Cairn lifecycle tree (prose writes `cairn/`): `changes/`, dated `archive/`, `specs/`. |
 | `openspec/` | Legacy spec system; still hosts functional-core validation assets consumed by the no-std rail. |
 | `tools/` | Generator bins (`generate-operator-command-contract`) + `tracey_refs.rs` coverage bridges. |
@@ -108,6 +108,9 @@ target/debug/mantle doctor                 # workflow preflight, no state mutati
                                            # -> workspace lib/tests (serialized)
 ./scripts/check-first-party-tigerstyle.sh  # = nix run .#tigerstyle -- check
 nix flake check                            # full check set (fmt/clippy/nextest/tigerstyle)
+nix build .#checks.x86_64-linux.remote-pool-seams-debug -L
+                                           # opt-in `--features remote-pool-test-seams` rails
+                                           # (excluded from default, release, and distributed builds)
 cargo deny check                           # reads deny.toml
 ```
 
@@ -224,8 +227,8 @@ leaf files or revert the churn immediately.
 | `crates/crunch-eval/src/session.rs`, `stdlib.rs` | Nickel session (root discovery, bounded workers), embedded stdlib table |
 | `crates/crunch-glue/src/convert.rs` | `CrunchDerivation` → `nix_compat::Derivation` + `StorePath` |
 | `scripts/quality-gate-common.sh` | Canonical first-party / vendored-exclusion package lists |
-| `Cargo.toml` | 44-member workspace; pins `blake3 =1.8.5`, `digest =0.10.7` for SHA/Nix interoperability, and `bstr =1.12.1`; Snix BLAKE3 streaming uses the native hasher rather than `traits-preview` (ADR 0122) |
-| `deny.toml` | cargo-deny policy (reasoned advisory ignores, license allowlist, `private.ignore`) |
+| `Cargo.toml` | First-party and vendored workspace members; pins `blake3 =1.8.5`, `digest =0.10.7` for SHA/Nix interoperability, and `bstr =1.12.1`; Snix BLAKE3 streaming uses the native hasher rather than `traits-preview` (ADR 0122) |
+| `deny.toml` | cargo-deny policy (reasoned advisory ignores, license allowlist, private workspace members evaluated) |
 
 ## Runtime/Tooling Preferences
 
@@ -235,8 +238,8 @@ leaf files or revert the churn immediately.
 - **CLI query depth**: `src/main.rs` is shared by the `mantle` and `crunch`
   binaries. Its 256 recursion limit accommodates the exhaustive async
   attestation dispatcher when nightly 1.99 lays out that future.
-- **Linker/build env**: clang + mold + `-Wl,--allow-multiple-definition`
-  (`.cargo/config.toml`), pkg-config + openssl-dev — all supplied by
+- **Linker/build env**: clang + mold (strict duplicate-definition diagnostics,
+  no blanket `--allow-multiple-definition`), pkg-config + openssl-dev — all supplied by
   `nix develop`. Bare host cargo typically fails with `linker 'clang' not found`.
 - **`SNIX_BUILD_SANDBOX_SHELL`** must be set when compiling vendored snix-build
   (`env!` at compile time). For real sandbox builds it must be a
@@ -265,10 +268,10 @@ leaf files or revert the churn immediately.
 
 ## Testing & QA
 
-Three layers: (1) root `tests/*.rs` — 55 integration suites driving built
+Three layers: (1) root `tests/*.rs` — integration suites driving built
 binaries via `Command::cargo_bin("mantle")` / `cargo_bin("crunch")` or calling
 library APIs directly; (2) embedded `#[cfg(test)] mod tests` across `src/` and
-`crates/*/src` (~337 files); (3) shared helpers — `tests/audit_support.rs`
+`crates/*/src`; (3) shared helpers — `tests/audit_support.rs`
 (audit bundles, schema `crunch-test-audit-v1`, written under
 `target/test-audit/<suite>/`), `tests/support/oci_registry.rs` (in-process OCI
 registry). Key suites: `smoke.rs` (CLI e2e over the `crunch-build-report-v1`
@@ -326,3 +329,32 @@ Evidence rules (binding for any completion/status claim):
   reviewing self-build, Cargo-free, Nix-free, or release claims, read
   `docs/operator-proof-guide.md`; each workflow there has an exact command, an
   exact output, and an exact claimable statement with explicit non-claims.
+
+## Cross-Repo Rising-Tide Mandate
+
+- **Never work around upstream bugs locally — fix them upstream:** Whenever an experiment, workflow, or integration uncovers a bug, missing primitive, performance bottleneck, or ergonomic gap in any of our repositories (`OnixResearch/*`, `onixcomputer/*`, `brittonr/*` — including `lattice`, `kiln`, `mneme`, `cairn`, `vein`, `octet`, `noble-lang`, `onix-core`, `OnixOS`, `rsi-lab`, and all `*-lab` repos), spawn a dedicated swarm worker (with a narrow Kiln claim) to fix it upstream in that repository with regression tests and merge to `main`, then immediately update the consuming repository and verify end-to-end.
+- **No silent local workarounds:** Do not leave permanent monkey-patches or copy-pasted fallbacks in one repo for defects that belong in another owned repo; every improvement compounds across the entire ecosystem (*rising tides raise all ships*).
+
+## Lattice-First Orchestration Mandate
+
+- **Orchestrate multi-step & multi-lab workflows in Lattice (`*.ncl`), not Python or Bash glue:** Whenever a workflow chains two or more stages, invokes multiple `OnixResearch/*-lab` or fleet binaries, fans out parallel checks/arms, or branches on pass/fail/promotion gates, author and run it as a typed **Lattice Nickel DAG (`*.ncl`)** via `lattice` (calling compiled Rust CLIs directly from Lattice nodes, using native `Condition`, `Merge(All)`, and `Merge(First)` edges) rather than writing sequential Python or Bash orchestrator scripts.
+- **Keep leaf helpers thin and atomic:** Python or shell scripts are strictly for single-node atomic compute/adapters (e.g., thin JSON formatting, GPU worker kernels, or single-stage unit logic), never for multi-stage pipeline orchestration, ad-hoc retry loops, or stringing together multiple lab tools.
+- **Fix Lattice upstream when orchestration hits a gap:** If a workflow cannot be expressed cleanly in Lattice (e.g., missing node policy, timeout/resume behavior, or conditional merge edge case), apply the **Cross-Repo Rising-Tide Mandate** — fix it upstream in `OnixResearch/lattice` with regression tests and merge to `main` instead of falling back to Python/Bash orchestration.
+
+## Self-Improving Kiln + Lattice + Labs Loop
+
+- **Typed Lattice workflows (`workflows/`):**
+  - `workflows/mantle-100x-verify.ncl` — 7-node parallel fail-closed verification DAG (`#![no_std]`/Clippy/Vein quality, `mantle-rust-differential` + `compiler-lab` differential oracle, trusted benchmark ratchet, and `mantle doctor` self-build canary -> `MANTLE_100X_VERDICT=PASS|FAIL`).
+  - `workflows/mantle-hillclimb.ncl` — 6-node single-hypothesis Pareto hillclimb DAG with BLAKE3-pinned trusted tools, disposable `onix-worktree-gc` worktrees, narrow Kiln claim fences, `decisions.tsv` + `mneme` negative memory, and fail-closed `HILLCLIMB_VERDICT=KEPT|REVERTED` enforcement (supersedes retired `.autoresearch/autoresearch.sh`).
+  - `workflows/mantle-arena.ncl` — 12-node multi-model arena DAG for architectural Cairn breakthroughs with isolated worktrees, differential + benchmark judging, and graft verification.
+  - `workflows/mantle-factory-loop.ncl` — outer autonomous factory loop consuming `kiln-fleet` actionable work (`GET /v1/work?repo=OnixResearch/mantle&actionable_only=true&compact=true`), routing architectural vs performance changes to `mantle-arena` vs `mantle-hillclimb`, emitting `kiln.failure-trace.v1` on failures, and enqueuing verified winners into Kiln's merge train.
+- **Trusted benchmark ratchet (`benchmarks/mantle-100x/`):** BLAKE3-pinned Nickel contracts (`contract.ncl`, `cohort.ncl`, `report-contract.ncl`) and pure Nushell runner (`run.nu`) enforcing fail-closed latency/speedup/parity/seam ratchets and `inference-lab`-style honest execution-class reporting (`bounded_contract_harness`, `live_host_probe`, `unavailable_lab_tool`).
+- **Narrow claim-unit manifest (`.cairn/claim-units.ncl`):** schema-v1 claim-unit manifest declaring Mantle's 78 `crates/*`, top-level units (`workflows`, `benchmarks`, `src`, `adr`, `docs`, `.cairn/changes/*`, etc.), `generated` exclusions, and `shared_append` files so `kiln-fleet` auto-scoping resolves narrow fences for all Mantle Cairn changes. Lifecycle record: `.cairn/changes/adopt-self-improving-kiln-lattice-loop/`.
+
+## Operational Invariants & Gate Check Playbook
+
+- **Always run inside `nix develop`:** Execute `cargo test`, `cargo clippy`, and `rustfmt` inside `nix develop` (the workspace uses nightly `#![feature(register_tool)]`, nightly `rustfmt.toml`, and `clang` + `mold` supplied by the devShell).
+- **Scoped formatting checks:** Run `rustfmt --check --unstable-features --skip-children <touched-files>` on modified `.rs` files rather than formatting crate roots, avoiding unrelated upstream cascade across sibling modules.
+- **Isolated ephemeral target dirs:** Always set `CARGO_TARGET_DIR=/tmp/<slug>-target CARGO_INCREMENTAL=0 TMPDIR=/tmp` for parallel or gate-check runs, and delete the temporary target directory on exit so `/tmp` stays clean and shared binaries are never clobbered mid-proof.
+- **Crate DAG rule (`crunch-delta` -> `crunch-store`):** `crunch-delta` depends on `crunch-store`; never create a dependency cycle by adding `crunch-delta` to `crunch-store`'s `[dependencies]`. Place store/peer delta orchestration in `crates/crunch-delta` or root `src/` shell modules.
+- **Hygiene & churn invariants:** Zero `.py`/`.sh` files, zero `std::os::unix` in portable tools, and zero unrequested `Cargo.toml` / `Cargo.lock` churn (`git diff Cargo.toml Cargo.lock` must be empty when dependencies are unchanged).

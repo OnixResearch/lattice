@@ -158,13 +158,11 @@ pub fn admit_plan_v2(wire: WireDynamicPlanV2, prefix: &str) -> Result<DynamicPla
     admit_plan_v2_with_bytes(wire, prefix).map(|(plan, _)| plan)
 }
 
-// The producer-supplied wire fields are checked through fallible validators;
-// the one assertion below only guards uniqueness after canonical deduplication.
-#[allow(tigerstyle::assertion_density)]
 fn admit_plan_v2_with_bytes(
     wire: WireDynamicPlanV2,
     prefix: &str,
 ) -> Result<(DynamicPlanV2, Vec<u8>), DynamicPlanError> {
+    debug_assert!(!MANTLE_PLAN_V2_SCHEMA.is_empty());
     validate_store_prefix(prefix)?;
     if wire.schema != MANTLE_PLAN_V2_SCHEMA {
         return invalid_scalar("schema", wire.schema, "must be mantle-plan-v2");
@@ -184,10 +182,7 @@ fn admit_plan_v2_with_bytes(
     let slice_count = wire.sources.iter().filter(|source| matches!(source, WireSourceV2::Slice(_))).count();
     validate_len_limit("slice count", slice_count, MAX_PLAN_SLICES)?;
     let mut plan = DynamicPlanV2 {
-        producer: PlanProducer {
-            logical_name: wire.producer.logical_name,
-            goal_hint: wire.producer.goal_hint,
-        },
+        producer: wire.producer,
         sources: wire.sources.into_iter().map(|source| admit_source(source, prefix)).collect::<Result<_, _>>()?,
         units: wire.units.into_iter().map(|unit| wire::admit_unit(unit, prefix)).collect::<Result<_, _>>()?,
         roots: wire.roots.into_iter().map(UnitId::new).collect::<Result<_, _>>()?,
@@ -227,10 +222,8 @@ fn project_source(source: &SourceV2) -> WireSourceV2 {
     }
 }
 
-// Canonical JSON must be nonempty; oversized output returns PlanTooLarge.
-// A second assertion would merely repeat that fallible byte-limit check.
-#[allow(tigerstyle::assertion_density)]
 pub fn canonical_plan_v2_bytes(plan: &DynamicPlanV2) -> Result<Vec<u8>, DynamicPlanError> {
+    debug_assert!(!MANTLE_PLAN_V2_SCHEMA.is_empty());
     let mut sources = plan.sources.iter().collect::<Vec<_>>();
     sources.sort_by(|left, right| left.id().cmp(right.id()));
     let mut units = plan.units.iter().cloned().map(canonicalize_unit).collect::<Vec<_>>();
@@ -239,7 +232,7 @@ pub fn canonical_plan_v2_bytes(plan: &DynamicPlanV2) -> Result<Vec<u8>, DynamicP
     roots.sort();
     let wire = WireDynamicPlanV2 {
         schema: MANTLE_PLAN_V2_SCHEMA.to_owned(),
-        producer: WirePlanProducer::from(&plan.producer),
+        producer: plan.producer.clone(),
         sources: sources.into_iter().map(project_source).collect(),
         units: units.iter().map(WireDynamicUnit::from).collect(),
         roots,

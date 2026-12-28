@@ -1,0 +1,21 @@
+{
+  "schema": "mantle-cargo-free-plan-probe-excerpt-v1",
+  "command": "mantle --json rust-plan --root <hydrated mantle-source copy with captured vendor inputs> --no-cargo-oracle --profile release",
+  "exit_code": 0,
+  "full_log_blake3": "33df1cceeec45d9b37ca4c38eae6255ea8b0b8c5237dcce9d9fe56e2590bf451",
+  "full_log_bytes": 11808621,
+  "binary_blake3": "fa8112468982f18a7e9c5d31d21cce53ab366575482610d92c4c1ac6ca157128",
+  "readiness": {
+    "source_closure": true,
+    "native_package_target_planning": true,
+    "native_unit_graph_planning": true,
+    "native_host_unit_graph_planning": true,
+    "unit_derivation_graph": true
+  },
+  "cargo_mode_blockers": [],
+  "native_package_target_blockers": [],
+  "native_unit_graph_blockers": [],
+  "native_host_unit_graph_blockers": [],
+  "unit_derivation_graph_blockers": [],
+  "non_claim": "a ready planning excerpt only; not provider execution, stage equality, fixed point, determinism or release eligibility"
+}

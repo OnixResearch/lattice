@@ -5,13 +5,13 @@ use std::path::PathBuf;
 
 use serde::Serialize;
 
+#[cfg(test)]
 use crate::source_bundle::SourceFileType;
 use crate::source_bundle::SourceRecord;
+#[cfg(test)]
 use crate::source_bundle::SourceRecordKind;
-use crate::source_bundle::materialize_source_record_for_offline_use;
-use crate::source_bundle::read_source_bundle;
+use crate::stagex_common::SourceMaterializationSpec;
 
-const SOURCE_RECORD_NAME_KEY: &str = "name";
 const BZIP2_RECORD_NAME: &str = "bzip2-1.0.8-src";
 const BZIP2_SOURCE_OUTPUT_NAME: &str = "bzip2-1.0.8";
 pub(crate) const BZIP2_SOURCE_ARTIFACT_ID: &str = "bzip2-1.0.8-source";
@@ -42,7 +42,7 @@ const BZIP2_SMOKE_BLAKE3: &str = "b37fa30b2c16ae67d4e023b19fbecf3b10dab989e5fded
 pub(crate) const BZIP2_CONFIGURED_SOURCE_BLAKE3: &str =
     "a3e8d977c0652889d2714f7eb9d1cfbe48581c05c7b7e3b79405334504fedd73";
 const BZIP2_COMMON_FLAGS: [&str; 3] = ["-D_FILE_OFFSET_BITS=64", "-I.", "-c"];
-const BZIP2_LIBRARY_SOURCES: [&str; BZIP2_LIBRARY_COMPILE_COUNT as usize] = [
+const BZIP2_LIBRARY_SOURCES: [&str; 7] = [
     "blocksort",
     "huffman",
     "crctable",
@@ -51,7 +51,7 @@ const BZIP2_LIBRARY_SOURCES: [&str; BZIP2_LIBRARY_COMPILE_COUNT as usize] = [
     "decompress",
     "bzlib",
 ];
-const BZIP2_REWRITES: [(&str, &str); BZIP2_REWRITE_COMMAND_COUNT as usize] = [
+const BZIP2_REWRITES: [(&str, &str); 3] = [
     ("s/retVal = utime ( dstName, \\&uTimBuf );/retVal = 0;/", "disable unavailable utime preservation"),
     (
         "s/retVal = fchmod ( fd, fileMetaInfo.st_mode );/retVal = 0;/",
@@ -63,11 +63,7 @@ const BZIP2_REWRITES: [(&str, &str); BZIP2_REWRITE_COMMAND_COUNT as usize] = [
     ),
 ];
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct Bzip2ExpectedOutput {
-    pub artifact_id: &'static str,
-    pub digest_blake3: &'static str,
-}
+pub(crate) type Bzip2ExpectedOutput = crate::stagex_common::StagexExpectedOutput;
 
 pub(crate) const BZIP2_EXPECTED_OUTPUTS: [Bzip2ExpectedOutput; BZIP2_OUTPUT_COUNT] = [
     Bzip2ExpectedOutput {
@@ -84,25 +80,9 @@ pub(crate) const BZIP2_EXPECTED_OUTPUTS: [Bzip2ExpectedOutput; BZIP2_OUTPUT_COUN
     },
 ];
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub(crate) struct Bzip2SourceMaterializationReport {
-    pub format: &'static str,
-    pub source_bundle_manifest_blake3: String,
-    pub artifact_id: &'static str,
-    pub record_name: &'static str,
-    pub record_identity: String,
-    pub record_content_blake3: String,
-    pub output_path: PathBuf,
-    pub non_claim: &'static str,
-}
+pub(crate) type Bzip2SourceMaterializationReport = crate::stagex_common::StagexSourceMaterializationReport;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub(crate) struct Bzip2OutputReport {
-    pub artifact_id: String,
-    pub path: PathBuf,
-    pub bytes_len: u64,
-    pub digest_blake3: String,
-}
+pub(crate) type Bzip2OutputReport = crate::stagex_common::StagexOutputReport;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub(crate) struct Bzip2InventoryReport {
@@ -127,36 +107,7 @@ pub(crate) struct Bzip2InventoryRequest<'a> {
     pub protected_exec_enforced: bool,
 }
 
-#[derive(Debug)]
-pub(crate) enum StagexBzip2Error {
-    SourceRecordNotFound,
-    Materialization(String),
-    Runtime(crate::stagex_mes_lib::MesLibraryPlanError),
-}
-
-impl std::fmt::Display for StagexBzip2Error {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::SourceRecordNotFound => write!(formatter, "bzip2 source record was not found"),
-            Self::Materialization(message) => write!(formatter, "bzip2 materialization failed: {message}"),
-            Self::Runtime(error) => write!(formatter, "bzip2 runtime failed: {error}"),
-        }
-    }
-}
-
-impl std::error::Error for StagexBzip2Error {}
-
-impl From<crate::stagex_mes_lib::MesLibraryPlanError> for StagexBzip2Error {
-    fn from(error: crate::stagex_mes_lib::MesLibraryPlanError) -> Self {
-        Self::Runtime(error)
-    }
-}
-
-impl From<crate::stagex_tinycc::TinyccError> for StagexBzip2Error {
-    fn from(error: crate::stagex_tinycc::TinyccError) -> Self {
-        Self::Materialization(error.to_string())
-    }
-}
+pub(crate) type StagexBzip2Error = crate::stagex_common::StagexPlanError;
 
 pub(crate) fn source_artifact_digests() -> [(&'static str, &'static str); BZIP2_SOURCE_ARTIFACT_COUNT] {
     [
@@ -170,43 +121,32 @@ pub(crate) fn materialize_authenticated_bzip2_source(
     expected_manifest_blake3: &str,
     scratch_dir: &Path,
 ) -> Result<Bzip2SourceMaterializationReport, StagexBzip2Error> {
-    if !bundle_path.is_absolute() || !bundle_path.is_file() {
-        return Err(StagexBzip2Error::Materialization(format!(
-            "source bundle is not an absolute file: {}",
-            bundle_path.display()
-        )));
-    }
-    let manifest = read_source_bundle(bundle_path)
-        .map_err(|error| StagexBzip2Error::Materialization(format!("reading source bundle: {error}")))?;
-    if manifest.manifest_blake3 != expected_manifest_blake3 {
-        return Err(StagexBzip2Error::Materialization(format!(
-            "source-bundle manifest mismatch: expected {expected_manifest_blake3}, observed {}",
-            manifest.manifest_blake3
-        )));
-    }
-    let record = find_source_record(&manifest.records)?;
-    validate_source_record(record)?;
-    fs::create_dir(scratch_dir)
-        .map_err(|error| StagexBzip2Error::Materialization(format!("creating bzip2 source scratch: {error}")))?;
-    let output_path = scratch_dir.join(BZIP2_SOURCE_OUTPUT_NAME);
-    materialize_source_record_for_offline_use(record, &output_path).map_err(|error| {
-        StagexBzip2Error::Materialization(format!("materializing bzip2 source {}: {error}", record.identity))
-    })?;
-    if !output_path.join("bzip2.c").is_file() || !output_path.join("bzlib.c").is_file() {
-        return Err(StagexBzip2Error::Materialization(
-            "materialized bzip2 tree lacks required source files".to_string(),
-        ));
-    }
-    assert!(output_path.is_absolute());
-    assert_eq!(record.content_blake3, BZIP2_SOURCE_CONTENT_BLAKE3);
+    const SPEC: SourceMaterializationSpec<'static> =
+        SourceMaterializationSpec::absolute_file_first_match("bzip2", BZIP2_RECORD_NAME, BZIP2_SOURCE_OUTPUT_NAME);
+    let materialized = crate::stagex_common::materialize_authenticated_source(
+        bundle_path,
+        expected_manifest_blake3,
+        scratch_dir,
+        &SPEC,
+        validate_source_record,
+        |_record, output_path| {
+            crate::stagex_common::validate_required_source_files(
+                &output_path,
+                &["bzip2.c", "bzlib.c"],
+                "materialized bzip2 tree lacks required source files",
+            )?;
+            Ok(output_path)
+        },
+    )?;
+    assert_eq!(materialized.record_content_blake3, BZIP2_SOURCE_CONTENT_BLAKE3);
     Ok(Bzip2SourceMaterializationReport {
         format: BZIP2_SOURCE_REPORT_FORMAT,
-        source_bundle_manifest_blake3: manifest.manifest_blake3,
+        source_bundle_manifest_blake3: materialized.source_bundle_manifest_blake3,
         artifact_id: BZIP2_SOURCE_ARTIFACT_ID,
         record_name: BZIP2_RECORD_NAME,
-        record_identity: record.identity.clone(),
-        record_content_blake3: record.content_blake3.clone(),
-        output_path,
+        record_identity: materialized.record_identity,
+        record_content_blake3: materialized.record_content_blake3,
+        output_path: materialized.output_path,
         non_claim: BZIP2_SOURCE_NON_CLAIM,
     })
 }
@@ -302,7 +242,7 @@ fn apply_source_rewrites(request: &Bzip2InventoryRequest<'_>, source_root: &Path
     if text.contains("retVal = fchmod") || text.contains("(void) fchown") || text.contains("retVal = utime") {
         return Err(StagexBzip2Error::Materialization("bzip2 protected source rewrites were incomplete".to_string()));
     }
-    assert_eq!(BZIP2_REWRITES.len(), usize::try_from(BZIP2_REWRITE_COMMAND_COUNT).unwrap());
+    assert_eq!(u32::try_from(BZIP2_REWRITES.len()), Ok(BZIP2_REWRITE_COMMAND_COUNT));
     assert!(text.contains("retVal = 0;"));
     Ok(())
 }
@@ -316,9 +256,9 @@ fn build_bzip2(
     for (index, source_name) in BZIP2_LIBRARY_SOURCES.iter().enumerate() {
         compile_source(request, &compiler, source_root, source_name, index)?;
     }
-    let bzip2_index = usize::try_from(BZIP2_LIBRARY_COMPILE_COUNT).unwrap();
+    let bzip2_index = BZIP2_LIBRARY_SOURCES.len();
     compile_source(request, &compiler, source_root, "bzip2", bzip2_index)?;
-    let recover_index = bzip2_index.checked_add(1).unwrap();
+    let recover_index = bzip2_index.saturating_add(1);
     compile_source(request, &compiler, source_root, "bzip2recover", recover_index)?;
     let bzip2 = output_root.join("bzip2");
     let mut bzip2_objects = vec!["bzip2.o"];
@@ -333,9 +273,17 @@ fn build_bzip2(
             }
         })
         .collect::<Vec<_>>();
-    link_executable(request, &compiler, source_root, &bzip2, &bzip2_object_names, "bzip2-link")?;
+    link_executable(request, &compiler, source_root, &Bzip2LinkTarget {
+        output: &bzip2,
+        objects: &bzip2_object_names,
+        log_name: "bzip2-link",
+    })?;
     let recover = output_root.join("bzip2recover");
-    link_executable(request, &compiler, source_root, &recover, &["bzip2recover.o".to_string()], "bzip2recover-link")?;
+    link_executable(request, &compiler, source_root, &Bzip2LinkTarget {
+        output: &recover,
+        objects: &["bzip2recover.o".to_string()],
+        log_name: "bzip2recover-link",
+    })?;
     crate::stagex_tinycc::set_owner_executable(&bzip2)?;
     crate::stagex_tinycc::set_owner_executable(&recover)?;
     validate_nonempty_file(&bzip2, "bzip2 1.0.8")?;
@@ -368,13 +316,17 @@ fn compile_source(
     Ok(())
 }
 
+struct Bzip2LinkTarget<'a> {
+    output: &'a Path,
+    objects: &'a [String],
+    log_name: &'a str,
+}
+
 fn link_executable(
     request: &Bzip2InventoryRequest<'_>,
     compiler: &Path,
     source_root: &Path,
-    output: &Path,
-    objects: &[String],
-    log_name: &str,
+    target: &Bzip2LinkTarget<'_>,
 ) -> Result<(), StagexBzip2Error> {
     let libdir = request.tinycc27_root.join("lib/mes");
     let runtime = libdir.join("tcc");
@@ -384,9 +336,9 @@ fn link_executable(
         "-B".to_string(),
         crate::stagex_mes_lib::utf8_absolute(&runtime, "TinyCC runtime")?.to_string(),
         "-o".to_string(),
-        crate::stagex_mes_lib::utf8_absolute(output, "bzip2 output")?.to_string(),
+        crate::stagex_mes_lib::utf8_absolute(target.output, "bzip2 output")?.to_string(),
     ];
-    args.extend(objects.iter().cloned());
+    args.extend(target.objects.iter().cloned());
     args.extend([
         crate::stagex_mes_lib::utf8_absolute(&libdir.join("crt1.o"), "TinyCC crt1")?.to_string(),
         crate::stagex_mes_lib::utf8_absolute(&libdir.join("libc.a"), "TinyCC libc")?.to_string(),
@@ -397,9 +349,9 @@ fn link_executable(
         &args,
         source_root,
         &BTreeMap::<String, String>::new(),
-        &request.scratch_dir.join(format!("{log_name}.stderr.txt")),
+        &request.scratch_dir.join(format!("{}.stderr.txt", target.log_name)),
     )?;
-    assert!(!objects.is_empty());
+    assert!(!target.objects.is_empty());
     assert!(args.iter().all(|argument| !argument.is_empty()));
     Ok(())
 }
@@ -444,11 +396,12 @@ fn run_bzip2_smokes(
         &empty_env,
         &request.scratch_dir.join("bzip2-decompress.stderr.txt"),
     )?;
-    require_expected_process_failure(
+    crate::stagex_common::require_expected_process_failure(
         bzip2,
         &["-d", "smoke/malformed.bz2"],
         source_root,
         &request.scratch_dir.join("bzip2-malformed.stderr.txt"),
+        "bzip2 accepted malformed compressed input",
     )?;
     let observed = fs::read(&smoke_file)
         .map_err(|error| StagexBzip2Error::Materialization(format!("reading bzip2 smoke output: {error}")))?;
@@ -458,33 +411,6 @@ fn run_bzip2_smokes(
     assert_eq!(observed, BZIP2_SMOKE_INPUT);
     assert!(smoke_file.is_file());
     Ok(())
-}
-
-fn require_expected_process_failure(
-    executable: &Path,
-    args: &[&str],
-    current_dir: &Path,
-    stderr_path: &Path,
-) -> Result<(), StagexBzip2Error> {
-    match crate::stagex_mes_lib::run_bounded_process(
-        executable,
-        args,
-        current_dir,
-        &BTreeMap::<String, String>::new(),
-        stderr_path,
-    ) {
-        Err(crate::stagex_mes_lib::MesLibraryPlanError::ProcessFailure {
-            exit_code: Some(exit_code),
-            stderr,
-            ..
-        }) if exit_code != 0 && !stderr.trim().is_empty() => {
-            assert_ne!(exit_code, 0);
-            assert!(!stderr.trim().is_empty());
-            Ok(())
-        }
-        Ok(()) => Err(StagexBzip2Error::Materialization("bzip2 accepted malformed compressed input".to_string())),
-        Err(error) => Err(StagexBzip2Error::Runtime(error)),
-    }
 }
 
 fn collect_outputs(
@@ -514,51 +440,15 @@ fn collect_outputs(
 }
 
 fn validate_expected_outputs(outputs: &[Bzip2OutputReport]) -> Result<(), StagexBzip2Error> {
-    if outputs.len() != BZIP2_EXPECTED_OUTPUTS.len() {
-        return Err(StagexBzip2Error::Materialization(format!(
-            "bzip2 output count mismatch: expected {}, observed {}",
-            BZIP2_EXPECTED_OUTPUTS.len(),
-            outputs.len()
-        )));
-    }
-    for expected in BZIP2_EXPECTED_OUTPUTS {
-        let Some(output) = outputs.iter().find(|output| output.artifact_id == expected.artifact_id) else {
-            return Err(StagexBzip2Error::Materialization(format!("bzip2 output {} is missing", expected.artifact_id)));
-        };
-        if output.digest_blake3 != expected.digest_blake3 {
-            return Err(StagexBzip2Error::Materialization(format!(
-                "bzip2 output {} BLAKE3 mismatch: expected {}, observed {}",
-                expected.artifact_id, expected.digest_blake3, output.digest_blake3
-            )));
-        }
-    }
-    assert_eq!(outputs.len(), BZIP2_EXPECTED_OUTPUTS.len());
-    assert!(outputs.iter().all(|output| output.bytes_len > 0));
-    Ok(())
-}
-
-fn find_source_record(records: &[SourceRecord]) -> Result<&SourceRecord, StagexBzip2Error> {
-    records
-        .iter()
-        .find(|record| record.metadata.get(SOURCE_RECORD_NAME_KEY).map(String::as_str) == Some(BZIP2_RECORD_NAME))
-        .ok_or(StagexBzip2Error::SourceRecordNotFound)
+    crate::stagex_common::validate_expected_outputs(
+        outputs,
+        &BZIP2_EXPECTED_OUTPUTS,
+        crate::stagex_common::ExpectedOutputsValidationSpec::fail_fast_non_empty("bzip2"),
+    )
 }
 
 fn validate_source_record(record: &SourceRecord) -> Result<(), StagexBzip2Error> {
-    if record.kind != SourceRecordKind::FixedUrl || record.content_blake3 != BZIP2_SOURCE_CONTENT_BLAKE3 {
-        return Err(StagexBzip2Error::Materialization(format!(
-            "bzip2 source record {} has substituted kind or content identity",
-            record.identity
-        )));
-    }
-    if record.files.len() != 1 || record.files.iter().any(|entry| entry.file_type != SourceFileType::Regular) {
-        return Err(StagexBzip2Error::Materialization(
-            "bzip2 source record must contain exactly one archive payload".to_string(),
-        ));
-    }
-    assert_eq!(record.kind, SourceRecordKind::FixedUrl);
-    assert_eq!(record.content_blake3, BZIP2_SOURCE_CONTENT_BLAKE3);
-    Ok(())
+    crate::stagex_common::validate_fixed_url_archive_record(record, BZIP2_SOURCE_CONTENT_BLAKE3, "bzip2")
 }
 
 fn configured_source_digest_blake3() -> String {
@@ -620,7 +510,8 @@ fn blake3_file_hex(path: &Path, label: &str) -> Result<String, StagexBzip2Error>
     validate_nonempty_file(path, label)?;
     let bytes =
         fs::read(path).map_err(|error| StagexBzip2Error::Materialization(format!("reading {label} bytes: {error}")))?;
-    let bytes_len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+    let bytes_len = u64::try_from(bytes.len())
+        .map_err(|_| StagexBzip2Error::Materialization(format!("{label} length does not fit u64")))?;
     if bytes_len > BZIP2_FILE_BYTES_MAX {
         return Err(StagexBzip2Error::Materialization(format!("{label} exceeds {BZIP2_FILE_BYTES_MAX} bytes")));
     }
@@ -661,7 +552,7 @@ mod tests {
                 symlink_target: None,
                 chunk_index: None,
                 chunk_count: None,
-                blake3: blake3::hash(b"x").to_hex().to_string(),
+                blake3: crunch_store::Blake3Hex::from_bytes(blake3::hash(b"x").as_bytes()),
             }],
             store_path_attestation: None,
         }

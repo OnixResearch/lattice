@@ -1,22 +1,264 @@
+use std::ffi::CString;
+use std::ffi::OsStr;
 use std::ffi::OsString;
 use std::fs;
 use std::io::ErrorKind;
+use std::io::Write as _;
+#[cfg(unix)]
+use std::os::fd::AsRawFd;
+#[cfg(unix)]
+use std::os::fd::FromRawFd;
+#[cfg(unix)]
+use std::os::unix::ffi::OsStrExt;
 use std::path::Component;
 use std::path::Path;
 use std::path::PathBuf;
 use std::process::Output;
 use std::process::Stdio;
+use std::sync::Arc;
+use std::sync::Mutex;
+use std::time::Duration;
 
 use tokio::process::Command;
 use tokio::sync::watch;
 
+use crate::buildservice::SandboxExecutionPolicy;
+use crate::buildservice::SandboxFailureClass;
+use crate::buildservice::SandboxResourceEnforcementFacts;
+use crate::buildservice::classified_io_error;
 use crate::sandbox::InputsProvider;
 use crate::sandbox::SandboxSpec;
+pub(crate) mod capture;
+#[cfg(target_os = "linux")]
+pub(crate) mod cgroup;
 #[cfg(target_os = "linux")]
 pub(crate) mod watch_cancel;
 
 const BWRAP_PROGRAM: &str = "bwrap";
 const BWRAP_PATH_ENV: &str = "SNIX_BUILD_BWRAP";
+
+/// Validated non-empty clean relative path containing only `Component::Normal` segments
+/// with no NUL bytes, `.`, `..`, root, or prefix components.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct CleanRelativePath {
+    path: PathBuf,
+    components: Vec<OsString>,
+}
+
+impl CleanRelativePath {
+    pub(crate) fn parse(raw: &Path, label: &str) -> std::io::Result<Self> {
+        let raw_bytes = raw.as_os_str().as_encoded_bytes();
+        if raw_bytes.is_empty() {
+            return Err(std::io::Error::new(ErrorKind::InvalidInput, format!("{label} path must not be empty")));
+        }
+        if raw_bytes.contains(&0) {
+            return Err(std::io::Error::new(ErrorKind::InvalidInput, format!("{label} path contains NUL byte")));
+        }
+        let mut components = Vec::new();
+        let mut normalized = PathBuf::new();
+        for comp in raw.components() {
+            match comp {
+                Component::Normal(seg) => {
+                    let seg_bytes = seg.as_encoded_bytes();
+                    if seg_bytes.is_empty()
+                        || seg_bytes == b"."
+                        || seg_bytes == b".."
+                        || seg_bytes.contains(&0)
+                        || seg_bytes.contains(&b'/')
+                    {
+                        return Err(std::io::Error::new(
+                            ErrorKind::InvalidInput,
+                            format!("{label} path contains invalid segment: {raw:?}"),
+                        ));
+                    }
+                    components.push(seg.to_os_string());
+                    normalized.push(seg);
+                }
+                Component::RootDir | Component::Prefix(_) | Component::ParentDir | Component::CurDir => {
+                    return Err(std::io::Error::new(
+                        ErrorKind::InvalidInput,
+                        format!("{label} path must be a clean relative path without root/./.. components: {raw:?}"),
+                    ));
+                }
+            }
+        }
+        if components.is_empty() {
+            return Err(std::io::Error::new(
+                ErrorKind::InvalidInput,
+                format!("{label} path must contain at least one normal component: {raw:?}"),
+            ));
+        }
+        // Reject unnormalized forms such as leading/trailing "./" that Rust's Path::components
+        // strips implicitly in some positions.
+        if raw_bytes.starts_with(b"./")
+            || raw_bytes.ends_with(b"/.")
+            || raw_bytes.windows(3).any(|w| w == b"/./")
+            || raw_bytes.starts_with(b"/")
+        {
+            return Err(std::io::Error::new(
+                ErrorKind::InvalidInput,
+                format!("{label} path must not contain root or '.' segments: {raw:?}"),
+            ));
+        }
+        Ok(Self {
+            path: normalized,
+            components,
+        })
+    }
+
+    pub(crate) fn as_path(&self) -> &Path {
+        &self.path
+    }
+
+    pub(crate) fn is_strictly_under(&self, dir_prefix: &Self) -> bool {
+        self.components.len() > dir_prefix.components.len()
+            && self.components[..dir_prefix.components.len()] == dir_prefix.components[..]
+    }
+}
+
+#[cfg(unix)]
+fn component_to_cstring(seg: &OsStr) -> std::io::Result<CString> {
+    CString::new(seg.as_bytes())
+        .map_err(|_| std::io::Error::new(ErrorKind::InvalidInput, "path component contains interior NUL byte"))
+}
+
+#[cfg(unix)]
+fn open_dir_nofollow(root: &Path) -> std::io::Result<fs::File> {
+    let c_root = component_to_cstring(root.as_os_str())?;
+    let fd = unsafe {
+        nix::libc::open(
+            c_root.as_ptr(),
+            nix::libc::O_RDONLY | nix::libc::O_DIRECTORY | nix::libc::O_NOFOLLOW | nix::libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(unsafe { fs::File::from_raw_fd(fd) })
+}
+
+#[cfg(unix)]
+fn ensure_clean_dir_components(root: &Path, dir_components: &[OsString]) -> std::io::Result<fs::File> {
+    let mut current = open_dir_nofollow(root)?;
+    for seg in dir_components {
+        let c_name = component_to_cstring(seg)?;
+        let rc = unsafe { nix::libc::mkdirat(current.as_raw_fd(), c_name.as_ptr(), 0o755) };
+        if rc != 0 {
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() != Some(nix::libc::EEXIST) {
+                return Err(err);
+            }
+        }
+        let child_fd = unsafe {
+            nix::libc::openat(
+                current.as_raw_fd(),
+                c_name.as_ptr(),
+                nix::libc::O_RDONLY | nix::libc::O_DIRECTORY | nix::libc::O_NOFOLLOW | nix::libc::O_CLOEXEC,
+            )
+        };
+        if child_fd < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        current = unsafe { fs::File::from_raw_fd(child_fd) };
+    }
+    Ok(current)
+}
+
+#[cfg(unix)]
+fn write_clean_file_under(root: &Path, rel: &CleanRelativePath, contents: &[u8]) -> std::io::Result<()> {
+    let (file_name, parent_components) = rel.components.split_last().ok_or_else(|| {
+        std::io::Error::new(ErrorKind::InvalidInput, "additional file path has no filename component")
+    })?;
+    let parent_dir = ensure_clean_dir_components(root, parent_components)?;
+    let c_file = component_to_cstring(file_name)?;
+    let fd = unsafe {
+        nix::libc::openat(
+            parent_dir.as_raw_fd(),
+            c_file.as_ptr(),
+            nix::libc::O_WRONLY
+                | nix::libc::O_CREAT
+                | nix::libc::O_TRUNC
+                | nix::libc::O_NOFOLLOW
+                | nix::libc::O_CLOEXEC,
+            0o644 as nix::libc::mode_t,
+        )
+    };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let mut file = unsafe { fs::File::from_raw_fd(fd) };
+    file.write_all(contents)?;
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn ensure_clean_dir_components(root: &Path, dir_components: &[OsString]) -> std::io::Result<()> {
+    let mut path = root.to_path_buf();
+    for seg in dir_components {
+        path.push(seg);
+        fs::create_dir_all(&path)?;
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn write_clean_file_under(root: &Path, rel: &CleanRelativePath, contents: &[u8]) -> std::io::Result<()> {
+    let target = root.join(rel.as_path());
+    if let Some(parent) = target.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    fs::write(&target, contents)
+}
+
+/// Convert a sandbox environment value to an argument without assuming UTF-8.
+///
+/// Unix preserves the declared bytes; platforms whose process arguments are
+/// Unicode require valid UTF-8. NUL is never admissible in either case.
+fn sandbox_env_value(value: &[u8]) -> std::io::Result<OsString> {
+    if value.len() > 16 * 1024 * 1024 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "sandbox environment value exceeds the 16 MiB bound",
+        ));
+    }
+    if value.contains(&0) {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "sandbox environment value contains NUL"));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        Ok(OsStr::from_bytes(value).to_owned())
+    }
+    #[cfg(not(unix))]
+    {
+        std::str::from_utf8(value).map(OsString::from).map_err(|_| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "sandbox environment value is not UTF-8 on this platform",
+            )
+        })
+    }
+}
+
+/// All paths are host paths except `inputs_dir`, which is the relative guest
+/// input directory supplied by [`InputsProvider::inputs_dir`].
+pub struct BwrapInvocation<'a> {
+    pub program: &'a OsStr,
+    pub args: &'a [OsString],
+    pub host_workdir: &'a Path,
+    pub host_inputs_dir: &'a Path,
+    pub inputs_dir: &'a Path,
+}
+
+/// Optionally wrap the sandbox launcher without changing build identity.
+///
+/// The factory must return an unspawned command containing the complete
+/// invocation (including its arguments). The executor then applies its stdin,
+/// umask and watch supervision policy; it does not append these arguments again.
+/// Input mounts remain alive throughout this callback and command execution.
+pub trait BwrapCommandFactory: Send + Sync {
+    fn command(&self, invocation: BwrapInvocation<'_>) -> std::io::Result<Command>;
+}
 
 const COMMON_BWRAP_ARGS: &[&str] = &[
     "--unshare-uts",
@@ -101,11 +343,6 @@ const ETC_HOSTS: &[u8] = b"
 const ETC_NSSWITCH: &[u8] = b"
 hosts: files dns
 services: files
-";
-
-const ETC_RESOLV_CONF: &[u8] = b"
-nameserver 127.0.0.1
-nameserver 8.8.8.8
 ";
 
 const ETC_SERVICES: &[u8] = b"
@@ -193,10 +430,27 @@ const _: () = assert!(SANDBOX_UMASK_BITS <= 0o777);
 /// **Note**: If the build inputs directory overlaps with any of the scratches, an overlayfs mount
 /// will be created for that scratch so it remains writable, i.e. the sandboxed command can create
 /// new files/directories.
+pub(crate) struct BwrapLiveCpuDiagnostics {
+    pub(crate) config: crate::buildservice::SandboxLiveCpuDiagnosticsConfig,
+    pub(crate) attempt_id: u64,
+    pub(crate) attempt_label: String,
+    pub(crate) sender: tokio::sync::mpsc::Sender<crate::buildservice::SandboxCpuSampleEvent>,
+    pub(crate) facts_sink: Option<Arc<Mutex<Option<crate::buildservice::SandboxLiveCpuAttemptFacts>>>>,
+}
+
 pub struct Bwrap {
     host_workdir: PathBuf,
     args: Vec<OsString>,
     inputs_provider: InputsProvider,
+    command_factory: Option<Arc<dyn BwrapCommandFactory>>,
+    execution_policy: SandboxExecutionPolicy,
+    shutdown_signal: Option<watch::Receiver<bool>>,
+    compile_socket: Option<PathBuf>,
+    rust_wait_socket: Option<PathBuf>,
+    provide_shell: Option<PathBuf>,
+    has_bind_scratches: bool,
+    enforcement_facts_sink: Option<Arc<Mutex<Option<SandboxResourceEnforcementFacts>>>>,
+    live_cpu_diagnostics: Option<BwrapLiveCpuDiagnostics>,
     #[cfg(test)]
     watch_fault: Option<watch_cancel::WatchFault>,
 }
@@ -255,7 +509,7 @@ fn choose_bwrap_program(env_value: Option<OsString>) -> OsString {
     }
 }
 
-fn bwrap_program() -> OsString {
+pub(crate) fn bwrap_program() -> OsString {
     choose_bwrap_program(std::env::var_os(BWRAP_PATH_ENV))
 }
 
@@ -300,8 +554,11 @@ fn append_prevalidated_mount_args<'a>(
                 return Err(std::io::Error::other("compile runtime mount requires one read-only Unix socket"));
             }
             args.extend([
-                "--dir".into(), "/run/mantle".into(), "--ro-bind".into(),
-                mount.host_path.clone().into(), mount.guest_path.clone().into(),
+                "--dir".into(),
+                "/run/mantle".into(),
+                "--ro-bind".into(),
+                mount.host_path.clone().into(),
+                mount.guest_path.clone().into(),
             ]);
             continue;
         }
@@ -317,8 +574,45 @@ fn append_prevalidated_mount_args<'a>(
     Ok(())
 }
 
-
 impl Bwrap {
+    pub(crate) fn with_command_factory(mut self, command_factory: Arc<dyn BwrapCommandFactory>) -> Self {
+        self.command_factory = Some(command_factory);
+        self
+    }
+
+    pub(crate) fn with_execution_policy(mut self, policy: SandboxExecutionPolicy) -> Self {
+        self.execution_policy = policy;
+        self
+    }
+
+    pub(crate) fn with_shutdown_signal(mut self, signal: Option<watch::Receiver<bool>>) -> Self {
+        self.shutdown_signal = signal;
+        self
+    }
+
+    pub(crate) fn with_helper_sockets(
+        mut self,
+        compile_socket: Option<PathBuf>,
+        rust_wait_socket: Option<PathBuf>,
+    ) -> Self {
+        self.compile_socket = compile_socket;
+        self.rust_wait_socket = rust_wait_socket;
+        self
+    }
+
+    pub(crate) fn with_enforcement_facts_sink(
+        mut self,
+        sink: Option<Arc<Mutex<Option<SandboxResourceEnforcementFacts>>>>,
+    ) -> Self {
+        self.enforcement_facts_sink = sink;
+        self
+    }
+
+    pub(crate) fn with_live_cpu_diagnostics(mut self, diagnostics: Option<BwrapLiveCpuDiagnostics>) -> Self {
+        self.live_cpu_diagnostics = diagnostics;
+        self
+    }
+
     #[cfg(test)]
     pub(crate) fn with_test_watch_fault(mut self, fault: Option<watch_cancel::WatchFault>) -> Self {
         self.watch_fault = fault;
@@ -329,15 +623,16 @@ impl Bwrap {
         self.run_inner(None, None).await
     }
 
-    /// Run a watch-owned sandbox until its dedicated supervisor confirms
-    /// completion or pidfd-backed cancellation. Dropping this future requests
-    /// teardown; it cannot drop the owned PID1 gate or child process.
-    pub(crate) async fn run_cancellable(
+    /// Run a supervised sandbox (one-shot or watch-cancellable) until its
+    /// dedicated pidfd + gate supervisor confirms completion, deadline expiry,
+    /// graceful shutdown, or cancellation. Dropping this future requests
+    /// teardown; it cannot drop the owned PID1 gate, cgroup, or child process.
+    pub(crate) async fn run_supervised(
         self,
-        cancellation: watch::Receiver<bool>,
+        cancellation: Option<watch::Receiver<bool>>,
         lease: watch_cancel::WatchLease,
     ) -> std::io::Result<SandboxOutcome> {
-        self.run_inner(Some(cancellation), Some(lease)).await
+        self.run_inner(cancellation, Some(lease)).await
     }
 
     async fn run_inner(
@@ -348,42 +643,263 @@ impl Bwrap {
         if cancellation.as_ref().is_some_and(|receiver| *receiver.borrow() || receiver.has_changed().is_err()) {
             return Err(std::io::Error::new(ErrorKind::Interrupted, "watch build cancelled before sandbox start"));
         }
-        #[cfg(test)]
-        if matches!(self.watch_fault, Some(watch_cancel::WatchFault::PidfdUnavailable)) && cancellation.is_some() {
-            return Err(std::io::Error::new(ErrorKind::Unsupported, "injected preflight pidfd unavailability"));
+        if self
+            .shutdown_signal
+            .as_ref()
+            .is_some_and(|receiver| *receiver.borrow() || receiver.has_changed().is_err())
+        {
+            return Err(std::io::Error::new(ErrorKind::Interrupted, "sandbox shutdown requested before start"));
         }
-        if cancellation.is_some() {
-            watch_cancel::require_pidfd_support()?;
-        }
-        let _guard = self.inputs_provider.provide_inputs(self.host_workdir.join("host_inputs_dir"))?;
+        self.execution_policy.validate()?;
 
         let program = bwrap_program();
-        let gate = cancellation.as_ref().map(|_| watch_cancel::WatchStartGate::new()).transpose()?;
-        let mut command = Command::new(&program);
-        if let Some(gate) = &gate {
-            gate.configure(&mut command);
-        }
         #[cfg(test)]
-        if matches!(self.watch_fault, Some(watch_cancel::WatchFault::ExitBeforePid1)) {
-            command.arg("--invalid-bwrap-watch-early-exit");
-        }
-        command.args(self.args);
-        command.stdin(Stdio::null());
-        set_sandbox_umask(&mut command);
-        let output = match (cancellation, gate, lease) {
-            (None, None, None) => command.output().await.map_err(|error| annotate_bwrap_spawn_error(&program, error))?,
-            (Some(receiver), Some(gate), Some(lease)) => {
-                #[cfg(test)]
-                {
-                    watch_cancel::run_child(command, &program, receiver, gate, lease, self.watch_fault).await?
+        let pidfd_injected_unavailable = matches!(self.watch_fault, Some(watch_cancel::WatchFault::PidfdUnavailable));
+        #[cfg(not(test))]
+        let pidfd_injected_unavailable = false;
+
+        let sink = self.enforcement_facts_sink.take();
+        let mut live_cpu = self.live_cpu_diagnostics.take();
+        if self.execution_policy.resources.requests_any_enforcement() {
+            let prepared = cgroup::prepare_attempt_enforcement(cgroup::AttemptEnforcementInput {
+                policy: &self.execution_policy.resources,
+                bwrap_program: Path::new(&program),
+                provide_shell: self.provide_shell.as_deref(),
+                has_bind_scratches: self.has_bind_scratches,
+                compile_socket: self.compile_socket.as_deref(),
+                rust_wait_socket: self.rust_wait_socket.as_deref(),
+                pidfd_injected_unavailable,
+            });
+            match prepared {
+                Ok(prep) => {
+                    let mut attempt_cgroup = prep.cgroup;
+                    let mut diagnostics_only_cgroup = false;
+                    let mut initial_unavailable = None;
+                    if attempt_cgroup.is_none()
+                        && let Some(live) = live_cpu.as_ref()
+                    {
+                        if !self.execution_policy.resources.requests_cgroup() {
+                            let cg_root = self
+                                .execution_policy
+                                .resources
+                                .cgroup_root
+                                .as_deref()
+                                .or(live.config.cgroup_root.as_deref());
+                            match cgroup::prepare_attempt_diagnostics(cg_root) {
+                                Ok(cg) => {
+                                    attempt_cgroup = Some(Arc::new(cg));
+                                    diagnostics_only_cgroup = true;
+                                }
+                                Err(reason) => {
+                                    initial_unavailable = Some(reason);
+                                }
+                            }
+                        } else {
+                            initial_unavailable = prep
+                                .facts
+                                .unavailable_reasons
+                                .first()
+                                .cloned()
+                                .map(cgroup::unavailable_for_live_cpu)
+                                .or(Some(crate::buildservice::SandboxLiveCpuUnavailableReason::CgroupRootUnconfigured));
+                        }
+                    }
+                    let supervisor_live_cpu = live_cpu.take().map(|live| watch_cancel::SupervisorLiveCpuConfig {
+                        attempt_id: live.attempt_id,
+                        generation: live.config.generation,
+                        attempt_label: live.attempt_label,
+                        allocated_cores: live.config.allocated_cores,
+                        cadence: Duration::from_millis(live.config.sample_cadence_ms),
+                        sender: live.sender,
+                        facts_sink: live.facts_sink,
+                        initial_unavailable,
+                        diagnostics_only_cgroup,
+                    });
+                    let had_cgroup = attempt_cgroup.is_some();
+                    let facts_arc = Arc::new(Mutex::new(prep.facts));
+                    let result = self
+                        .run_with_prepared_cgroup(
+                            cancellation,
+                            lease,
+                            &program,
+                            attempt_cgroup,
+                            Arc::clone(&facts_arc),
+                            supervisor_live_cpu,
+                        )
+                        .await;
+                    let mut final_facts = facts_arc.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
+                    if result.is_err()
+                        && had_cgroup
+                        && !final_facts.populated_observed
+                        && final_facts.observed_member_pids.is_empty()
+                    {
+                        final_facts.enforced_memory = false;
+                        final_facts.enforced_pids = false;
+                    }
+                    if let Some(sink) = sink {
+                        *sink.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(final_facts);
+                    }
+                    return result;
                 }
-                #[cfg(not(test))]
-                {
-                    watch_cancel::run_child(command, &program, receiver, gate, lease).await?
+                Err(boxed) => {
+                    let (reason, facts) = *boxed;
+                    if let Some(live) = live_cpu.take() {
+                        emit_live_cpu_preflight_failure(live, cgroup::unavailable_for_live_cpu(reason.clone()));
+                    }
+                    if let Some(sink) = sink {
+                        *sink.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(facts);
+                    }
+                    return Err(classified_io_error(
+                        ErrorKind::Other,
+                        SandboxFailureClass::ResourceEnforcementUnavailable,
+                        format!("local sandbox resource enforcement unavailable: {reason:?}"),
+                    ));
                 }
             }
-            _ => unreachable!("watch gate and cancellation are constructed together"),
+        }
+
+        if pidfd_injected_unavailable {
+            if let Some(live) = live_cpu.take() {
+                emit_live_cpu_preflight_failure(
+                    live,
+                    crate::buildservice::SandboxLiveCpuUnavailableReason::SetupIoError {
+                        detail: "injected preflight pidfd unavailability".to_string(),
+                    },
+                );
+            }
+            return Err(std::io::Error::new(ErrorKind::Unsupported, "injected preflight pidfd unavailability"));
+        }
+        if let Err(err) = watch_cancel::require_pidfd_support() {
+            if let Some(live) = live_cpu.take() {
+                emit_live_cpu_preflight_failure(
+                    live,
+                    crate::buildservice::SandboxLiveCpuUnavailableReason::SetupIoError {
+                        detail: format!("pidfd unavailable: {err}"),
+                    },
+                );
+            }
+            return Err(err);
+        }
+
+        let (attempt_cgroup, supervisor_live_cpu) = match live_cpu.take() {
+            Some(live) => {
+                let cg_root =
+                    self.execution_policy.resources.cgroup_root.as_deref().or(live.config.cgroup_root.as_deref());
+                let (cg, initial_unavailable, diagnostics_only_cgroup) =
+                    match cgroup::prepare_attempt_diagnostics(cg_root) {
+                        Ok(cg) => (Some(Arc::new(cg)), None, true),
+                        Err(reason) => (None, Some(reason), false),
+                    };
+                let cfg = watch_cancel::SupervisorLiveCpuConfig {
+                    attempt_id: live.attempt_id,
+                    generation: live.config.generation,
+                    attempt_label: live.attempt_label,
+                    allocated_cores: live.config.allocated_cores,
+                    cadence: Duration::from_millis(live.config.sample_cadence_ms),
+                    sender: live.sender,
+                    facts_sink: live.facts_sink,
+                    initial_unavailable,
+                    diagnostics_only_cgroup,
+                };
+                (cg, Some(cfg))
+            }
+            None => (None, None),
         };
+
+        let facts_arc = Arc::new(Mutex::new(SandboxResourceEnforcementFacts::default()));
+        let result = self
+            .run_with_prepared_cgroup(
+                cancellation,
+                lease,
+                &program,
+                attempt_cgroup,
+                Arc::clone(&facts_arc),
+                supervisor_live_cpu,
+            )
+            .await;
+        if let Some(sink) = sink {
+            let final_facts = facts_arc.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
+            *sink.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(final_facts);
+        }
+        result
+    }
+
+    async fn run_with_prepared_cgroup(
+        mut self,
+        cancellation: Option<watch::Receiver<bool>>,
+        lease: Option<watch_cancel::WatchLease>,
+        program: &OsString,
+        attempt_cgroup: Option<Arc<cgroup::AttemptCgroup>>,
+        enforcement_facts: Arc<Mutex<SandboxResourceEnforcementFacts>>,
+        live_cpu: Option<watch_cancel::SupervisorLiveCpuConfig>,
+    ) -> std::io::Result<SandboxOutcome> {
+        watch_cancel::require_pidfd_support()?;
+        // Transfer InputsGuard ownership into WatchLease so FUSE/materialized
+        // inputs stay mounted until the owned supervisor completes PID1 teardown.
+        let inputs_dir = self.inputs_provider.inputs_dir().to_path_buf();
+        let host_inputs_dir = self.host_workdir.join("host_inputs_dir");
+        let inputs_guard = self.inputs_provider.into_guard(&host_inputs_dir)?;
+        let lease = match lease {
+            Some(mut existing) => {
+                existing.attach_inputs_guard(inputs_guard);
+                existing
+            }
+            None => watch_cancel::WatchLease::from_inputs_only(inputs_guard),
+        };
+
+        let gate = watch_cancel::WatchStartGate::new()?;
+        self.args.splice(0..0, gate.block_arguments());
+        #[cfg(test)]
+        if matches!(self.watch_fault, Some(watch_cancel::WatchFault::ExitBeforePid1)) {
+            self.args.insert(0, "--invalid-bwrap-watch-early-exit".into());
+        }
+        let mut command = match self.command_factory.as_ref() {
+            Some(factory) => factory.command(BwrapInvocation {
+                program,
+                args: &self.args,
+                host_workdir: &self.host_workdir,
+                host_inputs_dir: &host_inputs_dir,
+                inputs_dir: &inputs_dir,
+            })?,
+            None => {
+                let mut command = Command::new(program);
+                command.args(&self.args);
+                command
+            }
+        };
+        gate.configure(&mut command);
+        let (pending_cgroup_spawn, cgroup_ack_reader) = match attempt_cgroup.as_ref() {
+            Some(cg) => {
+                let (pending, ack_reader) = cg.configure_pre_exec(&mut command)?;
+                (Some(pending), Some(ack_reader))
+            }
+            None => (None, None),
+        };
+        command.stdin(Stdio::null());
+        set_sandbox_umask(&mut command);
+
+        let supervisor_config = watch_cancel::SupervisorRunConfig {
+            wall_deadline: self.execution_policy.wall_deadline.as_duration(),
+            silence_budget: self.execution_policy.silence_budget.as_duration(),
+            shutdown_grace: Duration::from_millis(self.execution_policy.shutdown_grace_ms),
+            shutdown_signal: self.shutdown_signal,
+            cgroup: attempt_cgroup,
+            cgroup_ack_reader,
+            pending_cgroup_spawn,
+            enforcement_facts,
+            live_cpu,
+        };
+        let output = watch_cancel::run_child(
+            command,
+            program,
+            cancellation,
+            gate,
+            lease,
+            supervisor_config,
+            #[cfg(test)]
+            self.watch_fault,
+        )
+        .await?;
 
         Ok(SandboxOutcome {
             output,
@@ -406,10 +922,16 @@ impl Bwrap {
             args.push("--unshare-net".into());
         }
         for env in spec.env_vars() {
+            if env.key.is_empty() || env.key.as_bytes().contains(&0) {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "sandbox environment variable name is empty or contains NUL",
+                ));
+            }
             args.extend([
                 "--setenv".into(),
                 env.key.clone().into(),
-                str::from_utf8(&env.value).expect("invalid string in env").into(),
+                sandbox_env_value(&env.value)?,
             ]);
         }
 
@@ -420,10 +942,23 @@ impl Bwrap {
             Path::new("/").join(&host_inputs_dir).into(),
             Path::new("/").join(spec.inputs_provider().inputs_dir()).into(),
         ]);
+        if spec.inputs_provider().inputs_dir() == Path::new("nix/store") {
+            // Expose the exact same hermetic read-only FUSE input view at
+            // /mantle/store so hybrid /nix/store + /mantle/store closures
+            // resolve graduated /mantle/store/<entry> inputs without leaking
+            // ambient host paths.
+            args.extend([
+                "--ro-bind".into(),
+                Path::new("/").join(&host_inputs_dir).into(),
+                "/mantle/store".into(),
+            ]);
+        }
+        let mut clean_scratches: Vec<CleanRelativePath> = Vec::new();
         for scratch in spec.scratches() {
-            let scratch_path = scratch_dir.join(scratch);
-            fs::create_dir_all(&scratch_path)?;
-            if scratch == spec.inputs_provider().inputs_dir() {
+            let clean_scratch = CleanRelativePath::parse(scratch, "sandbox scratch")?;
+            let _ = ensure_clean_dir_components(&scratch_dir, &clean_scratch.components)?;
+            let scratch_path = scratch_dir.join(clean_scratch.as_path());
+            if clean_scratch.as_path() == spec.inputs_provider().inputs_dir() {
                 let overlay_workdir = spec.host_workdir().join("overlay_workdir");
                 fs::create_dir_all(&overlay_workdir)?;
                 args.extend([
@@ -438,9 +973,10 @@ impl Bwrap {
                 args.extend([
                     "--bind".into(),
                     scratch_path.into(),
-                    Path::new("/").join(scratch).into(),
+                    Path::new("/").join(clean_scratch.as_path()).into(),
                 ]);
             }
+            clean_scratches.push(clean_scratch);
         }
         append_prevalidated_mount_args(&mut args, spec.mounts())?;
         args.extend(["--chdir".into(), Path::new("/").join(spec.sandbox_workdir()).into()]);
@@ -454,23 +990,15 @@ impl Bwrap {
         }
 
         for file in spec.additional_files() {
-            let mut found = false;
-            for scratch in spec.scratches() {
-                if file.path.starts_with(scratch) {
-                    found = true;
-                }
-            }
+            let clean_file = CleanRelativePath::parse(&file.path, "sandbox additional file")?;
+            let found = clean_scratches.iter().any(|scratch| clean_file.is_strictly_under(scratch));
             if !found {
-                return Err(std::io::Error::other(format!(
-                    "Additional file does not belong to any scratch: {:?}",
-                    file.path
-                )));
+                return Err(std::io::Error::new(
+                    ErrorKind::InvalidInput,
+                    format!("Additional file does not belong to any scratch: {:?}", file.path),
+                ));
             }
-            // TODO: prevent files from escaping the sandbox, i.e. don't allow additional files
-            // of this form: build/../../hello.
-            let file_path = scratch_dir.join(&file.path);
-            fs::create_dir_all(file_path.parent().expect("parent"))?;
-            fs::write(&file_path, &file.contents)?;
+            write_clean_file_under(&scratch_dir, &clean_file, &file.contents)?;
         }
         let etc = &spec.host_workdir().join("etc");
         fs::create_dir_all(etc)?;
@@ -488,7 +1016,16 @@ impl Bwrap {
             "/etc/group".into(),
         ]);
         if spec.allow_network() {
-            fs::write(etc.join("resolv.conf"), ETC_RESOLV_CONF)?;
+            let Some(dns_config) = spec.dns_config() else {
+                return Err(std::io::Error::new(
+                    ErrorKind::InvalidInput,
+                    "network-enabled sandbox requires an explicit validated DNS resolver configuration",
+                ));
+            };
+            let rendered_resolv_conf = dns_config
+                .render_resolv_conf()
+                .map_err(|error| std::io::Error::new(ErrorKind::InvalidInput, error))?;
+            fs::write(etc.join("resolv.conf"), rendered_resolv_conf.as_bytes())?;
             fs::write(etc.join("services"), ETC_SERVICES)?;
             args.extend([
                 "--ro-bind".into(),
@@ -505,19 +1042,90 @@ impl Bwrap {
                 "/etc/nsswitch.conf".into(),
             ]);
         } else {
+            if spec.dns_config().is_some() {
+                return Err(std::io::Error::new(
+                    ErrorKind::InvalidInput,
+                    "DNS resolver configuration is forbidden when sandbox network access is denied",
+                ));
+            }
             // Use predefined /etc/hosts like nix does.
             // Among other things it is required for libuv getaddrinfo() tests to pass.
             args.extend(["--ro-bind".into(), etc.join("hosts").into(), "/etc/hosts".into()]);
         }
         args.extend(spec.command().into_iter().map(|s| s.into()));
 
+        let has_bind_scratches = spec.scratches().into_iter().next().is_some();
+        let provide_shell = spec.provide_shell().map(Path::to_path_buf);
+
         Ok(Self {
             host_workdir: spec.host_workdir().into(),
             args,
             inputs_provider: spec.into(),
+            command_factory: None,
+            execution_policy: SandboxExecutionPolicy::standard(),
+            shutdown_signal: None,
+            compile_socket: None,
+            rust_wait_socket: None,
+            provide_shell,
+            has_bind_scratches,
+            enforcement_facts_sink: None,
+            live_cpu_diagnostics: None,
             #[cfg(test)]
             watch_fault: None,
         })
+    }
+}
+
+fn emit_live_cpu_preflight_failure(
+    live: BwrapLiveCpuDiagnostics,
+    reason: crate::buildservice::SandboxLiveCpuUnavailableReason,
+) {
+    let scope = crate::buildservice::SandboxCpuScopeAvailability::Unavailable { reason };
+    let now_usec = watch_cancel::monotonic_now_usec();
+    let mut dropped: u64 = 0;
+    if live
+        .sender
+        .try_send(crate::buildservice::SandboxCpuSampleEvent {
+            attempt_id: live.attempt_id,
+            generation: live.config.generation,
+            attempt_label: live.attempt_label.clone(),
+            allocated_cores: live.config.allocated_cores,
+            observed_at_usec: now_usec,
+            kind: crate::buildservice::SandboxCpuSampleKind::Started { scope: scope.clone() },
+        })
+        .is_err()
+    {
+        dropped = dropped.saturating_add(1);
+    }
+    if live
+        .sender
+        .try_send(crate::buildservice::SandboxCpuSampleEvent {
+            attempt_id: live.attempt_id,
+            generation: live.config.generation,
+            attempt_label: live.attempt_label.clone(),
+            allocated_cores: live.config.allocated_cores,
+            observed_at_usec: now_usec,
+            kind: crate::buildservice::SandboxCpuSampleKind::Retired {
+                reason: crate::buildservice::SandboxCpuRetirementReason::Failed,
+            },
+        })
+        .is_err()
+    {
+        dropped = dropped.saturating_add(1);
+    }
+    if let Some(sink) = live.facts_sink {
+        *sink.lock().unwrap_or_else(std::sync::PoisonError::into_inner) =
+            Some(crate::buildservice::SandboxLiveCpuAttemptFacts {
+                attempt_id: live.attempt_id,
+                generation: live.config.generation,
+                attempt_label: live.attempt_label,
+                scope,
+                sample_count: 0,
+                dropped_samples_count: dropped,
+                initial_cpu_usec: None,
+                latest_cpu_usec: None,
+                retired_reason: Some(crate::buildservice::SandboxCpuRetirementReason::Failed),
+            });
     }
 }
 
@@ -552,6 +1160,51 @@ mod tests {
         args.windows(3)
             .find(|window| window[0] == "--ro-bind" && window[2] == dest)
             .map(|window| window[1].clone())
+    }
+
+    #[test]
+    fn initialize_preserves_non_utf8_env_values() {
+        let tempdir = tempfile::tempdir().expect("tempdir must be available");
+        let spec = SandboxSpec::builder()
+            .host_workdir(tempdir.path())
+            .command(["/bin/sh", "-c", "true"])
+            .sandbox_workdir("build")
+            .scratches(["build"])
+            .env_vars(vec![crate::buildservice::EnvVar {
+                key: "MANTLE_BYTES".to_string(),
+                value: bytes::Bytes::from_static(&[0xff, 0xfe, 0x80]),
+            }])
+            .build();
+        let bwrap = Bwrap::initialize(spec).expect("non-UTF-8 env bytes must not panic");
+        let index = bwrap.args.iter().position(|arg| arg == "--setenv").expect("setenv argument exists");
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            assert_eq!(bwrap.args[index + 2], OsStr::from_bytes(&[0xff, 0xfe, 0x80]));
+        }
+        #[cfg(not(unix))]
+        assert_eq!(bwrap.args[index + 2], OsStr::new(""));
+    }
+
+    #[test]
+    fn initialize_rejects_nul_env_value_before_spawn() {
+        let tempdir = tempfile::tempdir().expect("tempdir must be available");
+        let spec = SandboxSpec::builder()
+            .host_workdir(tempdir.path())
+            .command(["/bin/sh", "-c", "true"])
+            .sandbox_workdir("build")
+            .scratches(["build"])
+            .env_vars(vec![crate::buildservice::EnvVar {
+                key: "MANTLE_BYTES".to_string(),
+                value: bytes::Bytes::from_static(b"a\0b"),
+            }])
+            .build();
+        let error = match Bwrap::initialize(spec) {
+            Ok(_) => panic!("NUL env value was accepted"),
+            Err(error) => error,
+        };
+        assert_eq!(error.kind(), ErrorKind::InvalidInput);
+        assert!(error.to_string().contains("NUL"));
     }
 
     #[test]
@@ -692,29 +1345,53 @@ mod tests {
     }
 
     #[test]
-    fn synthetic_etc_files_are_not_empty() {
-        assert!(!ETC_RESOLV_CONF.is_empty());
+    fn synthetic_etc_services_is_not_empty() {
         assert!(!ETC_SERVICES.is_empty());
-        assert!(ETC_RESOLV_CONF.windows("nameserver".len()).any(|w| w == b"nameserver"));
         assert!(ETC_SERVICES.windows("https".len()).any(|w| w == b"https"));
     }
 
     #[test]
-    fn network_sandbox_binds_synthetic_resolv_conf_and_services() {
+    fn network_sandbox_binds_explicit_private_resolver_without_public_dns_fallback() {
         let tempdir = tempfile::tempdir().expect("tempdir must be available");
-        let bwrap = Bwrap::initialize(minimal_spec(tempdir.path(), true)).expect("network sandbox should initialize");
+        let dns = crate::buildservice::SandboxDnsConfig::new(vec!["10.53.0.2".parse().expect("valid ip")], vec![
+            "corp.internal".to_string(),
+        ])
+        .expect("valid private dns config");
+        let spec = SandboxSpec::builder()
+            .host_workdir(tempdir.path())
+            .command(["/bin/sh", "-c", "true"])
+            .sandbox_workdir("build")
+            .scratches(["build"])
+            .allow_network(true)
+            .dns_config(Some(dns))
+            .build();
+        let bwrap = Bwrap::initialize(spec).expect("network sandbox with explicit resolver should initialize");
         let args = arg_strings(&bwrap);
 
         let resolv_source = bind_source_for(&args, "/etc/resolv.conf").expect("resolv.conf must be bound");
         let services_source = bind_source_for(&args, "/etc/services").expect("services must be bound");
         assert_ne!(resolv_source, "/etc/resolv.conf");
         assert_ne!(services_source, "/etc/services");
-        assert_eq!(fs::read(&resolv_source).expect("synthetic resolv.conf readable"), ETC_RESOLV_CONF);
+        let resolv_contents = fs::read_to_string(&resolv_source).expect("synthetic resolv.conf readable");
+        assert_eq!(resolv_contents, "nameserver 10.53.0.2\nsearch corp.internal\n");
+        assert!(!resolv_contents.contains("8.8.8.8"));
+        assert!(!resolv_contents.contains("127.0.0.1"));
         assert_eq!(fs::read(&services_source).expect("synthetic services readable"), ETC_SERVICES);
     }
 
     #[test]
-    fn non_network_sandbox_omits_resolv_conf_and_services() {
+    fn network_sandbox_without_explicit_dns_config_fails_closed() {
+        let tempdir = tempfile::tempdir().expect("tempdir must be available");
+        let error = match Bwrap::initialize(minimal_spec(tempdir.path(), true)) {
+            Ok(_) => panic!("network sandbox without DNS config must fail closed"),
+            Err(error) => error,
+        };
+        assert_eq!(error.kind(), ErrorKind::InvalidInput);
+        assert!(error.to_string().contains("DNS resolver configuration"));
+    }
+
+    #[test]
+    fn non_network_sandbox_omits_resolv_conf_and_services_and_rejects_dns_config() {
         let tempdir = tempfile::tempdir().expect("tempdir must be available");
         let bwrap =
             Bwrap::initialize(minimal_spec(tempdir.path(), false)).expect("non-network sandbox should initialize");
@@ -723,7 +1400,138 @@ mod tests {
         assert!(args.iter().any(|arg| arg == "--unshare-net"));
         assert!(bind_source_for(&args, "/etc/resolv.conf").is_none());
         assert!(bind_source_for(&args, "/etc/services").is_none());
+        assert!(bind_source_for(&args, "/etc/nsswitch.conf").is_none());
         assert!(!tempdir.path().join("etc/resolv.conf").exists());
         assert!(!tempdir.path().join("etc/services").exists());
+
+        let tempdir2 = tempfile::tempdir().expect("tempdir must be available");
+        let dns = crate::buildservice::SandboxDnsConfig::new(vec!["10.53.0.2".parse().expect("valid ip")], Vec::new())
+            .expect("valid dns");
+        let spec = SandboxSpec::builder()
+            .host_workdir(tempdir2.path())
+            .command(["/bin/sh", "-c", "true"])
+            .sandbox_workdir("build")
+            .scratches(["build"])
+            .allow_network(false)
+            .dns_config(Some(dns))
+            .build();
+        let error = match Bwrap::initialize(spec) {
+            Ok(_) => panic!("offline sandbox with DNS config must fail closed"),
+            Err(error) => error,
+        };
+        assert_eq!(error.kind(), ErrorKind::InvalidInput);
+        assert!(error.to_string().contains("forbidden"));
+    }
+
+    #[test]
+    fn sandbox_dns_config_rejects_malformed_and_unbounded_inputs() {
+        use crate::buildservice::MAX_DNS_NAMESERVERS;
+        use crate::buildservice::MAX_DNS_RESOLV_CONF_BYTES;
+        use crate::buildservice::MAX_DNS_SEARCH_DOMAINS;
+        use crate::buildservice::SandboxDnsConfig;
+
+        assert!(SandboxDnsConfig::new(Vec::new(), Vec::new()).is_err());
+        let too_many_ns: Vec<std::net::IpAddr> =
+            (1..=(MAX_DNS_NAMESERVERS + 1)).map(|i| format!("10.0.0.{i}").parse().unwrap()).collect();
+        assert!(SandboxDnsConfig::new(too_many_ns, Vec::new()).is_err());
+
+        let too_many_search: Vec<String> = (0..=MAX_DNS_SEARCH_DOMAINS).map(|i| format!("d{i}.internal")).collect();
+        assert!(SandboxDnsConfig::new(vec!["10.0.0.1".parse().unwrap()], too_many_search).is_err());
+
+        assert!(SandboxDnsConfig::new(vec!["10.0.0.1".parse().unwrap()], vec!["bad space".into()]).is_err());
+        assert!(SandboxDnsConfig::new(vec!["10.0.0.1".parse().unwrap()], vec!["-bad.internal".into()]).is_err());
+        assert!(SandboxDnsConfig::parse_resolv_conf("nameserver not-an-ip\n").is_err());
+        assert!(SandboxDnsConfig::parse_resolv_conf("unknown directive\n").is_err());
+        assert!(SandboxDnsConfig::parse_resolv_conf(&" ".repeat(MAX_DNS_RESOLV_CONF_BYTES + 1)).is_err());
+
+        let tempdir = tempfile::tempdir().expect("tempdir");
+        let host_resolv = tempdir.path().join("resolv.conf");
+        fs::write(&host_resolv, "# comment\nnameserver 192.0.2.53\nsearch lab.local\n").unwrap();
+        let parsed = SandboxDnsConfig::from_host_resolv_conf(&host_resolv).expect("valid host resolv snapshot");
+        assert_eq!(parsed.render_resolv_conf().unwrap(), "nameserver 192.0.2.53\nsearch lab.local\n");
+    }
+
+    #[test]
+    fn additional_file_path_traversal_fails_closed_without_host_write() {
+        use crate::buildservice::AdditionalFile;
+
+        let outer = tempfile::tempdir().expect("outer tempdir");
+        let workdir = outer.path().join("sandbox-work");
+        fs::create_dir_all(&workdir).expect("create workdir");
+        let escaped_target = outer.path().join("evil");
+
+        let spec = SandboxSpec::builder()
+            .host_workdir(&workdir)
+            .command(["/bin/sh", "-c", "true"])
+            .sandbox_workdir("build")
+            .scratches(["build"])
+            .additional_files([AdditionalFile {
+                path: PathBuf::from("build/../../evil"),
+                contents: bytes::Bytes::from_static(b"pwned"),
+            }])
+            .build();
+        let err = match Bwrap::initialize(spec) {
+            Ok(_) => panic!("build/../../evil traversal must fail closed"),
+            Err(err) => err,
+        };
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(!escaped_target.exists(), "traversal must not create any file outside scratch_dir");
+        assert!(!workdir.join("evil").exists(), "traversal must not create any file in workdir");
+
+        // Also reject traversal in scratches, absolute paths, CurDir, NUL, and empty paths.
+        for bad_scratch in ["../escape", "/abs/scratch", "build/./nested", "", "bad\0name"] {
+            let bad_spec = SandboxSpec::builder()
+                .host_workdir(&workdir)
+                .command(["/bin/sh", "-c", "true"])
+                .sandbox_workdir("build")
+                .scratches([bad_scratch])
+                .build();
+            let scratch_err = match Bwrap::initialize(bad_spec) {
+                Ok(_) => panic!("invalid scratch {bad_scratch:?} must fail closed"),
+                Err(err) => err,
+            };
+            assert_eq!(scratch_err.kind(), ErrorKind::InvalidInput);
+        }
+
+        // Reject symlink escape inside scratch_dir via O_NOFOLLOW openat containment.
+        #[cfg(unix)]
+        {
+            let sym_workdir = outer.path().join("sym-work");
+            let outside_dir = outer.path().join("outside");
+            fs::create_dir_all(&outside_dir).expect("create outside");
+            fs::create_dir_all(sym_workdir.join("scratches/build")).expect("create scratch build");
+            std::os::unix::fs::symlink(&outside_dir, sym_workdir.join("scratches/build/link")).expect("create symlink");
+            let sym_spec = SandboxSpec::builder()
+                .host_workdir(&sym_workdir)
+                .command(["/bin/sh", "-c", "true"])
+                .sandbox_workdir("build")
+                .scratches(["build"])
+                .additional_files([AdditionalFile {
+                    path: PathBuf::from("build/link/escaped.txt"),
+                    contents: bytes::Bytes::from_static(b"nope"),
+                }])
+                .build();
+            assert!(Bwrap::initialize(sym_spec).is_err(), "symlink traversal must fail closed");
+            assert!(!outside_dir.join("escaped.txt").exists(), "symlink escape must not write outside scratch_dir");
+        }
+
+        // Valid nested additional file under scratch succeeds cleanly.
+        let ok_workdir = outer.path().join("ok-work");
+        fs::create_dir_all(&ok_workdir).expect("create ok workdir");
+        let ok_spec = SandboxSpec::builder()
+            .host_workdir(&ok_workdir)
+            .command(["/bin/sh", "-c", "true"])
+            .sandbox_workdir("build")
+            .scratches(["build"])
+            .additional_files([AdditionalFile {
+                path: PathBuf::from("build/sub/input.txt"),
+                contents: bytes::Bytes::from_static(b"safe-payload"),
+            }])
+            .build();
+        let _ = Bwrap::initialize(ok_spec).expect("valid additional file must succeed");
+        assert_eq!(
+            fs::read(ok_workdir.join("scratches/build/sub/input.txt")).expect("read staged file"),
+            b"safe-payload"
+        );
     }
 }

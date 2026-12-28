@@ -226,8 +226,11 @@ impl PublicationShellAdapter for ProductionPublicationShell {
     fn after_phase(
         &mut self,
         _phase: PublicationShellPhase,
-        _context: &PublicationShellContext<'_>,
+        context: &PublicationShellContext<'_>,
     ) -> Result<(), RunError> {
+        debug_assert!(!context.stage_path.as_os_str().is_empty());
+        debug_assert!(!context.final_path.as_os_str().is_empty());
+        debug_assert!(!context.plan_identity_blake3.is_empty());
         Ok(())
     }
 }
@@ -408,7 +411,7 @@ fn append_expected_content_bound_requirement_artifacts(
             kind: BundledArtifactKind::File,
             relative_path: file.row.bundle_relative_path.clone(),
             size_bytes: file.row.size_bytes,
-            digest_blake3: file.row.content_identity.blake3.clone(),
+            digest_blake3: file.row.content_identity.blake3.as_str().to_string(),
         };
         artifacts.push(
             validate_bundled_artifact_record(artifact, "content_bound_requirement_evidence".to_string())
@@ -495,19 +498,46 @@ fn publication_policy_facts(
     expected: &[BundledArtifact],
 ) -> Result<Vec<PublicationPolicyFact>, RunError> {
     let mut facts = vec![
-        policy_fact("manifest-schema", RELEASE_EVIDENCE_SCHEMA),
-        policy_fact("claim-scope", CLAIM_SCOPE_PACKAGED_INTEGRITY),
-        policy_fact("workflow-command", &request.workflow_command),
-        policy_fact("workflow-version", &request.workflow_version),
-        policy_fact("provider-fixed-point-present", boolean_text(request.provider_fixed_point_proof_dir.is_some())),
-        policy_fact("reproducibility-report-present", boolean_text(request.reproducibility_report_path.is_some())),
-        policy_fact("stack-provenance-present", boolean_text(request.stack_provenance.is_some())),
-        policy_fact(
-            "content-bound-requirement-evidence-present",
-            boolean_text(request.content_bound_requirement.is_some()),
-        ),
-        policy_fact("cairn-handoff-present", boolean_text(request.cairn_handoff_descriptor_path.is_some())),
-        policy_fact("artifact-count", &expected.len().to_string()),
+        policy_fact(PolicyFactEntry {
+            name: "manifest-schema",
+            value: RELEASE_EVIDENCE_SCHEMA,
+        }),
+        policy_fact(PolicyFactEntry {
+            name: "claim-scope",
+            value: CLAIM_SCOPE_PACKAGED_INTEGRITY,
+        }),
+        policy_fact(PolicyFactEntry {
+            name: "workflow-command",
+            value: &request.workflow_command,
+        }),
+        policy_fact(PolicyFactEntry {
+            name: "workflow-version",
+            value: &request.workflow_version,
+        }),
+        policy_fact(PolicyFactEntry {
+            name: "provider-fixed-point-present",
+            value: boolean_text(request.provider_fixed_point_proof_dir.is_some()),
+        }),
+        policy_fact(PolicyFactEntry {
+            name: "reproducibility-report-present",
+            value: boolean_text(request.reproducibility_report_path.is_some()),
+        }),
+        policy_fact(PolicyFactEntry {
+            name: "stack-provenance-present",
+            value: boolean_text(request.stack_provenance.is_some()),
+        }),
+        policy_fact(PolicyFactEntry {
+            name: "content-bound-requirement-evidence-present",
+            value: boolean_text(request.content_bound_requirement.is_some()),
+        }),
+        policy_fact(PolicyFactEntry {
+            name: "cairn-handoff-present",
+            value: boolean_text(request.cairn_handoff_descriptor_path.is_some()),
+        }),
+        policy_fact(PolicyFactEntry {
+            name: "artifact-count",
+            value: &expected.len().to_string(),
+        }),
     ];
     append_source_policy_facts(request, &mut facts);
     append_external_policy_facts(request, &mut facts)?;
@@ -517,16 +547,37 @@ fn publication_policy_facts(
 }
 
 fn append_source_policy_facts(request: &ReleaseBundleCreateRequest, facts: &mut Vec<PublicationPolicyFact>) {
-    facts.push(policy_fact("source-acquisition-url", request.source_acquisition_url.as_deref().unwrap_or("absent")));
+    facts.push(policy_fact(PolicyFactEntry {
+        name: "source-acquisition-url",
+        value: request.source_acquisition_url.as_deref().unwrap_or("absent"),
+    }));
     if let Some(observation) = &request.source_observation {
-        facts.push(policy_fact("source-observation-identity", &observation.observation_blake3));
-        facts.push(policy_fact("source-observation-payload", &observation.payload_blake3));
+        facts.push(policy_fact(PolicyFactEntry {
+            name: "source-observation-identity",
+            value: &observation.observation_blake3,
+        }));
+        facts.push(policy_fact(PolicyFactEntry {
+            name: "source-observation-payload",
+            value: &observation.payload_blake3,
+        }));
     }
     if let Some(git) = &request.git_source {
-        facts.push(policy_fact("git-source-url", &git.remote_url));
-        facts.push(policy_fact("git-source-commit", &git.commit));
-        facts.push(policy_fact("git-source-ref", git.reference.as_deref().unwrap_or("absent")));
-        facts.push(policy_fact("git-source-tag", git.tag.as_deref().unwrap_or("absent")));
+        facts.push(policy_fact(PolicyFactEntry {
+            name: "git-source-url",
+            value: &git.remote_url,
+        }));
+        facts.push(policy_fact(PolicyFactEntry {
+            name: "git-source-commit",
+            value: &git.commit,
+        }));
+        facts.push(policy_fact(PolicyFactEntry {
+            name: "git-source-ref",
+            value: git.reference.as_deref().unwrap_or("absent"),
+        }));
+        facts.push(policy_fact(PolicyFactEntry {
+            name: "git-source-tag",
+            value: git.tag.as_deref().unwrap_or("absent"),
+        }));
     }
 }
 
@@ -541,10 +592,11 @@ fn append_external_policy_facts(
         let value =
             serde_json::to_string(&(&evidence.role, &evidence.schema, &evidence.claim_scope, &evidence.non_claims))
                 .map_err(|error| RunError::Internal(format!("serializing release external policy fact: {error}")))?;
-        facts.push(policy_fact(
-            &format!("external-evidence-{index_u32:0width$}", width = PUBLICATION_POLICY_INDEX_WIDTH),
-            &value,
-        ));
+        let name = format!("external-evidence-{index_u32:0width$}", width = PUBLICATION_POLICY_INDEX_WIDTH);
+        facts.push(policy_fact(PolicyFactEntry {
+            name: &name,
+            value: &value,
+        }));
     }
     for (index, evidence) in request.kani_toolchain_evidence.iter().enumerate() {
         let index_u32 = u32::try_from(index)
@@ -560,26 +612,26 @@ fn append_external_policy_facts(
             &evidence.non_claims,
         ))
         .map_err(|error| RunError::Internal(format!("serializing release Kani policy fact: {error}")))?;
-        facts.push(policy_fact(
-            &format!("kani-evidence-{index_u32:0width$}", width = PUBLICATION_POLICY_INDEX_WIDTH),
-            &value,
-        ));
+        let name = format!("kani-evidence-{index_u32:0width$}", width = PUBLICATION_POLICY_INDEX_WIDTH);
+        facts.push(policy_fact(PolicyFactEntry {
+            name: &name,
+            value: &value,
+        }));
     }
     debug_assert!(facts.len() >= facts_before_count);
     debug_assert!(facts.capacity() >= facts.len());
     Ok(())
 }
 
-// Policy facts are always constructed at labeled call sites as name/value
-// pairs; preserving this tiny constructor keeps the policy ordering obvious.
-#[allow(
-    tigerstyle::ambiguous_params,
-    reason = "two-field policy fact constructor is reviewed as an ordered name/value pair"
-)]
-fn policy_fact(name: &str, value: &str) -> PublicationPolicyFact {
+struct PolicyFactEntry<'a> {
+    name: &'a str,
+    value: &'a str,
+}
+
+fn policy_fact(entry: PolicyFactEntry<'_>) -> PublicationPolicyFact {
     PublicationPolicyFact {
-        name: name.to_string(),
-        value: value.to_string(),
+        name: entry.name.to_string(),
+        value: entry.value.to_string(),
     }
 }
 
@@ -1087,7 +1139,10 @@ fn verify_cairn_handoff_bundle_bytes(
     let measured = crate::cairn_release_handoff::remeasure_cairn_handoff_from_bundle(bundle_dir, receipt)?;
     let projection = release_evidence_cairn_bundle_binding(manifest).map_err(core_error_to_run_error)?;
     manifest = projection.manifest;
-    let receipt = manifest.cairn_handoff_validation.take().expect("handoff receipt retained by binding projection");
+    let receipt = manifest
+        .cairn_handoff_validation
+        .take()
+        .ok_or_else(|| RunError::Internal("handoff receipt missing after binding projection".to_string()))?;
     let receipt =
         validate_cairn_release_evidence_validation_receipt(crunch_release_core::CairnReceiptValidationRequest {
             receipt,
@@ -1514,7 +1569,7 @@ fn copy_content_bound_requirement_files(
             role: file.row.role.external_role(),
             schema: CONTENT_BOUND_EVIDENCE_EXTERNAL_SCHEMA_V1.to_string(),
             relative_path: file.row.bundle_relative_path.clone(),
-            digest_blake3: file.row.content_identity.blake3.clone(),
+            digest_blake3: file.row.content_identity.blake3.as_str().to_string(),
             claim_scope: CONTENT_BOUND_EVIDENCE_CLAIM_SCOPE.to_string(),
             non_claims: file.row.non_claims.clone(),
         });
@@ -1796,6 +1851,7 @@ fn hash_directory(path: &Path) -> Result<(u64, String), RunError> {
     crate::release_tree_copy::hash_directory_tree(path)
 }
 
+#[cfg(test)]
 fn write_manifest_file(bundle_dir: &Path, manifest: &ReleaseEvidenceManifest) -> Result<(), RunError> {
     let manifest_bytes = canonical_release_evidence_manifest(manifest.clone()).map_err(core_error_to_run_error)?;
     let manifest_path = bundle_dir.join("manifest.json");
@@ -2045,7 +2101,9 @@ fn read_source_review_file(root: &ReleaseCapabilityRoot, path: &ValidatedRelease
     if !metadata.is_file() || metadata.len() > bound as u64 {
         return Err(RunError::Internal("source-review artifact is not a bounded regular file".to_string()));
     }
-    let mut bytes = Vec::with_capacity(metadata.len() as usize);
+    let capacity = usize::try_from(metadata.len())
+        .map_err(|_| RunError::Internal("source-review artifact size overflows usize".to_string()))?;
+    let mut bytes = Vec::with_capacity(capacity);
     file.take(bound as u64 + 1)
         .read_to_end(&mut bytes)
         .map_err(|error| RunError::Internal(format!("reading source-review artifact: {error}")))?;

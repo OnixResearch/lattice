@@ -6,84 +6,94 @@ use snix_castore::Node;
 
 use crate::Error;
 
+/// Inputs required to verify a fixed-output derivation hash.
+pub(crate) struct FodHashVerification<'a> {
+    pub(crate) drv_name: &'a str,
+    pub(crate) output_name: &'a str,
+    pub(crate) expected_ca: &'a CAHash,
+    pub(crate) nar_sha256: &'a [u8; 32],
+    pub(crate) node: &'a Node,
+}
+
 /// Verify that a fixed-output derivation produced the expected hash.
 ///
 /// Flat mode: hash the raw file bytes with the declared algorithm.
 /// NAR mode: hash the NAR serialization with the declared algorithm.
 /// Text mode: equivalent to NAR sha256 for verification purposes.
-#[allow(tigerstyle::ambiguous_params)] // drv_name vs output_name: distinct derivation fields
-#[allow(tigerstyle::too_many_parameters)] // FOD verification requires hash context and derivation context
 pub(crate) async fn verify_fod_hash(
-    drv_name: &str,
-    _output_name: &str,
-    expected_ca: &CAHash,
-    _nar_size: u64,
-    nar_sha256: &[u8; 32],
-    node: &Node,
+    req: &FodHashVerification<'_>,
     store: &crunch_store::BuildStore,
 ) -> Result<(), Error> {
     // Tiger Style: assert preconditions.
-    debug_assert!(!drv_name.is_empty(), "drv_name must not be empty for FOD verification");
-    debug_assert!(!_output_name.is_empty(), "output_name must not be empty for FOD verification");
+    debug_assert!(!req.drv_name.is_empty(), "drv_name must not be empty for FOD verification");
+    debug_assert!(!req.output_name.is_empty(), "output_name must not be empty for FOD verification");
 
-    match expected_ca {
-        CAHash::Flat(expected_hash) => {
-            let digest = match node {
-                Node::File { digest, .. } => digest,
-                _ => {
-                    return Err(Error::FodFlatNotFile {
-                        name: drv_name.to_string(),
-                    });
-                }
-            };
-
-            let actual = store
-                .hash_blob(digest, expected_hash.algo())
-                .await
-                .map_err(|error| Error::Store(format!("hashing fixed-output blob: {error}")))?;
-            if actual.digest_as_bytes() != expected_hash.digest_as_bytes() {
-                return Err(Error::FodHashMismatch {
-                    name: drv_name.to_string(),
-                    expected_sri: crate::fetcher::nix_hash_to_sri(expected_hash),
-                    actual_sri: crate::fetcher::nix_hash_to_sri(&actual),
-                });
-            }
-        }
-        CAHash::Nar(NixHash::Sha256(expected_digest)) => {
-            if nar_sha256 != expected_digest {
+    match req.expected_ca {
+        CAHash::Flat(expected_hash) => verify_flat_fod_hash(req.drv_name, expected_hash, req.node, store).await,
+        CAHash::Nar(NixHash::Sha256(expected_digest)) | CAHash::Text(expected_digest) => {
+            if req.nar_sha256 != expected_digest {
                 let expected_h = NixHash::Sha256(*expected_digest);
-                let actual_h = NixHash::Sha256(*nar_sha256);
+                let actual_h = NixHash::Sha256(*req.nar_sha256);
                 return Err(Error::FodHashMismatch {
-                    name: drv_name.to_string(),
+                    name: req.drv_name.to_string(),
                     expected_sri: crate::fetcher::nix_hash_to_sri(&expected_h),
                     actual_sri: crate::fetcher::nix_hash_to_sri(&actual_h),
                 });
             }
+            Ok(())
         }
         CAHash::Nar(expected_hash) => {
             let actual = store
-                .nar_hash(node, expected_hash.algo())
+                .nar_hash(req.node, expected_hash.algo())
                 .await
                 .map_err(|error| Error::Store(format!("hashing fixed-output NAR: {error}")))?;
             if actual.digest_as_bytes() != expected_hash.digest_as_bytes() {
                 return Err(Error::FodHashMismatch {
-                    name: drv_name.to_string(),
+                    name: req.drv_name.to_string(),
                     expected_sri: crate::fetcher::nix_hash_to_sri(expected_hash),
                     actual_sri: crate::fetcher::nix_hash_to_sri(&actual),
                 });
             }
+            Ok(())
         }
-        CAHash::Text(expected_digest) => {
-            if nar_sha256 != expected_digest {
-                let expected_h = NixHash::Sha256(*expected_digest);
-                let actual_h = NixHash::Sha256(*nar_sha256);
-                return Err(Error::FodHashMismatch {
-                    name: drv_name.to_string(),
-                    expected_sri: crate::fetcher::nix_hash_to_sri(&expected_h),
-                    actual_sri: crate::fetcher::nix_hash_to_sri(&actual_h),
-                });
-            }
+    }
+}
+
+async fn verify_flat_fod_hash(
+    drv_name: &str,
+    expected_hash: &NixHash,
+    node: &Node,
+    store: &crunch_store::BuildStore,
+) -> Result<(), Error> {
+    debug_assert!(!drv_name.is_empty(), "drv_name must not be empty for flat FOD verification");
+    let digest = match node {
+        Node::File {
+            digest,
+            executable: false,
+            ..
+        } => digest,
+        Node::File { executable: true, .. } => {
+            return Err(Error::FodFlatExecutable {
+                name: drv_name.to_string(),
+            });
         }
+        _ => {
+            return Err(Error::FodFlatNotFile {
+                name: drv_name.to_string(),
+            });
+        }
+    };
+
+    let actual = store
+        .hash_blob(digest, expected_hash.algo())
+        .await
+        .map_err(|error| Error::Store(format!("hashing fixed-output blob: {error}")))?;
+    if actual.digest_as_bytes() != expected_hash.digest_as_bytes() {
+        return Err(Error::FodHashMismatch {
+            name: drv_name.to_string(),
+            expected_sri: crate::fetcher::nix_hash_to_sri(expected_hash),
+            actual_sri: crate::fetcher::nix_hash_to_sri(&actual),
+        });
     }
     Ok(())
 }
@@ -143,19 +153,28 @@ mod tests {
         RedbDirectoryService::new_temporary("test".to_string(), RedbDirectoryServiceConfig::default()).unwrap()
     }
 
-    #[allow(tigerstyle::too_many_parameters)]
     async fn verify_fod_hash(
         drv_name: &str,
         output_name: &str,
         expected_ca: &CAHash,
-        nar_size: u64,
+        _nar_size: u64,
         nar_sha256: &[u8; 32],
         node: &Node,
         blob_service: &MemoryBlobService,
         directory_service: &RedbDirectoryService,
     ) -> Result<(), Error> {
         let parts = crate::test_support::pipeline_store_parts(blob_service.clone(), directory_service.clone());
-        super::verify_fod_hash(drv_name, output_name, expected_ca, nar_size, nar_sha256, node, &parts.build_store).await
+        super::verify_fod_hash(
+            &super::FodHashVerification {
+                drv_name,
+                output_name,
+                expected_ca,
+                nar_sha256,
+                node,
+            },
+            &parts.build_store,
+        )
+        .await
     }
 
     async fn nar_hash(
@@ -189,6 +208,48 @@ mod tests {
         verify_fod_hash("test-drv", "out", &ca, 0, &nar_sha256, &node, &bs, &ds)
             .await
             .expect("matching flat sha256 should pass");
+    }
+
+    #[tokio::test]
+    async fn flat_executable_output_is_rejected_before_publication() {
+        let bs = MemoryBlobService::default();
+        let ds = tmp_ds();
+        let data = b"executable payload";
+        let (_, mut node) = insert_blob(&bs, data).await;
+        if let Node::File { executable, .. } = &mut node {
+            *executable = true;
+        }
+        let ca = CAHash::Flat(expected_hash(data, HashAlgo::Sha256));
+
+        let err = verify_fod_hash("test-drv", "out", &ca, 0, &[0; 32], &node, &bs, &ds).await.unwrap_err();
+        assert!(matches!(err, Error::FodFlatExecutable { .. }));
+    }
+
+    #[tokio::test]
+    async fn nar_executable_output_has_a_distinct_identity() {
+        let bs = MemoryBlobService::default();
+        let ds = tmp_ds();
+        let data = b"#!/bin/sh\necho hi";
+        let (_, mut executable_node) = insert_blob(&bs, data).await;
+        if let Node::File { executable, .. } = &mut executable_node {
+            *executable = true;
+        }
+        let executable_hash = nar_hash(&executable_node, HashAlgo::Sha256, bs.clone(), tmp_ds()).await.unwrap();
+        let NixHash::Sha256(executable_digest) = executable_hash else {
+            panic!("expected sha256 NAR digest");
+        };
+        let ca = CAHash::Nar(NixHash::Sha256(executable_digest));
+
+        verify_fod_hash("test-drv", "out", &ca, 0, &executable_digest, &executable_node, &bs, &ds)
+            .await
+            .expect("matching executable NAR should pass");
+
+        let mut plain_node = executable_node.clone();
+        if let Node::File { executable, .. } = &mut plain_node {
+            *executable = false;
+        }
+        let plain_hash = nar_hash(&plain_node, HashAlgo::Sha256, bs.clone(), tmp_ds()).await.unwrap();
+        assert_ne!(plain_hash, NixHash::Sha256(executable_digest), "executable bit must change NAR identity");
     }
 
     #[tokio::test]

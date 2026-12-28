@@ -15,6 +15,17 @@ use crate::Diagnostic;
 
 pub const MANIFEST_SCHEMA: &str = "mantlepkgs-manifest-v1";
 pub const SUPPORTED_SYSTEM_X86_64_LINUX: &str = "x86_64-linux";
+pub const SUPPORTED_SYSTEM_AARCH64_LINUX: &str = "aarch64-linux";
+pub const SUPPORTED_SYSTEM_AARCH64_DARWIN: &str = "aarch64-darwin";
+pub const SUPPORTED_SYSTEMS: [&str; 3] = [
+    SUPPORTED_SYSTEM_X86_64_LINUX,
+    SUPPORTED_SYSTEM_AARCH64_LINUX,
+    SUPPORTED_SYSTEM_AARCH64_DARWIN,
+];
+
+pub fn is_supported_system(system: &str) -> bool {
+    SUPPORTED_SYSTEMS.contains(&system)
+}
 pub const RECOMPUTE_CONVERSION_MODE: &str = "recompute-blake3-v1";
 pub const SOURCE_BUNDLE_POLICY_MODE: &str = "source-bundle-required-v1";
 pub const NARIO_V2_TRANSPORT: &str = "nario-v2";
@@ -143,13 +154,25 @@ pub fn manifest_digest_blake3(manifest: &MantlepkgsManifest) -> Result<String, C
 
 fn validate_manifest(manifest: &MantlepkgsManifest) -> Vec<Diagnostic> {
     let mut diagnostics = Vec::new();
-    require_equal(&manifest.schema, MANIFEST_SCHEMA, "schema", "unsupported-manifest-schema", &mut diagnostics);
+    require_equal(
+        ExactFieldCheck {
+            value: &manifest.schema,
+            expected: MANIFEST_SCHEMA,
+            path: "schema",
+            code: "unsupported-manifest-schema",
+        },
+        &mut diagnostics,
+    );
     validate_source_lock(&manifest.source, &mut diagnostics);
     validate_systems(manifest, &mut diagnostics);
     validate_selectors(manifest, &mut diagnostics);
     validate_conversion_policy(&manifest.conversion_policy, &mut diagnostics);
     validate_source_policy(&manifest.source_policy, &mut diagnostics);
-    validate_relative_path(&manifest.output.generation_directory, "output.generation_directory", &mut diagnostics);
+    validate_relative_path(
+        &manifest.output.generation_directory,
+        FieldPath("output.generation_directory"),
+        &mut diagnostics,
+    );
     validate_limits(&manifest.limits, &mut diagnostics);
     diagnostics.sort();
     diagnostics.dedup();
@@ -158,8 +181,8 @@ fn validate_manifest(manifest: &MantlepkgsManifest) -> Vec<Diagnostic> {
 
 fn validate_source_lock(source: &NixpkgsSourceLock, diagnostics: &mut Vec<Diagnostic>) {
     let initial_diagnostic_count = diagnostics.len();
-    require_text(&source.reference, "source.reference", diagnostics);
-    require_text(&source.revision, "source.revision", diagnostics);
+    require_text(&source.reference, FieldPath("source.reference"), diagnostics);
+    require_text(&source.revision, FieldPath("source.revision"), diagnostics);
     require_hex(&source.lock_digest_blake3, BLAKE3_HEX_LENGTH, "source.lock_digest_blake3", diagnostics);
     if !is_lower_hex_length(&source.revision, GIT_REVISION_HEX_LENGTH)
         && !is_lower_hex_length(&source.revision, BLAKE3_HEX_LENGTH)
@@ -189,8 +212,8 @@ fn validate_systems(manifest: &MantlepkgsManifest, diagnostics: &mut Vec<Diagnos
     let mut systems = BTreeSet::new();
     for (index, system) in manifest.systems.iter().enumerate() {
         let path = format!("systems[{index}]");
-        require_text(system, &path, diagnostics);
-        if system != SUPPORTED_SYSTEM_X86_64_LINUX {
+        require_text(system, FieldPath(&path), diagnostics);
+        if !is_supported_system(system) {
             diagnostics.push(Diagnostic::new(
                 "unsupported-system",
                 &path,
@@ -203,6 +226,12 @@ fn validate_systems(manifest: &MantlepkgsManifest, diagnostics: &mut Vec<Diagnos
     }
     debug_assert!(diagnostics.len() >= initial_diagnostic_count);
     debug_assert!(systems.len() <= manifest.systems.len());
+}
+
+struct SelectorValidationState<'a> {
+    allowed_systems: &'a BTreeSet<&'a String>,
+    selector_keys: BTreeSet<(&'a str, &'a str)>,
+    aliases: BTreeMap<(&'a str, &'a str), &'a str>,
 }
 
 fn validate_selectors(manifest: &MantlepkgsManifest, diagnostics: &mut Vec<Diagnostic>) {
@@ -224,37 +253,37 @@ fn validate_selectors(manifest: &MantlepkgsManifest, diagnostics: &mut Vec<Diagn
         ));
     }
     let allowed_systems = manifest.systems.iter().collect::<BTreeSet<_>>();
-    let mut selector_keys = BTreeSet::new();
-    let mut aliases = BTreeMap::<(&str, &str), &str>::new();
+    let mut state = SelectorValidationState {
+        allowed_systems: &allowed_systems,
+        selector_keys: BTreeSet::new(),
+        aliases: BTreeMap::new(),
+    };
     for (index, selector) in manifest.selectors.iter().enumerate() {
-        validate_selector(index, selector, &allowed_systems, &mut selector_keys, &mut aliases, diagnostics);
+        validate_selector(index, selector, &mut state, diagnostics);
     }
     debug_assert!(diagnostics.len() >= initial_diagnostic_count);
-    debug_assert!(selector_keys.len() <= manifest.selectors.len());
+    debug_assert!(state.selector_keys.len() <= manifest.selectors.len());
 }
 
-#[allow(tigerstyle::too_many_parameters)] // Selector validation threads bounded uniqueness maps and one ordered diagnostic sink.
 fn validate_selector<'a>(
     index: usize,
     selector: &'a PackageSelector,
-    allowed_systems: &BTreeSet<&String>,
-    selector_keys: &mut BTreeSet<(&'a str, &'a str)>,
-    aliases: &mut BTreeMap<(&'a str, &'a str), &'a str>,
+    state: &mut SelectorValidationState<'a>,
     diagnostics: &mut Vec<Diagnostic>,
 ) {
     let initial_diagnostic_count = diagnostics.len();
     let base = format!("selectors[{index}]");
-    require_text(&selector.name, &format!("{base}.name"), diagnostics);
-    require_text(&selector.attribute, &format!("{base}.attribute"), diagnostics);
-    require_text(&selector.system, &format!("{base}.system"), diagnostics);
-    if !allowed_systems.contains(&selector.system) {
+    require_text(&selector.name, FieldPath(&format!("{base}.name")), diagnostics);
+    require_text(&selector.attribute, FieldPath(&format!("{base}.attribute")), diagnostics);
+    require_text(&selector.system, FieldPath(&format!("{base}.system")), diagnostics);
+    if !state.allowed_systems.contains(&selector.system) {
         diagnostics.push(Diagnostic::new(
             "selector-system-not-declared",
             &format!("{base}.system"),
             "the selector system is absent from the manifest system set",
         ));
     }
-    if !selector_keys.insert((&selector.system, &selector.name)) {
+    if !state.selector_keys.insert((&selector.system, &selector.name)) {
         diagnostics.push(Diagnostic::new("duplicate-selector", &base, "the manifest repeats a package selector"));
     }
     if selector.aliases.len() > MAX_ALIAS_COUNT {
@@ -264,36 +293,56 @@ fn validate_selector<'a>(
             "the selector alias count exceeds the limit",
         ));
     }
-    register_alias(&selector.system, &selector.name, &selector.name, &base, aliases, diagnostics);
+    register_alias(
+        AliasRegistration {
+            system: &selector.system,
+            alias: &selector.name,
+            owner: &selector.name,
+            path: &base,
+        },
+        &mut state.aliases,
+        diagnostics,
+    );
     let mut local_aliases = BTreeSet::new();
     for (alias_index, alias) in selector.aliases.iter().enumerate() {
         let path = format!("{base}.aliases[{alias_index}]");
-        require_text(alias, &path, diagnostics);
+        require_text(alias, FieldPath(&path), diagnostics);
         if !local_aliases.insert(alias) {
             diagnostics.push(Diagnostic::new("duplicate-alias", &path, "the selector repeats an alias"));
         }
-        register_alias(&selector.system, alias, &selector.name, &path, aliases, diagnostics);
+        register_alias(
+            AliasRegistration {
+                system: &selector.system,
+                alias,
+                owner: &selector.name,
+                path: &path,
+            },
+            &mut state.aliases,
+            diagnostics,
+        );
     }
     debug_assert!(diagnostics.len() >= initial_diagnostic_count);
     debug_assert!(local_aliases.len() <= selector.aliases.len());
 }
 
-#[allow(tigerstyle::ambiguous_params)] // System, alias, owner, and path name separate alias-registry roles.
-#[allow(tigerstyle::too_many_parameters)] // The helper mutates one alias map and one diagnostic sink for a named alias tuple.
-fn register_alias<'a>(
+struct AliasRegistration<'a, 'b> {
     system: &'a str,
     alias: &'a str,
     owner: &'a str,
-    path: &str,
+    path: &'b str,
+}
+
+fn register_alias<'a>(
+    registration: AliasRegistration<'a, '_>,
     aliases: &mut BTreeMap<(&'a str, &'a str), &'a str>,
     diagnostics: &mut Vec<Diagnostic>,
 ) {
-    if let Some(previous) = aliases.insert((system, alias), owner)
-        && previous != owner
+    if let Some(previous) = aliases.insert((registration.system, registration.alias), registration.owner)
+        && previous != registration.owner
     {
         diagnostics.push(Diagnostic::new(
             "ambiguous-alias",
-            path,
+            registration.path,
             "the alias resolves to more than one selector for the system",
         ));
     }
@@ -301,10 +350,12 @@ fn register_alias<'a>(
 
 fn validate_conversion_policy(policy: &ConversionPolicy, diagnostics: &mut Vec<Diagnostic>) {
     require_equal(
-        &policy.mode,
-        RECOMPUTE_CONVERSION_MODE,
-        "conversion_policy.mode",
-        "unsupported-conversion-mode",
+        ExactFieldCheck {
+            value: &policy.mode,
+            expected: RECOMPUTE_CONVERSION_MODE,
+            path: "conversion_policy.mode",
+            code: "unsupported-conversion-mode",
+        },
         diagnostics,
     );
     require_absolute_store_prefix(&policy.target_store_prefix, diagnostics);
@@ -313,17 +364,19 @@ fn validate_conversion_policy(policy: &ConversionPolicy, diagnostics: &mut Vec<D
 }
 
 fn validate_manifest_artifact(artifact: &ManifestArtifact, path: &str, diagnostics: &mut Vec<Diagnostic>) {
-    validate_relative_path(&artifact.path, &format!("{path}.path"), diagnostics);
+    validate_relative_path(&artifact.path, FieldPath(&format!("{path}.path")), diagnostics);
     require_hex(&artifact.digest_blake3, BLAKE3_HEX_LENGTH, &format!("{path}.digest_blake3"), diagnostics);
 }
 
 fn validate_source_policy(policy: &SourcePolicy, diagnostics: &mut Vec<Diagnostic>) {
     let initial_diagnostic_count = diagnostics.len();
     require_equal(
-        &policy.mode,
-        SOURCE_BUNDLE_POLICY_MODE,
-        "source_policy.mode",
-        "unsupported-source-policy",
+        ExactFieldCheck {
+            value: &policy.mode,
+            expected: SOURCE_BUNDLE_POLICY_MODE,
+            path: "source_policy.mode",
+            code: "unsupported-source-policy",
+        },
         diagnostics,
     );
     let mut seen = BTreeSet::new();
@@ -349,26 +402,48 @@ fn validate_source_policy(policy: &SourcePolicy, diagnostics: &mut Vec<Diagnosti
 }
 
 fn validate_limits(limits: &ManifestLimits, diagnostics: &mut Vec<Diagnostic>) {
-    validate_u32_limit(limits.max_selectors, MAX_MANIFEST_SELECTORS, "limits.max_selectors", diagnostics);
-    validate_u32_limit(limits.max_graph_nodes, MAX_MANIFEST_GRAPH_NODES, "limits.max_graph_nodes", diagnostics);
-    validate_u64_limit(limits.max_graph_bytes, MAX_MANIFEST_GRAPH_BYTES, "limits.max_graph_bytes", diagnostics);
+    validate_u32_limit(limits.max_selectors, MaxLimit(MAX_MANIFEST_SELECTORS), "limits.max_selectors", diagnostics);
+    validate_u32_limit(
+        limits.max_graph_nodes,
+        MaxLimit(MAX_MANIFEST_GRAPH_NODES),
+        "limits.max_graph_nodes",
+        diagnostics,
+    );
+    validate_u64_limit(
+        limits.max_graph_bytes,
+        MaxLimit(MAX_MANIFEST_GRAPH_BYTES),
+        "limits.max_graph_bytes",
+        diagnostics,
+    );
     validate_u32_limit(
         limits.max_source_requirements,
-        MAX_MANIFEST_SOURCE_REQUIREMENTS,
+        MaxLimit(MAX_MANIFEST_SOURCE_REQUIREMENTS),
         "limits.max_source_requirements",
         diagnostics,
     );
     validate_u64_limit(
         limits.max_artifact_bytes,
-        MAX_MANIFEST_ARTIFACT_BYTES,
+        MaxLimit(MAX_MANIFEST_ARTIFACT_BYTES),
         "limits.max_artifact_bytes",
         diagnostics,
     );
 }
 
-#[allow(tigerstyle::ambiguous_params)] // Observed value and implementation maximum are separate numeric bounds.
-fn validate_u32_limit(value: u32, maximum: u32, path: &str, diagnostics: &mut Vec<Diagnostic>) {
-    if value < MIN_COLLECTION_ITEMS || value > maximum {
+#[derive(Clone, Copy)]
+pub(crate) struct FieldPath<'a>(pub(crate) &'a str);
+
+#[derive(Clone, Copy)]
+struct MaxLimit<T>(T);
+
+pub(crate) struct ExactFieldCheck<'a> {
+    pub(crate) value: &'a str,
+    pub(crate) expected: &'a str,
+    pub(crate) path: &'a str,
+    pub(crate) code: &'a str,
+}
+
+fn validate_u32_limit(value: u32, maximum: MaxLimit<u32>, path: &str, diagnostics: &mut Vec<Diagnostic>) {
+    if value < MIN_COLLECTION_ITEMS || value > maximum.0 {
         diagnostics.push(Diagnostic::new(
             "invalid-named-limit",
             path,
@@ -377,9 +452,8 @@ fn validate_u32_limit(value: u32, maximum: u32, path: &str, diagnostics: &mut Ve
     }
 }
 
-#[allow(tigerstyle::ambiguous_params)] // Observed value and implementation maximum are separate numeric bounds.
-fn validate_u64_limit(value: u64, maximum: u64, path: &str, diagnostics: &mut Vec<Diagnostic>) {
-    if value < u64::from(MIN_COLLECTION_ITEMS) || value > maximum {
+fn validate_u64_limit(value: u64, maximum: MaxLimit<u64>, path: &str, diagnostics: &mut Vec<Diagnostic>) {
+    if value < u64::from(MIN_COLLECTION_ITEMS) || value > maximum.0 {
         diagnostics.push(Diagnostic::new(
             "invalid-named-limit",
             path,
@@ -389,7 +463,7 @@ fn validate_u64_limit(value: u64, maximum: u64, path: &str, diagnostics: &mut Ve
 }
 
 fn require_absolute_store_prefix(value: &str, diagnostics: &mut Vec<Diagnostic>) {
-    require_text(value, "conversion_policy.target_store_prefix", diagnostics);
+    require_text(value, FieldPath("conversion_policy.target_store_prefix"), diagnostics);
     let is_absolute = value.starts_with('/');
     let has_unsafe_component = [value.ends_with('/'), value.contains("//"), value.contains("..")]
         .into_iter()
@@ -403,8 +477,7 @@ fn require_absolute_store_prefix(value: &str, diagnostics: &mut Vec<Diagnostic>)
     }
 }
 
-#[allow(tigerstyle::ambiguous_params)] // Path value and diagnostic field path are separate validation inputs.
-fn validate_relative_path(value: &str, path: &str, diagnostics: &mut Vec<Diagnostic>) {
+fn validate_relative_path(value: &str, path: FieldPath<'_>, diagnostics: &mut Vec<Diagnostic>) {
     require_text(value, path, diagnostics);
     let is_unsafe_path = value.starts_with('/')
         || value.ends_with('/')
@@ -413,25 +486,23 @@ fn validate_relative_path(value: &str, path: &str, diagnostics: &mut Vec<Diagnos
     if is_unsafe_path {
         diagnostics.push(Diagnostic::new(
             "unsafe-relative-path",
-            path,
+            path.0,
             "the path must be normalized, relative, and confined",
         ));
     }
 }
 
-#[allow(tigerstyle::ambiguous_params)] // Value, expected contract, field path, and code are distinct validation roles.
-fn require_equal(value: &str, expected: &str, path: &str, code: &str, diagnostics: &mut Vec<Diagnostic>) {
-    if value != expected {
-        diagnostics.push(Diagnostic::new(code, path, "the value does not match the supported contract"));
+pub(crate) fn require_equal(check: ExactFieldCheck<'_>, diagnostics: &mut Vec<Diagnostic>) {
+    if check.value != check.expected {
+        diagnostics.push(Diagnostic::new(check.code, check.path, "the value does not match the supported contract"));
     }
 }
 
-#[allow(tigerstyle::ambiguous_params)] // Text value and diagnostic field path are distinct validation inputs.
-fn require_text(value: &str, path: &str, diagnostics: &mut Vec<Diagnostic>) {
+pub(crate) fn require_text(value: &str, path: FieldPath<'_>, diagnostics: &mut Vec<Diagnostic>) {
     if value.is_empty() || value.len() > MAX_TEXT_BYTES || value.chars().any(char::is_control) {
         diagnostics.push(Diagnostic::new(
             "invalid-text-field",
-            path,
+            path.0,
             "the text field is empty, too large, or contains a control character",
         ));
     }
@@ -550,5 +621,57 @@ mod tests {
         assert!(codes.contains("ambiguous-alias"));
         assert!(codes.contains("unsafe-relative-path"));
         assert!(codes.contains("invalid-named-limit"));
+    }
+
+    #[test]
+    fn multi_arch_manifest_accepts_linux_and_darwin_allowlist() {
+        let mut multi = manifest();
+        multi.systems = alloc::vec![
+            SUPPORTED_SYSTEM_X86_64_LINUX.into(),
+            SUPPORTED_SYSTEM_AARCH64_DARWIN.into(),
+            SUPPORTED_SYSTEM_AARCH64_LINUX.into(),
+        ];
+        multi.selectors.push(PackageSelector {
+            name: "hello".into(),
+            attribute: "hello".into(),
+            system: SUPPORTED_SYSTEM_AARCH64_LINUX.into(),
+            aliases: alloc::vec!["hi".into()],
+        });
+        multi.selectors.push(PackageSelector {
+            name: "hello".into(),
+            attribute: "hello".into(),
+            system: SUPPORTED_SYSTEM_AARCH64_DARWIN.into(),
+            aliases: alloc::vec!["hi".into()],
+        });
+
+        let normalized = normalize_manifest(&multi).expect("multi-arch manifest normalizes");
+        assert_eq!(normalized.systems, alloc::vec![
+            SUPPORTED_SYSTEM_AARCH64_DARWIN,
+            SUPPORTED_SYSTEM_AARCH64_LINUX,
+            SUPPORTED_SYSTEM_X86_64_LINUX,
+        ]);
+        assert_eq!(normalized.selectors.len(), 3);
+    }
+
+    #[test]
+    fn unsupported_and_malformed_systems_are_rejected_fail_closed() {
+        for bad_system in [
+            "riscv64-linux",
+            "x86_64-darwin",
+            "aarch64-linux-gnu",
+            "X86_64-LINUX",
+            "",
+        ] {
+            let mut invalid = manifest();
+            invalid.systems = alloc::vec![bad_system.into()];
+            invalid.selectors[0].system = bad_system.into();
+
+            let failure = normalize_manifest(&invalid).expect_err("unknown or malformed system must fail closed");
+            let codes = failure.diagnostics.iter().map(|item| item.code.as_str()).collect::<BTreeSet<_>>();
+            assert!(
+                codes.contains("unsupported-system"),
+                "expected unsupported-system diagnostic for {bad_system:?}, got {codes:?}"
+            );
+        }
     }
 }

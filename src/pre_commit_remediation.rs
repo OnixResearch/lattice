@@ -2,13 +2,13 @@
 //! for `lattice pre-commit`.
 //!
 //! Provides:
-//! - [`RemediationViolation`]: normalized, secret-scrubbed failure diagnostic
-//!   with optional auto-fix command hints.
-//! - [`parse_node_violations`]: multi-format parser for `lattice` hygiene,
-//!   `nickel-check`, `vein.pre-commit.v1`, `cargo-octet`, `cargo --message-format=json`,
-//!   and generic fallback errors.
-//! - [`write_mneme_lab_bundle`]: zero-block `0600` atomic export of
-//!   `mneme.lab-run.v1` bundles under `<store_dir>/mneme-observations/`.
+//! - [`RemediationViolation`]: normalized, secret-scrubbed failure diagnostic with optional
+//!   auto-fix command hints.
+//! - [`parse_node_violations`]: multi-format parser for `lattice` hygiene, `nickel-check`,
+//!   `vein.pre-commit.v1`, `cargo-octet`, `cargo --message-format=json`, and generic fallback
+//!   errors.
+//! - [`write_mneme_lab_bundle`]: zero-block `0600` atomic export of `mneme.lab-run.v1` bundles
+//!   under `<store_dir>/mneme-observations/`.
 
 use std::collections::BTreeSet;
 use std::collections::HashSet;
@@ -576,53 +576,204 @@ fn parse_nickel_check_json(
     }
 }
 
+fn is_vein_advisory_severity(raw: &str) -> bool {
+    let lower = raw.trim().to_ascii_lowercase();
+    matches!(lower.as_str(), "info" | "note" | "warning" | "warn" | "advisory" | "hint")
+}
+
 fn is_vein_entry_blocking(entry: &Value) -> bool {
     if let Some(blocking) = entry.get("blocking").and_then(Value::as_bool) {
         return blocking;
     }
-    if let Some(severity) = entry.get("severity").and_then(Value::as_str) {
-        let lower = severity.trim().to_ascii_lowercase();
-        if matches!(lower.as_str(), "info" | "note" | "warning" | "warn" | "advisory" | "hint") {
-            return false;
+    // Mneme severity is authoritative when both fields are present; generic
+    // severity is only a legacy fallback.
+    for key in ["mneme_severity", "severity"] {
+        if let Some(severity) = entry.get(key).and_then(Value::as_str) {
+            return !is_vein_advisory_severity(severity);
         }
     }
     true
+}
+
+fn non_empty_str<'a>(value: &'a Value, key: &str) -> Option<&'a str> {
+    value.get(key).and_then(Value::as_str).map(str::trim).filter(|text| !text.is_empty())
+}
+
+fn relative_path_candidate(raw: &str, repo_root: Option<&str>) -> Option<String> {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    if let Some(root) = repo_root {
+        let root = root.trim().trim_end_matches('/');
+        if !root.is_empty() {
+            if let Some(rest) = raw
+                .strip_prefix(root)
+                .and_then(|rest| rest.strip_prefix('/'))
+                .map(str::trim)
+                .filter(|rest| !rest.is_empty())
+            {
+                return Some(rest.to_owned());
+            }
+        }
+    }
+    if Path::new(raw).is_absolute() {
+        return None;
+    }
+    Some(raw.to_owned())
+}
+
+fn resolve_vein_entry_path(entry: &Value, fallback: Option<&String>, repo_root: Option<&str>) -> Option<String> {
+    let mut absolute_fallback: Option<String> = None;
+    for key in ["rel_path", "path", "file"] {
+        let Some(raw) = entry.get(key).and_then(Value::as_str) else {
+            continue;
+        };
+        let raw = raw.trim();
+        if raw.is_empty() {
+            continue;
+        }
+        if let Some(relative) = relative_path_candidate(raw, repo_root) {
+            return Some(relative);
+        }
+        if absolute_fallback.is_none() {
+            absolute_fallback = Some(raw.to_owned());
+        }
+    }
+    if let Some(fallback) = fallback {
+        let fallback = fallback.trim();
+        if !fallback.is_empty() {
+            if let Some(relative) = relative_path_candidate(fallback, repo_root) {
+                return Some(relative);
+            }
+            if absolute_fallback.is_none() {
+                absolute_fallback = Some(fallback.to_owned());
+            }
+        }
+    }
+    absolute_fallback
+}
+
+fn find_matching_vein_finding(
+    file_findings: &[(Option<String>, &Value)],
+    consumed: &[bool],
+    remediation: &Value,
+    remediation_path: Option<&str>,
+) -> Option<usize> {
+    let remediation_kind = remediation.get("kind").and_then(Value::as_str);
+    let remediation_symbol = remediation.get("symbol").and_then(Value::as_str);
+    let remediation_line = remediation.get("line").and_then(Value::as_u64);
+    let mut best: Option<(u32, usize)> = None;
+    for (idx, (finding_path, finding)) in file_findings.iter().enumerate() {
+        if consumed[idx] {
+            continue;
+        }
+        let mut score = 0u32;
+        if let (Some(remediation_path), Some(finding_path)) = (remediation_path, finding_path.as_deref()) {
+            if remediation_path != finding_path {
+                continue;
+            }
+            score += 4;
+        }
+        if let Some(kind) = remediation_kind {
+            if let Some(finding_kind) = finding.get("kind").and_then(Value::as_str) {
+                if finding_kind != kind {
+                    continue;
+                }
+                score += 2;
+            }
+        }
+        if let Some(line) = remediation_line {
+            if let Some(finding_line) = finding.get("line").and_then(Value::as_u64) {
+                if finding_line != line {
+                    continue;
+                }
+                score += 2;
+            }
+        }
+        if let Some(symbol) = remediation_symbol {
+            if let Some(finding_symbol) = finding.get("symbol").and_then(Value::as_str) {
+                if finding_symbol != symbol {
+                    continue;
+                }
+                score += 1;
+            }
+        }
+        if score == 0 {
+            continue;
+        }
+        match best {
+            Some((best_score, _)) if score <= best_score => {}
+            _ => best = Some((score, idx)),
+        }
+    }
+    best.map(|(_, idx)| idx)
+}
+
+fn merge_remediation_with_finding(remediation: &Value, finding: Option<&Value>) -> Value {
+    let Some(finding) = finding else {
+        return remediation.clone();
+    };
+    let (Some(remediation_obj), Some(finding_obj)) = (remediation.as_object(), finding.as_object()) else {
+        return remediation.clone();
+    };
+    let mut merged = serde_json::Map::new();
+    for (key, value) in finding_obj {
+        // Keep the remediation `action` hint authoritative for the violation message.
+        if matches!(key.as_str(), "message" | "detail" | "summary") {
+            continue;
+        }
+        merged.insert(key.clone(), value.clone());
+    }
+    for (key, value) in remediation_obj {
+        merged.insert(key.clone(), value.clone());
+    }
+    let remediation_has_message = ["message", "detail", "summary", "action"]
+        .iter()
+        .any(|key| remediation_obj.get(*key).and_then(Value::as_str).is_some_and(|text| !text.trim().is_empty()));
+    if !remediation_has_message {
+        if let Some(message) = finding_obj.get("message") {
+            merged.insert("message".to_owned(), message.clone());
+        }
+    }
+    Value::Object(merged)
 }
 
 fn push_vein_finding(
     node_label: &str,
     finding: &Value,
     default_file: Option<&String>,
+    repo_root: Option<&str>,
     out: &mut Vec<RemediationViolation>,
 ) {
     if !is_vein_entry_blocking(finding) {
         return;
     }
-    let file = finding
-        .get("file")
-        .or_else(|| finding.get("path"))
-        .and_then(Value::as_str)
-        .map(ToOwned::to_owned)
-        .or_else(|| default_file.cloned());
+    let file = resolve_vein_entry_path(finding, default_file, repo_root);
     let line = finding
         .get("line")
         .and_then(Value::as_u64)
         .or_else(|| finding.pointer("/span/line").and_then(Value::as_u64));
-    let rule = finding
-        .get("mneme_rule_id")
-        .and_then(Value::as_str)
-        .filter(|s| !s.trim().is_empty())
-        .or_else(|| finding.get("kind").and_then(Value::as_str).filter(|s| !s.trim().is_empty()))
-        .or_else(|| finding.get("rule").and_then(Value::as_str).filter(|s| !s.trim().is_empty()))
-        .or_else(|| finding.get("code").and_then(Value::as_str).filter(|s| !s.trim().is_empty()))
-        .or_else(|| finding.get("id").and_then(Value::as_str).filter(|s| !s.trim().is_empty()))
+    let kind = non_empty_str(finding, "kind");
+    let rule = non_empty_str(finding, "mneme_rule_id")
+        .or_else(|| {
+            if kind == Some("mneme-guard") {
+                non_empty_str(finding, "symbol")
+            } else {
+                None
+            }
+        })
+        .or(kind)
+        .or_else(|| non_empty_str(finding, "rule"))
+        .or_else(|| non_empty_str(finding, "code"))
+        .or_else(|| non_empty_str(finding, "id"))
+        .or_else(|| non_empty_str(finding, "symbol"))
         .unwrap_or("vein-finding")
         .to_owned();
-    let message = finding
-        .get("message")
-        .or_else(|| finding.get("detail"))
-        .or_else(|| finding.get("summary"))
-        .and_then(Value::as_str)
+    let message = non_empty_str(finding, "message")
+        .or_else(|| non_empty_str(finding, "detail"))
+        .or_else(|| non_empty_str(finding, "summary"))
+        .or_else(|| non_empty_str(finding, "action"))
         .unwrap_or("vein finding")
         .to_owned();
     let has_repair = finding.get("suggested_repair").is_some_and(|val| match val {
@@ -633,18 +784,14 @@ fn push_vein_finding(
         Value::Object(map) => !map.is_empty(),
         Value::Number(_) => true,
     });
-    let explicit_auto_fixable = finding
-        .get("auto_fixable")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
+    let explicit_auto_fixable = finding.get("auto_fixable").and_then(Value::as_bool).unwrap_or(false);
     let explicit_fix_cmd = finding
         .get("fix_command")
         .and_then(Value::as_str)
         .filter(|s| !s.trim().is_empty())
         .map(ToOwned::to_owned);
     let auto_fixable = has_repair || explicit_auto_fixable || explicit_fix_cmd.is_some();
-    let fix_command = explicit_fix_cmd
-        .or_else(|| auto_fixable.then(|| "vein pre-commit --fix".to_owned()));
+    let fix_command = explicit_fix_cmd.or_else(|| auto_fixable.then(|| "vein pre-commit --fix".to_owned()));
     out.push(RemediationViolation {
         node_label: node_label.to_owned(),
         file,
@@ -656,40 +803,45 @@ fn push_vein_finding(
     });
 }
 
-fn parse_vein_json(
-    node_label: &str,
-    obj: &serde_json::Map<String, Value>,
-    out: &mut Vec<RemediationViolation>,
-) {
-    // Prefer explicit `remediation[]` entries (filtering `blocking == true`) when present.
-    if let Some(remediations) = obj.get("remediation").and_then(Value::as_array) {
-        let mut added_from_remediation = false;
-        for entry in remediations {
-            if entry.get("blocking").and_then(Value::as_bool) == Some(true) {
-                push_vein_finding(node_label, entry, None, out);
-                added_from_remediation = true;
+fn parse_vein_json(node_label: &str, obj: &serde_json::Map<String, Value>, out: &mut Vec<RemediationViolation>) {
+    let repo_root = obj.get("repo").and_then(Value::as_str);
+    let mut file_findings: Vec<(Option<String>, &Value)> = Vec::new();
+    if let Some(files) = obj.get("files").and_then(Value::as_array) {
+        for file_entry in files {
+            let default_file = resolve_vein_entry_path(file_entry, None, repo_root);
+            let Some(findings) = file_entry.get("findings").and_then(Value::as_array) else {
+                continue;
+            };
+            for finding in findings {
+                file_findings.push((default_file.clone(), finding));
             }
-        }
-        if added_from_remediation {
-            return;
         }
     }
 
-    let Some(files) = obj.get("files").and_then(Value::as_array) else {
-        return;
-    };
-    for file_entry in files {
-        let default_file = file_entry
-            .get("path")
-            .or_else(|| file_entry.get("file"))
-            .and_then(Value::as_str)
-            .map(ToOwned::to_owned);
-        let Some(findings) = file_entry.get("findings").and_then(Value::as_array) else {
-            continue;
-        };
-        for finding in findings {
-            push_vein_finding(node_label, finding, default_file.as_ref(), out);
+    let mut consumed = vec![false; file_findings.len()];
+    if let Some(remediations) = obj.get("remediation").and_then(Value::as_array) {
+        for entry in remediations {
+            if !entry.is_object() {
+                continue;
+            }
+            let rel_path = resolve_vein_entry_path(entry, None, repo_root);
+            let matched_idx = find_matching_vein_finding(&file_findings, &consumed, entry, rel_path.as_deref());
+            if let Some(idx) = matched_idx {
+                consumed[idx] = true;
+            }
+            let matched_finding = matched_idx.map(|idx| file_findings[idx].1);
+            let merged = merge_remediation_with_finding(entry, matched_finding);
+            if is_vein_entry_blocking(&merged) {
+                push_vein_finding(node_label, &merged, rel_path.as_ref(), repo_root, out);
+            }
         }
+    }
+
+    for (idx, (default_file, finding)) in file_findings.iter().enumerate() {
+        if consumed[idx] {
+            continue;
+        }
+        push_vein_finding(node_label, finding, default_file.as_ref(), repo_root, out);
     }
 }
 
@@ -1377,5 +1529,233 @@ mod tests {
         );
         assert_eq!(fb.len(), 1);
         assert_eq!(fb[0].message, "error: assertion failed in module foo");
+    }
+
+    #[test]
+    fn parses_latest_vein_remediation_with_rel_path_action_rule_id_and_blocking() {
+        let stdout = serde_json::json!({
+            "schema": VEIN_PRE_COMMIT_SCHEMA,
+            "mode": "pre-commit",
+            "repo": "/home/runner/work/repo",
+            "status": "fail",
+            "blocking_count": 1,
+            "files": [
+                {
+                    "file": "/home/runner/work/repo/src/lib.rs",
+                    "rel_path": "src/lib.rs",
+                    "findings": [
+                        {
+                            "kind": "mneme-guard",
+                            "symbol": "team.no_bad_call",
+                            "line": 2,
+                            "message": "bad (matched `bad_call()`)",
+                            "mneme_rule_id": "team.no_bad_call",
+                            "mneme_rule_kind": "forbidden_call_pattern",
+                            "mneme_severity": "error",
+                            "mneme_replacement_hint": "Use good_call()",
+                            "auto_fixable": false
+                        },
+                        {
+                            "kind": "mneme-guard",
+                            "symbol": "team.warn_call",
+                            "line": 3,
+                            "message": "warn (matched `warn_call()`)",
+                            "mneme_rule_id": "team.warn_call",
+                            "mneme_severity": "warning",
+                            "auto_fixable": false
+                        }
+                    ]
+                }
+            ],
+            "remediation": [
+                {
+                    "rel_path": "src/lib.rs",
+                    "line": 2,
+                    "kind": "mneme-guard",
+                    "symbol": "team.no_bad_call",
+                    "blocking": true,
+                    "auto_fixable": false,
+                    "action": "Use good_call()"
+                },
+                {
+                    "rel_path": "src/lib.rs",
+                    "line": 3,
+                    "kind": "mneme-guard",
+                    "symbol": "team.warn_call",
+                    "blocking": false,
+                    "auto_fixable": false,
+                    "action": "warn (matched `warn_call()`)"
+                }
+            ]
+        })
+        .to_string();
+
+        let violations = parse_node_violations("vein-guard", &stdout, "", "", scrub_secret_markers);
+        assert_eq!(violations.len(), 1);
+        assert_eq!(violations[0].file.as_deref(), Some("src/lib.rs"));
+        assert_eq!(violations[0].line, Some(2));
+        assert_eq!(violations[0].rule, "team.no_bad_call");
+        assert_eq!(violations[0].message, "Use good_call()");
+        assert!(!violations[0].auto_fixable);
+        assert_eq!(violations[0].fix_command, None);
+    }
+
+    #[test]
+    fn parses_latest_vein_files_without_remediation_using_rel_path_and_mneme_severity() {
+        let stdout = serde_json::json!({
+            "schema": VEIN_PRE_COMMIT_SCHEMA,
+            "repo": "/repo",
+            "status": "fail",
+            "blocking_count": 2,
+            "files": [
+                {
+                    "file": "/repo/src/a.rs",
+                    "rel_path": "src/a.rs",
+                    "findings": [
+                        {
+                            "kind": "mneme-guard",
+                            "symbol": "team.no_bad_call",
+                            "line": 2,
+                            "message": "bad (matched `bad_call()`)",
+                            "mneme_rule_id": "team.no_bad_call",
+                            "mneme_severity": "error",
+                            "auto_fixable": false
+                        },
+                        {
+                            "kind": "mneme-guard",
+                            "symbol": "team.warn_call",
+                            "line": 3,
+                            "message": "advisory warning",
+                            "mneme_rule_id": "team.warn_call",
+                            "mneme_severity": "warning"
+                        },
+                        {
+                            "kind": "weaker-drift",
+                            "symbol": "is_hex",
+                            "line": 12,
+                            "message": "strictly weaker",
+                            "suggested_repair": {"start_byte": 0, "end_byte": 4},
+                            "auto_fixable": true,
+                            "fix_command": "vein pre-commit --fix"
+                        }
+                    ]
+                },
+                {
+                    "file": "/repo/src/b.rs",
+                    "findings": [
+                        {
+                            "kind": "mneme-guard",
+                            "symbol": "team.fallback_rule",
+                            "line": 5,
+                            "message": "uses symbol fallback",
+                            "mneme_severity": "error"
+                        }
+                    ]
+                }
+            ]
+        })
+        .to_string();
+
+        let violations = parse_node_violations("vein-guard", &stdout, "", "", scrub_secret_markers);
+        assert_eq!(violations.len(), 3);
+        assert_eq!(violations[0].file.as_deref(), Some("src/a.rs"));
+        assert_eq!(violations[0].rule, "team.no_bad_call");
+        assert_eq!(violations[0].message, "bad (matched `bad_call()`)");
+        assert_eq!(violations[1].file.as_deref(), Some("src/a.rs"));
+        assert_eq!(violations[1].rule, "weaker-drift");
+        assert_eq!(violations[1].line, Some(12));
+        assert!(violations[1].auto_fixable);
+        assert_eq!(violations[2].file.as_deref(), Some("src/b.rs"));
+        assert_eq!(violations[2].rule, "team.fallback_rule");
+        assert_eq!(violations[2].message, "uses symbol fallback");
+    }
+
+    #[test]
+    fn latest_vein_advisory_remediation_does_not_reemit_files_findings_as_blocking() {
+        let payload = serde_json::json!({
+            "schema": VEIN_PRE_COMMIT_SCHEMA,
+            "repo": "/repo",
+            "status": "pass",
+            "blocking_count": 0,
+            "files": [
+                {
+                    "file": "/repo/src/lib.rs",
+                    "rel_path": "src/lib.rs",
+                    "findings": [
+                        {
+                            "kind": "mneme-guard",
+                            "symbol": "team.warn_call",
+                            "line": 3,
+                            "message": "advisory warning",
+                            "mneme_rule_id": "team.warn_call",
+                            "mneme_severity": "warning"
+                        },
+                        {
+                            "kind": "duplicate-primitive",
+                            "symbol": "helper",
+                            "line": 9,
+                            "message": "reuse canonical fleet primitive"
+                        }
+                    ]
+                }
+            ],
+            "remediation": [
+                {
+                    "rel_path": "src/lib.rs",
+                    "line": 3,
+                    "kind": "mneme-guard",
+                    "symbol": "team.warn_call",
+                    "blocking": false,
+                    "action": "advisory warning"
+                },
+                {
+                    "rel_path": "src/lib.rs",
+                    "line": 9,
+                    "kind": "duplicate-primitive",
+                    "symbol": "helper",
+                    "blocking": false,
+                    "action": "delegate to canonical fleet primitive"
+                }
+            ]
+        });
+
+        let mut violations = Vec::new();
+        parse_vein_json("vein-guard", payload.as_object().expect("vein payload object"), &mut violations);
+        assert!(violations.is_empty(), "advisory findings must not surface as blocking: {violations:?}");
+    }
+
+    #[test]
+    fn latest_vein_remediation_without_files_uses_symbol_rule_and_action_message() {
+        let stdout = serde_json::json!({
+            "schema": VEIN_PRE_COMMIT_SCHEMA,
+            "status": "fail",
+            "blocking_count": 1,
+            "remediation": [
+                {
+                    "rel_path": "src/c.rs",
+                    "line": 7,
+                    "kind": "mneme-guard",
+                    "symbol": "team.no_raw_sh",
+                    "blocking": true,
+                    "auto_fixable": false,
+                    "action": "Use SafeExecutable"
+                }
+            ]
+        })
+        .to_string();
+
+        let violations = parse_node_violations("vein-guard", &stdout, "", "", scrub_secret_markers);
+        assert_eq!(violations.len(), 1);
+        assert_eq!(violations[0].file.as_deref(), Some("src/c.rs"));
+        assert_eq!(violations[0].line, Some(7));
+        assert_eq!(violations[0].rule, "team.no_raw_sh");
+        assert_eq!(violations[0].message, "Use SafeExecutable");
+    }
+
+    #[test]
+    fn vein_mneme_severity_takes_precedence_over_generic_severity() {
+        assert!(is_vein_entry_blocking(&serde_json::json!({"severity": "warning", "mneme_severity": "error"})));
+        assert!(!is_vein_entry_blocking(&serde_json::json!({"severity": "error", "mneme_severity": "warning"})));
+        assert!(!is_vein_entry_blocking(&serde_json::json!({"blocking": false, "severity": "error"})));
     }
 }

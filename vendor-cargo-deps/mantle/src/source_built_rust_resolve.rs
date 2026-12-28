@@ -26,7 +26,15 @@ pub(crate) struct Sources {
     pub members: BTreeSet<String>,
     pub policy: BTreeMap<String, String>,
 }
-pub(crate) fn load(request: &AuthoringRequest<'_>, version: &str) -> Result<Sources, RunError> {
+const MAX_ARCHIVE_ENTRIES: usize = 4_096;
+
+enum ArchiveMemberKind {
+    Manifest,
+    Lock,
+    Policy,
+}
+
+fn find_authenticated_archive(request: &AuthoringRequest<'_>, version: &str) -> Result<PathBuf, RunError> {
     let root = request
         .source_roots
         .get(&SourceAuthorityRole::RustSourceArchiveSet)
@@ -39,18 +47,22 @@ pub(crate) fn load(request: &AuthoringRequest<'_>, version: &str) -> Result<Sour
         .find(|source| source.id == identity && source.version == version)
         .ok_or_else(|| error(format!("version {version} is not pinned by the admitted original route")))?
         .sha256_hex;
-    let mut pending = vec![root.to_path_buf()];
+    let mut pending = Vec::with_capacity(64);
+    pending.push(root.to_path_buf());
     let mut authenticated = None;
-    let mut count = 0;
+    let mut count = 0usize;
     let mut buffer = [0u8; 65536];
     while let Some(path) = pending.pop() {
         count += 1;
-        if count > 4096 {
+        if count > MAX_ARCHIVE_ENTRIES {
             return Err(error("archive authority entry bound exceeded"));
         }
         let metadata = std::fs::symlink_metadata(&path).map_err(|e| error(e.to_string()))?;
         if metadata.is_dir() {
             for entry in std::fs::read_dir(path).map_err(|e| error(e.to_string()))? {
+                if pending.len() >= MAX_ARCHIVE_ENTRIES {
+                    return Err(error("archive authority entry bound exceeded"));
+                }
                 pending.push(entry.map_err(|e| error(e.to_string()))?.path());
             }
         } else if metadata.is_file() {
@@ -68,8 +80,64 @@ pub(crate) fn load(request: &AuthoringRequest<'_>, version: &str) -> Result<Sour
             }
         }
     }
-    let archive =
-        authenticated.ok_or_else(|| error(format!("original source authority lacks Rust {version} SHA256 {pin}")))?;
+    authenticated.ok_or_else(|| error(format!("original source authority lacks Rust {version} SHA256 {pin}")))
+}
+
+fn patch_driver_crate_type(value: &mut toml::Value) -> Result<(), RunError> {
+    let kinds = value
+        .get_mut("lib")
+        .and_then(|lib| lib.get_mut("crate-type"))
+        .ok_or_else(|| error("original driver manifest lacks selected crate type"))?;
+    if kinds.as_array().map(|kinds| kinds.iter().map(toml::Value::as_str).collect::<Vec<_>>())
+        != Some(vec![Some("dylib")])
+    {
+        return Err(error("original driver crate type differs from selected source patch anchor"));
+    }
+    *kinds = toml::Value::Array(vec![toml::Value::String("rlib".into())]);
+    Ok(())
+}
+
+fn record_archive_member(
+    result: &mut Sources,
+    path: &str,
+    text: String,
+    kind: ArchiveMemberKind,
+) -> Result<(), RunError> {
+    match kind {
+        ArchiveMemberKind::Policy => {
+            result.policy.insert(path.into(), text);
+            Ok(())
+        }
+        ArchiveMemberKind::Manifest => {
+            match text.parse::<toml::Value>() {
+                Ok(mut value) => {
+                    if path == "compiler/rustc_driver/Cargo.toml" {
+                        patch_driver_crate_type(&mut value)?;
+                    }
+                    result.manifests.insert(path.into(), value);
+                }
+                Err(reason) => {
+                    result.policy.insert(format!("invalid-manifest:{path}"), reason.to_string());
+                }
+            }
+            Ok(())
+        }
+        ArchiveMemberKind::Lock => {
+            match text.parse::<toml::Value>() {
+                Ok(value) => {
+                    result.locks.insert(path.into(), value);
+                }
+                Err(reason) => {
+                    result.policy.insert(format!("invalid-manifest:{path}"), reason.to_string());
+                }
+            }
+            Ok(())
+        }
+    }
+}
+
+pub(crate) fn load(request: &AuthoringRequest<'_>, version: &str) -> Result<Sources, RunError> {
+    let archive = find_authenticated_archive(request, version)?;
     let mut archive = tar::Archive::new(flate2::read::GzDecoder::new(
         std::fs::File::open(archive).map_err(|e| error(e.to_string()))?,
     ));
@@ -94,49 +162,26 @@ pub(crate) fn load(request: &AuthoringRequest<'_>, version: &str) -> Result<Sour
         if !result.members.insert(path.into()) {
             return Err(error("duplicate original source member"));
         }
-        let manifest = path == "Cargo.toml" || path.ends_with("/Cargo.toml");
-        let lock = path == "Cargo.lock" || path.ends_with("/Cargo.lock");
-        let policy = path.starts_with("src/bootstrap/") && (path.ends_with(".rs") || path.ends_with(".toml"))
+        let is_manifest = path == "Cargo.toml" || path.ends_with("/Cargo.toml");
+        let is_lock = path == "Cargo.lock" || path.ends_with("/Cargo.lock");
+        let is_policy = path.starts_with("src/bootstrap/") && (path.ends_with(".rs") || path.ends_with(".toml"))
             || path.ends_with("/build.rs")
             || matches!(path, "version" | "git-commit-hash" | "git-commit-info");
-        if !(manifest || lock || policy) {
+        let kind = if is_manifest {
+            ArchiveMemberKind::Manifest
+        } else if is_lock {
+            ArchiveMemberKind::Lock
+        } else if is_policy {
+            ArchiveMemberKind::Policy
+        } else {
             continue;
-        }
+        };
         if entry.size() > 4 * 1024 * 1024 {
             return Err(error(format!("source planner member exceeds bound: {path}")));
         }
         let mut text = String::new();
         entry.read_to_string(&mut text).map_err(|e| error(e.to_string()))?;
-        if manifest || lock {
-            match text.parse::<toml::Value>() {
-                Ok(mut value) => {
-                    if manifest {
-                        if path == "compiler/rustc_driver/Cargo.toml" {
-                            let kinds = value
-                                .get_mut("lib")
-                                .and_then(|lib| lib.get_mut("crate-type"))
-                                .ok_or_else(|| error("original driver manifest lacks selected crate type"))?;
-                            if kinds.as_array().map(|kinds| kinds.iter().map(toml::Value::as_str).collect::<Vec<_>>())
-                                != Some(vec![Some("dylib")])
-                            {
-                                return Err(error(
-                                    "original driver crate type differs from selected source patch anchor",
-                                ));
-                            }
-                            *kinds = toml::Value::Array(vec![toml::Value::String("rlib".into())]);
-                        }
-                        result.manifests.insert(path.into(), value);
-                    } else {
-                        result.locks.insert(path.into(), value);
-                    }
-                }
-                Err(reason) => {
-                    result.policy.insert(format!("invalid-manifest:{path}"), reason.to_string());
-                }
-            }
-        } else {
-            result.policy.insert(path.into(), text);
-        }
+        record_archive_member(&mut result, path, text, kind)?;
     }
     Ok(result)
 }
@@ -199,6 +244,119 @@ pub(crate) fn normalize(base: &str, path: &str) -> Result<String, RunError> {
 pub(crate) fn directory(path: &str) -> &str {
     path.rsplit_once('/').map_or("", |(directory, _)| directory)
 }
+
+/// One Cargo resolution invocation has one consuming lock/patch authority.
+/// Dependency-local workspace inheritance is deliberately separate.
+struct ResolutionContext<'a> {
+    directory: &'a str,
+    lock: Option<&'a toml::Value>,
+    patches: Option<&'a toml::Value>,
+}
+
+struct DependencyRequest<'a, 'b> {
+    package: &'b Package,
+    context: &'b ResolutionContext<'a>,
+    selected_owner: Option<&'a toml::Value>,
+    alias: &'b str,
+    value: &'b toml::Value,
+    is_host: bool,
+}
+
+struct DependencySelection<'a> {
+    key: Key,
+    features: Vec<String>,
+    defaults: bool,
+    optional: bool,
+    owner: Option<&'a toml::Value>,
+}
+
+struct FeatureRequest<'a> {
+    features: BTreeSet<String>,
+    owner: Option<&'a toml::Value>,
+}
+
+fn locked_edge(text: &str) -> Result<(&str, Option<&str>, Option<&str>), RunError> {
+    let mut words = text.splitn(3, ' ');
+    let name = words.next().filter(|name| !name.is_empty()).ok_or_else(|| error("empty original locked edge"))?;
+    let version = words.next();
+    let source = words
+        .next()
+        .map(|word| {
+            let source = word
+                .strip_prefix('(')
+                .and_then(|word| word.strip_suffix(')'))
+                .ok_or_else(|| error("malformed original locked source qualifier"))?;
+            let (kind, url) = source.split_once('+').ok_or_else(|| error("missing original locked source kind"))?;
+            if !matches!(kind, "registry" | "sparse" | "git" | "path") {
+                return Err(error("unsupported original locked source kind"));
+            }
+            url::Url::parse(url).map_err(|_| error("invalid original locked source URL"))?;
+            Ok(source)
+        })
+        .transpose()?;
+    debug_assert!(!name.is_empty());
+    debug_assert!(source.is_none() || version.is_some());
+    Ok((name, version, source))
+}
+
+fn locked_package<'a>(
+    packages: &'a [toml::Value],
+    name: &str,
+    version: Option<&str>,
+    source: Option<&str>,
+) -> Result<&'a toml::Value, RunError> {
+    let ambiguous = || error(format!("ambiguous original locked identity {name}"));
+    let mut candidate = None;
+    let mut has_multiple = false;
+    let mut local = None;
+    let mut has_multiple_local = false;
+    let mut observed_version = None;
+    for package in packages {
+        if package.get("name").and_then(toml::Value::as_str) != Some(name) {
+            continue;
+        }
+        let package_version = package
+            .get("version")
+            .and_then(toml::Value::as_str)
+            .ok_or_else(|| error("locked package lacks version"))?;
+        if version.is_some_and(|version| version != package_version) {
+            continue;
+        }
+        if version.is_none() {
+            if observed_version.is_some_and(|previous| previous != package_version) {
+                return Err(ambiguous());
+            }
+            observed_version = Some(package_version);
+        }
+        let package_source = package
+            .get("source")
+            .map(|source| source.as_str().ok_or_else(|| error("invalid original locked package source")))
+            .transpose()?;
+        if source.is_some_and(|source| package_source != Some(source)) {
+            continue;
+        }
+        if candidate.replace(package).is_some() {
+            has_multiple = true;
+        }
+        if package_source.is_none() && local.replace(package).is_some() {
+            has_multiple_local = true;
+        }
+    }
+    debug_assert!(local.is_none() || candidate.is_some());
+    if source.is_none() {
+        if has_multiple_local {
+            return Err(ambiguous());
+        }
+        if let Some(local) = local {
+            return Ok(local);
+        }
+    }
+    debug_assert!(!has_multiple || candidate.is_some());
+    if has_multiple {
+        return Err(ambiguous());
+    }
+    candidate.ok_or_else(ambiguous)
+}
 impl Sources {
     pub(crate) fn workspace(&self, manifest: &str) -> Option<(&str, &toml::Value)> {
         let mut path = PathBuf::from(directory(manifest));
@@ -233,21 +391,33 @@ impl Sources {
             }
         }
     }
-    fn lock(&self, manifest: &str) -> Option<&toml::Value> {
-        let mut path = PathBuf::from(directory(manifest));
-        loop {
-            let lock = if path.as_os_str().is_empty() {
+    fn resolution_context(&self, roots: &[Key]) -> Result<Option<ResolutionContext<'_>>, RunError> {
+        let mut context: Option<ResolutionContext<'_>> = None;
+        for key in roots {
+            let (root_directory, manifest) = self
+                .workspace(&key.manifest)
+                .or_else(|| self.manifests.get_key_value(&key.manifest).map(|(path, value)| (directory(path), value)))
+                .ok_or_else(|| error(format!("missing resolution-root manifest {}", key.manifest)))?;
+            debug_assert!(manifest.is_table(), "source loader admits parsed TOML root tables");
+            if let Some(existing) = &context {
+                if existing.directory != root_directory {
+                    return Err(error("topology goals have different resolution workspaces"));
+                }
+                continue;
+            }
+            let lock_path = if root_directory.is_empty() {
                 "Cargo.lock".into()
             } else {
-                format!("{}/Cargo.lock", path.display())
+                format!("{root_directory}/Cargo.lock")
             };
-            if let Some(lock) = self.locks.get(&lock) {
-                return Some(lock);
-            }
-            if !path.pop() {
-                return None;
-            }
+            context = Some(ResolutionContext {
+                directory: root_directory,
+                lock: self.locks.get(&lock_path),
+                patches: manifest.get("patch").and_then(|patch| patch.get("crates-io")),
+            });
         }
+        debug_assert_eq!(context.is_none(), roots.is_empty());
+        Ok(context)
     }
     pub(crate) fn package(&self, key: &Key) -> Result<Package, RunError> {
         let manifest = self.manifests.get(&key.manifest).ok_or_else(|| {
@@ -293,114 +463,117 @@ impl Sources {
             script,
         })
     }
-    fn resolve_dependency(
+    fn expand_inherited_dependency(
         &self,
         package: &Package,
         alias: &str,
         value: &toml::Value,
-        host: bool,
-    ) -> Result<(Key, Vec<String>, bool, bool), RunError> {
-        let mut value = value.clone();
-        let mut base = package.directory.clone();
-        if value.get("workspace").and_then(toml::Value::as_bool) == Some(true) {
-            let (workspace_dir, workspace) =
-                self.workspace(&package.key.manifest).ok_or_else(|| error("missing dependency workspace"))?;
-            let inherited = workspace
-                .get("workspace")
-                .and_then(|v| v.get("dependencies"))
-                .and_then(|v| v.get(alias))
-                .ok_or_else(|| error(format!("missing inherited dependency {alias}")))?;
-            let mut inherited = match inherited {
-                toml::Value::String(version) => {
-                    toml::map::Map::from_iter([("version".into(), toml::Value::String(version.clone()))])
-                }
-                toml::Value::Table(table) => table.clone(),
-                _ => return Err(error("invalid inherited dependency")),
-            };
-            let mut features = strings(inherited.get("features"));
-            features.extend(strings(value.get("features")));
-            inherited
-                .insert("features".into(), toml::Value::Array(features.into_iter().map(toml::Value::String).collect()));
-            for field in ["optional", "default-features", "public"] {
-                if let Some(v) = value.get(field) {
-                    inherited.insert(field.into(), v.clone());
-                }
-            }
-            value = toml::Value::Table(inherited);
-            base = workspace_dir.into();
+    ) -> Result<(String, toml::Value), RunError> {
+        if value.get("workspace").and_then(toml::Value::as_bool) != Some(true) {
+            return Ok((package.directory.clone(), value.clone()));
         }
-        let name = value.get("package").and_then(toml::Value::as_str).unwrap_or(alias);
-        let path = if let Some(path) = value.get("path").and_then(toml::Value::as_str) {
-            format!("{}/Cargo.toml", normalize(&base, path)?)
-        } else if let Some((workspace_dir, patch)) = self
-            .workspace(&package.key.manifest)
-            .and_then(|(dir, v)| v.get("patch")?.get("crates-io")?.get(name).map(|p| (dir, p)))
-        {
+        let (workspace_dir, workspace) =
+            self.workspace(&package.key.manifest).ok_or_else(|| error("missing dependency workspace"))?;
+        let inherited = workspace
+            .get("workspace")
+            .and_then(|v| v.get("dependencies"))
+            .and_then(|v| v.get(alias))
+            .ok_or_else(|| error(format!("missing inherited dependency {alias}")))?;
+        let mut inherited = match inherited {
+            toml::Value::String(version) => {
+                toml::map::Map::from_iter([("version".into(), toml::Value::String(version.clone()))])
+            }
+            toml::Value::Table(table) => table.clone(),
+            _ => return Err(error("invalid inherited dependency")),
+        };
+        let mut features = strings(inherited.get("features"));
+        features.extend(strings(value.get("features")));
+        inherited
+            .insert("features".into(), toml::Value::Array(features.into_iter().map(toml::Value::String).collect()));
+        for field in ["optional", "default-features", "public"] {
+            if let Some(v) = value.get(field) {
+                inherited.insert(field.into(), v.clone());
+            }
+        }
+        Ok((workspace_dir.into(), toml::Value::Table(inherited)))
+    }
+    fn select_locked_vendor<'a>(
+        &self,
+        request: &DependencyRequest<'a, '_>,
+        name: &str,
+    ) -> Result<(String, Option<&'a toml::Value>), RunError> {
+        let package = request.package;
+        let lock = request.context.lock.ok_or_else(|| error(format!("no original lockfile for {}", package.name)))?;
+        let locked = lock
+            .get("package")
+            .and_then(toml::Value::as_array)
+            .ok_or_else(|| error("missing original lock package table"))?;
+        let owner = match request.selected_owner {
+            Some(owner) => owner,
+            None => locked_package(locked, &package.name, Some(&package.version), None)?,
+        };
+        debug_assert_eq!(owner.get("name").and_then(toml::Value::as_str), Some(package.name.as_str()));
+        debug_assert_eq!(owner.get("version").and_then(toml::Value::as_str), Some(package.version.as_str()));
+        let mut edges = owner
+            .get("dependencies")
+            .and_then(toml::Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(toml::Value::as_str)
+            .filter(|edge| edge.split(' ').next() == Some(name));
+        let edge = edges.next().ok_or_else(|| error(format!("missing locked edge {} -> {name}", package.name)))?;
+        if edges.next().is_some() {
+            return Err(error(format!("ambiguous locked edge {} -> {name}", package.name)));
+        }
+        let (_, version, source) = locked_edge(edge)?;
+        let selected = locked_package(locked, name, version, source)?;
+        let version = selected
+            .get("version")
+            .and_then(toml::Value::as_str)
+            .ok_or_else(|| error("locked package lacks version"))?;
+        let mut candidates = self
+            .manifests
+            .iter()
+            .filter(|(path, value)| {
+                path.starts_with("vendor/")
+                    && value.get("package").and_then(|package| package.get("name")).and_then(toml::Value::as_str)
+                        == Some(name)
+                    && value.get("package").and_then(|package| package.get("version")).and_then(toml::Value::as_str)
+                        == Some(version)
+            })
+            .map(|(path, _)| path);
+        let path = candidates
+            .next()
+            .ok_or_else(|| error(format!("original vendor identity {name} {version} is not unique")))?;
+        if candidates.next().is_some() {
+            return Err(error(format!("original vendor identity {name} {version} is not unique")));
+        }
+        Ok((path.clone(), Some(selected)))
+    }
+    fn resolve_dependency<'a>(&self, request: &DependencyRequest<'a, '_>) -> Result<DependencySelection<'a>, RunError> {
+        let (base, value) = self.expand_inherited_dependency(request.package, request.alias, request.value)?;
+        let name = value.get("package").and_then(toml::Value::as_str).unwrap_or(request.alias);
+        let (path, owner) = if let Some(path) = value.get("path").and_then(toml::Value::as_str) {
+            (format!("{}/Cargo.toml", normalize(&base, path)?), None)
+        } else if let Some(patch) = request.context.patches.and_then(|patches| patches.get(name)) {
             let path = patch
                 .get("path")
                 .and_then(toml::Value::as_str)
                 .ok_or_else(|| error("nonlocal original dependency patch"))?;
-            format!("{}/Cargo.toml", normalize(workspace_dir, path)?)
+            (format!("{}/Cargo.toml", normalize(request.context.directory, path)?), None)
         } else {
-            let lock = self
-                .lock(&package.key.manifest)
-                .ok_or_else(|| error(format!("no original lockfile for {}", package.name)))?;
-            let locked = lock
-                .get("package")
-                .and_then(toml::Value::as_array)
-                .ok_or_else(|| error("missing original lock package table"))?;
-            let owner = locked
-                .iter()
-                .find(|v| {
-                    v.get("name").and_then(toml::Value::as_str) == Some(&package.name)
-                        && v.get("version").and_then(toml::Value::as_str) == Some(&package.version)
-                })
-                .ok_or_else(|| error(format!("original lock lacks {} {}", package.name, package.version)))?;
-            let matches = strings(owner.get("dependencies"))
-                .into_iter()
-                .filter(|v| v.split_whitespace().next() == Some(name))
-                .collect::<Vec<_>>();
-            if matches.len() != 1 {
-                return Err(error(format!("ambiguous locked edge {} -> {name}: {matches:?}", package.name)));
-            }
-            let explicit_version = matches[0].split_whitespace().nth(1);
-            let candidates = locked
-                .iter()
-                .filter(|v| {
-                    v.get("name").and_then(toml::Value::as_str) == Some(name)
-                        && explicit_version
-                            .is_none_or(|version| v.get("version").and_then(toml::Value::as_str) == Some(version))
-                })
-                .collect::<Vec<_>>();
-            if candidates.len() != 1 {
-                return Err(error(format!("ambiguous original locked identity {name}")));
-            }
-            let version = candidates[0]
-                .get("version")
-                .and_then(toml::Value::as_str)
-                .ok_or_else(|| error("locked package lacks version"))?;
-            let candidates = self
-                .manifests
-                .iter()
-                .filter(|(path, v)| {
-                    path.starts_with("vendor/")
-                        && v.get("package").and_then(|v| v.get("name")).and_then(toml::Value::as_str) == Some(name)
-                        && v.get("package").and_then(|v| v.get("version")).and_then(toml::Value::as_str)
-                            == Some(version)
-                })
-                .map(|(path, _)| path.clone())
-                .collect::<Vec<_>>();
-            if candidates.len() != 1 {
-                return Err(error(format!("original vendor identity {name} {version} is not unique")));
-            }
-            candidates[0].clone()
+            self.select_locked_vendor(request, name)?
         };
-        Ok((
-            Key { manifest: path, host },
-            strings(value.get("features")),
-            value.get("default-features").and_then(toml::Value::as_bool).unwrap_or(true),
-            value.get("optional").and_then(toml::Value::as_bool).unwrap_or(false),
-        ))
+        Ok(DependencySelection {
+            key: Key {
+                manifest: path,
+                host: request.is_host,
+            },
+            features: strings(value.get("features")),
+            defaults: value.get("default-features").and_then(toml::Value::as_bool).unwrap_or(true),
+            optional: value.get("optional").and_then(toml::Value::as_bool).unwrap_or(false),
+            owner,
+        })
     }
 }
 
@@ -408,15 +581,16 @@ impl Sources {
 // host/target triples are x86_64-unknown-linux-musl.
 fn split_arguments(text: &str) -> Vec<&str> {
     let mut depth = 0;
-    let mut quoted = false;
+    let mut is_quoted = false;
     let mut start = 0;
-    let mut result = Vec::new();
+    let max_args = text.bytes().filter(|b| *b == b',').count().saturating_add(1);
+    let mut result = Vec::with_capacity(max_args);
     for (i, c) in text.char_indices() {
         match c {
-            '"' => quoted = !quoted,
-            '(' if !quoted => depth += 1,
-            ')' if !quoted => depth -= 1,
-            ',' if !quoted && depth == 0 => {
+            '"' => is_quoted = !is_quoted,
+            '(' if !is_quoted => depth += 1,
+            ')' if !is_quoted => depth -= 1,
+            ',' if !is_quoted && depth == 0 => {
                 result.push(text[start..i].trim());
                 start = i + 1;
             }
@@ -454,16 +628,304 @@ pub(crate) fn cfg(text: &str) -> Result<bool, RunError> {
             "target_endian" => value == "little",
             "target_abi" => value.is_empty(),
             "target_feature" => ["fxsr", "sse", "sse2"].contains(&value),
+            // Original x86_64-unknown-linux-musl target: max_atomic_width = 64.
+            "target_has_atomic" => ["8", "16", "32", "64", "ptr"].contains(&value),
+            // Cargo selects dependencies before per-crate build-script cfgs;
+            // the sealed native profile supplies no global backend override.
+            "getrandom_backend" => false,
+            // Package features are not global Cargo target-selection cfgs.
+            "feature" => false,
             _ => return Err(error(format!("unclassified original target cfg {text}"))),
         });
     }
     Ok(match text {
         "unix" => true,
         "windows" => false,
+        // ADR 0142: these reviewed mode cfgs are unset in the sealed native
+        // profiles. Cargo features and per-crate build scripts do not enable
+        // global dependency-selection modes; unreviewed names still fail.
+        "rustix_use_libc"
+        | "miri"
+        | "rustix_use_experimental_asm"
+        | "tracing_unstable"
+        | "tokio_unstable"
+        | "tokio_taskdump"
+        | "tokio_uring"
+        | "loom"
+        | "crossbeam_loom"
+        | "fuzzing"
+        | "aes_armv8"
+        | "windows_raw_dylib" => false,
         "x86_64-unknown-linux-musl" => true,
         v if !v.starts_with("cfg(") && v.contains('-') => false,
         _ => return Err(error(format!("unclassified original target predicate {text}"))),
     })
+}
+
+const MAX_PACKAGES: usize = 4_096;
+const MAX_WEAK_FEATURES: usize = 4_096;
+const MAX_PACKAGE_EDGES: usize = 4_096;
+const MAX_TOPO_STACK: usize = 65_536;
+
+type PendingPackage<'a> = (Key, Vec<String>, bool, Option<&'a toml::Value>);
+
+struct ExpandedPackageFeatures {
+    active: BTreeSet<String>,
+    optional: BTreeSet<String>,
+    forwarded: BTreeMap<String, BTreeSet<String>>,
+    weak: Vec<(String, String)>,
+}
+
+struct EdgeWiringInput<'a, 'b> {
+    context: &'b ResolutionContext<'a>,
+    owner: Option<&'a toml::Value>,
+    expanded: &'b ExpandedPackageFeatures,
+    edges: Vec<(&'static str, String, toml::Value)>,
+}
+
+fn push_weak_feature(weak: &mut Vec<(String, String)>, dependency: &str, feature: &str) -> Result<(), RunError> {
+    let pair = (dependency.to_string(), feature.to_string());
+    if weak.contains(&pair) {
+        return Ok(());
+    }
+    if weak.len() >= MAX_WEAK_FEATURES {
+        return Err(error("package weak-feature expansion exceeds bound"));
+    }
+    weak.push(pair);
+    Ok(())
+}
+
+fn expand_package_features(
+    manifest: &toml::Value,
+    requested: &BTreeSet<String>,
+) -> Result<ExpandedPackageFeatures, RunError> {
+    let feature_defs = table(manifest, "features");
+    let mut active = requested.clone();
+    let mut optional = BTreeSet::new();
+    let mut forwarded: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut weak = Vec::with_capacity(16);
+    loop {
+        let before = (active.clone(), optional.clone(), forwarded.clone());
+        for feature in active.clone() {
+            if let Some((dependency, f)) = feature.split_once('/') {
+                if let Some(dependency) = dependency.strip_suffix('?') {
+                    push_weak_feature(&mut weak, dependency, f)?;
+                } else {
+                    optional.insert(dependency.to_string());
+                    forwarded.entry(dependency.into()).or_default().insert(f.into());
+                }
+            } else if let Some(dependency) = feature.strip_prefix("dep:") {
+                optional.insert(dependency.into());
+            } else if let Some(definition) = feature_defs.and_then(|v| v.get(&feature)) {
+                active.extend(strings(Some(definition)));
+            } else {
+                optional.insert(feature);
+            }
+        }
+        if before == (active.clone(), optional.clone(), forwarded.clone()) {
+            break;
+        }
+    }
+    active.retain(|f| !f.starts_with("dep:") && !f.contains('/'));
+    Ok(ExpandedPackageFeatures {
+        active,
+        optional,
+        forwarded,
+        weak,
+    })
+}
+
+fn append_target_edges(
+    manifest: &toml::Value,
+    kind: &'static str,
+    optional: &BTreeSet<String>,
+    edges: &mut Vec<(&'static str, String, toml::Value)>,
+) -> Result<(), RunError> {
+    let Some(targets) = table(manifest, "target") else {
+        return Ok(());
+    };
+    for (predicate, target) in targets {
+        let Some(deps) = table(target, kind) else { continue };
+        let mut selected = deps
+            .iter()
+            .filter(|(name, value)| {
+                value.get("optional").and_then(toml::Value::as_bool) != Some(true) || optional.contains(name.as_str())
+            })
+            .peekable();
+        if selected.peek().is_none() || !cfg(predicate)? {
+            continue;
+        }
+        for (name, value) in selected {
+            if edges.len() >= MAX_PACKAGE_EDGES {
+                return Err(error("package dependency edge count exceeds bound"));
+            }
+            edges.push((kind, name.clone(), value.clone()));
+        }
+    }
+    Ok(())
+}
+
+fn collect_manifest_edges(
+    package: &Package,
+    optional: &BTreeSet<String>,
+    has_build_scripts: bool,
+) -> Result<Vec<(&'static str, String, toml::Value)>, RunError> {
+    let mut edges = Vec::with_capacity(16);
+    for kind in ["dependencies", "build-dependencies"] {
+        if kind == "build-dependencies" && (!has_build_scripts || package.script.is_none()) {
+            continue;
+        }
+        if let Some(deps) = table(&package.manifest, kind) {
+            for (name, value) in deps {
+                if edges.len() >= MAX_PACKAGE_EDGES {
+                    return Err(error("package dependency edge count exceeds bound"));
+                }
+                edges.push((kind, name.clone(), value.clone()));
+            }
+        }
+        append_target_edges(&package.manifest, kind, optional, &mut edges)?;
+    }
+    Ok(edges)
+}
+
+fn wire_package_edges<'a>(
+    sources: &Sources,
+    package: &mut Package,
+    input: EdgeWiringInput<'a, '_>,
+) -> Result<Vec<PendingPackage<'a>>, RunError> {
+    package.dependencies.clear();
+    package.build_dependencies.clear();
+    let mut queued = Vec::with_capacity(input.edges.len());
+    for (kind, alias, value) in input.edges {
+        // Cargo does not resolve disabled optional edges. In particular,
+        // an absent lockfile edge for an unselected target/feature is not
+        // an ambiguous dependency identity.
+        if value.get("optional").and_then(toml::Value::as_bool) == Some(true)
+            && !input.expanded.optional.contains(&alias)
+        {
+            continue;
+        }
+        let DependencySelection {
+            key: mut dependency,
+            mut features,
+            defaults: has_defaults,
+            optional: is_optional,
+            owner,
+        } = sources.resolve_dependency(&DependencyRequest {
+            package,
+            context: input.context,
+            selected_owner: input.owner,
+            alias: &alias,
+            value: &value,
+            is_host: package.key.host || kind == "build-dependencies",
+        })?;
+        if is_optional && !input.expanded.optional.contains(&alias) {
+            continue;
+        }
+        if let Some(lib) = sources.manifests.get(&dependency.manifest).and_then(|m| m.get("lib"))
+            && lib.get("proc-macro").and_then(toml::Value::as_bool) == Some(true)
+        {
+            dependency.host = true;
+        }
+        if let Some(f) = input.expanded.forwarded.get(&alias) {
+            features.extend(f.iter().cloned());
+        }
+        features.reserve(input.expanded.weak.len());
+        for (name, feature) in &input.expanded.weak {
+            if name == &alias {
+                features.push(feature.clone());
+            }
+        }
+        let edge = Edge {
+            name: alias.replace('-', "_"),
+            key: dependency.clone(),
+        };
+        if kind == "dependencies" {
+            package.dependencies.push(edge);
+        } else {
+            package.build_dependencies.push(edge);
+        }
+        if queued.len() >= MAX_PACKAGE_EDGES {
+            return Err(error("package dependency edge count exceeds bound"));
+        }
+        queued.push((dependency, features, has_defaults, owner));
+    }
+    Ok(queued)
+}
+
+fn topological_order(roots: &[Key], packages: &BTreeMap<Key, Package>) -> Result<Vec<Key>, RunError> {
+    let max_packages = packages.len();
+    let mut order = Vec::with_capacity(max_packages);
+    let mut visited = BTreeSet::new();
+    let mut active = BTreeSet::new();
+    let mut stack = Vec::with_capacity(max_packages.saturating_mul(2).max(16));
+    for root in roots {
+        if stack.len() >= MAX_TOPO_STACK {
+            return Err(error("original source package stack bound exceeded"));
+        }
+        stack.push((root.clone(), false));
+        while let Some((key, is_exiting)) = stack.pop() {
+            if is_exiting {
+                active.remove(&key);
+                if visited.len() >= max_packages || order.len() >= max_packages {
+                    return Err(error("source package graph exceeds bound"));
+                }
+                visited.insert(key.clone());
+                order.push(key);
+                continue;
+            }
+            if visited.contains(&key) {
+                continue;
+            }
+            if active.contains(&key) {
+                return Err(error(format!("original source package cycle at {}", key.manifest)));
+            }
+            if active.len() >= max_packages {
+                return Err(error("source package graph exceeds bound"));
+            }
+            active.insert(key.clone());
+            let package =
+                packages.get(&key).ok_or_else(|| error(format!("missing resolved package {}", key.manifest)))?;
+            if stack.len() >= MAX_TOPO_STACK {
+                return Err(error("original source package stack bound exceeded"));
+            }
+            stack.push((key, true));
+            for edge in package.dependencies.iter().chain(&package.build_dependencies).rev() {
+                if stack.len() >= MAX_TOPO_STACK {
+                    return Err(error("original source package stack bound exceeded"));
+                }
+                stack.push((edge.key.clone(), false));
+            }
+        }
+    }
+    Ok(order)
+}
+
+fn merge_feature_request<'a>(
+    feature_requests: &mut BTreeMap<Key, FeatureRequest<'a>>,
+    package: &Package,
+    features: Vec<String>,
+    has_defaults: bool,
+    owner: Option<&'a toml::Value>,
+) -> Result<Option<BTreeSet<String>>, RunError> {
+    let key = &package.key;
+    let before = feature_requests.get(key).map(|request| request.features.clone());
+    let request = feature_requests.entry(key.clone()).or_insert_with(|| FeatureRequest {
+        features: BTreeSet::new(),
+        owner,
+    });
+    if request.owner.map(std::ptr::from_ref) != owner.map(std::ptr::from_ref) {
+        return Err(error(format!("original manifest selected with different locked identities: {}", key.manifest)));
+    }
+    let requested = &mut request.features;
+    requested.extend(features);
+    if has_defaults && table(&package.manifest, "features").is_some_and(|features| features.contains_key("default")) {
+        requested.insert("default".into());
+    }
+    if before.as_ref() == Some(requested) {
+        return Ok(None);
+    }
+    Ok(Some(requested.clone()))
 }
 
 pub(crate) fn resolve(sources: &Sources, goals: &[(&str, &[&str])]) -> Result<Topology, RunError> {
@@ -481,145 +943,54 @@ pub(crate) fn resolve_with_scripts(
             host: false,
         })
         .collect::<Vec<_>>();
+    let Some(context) = sources.resolution_context(&roots)? else {
+        return Ok(Topology {
+            packages: BTreeMap::new(),
+            roots,
+            order: Vec::new(),
+        });
+    };
     let mut packages = BTreeMap::new();
-    let mut pending = VecDeque::new();
+    let mut pending = VecDeque::with_capacity(roots.len().max(16));
     for ((_, features), key) in goals.iter().zip(&roots) {
-        pending.push_back((key.clone(), features.iter().map(|v| (*v).to_string()).collect::<Vec<_>>(), true));
+        pending.push_back((key.clone(), features.iter().map(|v| (*v).to_string()).collect::<Vec<_>>(), true, None));
     }
-    let mut feature_requests: BTreeMap<Key, BTreeSet<String>> = BTreeMap::new();
-    while let Some((key, features, defaults)) = pending.pop_front() {
-        if packages.len() > 4096 {
+    let mut feature_requests: BTreeMap<Key, FeatureRequest<'_>> = BTreeMap::new();
+    while let Some((key, features, has_defaults, owner)) = pending.pop_front() {
+        if packages.len() >= MAX_PACKAGES && !packages.contains_key(&key) {
             return Err(error("source package graph exceeds bound"));
         }
-        let mut package = packages.remove(&key).unwrap_or(sources.package(&key)?);
-        let before = feature_requests.get(&key).cloned();
-        let requested = feature_requests.entry(key.clone()).or_default();
-        requested.extend(features);
-        if defaults && table(&package.manifest, "features").is_some_and(|features| features.contains_key("default")) {
-            requested.insert("default".into());
-        }
-        if before.as_ref() == Some(requested) {
+        let mut package = match packages.remove(&key) {
+            Some(package) => package,
+            None => sources.package(&key)?,
+        };
+        let Some(requested) = merge_feature_request(&mut feature_requests, &package, features, has_defaults, owner)?
+        else {
+            if packages.len() >= MAX_PACKAGES {
+                return Err(error("source package graph exceeds bound"));
+            }
             packages.insert(key, package);
             continue;
-        }
-        let feature_defs = table(&package.manifest, "features");
-        let mut active = requested.clone();
-        let mut optional = BTreeSet::new();
-        let mut forwarded: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-        let mut weak = Vec::new();
-        loop {
-            let before = (active.clone(), optional.clone(), forwarded.clone());
-            for feature in active.clone() {
-                if let Some((dependency, f)) = feature.split_once('/') {
-                    if let Some(dependency) = dependency.strip_suffix('?') {
-                        weak.push((dependency.to_string(), f.to_string()));
-                    } else {
-                        optional.insert(dependency.to_string());
-                        forwarded.entry(dependency.into()).or_default().insert(f.into());
-                    }
-                } else if let Some(dependency) = feature.strip_prefix("dep:") {
-                    optional.insert(dependency.into());
-                } else if let Some(definition) = feature_defs.and_then(|v| v.get(&feature)) {
-                    active.extend(strings(Some(definition)));
-                } else {
-                    optional.insert(feature);
-                }
-            }
-            if before == (active.clone(), optional.clone(), forwarded.clone()) {
-                break;
-            }
-        }
-        active.retain(|f| !f.starts_with("dep:") && !f.contains('/'));
-        package.features = active;
-        let mut edges = Vec::new();
-        for kind in ["dependencies", "build-dependencies"] {
-            if kind == "build-dependencies" && (!build_scripts || package.script.is_none()) {
-                continue;
-            }
-            if let Some(deps) = table(&package.manifest, kind) {
-                for (name, value) in deps {
-                    edges.push((kind, name.clone(), value.clone()));
-                }
-            }
-            if let Some(targets) = table(&package.manifest, "target") {
-                for (predicate, target) in targets {
-                    if cfg(predicate)?
-                        && let Some(deps) = table(target, kind)
-                    {
-                        for (name, value) in deps {
-                            edges.push((kind, name.clone(), value.clone()));
-                        }
-                    }
-                }
-            }
-        }
-        package.dependencies.clear();
-        package.build_dependencies.clear();
-        for (kind, alias, value) in edges {
-            // Cargo does not resolve disabled optional edges. In particular,
-            // an absent lockfile edge for an unselected target/feature is not
-            // an ambiguous dependency identity.
-            if value.get("optional").and_then(toml::Value::as_bool) == Some(true) && !optional.contains(&alias) {
-                continue;
-            }
-            let (mut dependency, mut features, defaults, is_optional) =
-                sources.resolve_dependency(&package, &alias, &value, key.host || kind == "build-dependencies")?;
-            if is_optional && !optional.contains(&alias) {
-                continue;
-            }
-            if let Some(lib) = sources.manifests.get(&dependency.manifest).and_then(|m| m.get("lib"))
-                && lib.get("proc-macro").and_then(toml::Value::as_bool) == Some(true)
-            {
-                dependency.host = true;
-            }
-            if let Some(f) = forwarded.get(&alias) {
-                features.extend(f.iter().cloned());
-            }
-            for (name, feature) in &weak {
-                if name == &alias {
-                    features.push(feature.clone());
-                }
-            }
-            let edge = Edge {
-                name: alias.replace('-', "_"),
-                key: dependency.clone(),
-            };
-            if kind == "dependencies" {
-                package.dependencies.push(edge);
-            } else {
-                package.build_dependencies.push(edge);
-            }
-            pending.push_back((dependency, features, defaults));
+        };
+        let expanded = expand_package_features(&package.manifest, &requested)?;
+        package.features = expanded.active.clone();
+        let edges = collect_manifest_edges(&package, &expanded.optional, build_scripts)?;
+        let queued = wire_package_edges(sources, &mut package, EdgeWiringInput {
+            context: &context,
+            owner,
+            expanded: &expanded,
+            edges,
+        })?;
+        pending.extend(queued);
+        if packages.len() >= MAX_PACKAGES {
+            return Err(error("source package graph exceeds bound"));
         }
         packages.insert(key, package);
     }
-    fn visit(
-        key: &Key,
-        packages: &BTreeMap<Key, Package>,
-        active: &mut BTreeSet<Key>,
-        visited: &mut BTreeSet<Key>,
-        order: &mut Vec<Key>,
-    ) -> Result<(), RunError> {
-        if visited.contains(key) {
-            return Ok(());
-        }
-        if !active.insert(key.clone()) {
-            return Err(error(format!("original source package cycle at {}", key.manifest)));
-        }
-        let package = &packages[key];
-        for edge in package.dependencies.iter().chain(&package.build_dependencies) {
-            visit(&edge.key, packages, active, visited, order)?;
-        }
-        active.remove(key);
-        visited.insert(key.clone());
-        order.push(key.clone());
-        Ok(())
-    }
-    let mut order = Vec::new();
-    let mut visited = BTreeSet::new();
-    let mut active = BTreeSet::new();
-    for root in &roots {
-        visit(root, &packages, &mut active, &mut visited, &mut order)?;
-    }
+    let order = topological_order(&roots, &packages)?;
     Ok(Topology { packages, roots, order })
 }
+
+#[cfg(test)]
+#[path = "source_built_rust_resolve_tests.rs"]
+mod tests;

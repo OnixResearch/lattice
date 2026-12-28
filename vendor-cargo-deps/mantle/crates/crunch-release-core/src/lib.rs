@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 #![no_std]
 #![feature(register_tool)]
 #![register_tool(tigerstyle)]
@@ -9,6 +10,26 @@ fn empty_vec<T>() -> alloc::vec::Vec<T> {
 
 fn default_false() -> bool {
     false
+}
+
+pub(crate) fn none_option<T>() -> Option<T> {
+    None
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ExpectedLiteralField<'a> {
+    pub(crate) actual: &'a str,
+    pub(crate) expected: &'a str,
+    pub(crate) field_name: &'a str,
+}
+
+pub(crate) fn push_literal_diagnostic(
+    field: ExpectedLiteralField<'_>,
+    diagnostics: &mut alloc::vec::Vec<alloc::string::String>,
+) {
+    if field.actual != field.expected {
+        diagnostics.push(alloc::format!("{} must be {}, got {}", field.field_name, field.expected, field.actual));
+    }
 }
 
 mod ast_grep;
@@ -216,7 +237,10 @@ pub use global_reproducibility::GlobalSurfaceEvidence;
 pub use global_reproducibility::GlobalSurfaceReport;
 pub use global_reproducibility::GlobalWitnessCounts;
 pub use global_reproducibility::GlobalWitnessEvidence;
+pub use global_reproducibility::GlobalWitnessExecutionMachine;
+pub use global_reproducibility::GlobalWitnessPinnedInputs;
 pub use global_reproducibility::GlobalWitnessTrustStatus;
+pub use global_reproducibility::NON_CLAIM_MATCHED_UNDER_PINNED_MACHINE;
 pub use global_reproducibility::canonical_global_reproducibility_policy;
 pub use global_reproducibility::canonical_global_reproducibility_report;
 pub use global_reproducibility::canonical_global_reproducibility_universe;
@@ -476,7 +500,9 @@ pub use tree_copy::TreeCopyOperation;
 pub use tree_copy::TreeCopyPlan;
 pub use tree_copy::TreeEntryKind;
 pub use tree_copy::TreeEntryObservation;
+pub use tree_copy::bounded_tree_blockers;
 pub use tree_copy::bounded_tree_limits;
+pub use tree_copy::bounded_tree_plan;
 pub use tree_copy::plan_tree_copy;
 pub use trellis_proof_binding::MAX_TRELLIS_PROOF_DIAGNOSTICS_COUNT;
 pub use trellis_proof_binding::TRELLIS_PROOF_ACCEPTANCE_AUTHORITY_BLOCKER;

@@ -253,6 +253,35 @@ reproducibility, or bootstrap correctness. Fixed-output verification still runs
 on materialized source-bundle inputs; final outputs need separate build/cache and
 attestation evidence.
 
+## Fetch transport deadlines
+
+HTTP fetches use explicit phase deadlines instead of one end-to-end timeout:
+
+| Phase | Default | Override |
+|---|---|---|
+| DNS resolve | 60 s | none |
+| Connect and TLS | 60 s | none |
+| Response headers | 60 s | none |
+| Body read-idle | 60 s | none |
+| Total fetch | 600 s | `MANTLE_FETCH_TOTAL_DEADLINE_SECS` (1–86400 s) |
+
+The body read-idle budget is reset by every read that makes progress, so a
+healthy but slow large transfer keeps running as long as each read returns
+inside it. The total budget is end-to-end, from DNS resolution to the last body
+byte. A server that stops sending mid-body fails at the idle budget even when
+the total is large; a transfer that keeps progressing past the total fails at
+the total. Raise `MANTLE_FETCH_TOTAL_DEADLINE_SECS` for large sources.
+
+An expired deadline is reported as a typed `Timeout` carrying the phase
+(`resolve`, `connect`, `response-headers`, `body-idle`, `body-total`), so the
+operator sees which budget expired instead of a generic I/O error.
+
+Transient transport, header, idle, and 5xx failures are retried up to 5 total
+attempts (4 retries) with exponential backoff starting at 1 s. A `body-total`
+expiry is not retried: the budget is already spent, so repeating the attempt
+would only re-download the same body. Permanent failures (for example 404 or a
+hash mismatch) are never retried.
+
 ## Offline bootstrap source-bundle profile
 
 Use `mantle source bundle bootstrap-profile` to enumerate and verify every
@@ -533,6 +562,24 @@ Use the `source-built-fixed-point` profile when the proof must construct its
 providers. This profile carries source authority only. It rejects a provider
 manifest in place of the StageX lineage manifest.
 
+The Mantle source record must include its declared original-source inputs, not
+only Git-tracked Rust files. The current `aws-lc-sys` 0.45.0 continuation requires
+the complete original AWS-LC tree at
+`bootstrap/source-inputs/aws-lc-original-02561621ffa4cf17c0c4f70bc11a82df36b42ae9/`
+inside the frozen Mantle snapshot. This is the `aws-lc-sys/aws-lc` gitlink of
+`aws-lc-rs` commit `7943223c99d909bc399bdf1b856821bb04f1f3c5`, in
+`https://github.com/aws/aws-lc.git`, with Git tree
+`969d75db5c0494de4a26bbb2dcbf6837058054c1`.
+
+Acquire that exact revision outside protected proof execution, verify its commit
+and tree identities, and export it with `git archive` into the required subtree
+before freezing the complete snapshot, building its qualified runner, or
+refreshing its source record. Retain the acquisition and BLAKE3 identities.
+A Git archive of the Mantle repository alone omits this external source input.
+The crate's vendored/generated tree omits original utility generators and is not
+a substitute. Bundle readiness checks declared records; it does not establish
+that every source path cited by an inert recipe exists.
+
 ```bash
 mantle source bundle bootstrap-profile \
   --mode source-built-fixed-point \
@@ -679,21 +726,172 @@ mantle self-build \
   --out /absolute/fresh/path/source-program-cohort
 ```
 
-This path reads the declared source profile, authors the inert source programs
-from the authenticated source authority (StageX transition, native host and
-final phases, the Rust provider, and the Mantle recipe leaves), records them
-into the native source record and the profile, writes the cold route selector,
-and publishes a new authenticated cohort under `--out` with a fresh profile
-BLAKE3. The output path must not exist, the source profile must not already
-carry a cold selector, and the declared profile, StageX lineage, and native
-provider digests must match the inputs. Development caches and resume modes are
-rejected.
+This path reads the declared source profile and authors the inert source
+programs from authenticated source authority: StageX transition, native host and
+final phases, the Rust provider, and the Mantle recipe leaves. Authored program
+records are carried in the native source-authority manifest and output profile.
+The existing `source-built-mantle-programs` record contains its helper sources,
+both complete Mantle recipes and pre-lowering unit plans, and
+`bootstrap/source-built-cold-route.json`. The original Mantle compiler source
+record and tree remain unchanged; preparation rejects any size or identity drift.
+
+The selector uses `mantle-source-built-cold-route-v2`; runtime reads it from that
+exact program record, and both Mantle recipe selectors are typed `ManifestSource`
+references into the same record. No selector or recipe is added to, or read back
+from, the compiler source tree. Existing source hashing and exact semantic-unit
+inventory admission are unchanged ([ADR 0158](../adr/0158-keep-authored-programs-outside-compiler-source-identity.md)).
+
+Preparation publishes a new authenticated cohort under `--out` with a fresh
+profile BLAKE3. The output path must not exist, inputs must be original
+unexpanded sources rather than an already prepared cohort, and declared profile,
+StageX lineage, and native-provider digests must match. Development caches and
+resume modes are rejected. Old expanded cohorts require fresh preparation; they
+have no compatibility fallback.
 
 Preparation changes the source cohort identity, so the expected profile digest
 for a later proof run must be recomputed from the published cohort. The
 preparation report states its own non-claim: inert source preparation only; no
 provider execution, fixed-point proof, compiler correctness, reproducibility,
 or release eligibility. Use the proof command above for those claims.
+
+Authored filesystem operands must remain typed source, output or runtime
+references. The internal source-package helper accepts generated-member
+exclusions as paths within its declared original-package input tree, not as
+relative literal paths or members of another tree. For the parser package,
+`src/grammar.rs` is excluded from the copied package while the authenticated
+original remains unchanged. Traversal and exclusion of the input root itself
+are rejected.
+
+StageX and Rust dependency admission borrow a per-validation recipe index;
+producer lookup requires the exact local stage and step identity and uses only
+actual command operands, guards and state dependencies. This avoids repeated
+whole-recipe scans without granting authority to unused input labels, foreign
+producers or invented observed outputs. Neither indexing nor source-program
+preparation substitutes for protected execution and action reconciliation.
+
+### Shared source-profile storage, disk preflight, and attempt reclamation
+
+Source-built profile refreshes (`refresh-mantle-source`, `refresh-vendor-inputs`),
+program preparation cohorts (`--prepare-source-programs`), and cold proof
+attempts under the same run root share immutable content-addressed records and
+trees under `<run-root>/.mantle-source-records/` (verifying BLAKE3 digests on
+read and linking verified files rather than rewriting unchanged payloads):
+
+- **Expected disk use per attempt**: A cold first attempt writes one shared
+  record JSON and one verified tree per distinct source record plus compact
+  reference manifests (`mantle-source-bundle-ref-v1`) and hard-linked staging /
+  `native-state` entries. Subsequent revisions or cohorts on the same
+  filesystem add only modified source records and compact manifests rather than
+  duplicating unchanged archive payloads across stages.
+- **Disk preflight & stage metrics**: Before creating a staging directory,
+  `--source-built-fixed-point` estimates unshared bytes (`estimated_bytes`) and
+  fails closed if free space is insufficient. Completed and failed
+  `attempt-status.json` files and `source-program-preparation.json` report
+  `estimated_bytes`, `bytes_written_by_stage`, and `bytes_shared_by_stage`.
+- **Reclaiming superseded attempts**: Remove older prepared cohorts, failed or
+  abandoned `.source-built-fixed-point-staging-*` directories, and unreferenced
+  `.mantle-source-records` entries while retaining published proof directories,
+  receipts, `attempt-status.json`, and the newest prepared cohort(s):
+
+```bash
+mantle self-build \
+  --reclaim-attempts /absolute/path/to/run-root \
+  --keep-cohorts 1 \
+  --json
+```
+
+Reclamation refuses immediately if any staging or attempt directory under the
+run root records `"status": "running"` in `attempt-status.json`.
+
+### Signed cold StageX adoption and native rows
+
+The five native parity rows consume two reserved StorePaths. A completed cold
+proof retains canonical StageX exports but does not publish signed PathInfo for
+those paths. Use the separate operator boundary in
+`tools/adopt_source_built_stagex.rs`; do not import historical development
+state, replay a legacy transition, or add these outputs to a cold proof's empty
+initial authority. See [ADR 0156](../adr/0156-adopt-only-verified-cold-stagex-outputs-for-native-rows.md).
+
+Build the `adopt-source-built-stagex` and `check-native-row-receipts` workspace
+binary targets from the reviewed frozen checkout. Their Rust sources live in
+`tools/`, which belongs to the declared staged-source set; `scripts/` is not
+captured. They use the workspace lockfile and patches, not independent
+`cargo -Zscript` manifests:
+
+```bash
+nix develop -c cargo build --release --locked --offline -p mantle \
+  --bin adopt-source-built-stagex --bin check-native-row-receipts
+```
+
+Invoke the compiled executables directly. Retain their source/build binding
+and independently selected BLAKE3 identities; the checker must not authenticate
+itself. The selected GNU tar and `b3sum` must be trusted absolute regular
+executable paths, not ambient PATH discoveries or symlink aliases.
+
+After genuine current-cohort cold execution and complete v2 verification,
+select the semantic plan digest and the BLAKE3 of the exact final receipt bytes
+through the reviewed evidence. They are different identities. Then run:
+
+```bash
+"$STAGEX_ADOPTION" --json \
+  --proof-root "$PROOF_ROOT" \
+  --expected-plan-blake3 "$PROOF_PLAN_BLAKE3" \
+  --expected-receipt-bytes-blake3 "$PROOF_RECEIPT_BYTES_BLAKE3" \
+  --store "$FRESH_NATIVE_STORE" --state-dir "$FRESH_NATIVE_STATE" \
+  --signing-key "$EXISTING_SIGNING_KEY" \
+  --report "$ADOPTION_REPORT" --backend snix
+```
+
+The output and report paths must be absent, absolute and nonoverlapping with
+each other, state and proof. Snix state must also be absent. For `--backend
+casita`, the operator first provisions a state directory containing only the
+regular `casita-trusted-public-keys` policy that authorizes the selected signer.
+No backend, identity or snapshot may already exist there. Adoption never
+creates, copies or extends that policy or copies the private key; see
+[Casita trust](store-backends.md#casita-layout-and-trust). Backend identity is
+established before retaining private full-export snapshots in state.
+
+Adoption rechecks the complete proof before publication, snapshots both full
+producer-bound exports, and projects the shared transition runtime directories
+without substituting a selectively matching tree. Both signed outputs are
+reopened and checked against current NAR bytes, the selected signer and exact
+artifact identities before the create-new success report appears. A partial
+effect retains evidence but is not an atomic-pair claim or permission to run
+native builds. Adoption proves no new provider construction, fixed point,
+compiler correctness, native-row acceptance or release authority.
+
+Review and pin the complete adoption report, then qualify all five native rows
+from the same selected source/profile/signing context:
+
+```bash
+python3 scripts/qualify-native-rows.py \
+  --mantle "$MANTLE" --checker "$NATIVE_ROW_CHECKER" \
+  --tar "$GNU_TAR" --b3sum "$B3SUM" \
+  --source-root "$FROZEN_SOURCE" --source-profile "$SOURCE_PROFILE" \
+  --adoption-report "$ADOPTION_REPORT" --signing-key "$EXISTING_SIGNING_KEY" \
+  --run-root "$FRESH_NATIVE_EVIDENCE" --store-backend snix --jobs 16 \
+  --expected-manifest-blake3 "$SOURCE_PROFILE_BLAKE3" \
+  --expected-adoption-blake3 "$ADOPTION_REPORT_BYTES_BLAKE3" \
+  --expected-mantle-blake3 "$MANTLE_BYTES_BLAKE3" \
+  --expected-checker-blake3 "$CHECKER_BYTES_BLAKE3" \
+  --expected-source-tree-blake3 "$COMPLETE_SOURCE_TREE_BLAKE3"
+```
+
+The source-tree pin is the complete frozen snapshot's normalized GNU-tar
+BLAKE3, not a Git revision, profile manifest digest or row-file subset. The
+operator checks that tree before native evaluation and after qualification,
+including evaluator imports. It verifies and imports the complete source
+bundle, not an ad hoc profile schema, and retains bounded command/probe output.
+`--build-seconds` bounds each build/profile command to at most one day.
+
+`qualification.json` is emitted only after fresh no-substitution builds,
+source-owned acceptance logs, runtime/rejection/relocation observations,
+regeneration and signed artifact facts pass all five original Rust receipt
+validators. Mechanism tests, compiled entrypoints and source preparation are
+not evidence that those builds or a cold proof ran. If Rust or operator source
+changes after a freeze, publish and independently qualify a new frozen runner,
+regenerate source programs, complete current-cohort review, and perform genuine
+execution; an older proof or review cannot cover the changed source.
 
 ## Offline Cargo project-build lane
 
@@ -797,6 +995,28 @@ receipts. Package resolution and every build tool run with network access
 unshared. The pinned cohort includes the immutable Octet source revision,
 `cargo-octet` package, checked profile configuration and identity, and its
 wasm-tools cohort identity.
+
+The toolchain's required `octet.profiles` cohort contains the unchanged
+`portable-component-baseline` and separate `molten-component-baseline`.
+Set `manifest.validation_profiles.octet_artifact_profile_identity_blake3` to
+the exact intended entry from that immutable manifest before generating input
+receipts. The portable default remains import-free; the Molten profile admits
+only its declared Preserves carrier type import, bulk memory and padded
+`call_indirect` table immediates. It does not enable reference types, SIMD or all
+Wasm 2 features. Unknown identities and missing, duplicate or misbound cohort entries
+fail before pipeline execution; there is no implicit default or old-manifest
+fallback. The actual invocation, stage evidence, validation report and bundle
+all bind the selected identity. Runtime-profile identity remains independent.
+
+The reviewed Octet revision is
+`0e0e5dc8461b8b32c286de362c290b3f3ea2deee`; the portable identity is
+`e8fbf118b283d63a3662af4853a2ce5f4a1777c18fe37e0be0dc1e235fd707bd`,
+and the Molten identity is
+`24dc3346b817ee2645b000922a612a1988f63914b49688a8b72ebb758316c846`.
+Changing the source, registry or profile cohort requires new toolchain and
+request identities and fresh producer evidence; roll those inputs back together,
+never rewrite a published bundle. See
+[ADR 0135](../adr/0135-bind-component-profile-selection-to-toolchain-cohort.md).
 
 Successful output includes validated compiled, composed, virtualized, and
 metadata-normalized portable bytes; exact Octet receipt/provenance/verification
@@ -1312,6 +1532,34 @@ changes and observed dependency set differences. Dependency equality/absence is
 conclusive only when both saved graphs are complete. Portable receipt v1 remains
 a semantic-provenance projection: it does not transport configured/action facts
 or their edges, and imports cannot promote a merged graph to complete.
+
+### Authoring templates, selected outputs, and composed impact (`mantle-semantic-build-graph-v2`)
+
+Saved graphs that retain Nickel authoring provenance, template instances,
+selected-output handles, attributed diagnostics, or observed execution facts
+must declare `"schema": "mantle-semantic-build-graph-v2"`. Existing v1 graphs
+without v2 facts remain valid and partial-compatible.
+
+- **Four distinct layers**: `authoring` (templates, instances, constructor paths,
+  references, selected-output handles), `normalized-recipe` (canonical recipe
+  nodes), `configured-action` (configured targets and concrete actions), and
+  `observed-execution` (optional execution outcome). Complete declared actions
+  never imply observed execution.
+- **Template instances vs shared references**: Two instances of one template
+  receive distinct `instance:v1:<blake3>` identities from `(template_id,
+  constructor_path, root)` even if they share a display name or normalize to the
+  same canonical recipe; two references to one canonical recipe share the target
+  recipe identity while keeping distinct `RecipeReference` sites.
+- **Diagnostic metadata isolation**: `display_name`, `SourceOrigin`, and
+  `AuthoringDiagnostic` records are excluded from recipe, instance, configured,
+  and action identities. When no reliable mapping exists, inspection reports
+  provenance as unavailable rather than inventing it.
+- **Composed impact adoption decision (keep)**: `composed_impact` in
+  `mantle-application-contract::inspection` implements bounded reverse
+  `DependsOn` traversal joined with configured targets, configurations,
+  toolchains, and execution-policy predicates (`PolicyMatch::Unavailable` when
+  unknown) directly over `DependencyIndex` without adding an external Datalog
+  engine dependency.
 
 
 ## Remote realization adapter boundary

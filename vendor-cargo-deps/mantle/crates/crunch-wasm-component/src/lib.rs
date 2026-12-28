@@ -2,6 +2,7 @@
 #![register_tool(tigerstyle)]
 
 mod aot;
+pub mod deterministic_wasi_exec;
 mod error;
 mod files;
 mod materialization;
@@ -11,6 +12,7 @@ mod pipeline;
 mod preflight;
 mod process;
 mod reporting;
+mod runtime;
 mod stages;
 mod toolchain;
 mod verification;

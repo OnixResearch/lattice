@@ -579,15 +579,6 @@ These observations cover only the named artifacts and declared limits; they do
 not establish source authenticity beyond admitted metadata or any downstream
 build result.
 
-Source commands admit bounded read, optional connected-fetch, publication, and
-state-observation effects before executing them. Export, bootstrap-profile
-publication, and profile refresh read back their published bundle; import and
-hydration check durable records and pins, and hydration rechecks the published
-vendor tree. A successful write alone is not a completed source operation.
-These observations cover only the named artifacts and declared limits; they do
-not establish source authenticity beyond admitted metadata or any downstream
-build result.
-
 ## Mantlepkgs catalogs
 
 Mantlepkgs generates a bounded package catalog from locked, concrete Nixpkgs
@@ -626,6 +617,11 @@ source of truth for prerequisites, support tiers, and validation rails.
 
 Advanced cache, imported-tool, remote-build, OCI, release, WebAssembly, bootstrap,
 and benchmark examples are indexed in [`examples/README.md`](examples/README.md).
+
+Application-hosted component production and the exact effect-world fixture are
+documented in [`docs/wasm-component-effects.md`](docs/wasm-component-effects.md).
+Consumer-host-required materialization preserves static verification without
+claiming that Mantle operated the application's host or executed its component.
 
 ## Architecture
 
@@ -730,6 +726,11 @@ full-key authority, policy, object, complete-tree, artifact, and materialization
 checks. See [`docs/native-rust-plan-validation.md`](docs/native-rust-plan-validation.md),
 [`docs/shared-rust-unit-cache.md`](docs/shared-rust-unit-cache.md), and the
 [Rust compiler cache daemon guide](rust-cache/daemon/README.md).
+
+The [protected C/C++ build-runtime guide](docs/protected-cc-build-runtime.md)
+describes the explicit local daemon socket, materialized executable admission,
+and production build-shell rail. Runtime observations stay outside derivation
+identity and cannot admit rebuild proofs.
 
 Foreign derivation admission is documented in
 [`docs/foreign-derivation-import-trust-model.md`](docs/foreign-derivation-import-trust-model.md).
@@ -911,6 +912,8 @@ Useful documentation:
 - [Machine artifact contracts](docs/machine-artifact-contracts.md)
 - [Build correctness primitives](docs/build-correctness-primitives.md)
 - [Remote credential operations](docs/remote-credentials.md)
+- [Remote build pools](docs/remote-pool.md)
+- [Native remote build pool release note](docs/release-notes/native-remote-pool-2026-11-02.md)
 - [Portable remote client](docs/portable-remote-client.md)
 - [Mantle naming rules](docs/mantle-naming.md)
 - [Durable file publication adoption](docs/durable-file-publication-adoption.md)
@@ -930,11 +933,28 @@ The `mantle` binary crate sets `recursion_limit = "256"` in `src/main.rs` to
 accommodate compiler query depth from the async attestation dispatcher. This
 is a compile-time limit, not a runtime setting.
 
+## Contributing and security
+
+See [CONTRIBUTING.md](CONTRIBUTING.md) for the development shell, gates, Cairn
+lifecycle, evidence rules, and contribution licensing. Report suspected
+vulnerabilities privately through the process in [SECURITY.md](SECURITY.md);
+do not open a public issue for an exploitable finding.
+
 ## License
 
 Repository-owned Mantle source is licensed under
-[AGPL-3.0-or-later](LICENSE). Vendored code retains its upstream licenses and
-notices.
+[AGPL-3.0-or-later](LICENSE).
+
+The vendored Snix data layer (`vendor/nix-compat`, `vendor/nix-compat-derive`,
+`vendor/snix-build`, `vendor/snix-castore`, `vendor/snix-store`,
+`vendor/snix-tracing`) is Snix-derived code under its upstream terms,
+`GPL-3.0-only`. Each directory carries `LICENSE`, `NOTICE` and `upstream.json`;
+the combined binary is offered under AGPL-3.0-or-later with those notices
+retained. The recorded upstream base revisions are unresolved for five of the six
+directories because the upstream host is unreachable from this environment; see
+[ADR 0162](adr/0162-keep-the-vendored-snix-data-layer-with-upstream-terms.md)
+and each `upstream.json`. Other vendored code retains its own upstream licenses
+and notices.
 
 ## References
 
@@ -960,7 +980,7 @@ notices.
 - Celld provides the reviewed immutable-release and atomic-current-pointer layout reference. Mantle does not claim installer parity or implementation equivalence.
 - [fzakaria/nixpkgs-multiverse](https://github.com/fzakaria/nixpkgs-multiverse) provides the compact historical Nixpkgs revision-index reference. Mantle retains producer, source-admission, package-identity, and evidence authority.
 - [cachix/nix-derivation](https://github.com/cachix/nix-derivation) provides the reviewed Nix 2.34 derivation parsing, validation, serialization, and store-path compatibility candidate. Mantle retains native BLAKE3, configurable-prefix, build, store, evidence, and release authority.
-- `bounded-tree` at `rad:zqhtZvsteJhxCJE96dMAZSZ9y1PX`, revision `cc9e0fb611e75bb2d7f662435d1918653c93ce07`, provides product-neutral bounded tree planning, capability-relative observation, revalidation, and copy mechanics. Mantle retains product identity, evidence, publication, and release authority.
+- `bounded-tree` at `rad:zqhtZvsteJhxCJE96dMAZSZ9y1PX`, revision `250f3b25d0933c2fa106aa82d1cc17a496716f06`, provides product-neutral bounded tree planning, capability-relative observation, revalidation, and copy mechanics. Mantle retains product identity, evidence, publication, and release authority.
 - [nix-community/robotnix](https://github.com/nix-community/robotnix) provides the Nix-family architectural reference for Android builds: pinned prebuilt SDK admission, explicit signing keys, and `repo2nix` source materialization. Mantle stays at app-level APK scope and retains admission, identity, and evidence authority.
 - [nix-community/nix-on-droid](https://github.com/nix-community/nix-on-droid) provides the host-platform boundary reference: Nix on Android hosts runs through proot without user namespaces. Mantle's bwrap sandbox requires a Linux host, so on-device operation stays out of scope.
 - `transactional-reconciliation-core` at `rad:z4Tky6zvC8w4Y6c4YBzNxVbq5n752`, revision `606489b5f40298181214bb76bc3457b607f225d9`, provides immutable planning, exact reservation admission, and unknown-outcome classification. Mantle retains GC semantics, store mutation, effect authority, and evidence.

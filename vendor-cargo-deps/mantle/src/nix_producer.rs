@@ -29,6 +29,7 @@ const MAX_BINARY_IDENTITY_CHARS: usize = 256;
 const MAX_ROOT_DRV_PATH_CHARS: usize = 4_096;
 const MAX_DRV_DIR_ENTRY_COUNT: u32 = 65_536;
 const MAX_DRV_DIR_TOTAL_BYTES: u64 = 1_073_741_824;
+#[cfg(test)]
 const BLAKE3_HEX_CHARS: usize = 64;
 
 const ERROR_UNKNOWN_BACKEND: &str = "unknown-backend";
@@ -100,13 +101,13 @@ pub(crate) enum ProducerTarget {
     /// Evaluate a Nix file, optionally at an attribute path.
     File {
         path: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(skip_serializing_if = "Option::is_none")]
         attribute: Option<String>,
     },
     /// Evaluate inline expression text, optionally at an attribute path.
     Expr {
         text: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(skip_serializing_if = "Option::is_none")]
         attribute: Option<String>,
     },
 }
@@ -130,13 +131,21 @@ pub(crate) struct ProducerBudget {
 
 impl Default for ProducerBudget {
     fn default() -> Self {
-        Self {
-            wall_time_ms_max: 300_000,
-            // Disabled by default: RLIMIT_AS breaks arena-reserving backends.
-            memory_bytes_max: 0,
-            output_bytes_max: MAX_DRV_DIR_TOTAL_BYTES,
-            drv_file_count_max: MAX_DRV_DIR_ENTRY_COUNT,
-        }
+        default_producer_budget()
+    }
+}
+
+fn default_eval_args() -> BTreeMap<String, String> {
+    BTreeMap::new()
+}
+
+fn default_producer_budget() -> ProducerBudget {
+    ProducerBudget {
+        wall_time_ms_max: 300_000,
+        // Disabled by default: RLIMIT_AS breaks arena-reserving backends.
+        memory_bytes_max: 0,
+        output_bytes_max: MAX_DRV_DIR_TOTAL_BYTES,
+        drv_file_count_max: MAX_DRV_DIR_ENTRY_COUNT,
     }
 }
 
@@ -146,10 +155,10 @@ pub(crate) struct NixProducerRequest {
     pub(crate) schema: String,
     pub(crate) backend: ProducerBackendKind,
     pub(crate) target: ProducerTarget,
-    #[serde(default)]
+    #[serde(default = "default_eval_args")]
     pub(crate) eval_args: BTreeMap<String, String>,
     pub(crate) system: String,
-    #[serde(default)]
+    #[serde(default = "default_producer_budget")]
     pub(crate) budget: ProducerBudget,
 }
 
@@ -257,10 +266,6 @@ pub(crate) struct BackendRegistration {
     pub(crate) binary_identity: String,
     /// Systems the backend may serve. Empty means none.
     pub(crate) supported_systems: BTreeSet<String>,
-}
-
-fn is_blake3_hex(value: &str) -> bool {
-    value.len() == BLAKE3_HEX_CHARS && value.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
 fn validate_common_chars(field: &str, value: &str, max_chars: usize) -> Result<(), ProducerError> {
@@ -376,7 +381,7 @@ pub(crate) fn select_backend(
     }
     match requested {
         ProducerBackendKind::Fix => {
-            if !is_blake3_hex(&entry.binary_identity) {
+            if !crate::is_lower_hex_64(&entry.binary_identity) {
                 return Err(ProducerError::new(
                     ProducerErrorClass::HashDomainMismatch,
                     "fix backend binary identity must be a BLAKE3 hex digest",
@@ -496,7 +501,7 @@ pub(crate) fn accept_success(
 /// field is a typed fact; evidence validity extends exactly to these pins.
 // Receipt integration lands with the release-evidence wiring; until then only
 // unit tests consume this type.
-#[allow(dead_code)]
+#[cfg(test)]
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub(crate) struct BackendEvidencePins {
     pub(crate) backend: ProducerBackendKind,
@@ -508,7 +513,7 @@ pub(crate) struct BackendEvidencePins {
 }
 
 /// Freshness of an evidence record against current backend facts.
-#[allow(dead_code)]
+#[cfg(test)]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum EvidenceFreshness {
     /// Current facts match every recorded pin.
@@ -517,7 +522,7 @@ pub(crate) enum EvidenceFreshness {
     Stale { drifted_fields: Vec<String> },
 }
 
-#[allow(dead_code)]
+#[cfg(test)]
 fn drift_field(drifted: &mut Vec<String>, name: &str, recorded: &str, current: &str) {
     debug_assert!(!name.is_empty(), "drift field name must not be empty");
     if recorded != current {
@@ -527,7 +532,7 @@ fn drift_field(drifted: &mut Vec<String>, name: &str, recorded: &str, current: &
 
 /// Classify one evidence record against current backend facts. A drifted
 /// backend kind makes every count stale for this backend.
-#[allow(dead_code)]
+#[cfg(test)]
 pub(crate) fn classify_evidence_freshness(
     recorded: &BackendEvidencePins,
     current: &BackendEvidencePins,

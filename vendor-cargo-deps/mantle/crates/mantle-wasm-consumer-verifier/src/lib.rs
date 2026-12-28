@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 #![no_std]
 #![feature(register_tool)]
 #![register_tool(tigerstyle)]
@@ -26,15 +27,16 @@ pub mod facade;
 #[cfg(feature = "std")]
 pub mod shell;
 
+#[cfg(feature = "std")]
+mod source_tree;
+
 pub use contract::ConsumerLayer;
-pub use contract::ConsumerMemberKind;
 pub use contract::ConsumerMemberObservation;
 pub use contract::ConsumerMemberStatus;
-pub use contract::ConsumerSourceFile;
 pub use contract::ConsumerVerificationReport;
 pub use contract::ConsumerVerificationStatus;
 pub use crunch_wasm_component_core::MaterializationBundle;
-pub use crunch_wasm_component_core::StoreObject;
+pub use crunch_wasm_component_core::RuntimeValidation;
 pub use facade::CONSUMER_REPORT_SCHEMA;
 pub use facade::CONSUMER_VERIFIER_NON_CLAIMS;
 pub use facade::verify_consumer_bundle;

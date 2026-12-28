@@ -63,8 +63,17 @@ impl BuildScriptGraph<'_> {
     }
 }
 
-#[allow(tigerstyle::ambiguous_params)] // unit id vs output name: distinct placeholder parts
-pub(crate) fn named_output_token(id: &str, output: &str) -> String {
+#[derive(Clone, Copy)]
+pub(crate) enum OutputSlot {
+    Out,
+    Flags,
+}
+
+pub(crate) fn named_output_token(id: &str, slot: OutputSlot) -> String {
+    let output = match slot {
+        OutputSlot::Out => "out",
+        OutputSlot::Flags => "flags",
+    };
     format!("{{{{mantle-unit-output:{id}:{output}}}}}")
 }
 
@@ -77,7 +86,6 @@ type EffectsById<'a> = BTreeMap<&'a str, &'a ExistingUnitEffect>;
 
 /// Kahn order over unit edges with `(execution_order, unit id)` tie-break, so
 /// ranks are independent of the order effects were supplied in.
-#[allow(tigerstyle::unbounded_collection_growth)] // BTree collections cannot reserve; MAX_PLAN_UNITS bounds entries.
 fn topological_ranks<'a>(
     effects: &'a [ExistingUnitEffect],
     by_id: &EffectsById<'a>,
@@ -103,6 +111,9 @@ fn topological_ranks<'a>(
         .collect::<BTreeSet<_>>();
     let mut ranks = BTreeMap::new();
     while let Some((_, id)) = ready.pop_first() {
+        if ranks.len() >= effects.len() {
+            return Err(blocked("unit-plan-limit", id, "unit rank count exceeds effect count"));
+        }
         let rank = u32::try_from(ranks.len()).map_err(|_| blocked("unit-plan-limit", id, "unit rank overflow"))?;
         ranks.insert(id, rank);
         for consumer in consumers.get(id).map(Vec::as_slice).unwrap_or_default() {
@@ -126,7 +137,6 @@ fn topological_ranks<'a>(
 /// their previous shape exactly.
 // r[impl mantle.rust_unit_plan.build_scripts.run_units]
 // r[impl mantle.rust_unit_plan.build_scripts.directive_propagation]
-#[allow(tigerstyle::unbounded_collection_growth)] // BTree collections cannot reserve; effect count was checked.
 pub(crate) fn build_script_graph<'a>(
     effects: &'a [ExistingUnitEffect],
     bindings: &BTreeMap<&'a str, &'a UnitBinding>,
@@ -321,10 +331,13 @@ pub(crate) fn compile_script_env(
     }
     let mut env = Vec::with_capacity(5);
     if let Some(run) = own {
-        env.push(("MANTLE_UNIT_BUILD_SCRIPT_OUT".to_string(), named_output_token(&plan_id(run), "out")));
-        env.push(("MANTLE_UNIT_BUILD_SCRIPT_FLAGS".to_string(), named_output_token(&plan_id(run), "flags")));
+        env.push(("MANTLE_UNIT_BUILD_SCRIPT_OUT".to_string(), named_output_token(&plan_id(run), OutputSlot::Out)));
+        env.push(("MANTLE_UNIT_BUILD_SCRIPT_FLAGS".to_string(), named_output_token(&plan_id(run), OutputSlot::Flags)));
     }
-    let tokens = transitive.iter().map(|run| named_output_token(&plan_id(run), "flags")).collect::<Vec<_>>();
+    let tokens = transitive
+        .iter()
+        .map(|run| named_output_token(&plan_id(run), OutputSlot::Flags))
+        .collect::<Vec<_>>();
     env.push(("MANTLE_UNIT_TRANSITIVE_FLAGS".to_string(), json(id, &tokens)?));
     env.push(("MANTLE_UNIT_TARGET_KIND".to_string(), effect.target_kind.clone()));
     env.push(("MANTLE_UNIT_TARGET_NAME".to_string(), effect.target_name.clone()));
@@ -391,7 +404,7 @@ pub(crate) fn finish_unit(parts: UnitParts, plan: &PlanBindings) -> Result<Unit,
 }
 
 fn tool_root(plan: &PlanBindings, path: &str) -> Result<Input, Vec<Blocker>> {
-    let root = validated_store_root(path, &plan.store_prefix)
+    let root = validated_store_root(path, crate::StorePrefix(&plan.store_prefix))
         .ok_or_else(|| blocked("unit-plan-host-path", "toolchain", path))?;
     crate::check_execution_root(plan, root)?;
     debug_assert!(root.len() <= path.len());
@@ -471,10 +484,10 @@ pub(crate) fn lower_run_unit(
     let native = native_input_roots(binding, context.plan)?;
     inputs.extend(native.iter().map(|path| Input::StorePath { path: path.clone() }));
     let mut env = run_unit_env(effect, binding, context.plan, &native)?;
-    env.insert("MANTLE_UNIT_BUILD_SCRIPT".to_string(), named_output_token(&plan_id(compile), "out"));
-    env.insert("MANTLE_UNIT_TARGET_FACTS".to_string(), named_output_token(&facts_id, "out"));
+    env.insert("MANTLE_UNIT_BUILD_SCRIPT".to_string(), named_output_token(&plan_id(compile), OutputSlot::Out));
+    env.insert("MANTLE_UNIT_TARGET_FACTS".to_string(), named_output_token(&facts_id, OutputSlot::Out));
     env.insert("MANTLE_UNIT_SOURCE".to_string(), source_token(&binding.source_id));
-    let tokens = links.iter().map(|run| named_output_token(&plan_id(run), "flags")).collect::<Vec<_>>();
+    let tokens = links.iter().map(|run| named_output_token(&plan_id(run), OutputSlot::Flags)).collect::<Vec<_>>();
     env.insert("MANTLE_UNIT_LINKS_DEPENDENCIES".to_string(), json(id, &tokens)?);
     debug_assert!(inputs.len() >= links.len().saturating_add(3));
     debug_assert!(env.contains_key("MANTLE_UNIT_SCRIPT_ENV"));
@@ -504,7 +517,7 @@ fn native_input_roots(binding: &UnitBinding, plan: &PlanBindings) -> Result<Vec<
     }
     let mut roots = Vec::with_capacity(run.native_inputs.len());
     for path in &run.native_inputs {
-        if validated_store_root(path, &plan.store_prefix) != Some(path.as_str()) {
+        if validated_store_root(path, crate::StorePrefix(&plan.store_prefix)) != Some(path.as_str()) {
             return Err(blocked("unit-plan-host-path", id, path));
         }
         crate::check_execution_root(plan, path)?;
