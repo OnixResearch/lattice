@@ -149,8 +149,12 @@ pub(crate) async fn run(request: RunRequest<'_>) -> RunOutcome {
                 continue;
             }
 
-            if let Some(cached_outputs) = cache.get(&prepared.input_hash) {
-                let step = cached_step(workflow, &prepared, cached_outputs, product_session.as_ref());
+            if let Some(cached_outputs) = cache
+                .get(&prepared.input_hash)
+                .cloned()
+                .or_else(|| executor.lookup_cache_fallback(&prepared.input_hash))
+            {
+                let step = cached_step(workflow, &prepared, &cached_outputs, product_session.as_ref());
                 record_completion(
                     step,
                     &mut runner_states,

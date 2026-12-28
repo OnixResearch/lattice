@@ -327,6 +327,36 @@ where
     }
 }
 
+fn is_pre_commit_worktree_path_env(key: &str) -> bool {
+    matches!(
+        key,
+        "LATTICE_PRE_COMMIT_REPO"
+            | "LATTICE_REAL_REPO_ROOT"
+            | "LATTICE_SHADOW_WORKTREE_DIR"
+            | "GIT_DIR"
+            | "GIT_INDEX_FILE"
+            | "GIT_WORK_TREE"
+            | "CARGO_TARGET_DIR"
+            | "PATH"
+    )
+}
+
+fn normalized_pre_commit_cwd<'a>(cwd: Option<&'a str>, env: &HashMap<String, String>) -> Option<std::borrow::Cow<'a, str>> {
+    let raw = cwd?;
+    for root_key in ["LATTICE_SHADOW_WORKTREE_DIR", "LATTICE_PRE_COMMIT_REPO", "LATTICE_REAL_REPO_ROOT"] {
+        if let Some(root) = env.get(root_key).map(|s| s.trim_end_matches('/')).filter(|s| !s.is_empty()) {
+            let trimmed_raw = raw.trim_end_matches('/');
+            if trimmed_raw == root {
+                return Some(std::borrow::Cow::Borrowed("<repo>"));
+            }
+            if let Some(rest) = trimmed_raw.strip_prefix(root).and_then(|r| r.strip_prefix('/')) {
+                return Some(std::borrow::Cow::Owned(format!("<repo>/{rest}")));
+            }
+        }
+    }
+    Some(std::borrow::Cow::Borrowed(raw))
+}
+
 fn update_node_config_hash(hasher: &mut blake3::Hasher, config: &NodeConfig) {
     match config {
         NodeConfig::Shell {
@@ -338,8 +368,20 @@ fn update_node_config_hash(hasher: &mut blake3::Hasher, config: &NodeConfig) {
         } => {
             hasher.update(HASH_TAG_SHELL_CONFIG);
             update_str(hasher, HASH_TAG_COMMAND, command);
-            update_optional_str(hasher, HASH_TAG_CWD, cwd.as_deref());
-            update_env(hasher, env);
+            let is_pre_commit_shell = env.get("LATTICE_PRE_COMMIT_ACTIVE").map(String::as_str) == Some("1");
+            if is_pre_commit_shell {
+                let norm_cwd = normalized_pre_commit_cwd(cwd.as_deref(), env);
+                update_optional_str(hasher, HASH_TAG_CWD, norm_cwd.as_deref());
+                let filtered_env: HashMap<String, String> = env
+                    .iter()
+                    .filter(|(k, _)| !is_pre_commit_worktree_path_env(k))
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect();
+                update_env(hasher, &filtered_env);
+            } else {
+                update_optional_str(hasher, HASH_TAG_CWD, cwd.as_deref());
+                update_env(hasher, env);
+            }
             update_u64(hasher, HASH_TAG_TIMEOUT, *timeout_secs);
             update_bool(hasher, HASH_TAG_PIPE_STDIN, *pipe_stdin);
         }
@@ -1377,6 +1419,20 @@ struct ConfiguredNodeExecution<'a> {
     effect: EffectExecution<'a>,
 }
 
+/// Optional in-process shell step interceptor (used by `lattice pre-commit` to dispatch built-in
+/// helper subcommands without spawning `sh -c` or re-execing `lattice`).
+pub type InProcessShellHook = std::sync::Arc<
+    dyn Fn(&str, Option<&str>, &HashMap<String, String>) -> Option<crate::agent_node::ProcessOutput>
+        + Send
+        + Sync,
+>;
+
+/// Optional secondary node-result cache lookup consulted after the in-memory/local cache
+/// (used by `lattice pre-commit` shared cross-worktree CAS).
+pub type NodeCacheFallback = std::sync::Arc<
+    dyn Fn(&ContentHash) -> Option<HashMap<PortId, crate::engine::value::Value>> + Send + Sync,
+>;
+
 /// The executor.
 pub struct Executor {
     next_run_id: u64,
@@ -1396,6 +1452,9 @@ pub struct Executor {
     progress_sender: Option<progress::Sender>,
     typed_policy: Option<crate::workflow::decision::Runtime>,
     policy_decisions: parking_lot::Mutex<Vec<crate::workflow::decision::ledger::NodeRecord>>,
+    in_process_shell_hook: Option<InProcessShellHook>,
+    cache_fallback: Option<NodeCacheFallback>,
+    failed_shell_outputs: parking_lot::Mutex<HashMap<crate::engine::workflow::NodeId, (String, String)>>,
 }
 
 // r[impl n8nclone.workflow_execution.image_input_nodes.production_io.default_executor]
@@ -1438,6 +1497,9 @@ impl Executor {
             progress_sender: None,
             typed_policy: None,
             policy_decisions: parking_lot::Mutex::new(Vec::new()),
+            in_process_shell_hook: None,
+            cache_fallback: None,
+            failed_shell_outputs: parking_lot::Mutex::new(HashMap::new()),
         }
     }
 
@@ -1564,6 +1626,32 @@ impl Executor {
     /// Drains the typed policy decisions made since the last call, for durable persistence.
     pub fn take_policy_decisions(&self) -> Vec<crate::workflow::decision::ledger::NodeRecord> {
         std::mem::take(&mut *self.policy_decisions.lock())
+    }
+
+    /// Installs an optional in-process interceptor for built-in shell commands.
+    #[must_use]
+    pub fn with_in_process_shell_hook(mut self, hook: InProcessShellHook) -> Self {
+        self.in_process_shell_hook = Some(hook);
+        self
+    }
+
+    /// Installs an optional fallback node-output cache consulted after the primary cache map.
+    #[must_use]
+    pub fn with_cache_fallback(mut self, fallback: NodeCacheFallback) -> Self {
+        self.cache_fallback = Some(fallback);
+        self
+    }
+
+    pub(crate) fn lookup_cache_fallback(
+        &self,
+        key: &ContentHash,
+    ) -> Option<HashMap<PortId, crate::engine::value::Value>> {
+        self.cache_fallback.as_ref().and_then(|lookup| lookup(key))
+    }
+
+    /// Drains redacted `(stdout, stderr)` captured from shell nodes that failed `require_successful_shells`.
+    pub fn take_failed_shell_outputs(&self) -> HashMap<crate::engine::workflow::NodeId, (String, String)> {
+        std::mem::take(&mut *self.failed_shell_outputs.lock())
     }
 
     pub(crate) fn progress_sender(&self) -> Option<progress::Sender> {
@@ -1854,113 +1942,137 @@ impl Executor {
                 } else {
                     None
                 };
-                let output = match effect {
-                    EffectExecution::Exact { binding, dispatch } => {
-                        let request = shell_process_recipe(
-                            &shell_input,
-                            &self.local_process,
-                            construction_backend,
-                            node_credentials,
-                            std::sync::Arc::clone(&self.credential_provider),
-                        )?;
-                        if !authorized_request_matches_payload(binding, request.payload()) {
-                            return Err(AUTHORIZED_EFFECT_REQUEST_MISMATCH.to_owned());
-                        }
-                        let runtime = crate::engine::effect::runtime::Adapters::new_with_cancellation(
-                            dispatch,
-                            self.http_client.as_ref(),
-                            &self.local_process,
-                            self.cancellation.as_ref(),
-                        );
-                        let result = dispatch.dispatch(&runtime, binding.clone(), &request).map_err(dispatch_error);
-                        if request.cancellation_observed() {
-                            self.cancellation_observed.store(true, std::sync::atomic::Ordering::Release);
-                        }
-                        result?
+                let in_process_output = if !*pipe_stdin
+                    && node_credentials.is_none_or(|c| c.env.is_empty())
+                    && matches!(effect, EffectExecution::Product(_) | EffectExecution::Compatibility)
+                    && let Some(hook) = self.in_process_shell_hook.as_ref().map(std::sync::Arc::clone)
+                {
+                    let cmd = resolved_command.value.clone();
+                    let cwd_arg = resolved_cwd_value.clone();
+                    let env_arg = resolved_env.clone();
+                    tokio::task::spawn_blocking(move || hook(&cmd, cwd_arg.as_deref(), &env_arg))
+                        .await
+                        .map_err(|_| PROCESS_TASK_FAILURE_DIAGNOSTIC.to_owned())?
+                } else {
+                    None
+                };
+
+                let output = if let Some(in_proc) = in_process_output {
+                    if let EffectExecution::Product(session) = effect {
+                        session.lock().start_pure(node_id).map_err(choregraph_execution_error)?;
                     }
-                    EffectExecution::Product(session) => {
-                        let request = shell_process_recipe(
-                            &shell_input,
-                            &self.local_process,
-                            construction_backend,
-                            node_credentials,
-                            std::sync::Arc::clone(&self.credential_provider),
-                        )?;
-                        let (binding, dispatch) = {
-                            let mut session = session.lock();
-                            let binding =
-                                session.bind_effect(node_id, request.payload()).map_err(choregraph_execution_error)?;
-                            (binding, session.dispatch_handle())
-                        };
-                        let local_process = self.local_process.clone();
-                        let cancellation = std::sync::Arc::clone(&self.cancellation);
-                        let (result, cancelled) = tokio::task::spawn_blocking(move || {
-                            let http_client = NativeHttpClient;
+                    in_proc
+                } else {
+                    match effect {
+                        EffectExecution::Exact { binding, dispatch } => {
+                            let request = shell_process_recipe(
+                                &shell_input,
+                                &self.local_process,
+                                construction_backend,
+                                node_credentials,
+                                std::sync::Arc::clone(&self.credential_provider),
+                            )?;
+                            if !authorized_request_matches_payload(binding, request.payload()) {
+                                return Err(AUTHORIZED_EFFECT_REQUEST_MISMATCH.to_owned());
+                            }
                             let runtime = crate::engine::effect::runtime::Adapters::new_with_cancellation(
-                                dispatch.as_ref(),
-                                &http_client,
-                                &local_process,
-                                cancellation.as_ref(),
+                                dispatch,
+                                self.http_client.as_ref(),
+                                &self.local_process,
+                                self.cancellation.as_ref(),
                             );
-                            let result = dispatch.dispatch(&runtime, binding, &request).map_err(dispatch_error);
-                            (result, request.cancellation_observed())
-                        })
-                        .await
-                        .map_err(|_| PROCESS_TASK_FAILURE_DIAGNOSTIC.to_owned())?;
-                        if cancelled {
-                            self.cancellation_observed.store(true, std::sync::atomic::Ordering::Release);
-                        }
-                        result?
-                    }
-                    EffectExecution::Compatibility => {
-                        let subject = credentials::execution::node_subject(workflow, node_id).map_err(str::to_owned)?;
-                        let mut secrets = credentials::resolve_secret_env_in_context(
-                            node_credentials.unwrap_or(&NodeCredentialRefs::default()),
-                            self.credential_provider.as_ref(),
-                            &subject,
-                            credentials::CredentialDestination::ShellEnvironment,
-                            Some(self.cancellation.as_ref()),
-                        )
-                        // Credential errors carry opaque reference identity and
-                        // bounded provider diagnostics, never resolved values.
-                        .map_err(|error| error.to_string())?;
-                        sensitive_fragments.extend(std::mem::take(&mut secrets.secret_values));
-                        let merged_env = credentials::ResolvedSecretEnv {
-                            env: merged_shell_env(&resolved_env, &secrets.env),
-                            secret_values: Vec::new(),
-                        };
-                        execute_shell(
-                            ShellExecutionInput {
-                                environment: &merged_env.env,
-                                ..shell_input
-                            },
-                            &self.local_process,
-                            std::sync::Arc::clone(&self.cancellation),
-                        )
-                        .await
-                        .map_err(|error| {
-                            if matches!(error, crate::agent_node::ProcessError::Cancelled) {
+                            let result = dispatch.dispatch(&runtime, binding.clone(), &request).map_err(dispatch_error);
+                            if request.cancellation_observed() {
                                 self.cancellation_observed.store(true, std::sync::atomic::Ordering::Release);
                             }
-                            error.to_string()
-                        })?
+                            result?
+                        }
+                        EffectExecution::Product(session) => {
+                            let request = shell_process_recipe(
+                                &shell_input,
+                                &self.local_process,
+                                construction_backend,
+                                node_credentials,
+                                std::sync::Arc::clone(&self.credential_provider),
+                            )?;
+                            let (binding, dispatch) = {
+                                let mut session = session.lock();
+                                let binding =
+                                    session.bind_effect(node_id, request.payload()).map_err(choregraph_execution_error)?;
+                                (binding, session.dispatch_handle())
+                            };
+                            let local_process = self.local_process.clone();
+                            let cancellation = std::sync::Arc::clone(&self.cancellation);
+                            let (result, cancelled) = tokio::task::spawn_blocking(move || {
+                                let http_client = NativeHttpClient;
+                                let runtime = crate::engine::effect::runtime::Adapters::new_with_cancellation(
+                                    dispatch.as_ref(),
+                                    &http_client,
+                                    &local_process,
+                                    cancellation.as_ref(),
+                                );
+                                let result = dispatch.dispatch(&runtime, binding, &request).map_err(dispatch_error);
+                                (result, request.cancellation_observed())
+                            })
+                            .await
+                            .map_err(|_| PROCESS_TASK_FAILURE_DIAGNOSTIC.to_owned())?;
+                            if cancelled {
+                                self.cancellation_observed.store(true, std::sync::atomic::Ordering::Release);
+                            }
+                            result?
+                        }
+                        EffectExecution::Compatibility => {
+                            let subject = credentials::execution::node_subject(workflow, node_id).map_err(str::to_owned)?;
+                            let mut secrets = credentials::resolve_secret_env_in_context(
+                                node_credentials.unwrap_or(&NodeCredentialRefs::default()),
+                                self.credential_provider.as_ref(),
+                                &subject,
+                                credentials::CredentialDestination::ShellEnvironment,
+                                Some(self.cancellation.as_ref()),
+                            )
+                            // Credential errors carry opaque reference identity and
+                            // bounded provider diagnostics, never resolved values.
+                            .map_err(|error| error.to_string())?;
+                            sensitive_fragments.extend(std::mem::take(&mut secrets.secret_values));
+                            let merged_env = credentials::ResolvedSecretEnv {
+                                env: merged_shell_env(&resolved_env, &secrets.env),
+                                secret_values: Vec::new(),
+                            };
+                            execute_shell(
+                                ShellExecutionInput {
+                                    environment: &merged_env.env,
+                                    ..shell_input
+                                },
+                                &self.local_process,
+                                std::sync::Arc::clone(&self.cancellation),
+                            )
+                            .await
+                            .map_err(|error| {
+                                if matches!(error, crate::agent_node::ProcessError::Cancelled) {
+                                    self.cancellation_observed.store(true, std::sync::atomic::Ordering::Release);
+                                }
+                                error.to_string()
+                            })?
+                        }
                     }
                 };
 
-                if self.require_successful_shells && output.status_code != Some(SHELL_SUCCESS_EXIT_CODE) {
+                let status_code = output.status_code;
+                let redacted_outputs = redact_shell_outputs(shell_output_values(output), &sensitive_fragments);
+                if self.require_successful_shells && status_code != Some(SHELL_SUCCESS_EXIT_CODE) {
+                    self.failed_shell_outputs
+                        .lock()
+                        .insert(node_id, (redacted_outputs.stdout, redacted_outputs.stderr));
                     return Err(format!(
                         "shell command exited with status {}",
-                        output.status_code.unwrap_or(UNKNOWN_EXIT_CODE)
+                        status_code.unwrap_or(UNKNOWN_EXIT_CODE)
                     ));
                 }
                 Ok(completed_step_result(
                     node_id,
                     input_hash,
                     node,
-                    shell_outputs_by_real_port(
-                        output_ports,
-                        redact_shell_outputs(shell_output_values(output), &sensitive_fragments),
-                    ),
+                    shell_outputs_by_real_port(output_ports, redacted_outputs),
                     false,
                 ))
             }

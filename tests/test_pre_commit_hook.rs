@@ -25,6 +25,10 @@ fn lattice_cmd() -> Command {
     let mut cmd = Command::new(lattice_bin());
     cmd.env_remove("LATTICE_PRE_COMMIT_ACTIVE");
     cmd.env_remove("LATTICE_PRE_COMMIT_FIX");
+    cmd.env_remove("LATTICE_GUARDD_SOCKET");
+    cmd.env_remove("LATTICE_PRECOMMIT_CAS");
+    cmd.env("LATTICE_NO_DAEMON", "1");
+    cmd.env("LATTICE_NO_SHARED_CAS", "1");
     strip_inherited_git_env(&mut cmd);
     cmd
 }
@@ -2107,4 +2111,461 @@ fn pre_commit_hygiene_check_vault_policy_and_expanded_ban_secrets() {
         secret_violations.len() >= 4,
         "expected >= 4 ban-secrets violations (AGE, PGP, ASIA, Slack): {secrets_json}"
     );
+}
+
+#[test]
+fn pre_commit_staged_sandbox_isolates_unstaged_worktree_and_emits_clean_receipt() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let repo = temp.path();
+    git(repo, &["init", "-q"]);
+
+    fs::create_dir_all(repo.join("src")).expect("mkdir src");
+    fs::create_dir_all(repo.join("workflows")).expect("mkdir workflows");
+
+    let good_src = "pub fn answer() -> u32 { 42 } // GOOD_STAGED\n";
+    let broken_src = "pub fn answer( {{{ BROKEN_UNSTAGED_SYNTAX\n";
+    fs::write(repo.join("src/lib.rs"), good_src).expect("write good src");
+
+    let sandbox_wf = r#"{
+  meta = {
+    name = "sandbox-pre-commit",
+    description = "Verify staged-index shadow worktree isolation",
+    created = "2026-12-28T00:00:00Z",
+    modified = "2026-12-28T00:00:00Z",
+  },
+  nodes = [
+    {
+      id = 1,
+      label = "check-staged-lib",
+      x = 0,
+      y = 0,
+      input_ports = [],
+      output_ports = [
+        { id = 11, label = "stdout", type_tag = "string" },
+        { id = 12, label = "stderr", type_tag = "string" },
+        { id = 13, label = "exit", type_tag = "exitcode" },
+      ],
+    },
+  ],
+  edges = [],
+  configs = [
+    {
+      node_id = 1,
+      kind = "shell",
+      command = "grep -q GOOD_STAGED src/lib.rs && ! grep -q BROKEN_UNSTAGED src/lib.rs && test -n \"$LATTICE_REAL_REPO_ROOT\" && test \"$CARGO_TARGET_DIR\" = \"$LATTICE_REAL_REPO_ROOT/target\"",
+      cwd = [],
+      env = [
+        { key = "LATTICE_CACHE_SCOPE", value = "src" },
+      ],
+      secret_env = [],
+      http_method = "",
+      url = "",
+      headers = [],
+      body = [],
+      file_operation = "",
+      file_path = "",
+      file_content = [],
+      overwrite = false,
+      allowed_roots = [],
+      timeout_secs = 30,
+      pipe_stdin = false,
+    },
+  ],
+}
+"#;
+    fs::write(repo.join("workflows/pre-commit.ncl"), sandbox_wf).expect("write wf");
+    git(repo, &["add", "src/lib.rs", "workflows/pre-commit.ncl"]);
+
+    // Corrupt working-tree src/lib.rs WITHOUT staging it.
+    fs::write(repo.join("src/lib.rs"), broken_src).expect("write broken unstaged");
+
+    let out = lattice_cmd()
+        .env_remove("CARGO_TARGET_DIR")
+        .args(["pre-commit", "--repo"])
+        .arg(repo)
+        .args(["--staged-sandbox", "--json"])
+        .output()
+        .expect("run lattice pre-commit --staged-sandbox");
+    assert!(
+        out.status.success(),
+        "--staged-sandbox must pass against staged tree despite broken unstaged worktree: stdout={} stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+
+    let report: serde_json::Value = serde_json::from_slice(&out.stdout).expect("parse sandbox json");
+    assert_eq!(report["status"], "pass");
+    assert_eq!(report["used_daemon"], false);
+    let receipt_path = report["workflow_run"]["receipt_path"]
+        .as_str()
+        .expect("receipt path must be present");
+    let receipt: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(receipt_path).expect("read receipt")).expect("parse receipt");
+    assert_eq!(
+        receipt["worktree_clean"], true,
+        "shadow-executed nodes must emit worktree_clean: true receipt: {receipt}"
+    );
+    assert_eq!(
+        fs::read_to_string(repo.join("src/lib.rs")).expect("read worktree"),
+        broken_src,
+        "working-tree src/lib.rs must remain untouched"
+    );
+
+    // Also verify per-node LATTICE_STAGED_WORKTREE=1 works without --staged-sandbox!
+    let node_env_wf = sandbox_wf.replace(
+        r#"{ key = "LATTICE_CACHE_SCOPE", value = "src" },"#,
+        "{ key = \"LATTICE_CACHE_SCOPE\", value = \"src\" },\n        { key = \"LATTICE_STAGED_WORKTREE\", value = \"1\" },",
+    );
+    fs::write(repo.join("workflows/pre-commit.ncl"), node_env_wf).expect("write node env wf");
+    git(repo, &["add", "workflows/pre-commit.ncl"]);
+    let out2 = lattice_cmd()
+        .env_remove("CARGO_TARGET_DIR")
+        .args(["pre-commit", "--repo"])
+        .arg(repo)
+        .arg("--json")
+        .output()
+        .expect("run lattice pre-commit with per-node LATTICE_STAGED_WORKTREE=1");
+    assert!(
+        out2.status.success(),
+        "per-node LATTICE_STAGED_WORKTREE=1 must pass despite broken unstaged worktree: stdout={} stderr={}",
+        String::from_utf8_lossy(&out2.stdout),
+        String::from_utf8_lossy(&out2.stderr),
+    );
+    let report2: serde_json::Value = serde_json::from_slice(&out2.stdout).expect("parse node env json");
+    let receipt2_path = report2["workflow_run"]["receipt_path"]
+        .as_str()
+        .expect("receipt2 path");
+    let receipt2: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(receipt2_path).expect("read receipt2")).expect("parse receipt2");
+    assert_eq!(receipt2["worktree_clean"], true);
+}
+
+#[cfg(unix)]
+#[test]
+fn pre_commit_daemon_serves_warm_requests_in_process_builtins_and_falls_back_on_stale_socket() {
+    use std::os::unix::net::UnixListener;
+    use std::time::Duration;
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let repo = temp.path().join("repo");
+    fs::create_dir_all(repo.join("workflows")).expect("mkdir workflows");
+    fs::create_dir_all(repo.join("src")).expect("mkdir src");
+    git(&repo, &["init", "-q"]);
+    fs::write(repo.join("src/lib.rs"), "pub fn ok() -> bool { true }\n").expect("write src");
+
+    // Direct single-line built-in commands trigger zero-fork in-process dispatch!
+    let builtin_wf = r#"{
+  meta = {
+    name = "daemon-builtin-wf",
+    description = "Direct built-in classify + hygiene workflow for daemon test",
+    created = "2026-12-28T00:00:00Z",
+    modified = "2026-12-28T00:00:00Z",
+  },
+  nodes = [
+    {
+      id = 1,
+      label = "classify-staged",
+      x = 0,
+      y = 0,
+      input_ports = [],
+      output_ports = [
+        { id = 11, label = "stdout", type_tag = "string" },
+        { id = 12, label = "stderr", type_tag = "string" },
+        { id = 13, label = "exit", type_tag = "exitcode" },
+      ],
+    },
+    {
+      id = 2,
+      label = "hygiene-shield",
+      x = 220,
+      y = 0,
+      input_ports = [
+        { id = 20, label = "stdin", type_tag = "string" },
+      ],
+      output_ports = [
+        { id = 21, label = "stdout", type_tag = "string" },
+        { id = 22, label = "stderr", type_tag = "string" },
+        { id = 23, label = "exit", type_tag = "exitcode" },
+      ],
+    },
+  ],
+  edges = [
+    { source = 11, target = 20 },
+  ],
+  configs = [
+    {
+      node_id = 1,
+      kind = "shell",
+      command = "lattice pre-commit classify --rule rust=src/:.rs --json",
+      cwd = [],
+      env = [],
+      secret_env = [],
+      http_method = "",
+      url = "",
+      headers = [],
+      body = [],
+      file_operation = "",
+      file_path = "",
+      file_content = [],
+      overwrite = false,
+      allowed_roots = [],
+      timeout_secs = 30,
+      pipe_stdin = false,
+    },
+    {
+      node_id = 2,
+      kind = "shell",
+      command = "lattice pre-commit hygiene --ban-secrets --ban-lock-ssh --check-vault-policy --json",
+      cwd = [],
+      env = [],
+      secret_env = [],
+      http_method = "",
+      url = "",
+      headers = [],
+      body = [],
+      file_operation = "",
+      file_path = "",
+      file_content = [],
+      overwrite = false,
+      allowed_roots = [],
+      timeout_secs = 30,
+      pipe_stdin = false,
+    },
+  ],
+}
+"#;
+    fs::write(repo.join("workflows/pre-commit.ncl"), builtin_wf).expect("write wf");
+    git(&repo, &["add", "src/lib.rs", "workflows/pre-commit.ncl"]);
+
+    let sock_path = temp.path().join("guardd.sock");
+    let mut daemon = lattice_cmd()
+        .args(["pre-commit", "daemon", "--socket"])
+        .arg(&sock_path)
+        .args(["--idle-secs", "60"])
+        .spawn()
+        .expect("spawn lattice-guardd");
+
+    // Wait for daemon socket to appear.
+    let mut ready = false;
+    for _ in 0..100 {
+        if sock_path.exists() {
+            ready = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(ready, "lattice-guardd failed to bind {}", sock_path.display());
+
+    // 1. First request through daemon (cold compile).
+    let first = lattice_cmd()
+        .args(["pre-commit", "--repo"])
+        .arg(&repo)
+        .args(["--daemon-socket"])
+        .arg(&sock_path)
+        .arg("--json")
+        .output()
+        .expect("first daemon request");
+    assert!(
+        first.status.success(),
+        "first daemon request failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&first.stdout),
+        String::from_utf8_lossy(&first.stderr),
+    );
+    let first_json: serde_json::Value = serde_json::from_slice(&first.stdout).expect("parse first json");
+    assert_eq!(first_json["status"], "pass");
+    assert_eq!(first_json["used_daemon"], true);
+    assert_eq!(first_json["workflow_run"]["nodes_completed"], 2);
+
+    // 2. Second request through daemon -> warm workflow cache hit!
+    let second = lattice_cmd()
+        .args(["pre-commit", "--repo"])
+        .arg(&repo)
+        .args(["--daemon-socket"])
+        .arg(&sock_path)
+        .arg("--json")
+        .output()
+        .expect("second daemon request");
+    assert!(
+        second.status.success(),
+        "second daemon request failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&second.stdout),
+        String::from_utf8_lossy(&second.stderr),
+    );
+    let second_json: serde_json::Value = serde_json::from_slice(&second.stdout).expect("parse second json");
+    assert_eq!(second_json["status"], "pass");
+    assert_eq!(second_json["used_daemon"], true);
+    assert_eq!(
+        second_json["daemon_cache_hit"], true,
+        "second request against unchanged workflow must hit warm daemon RAM cache: {second_json}"
+    );
+
+    // Stop the daemon cleanly.
+    let _ = daemon.kill();
+    let _ = daemon.wait();
+
+    // 3. Create a stale Unix socket file with no active listener -> must gracefully fall back in-process!
+    let stale_sock = temp.path().join("stale-guardd.sock");
+    {
+        let _listener = UnixListener::bind(&stale_sock).expect("bind stale socket");
+    }
+    assert!(stale_sock.exists(), "stale socket file should remain on disk");
+
+    let fallback = lattice_cmd()
+        .args(["pre-commit", "--repo"])
+        .arg(&repo)
+        .args(["--daemon-socket"])
+        .arg(&stale_sock)
+        .arg("--json")
+        .output()
+        .expect("fallback request");
+    assert!(
+        fallback.status.success(),
+        "stale socket must fall back cleanly to in-process execution: stdout={} stderr={}",
+        String::from_utf8_lossy(&fallback.stdout),
+        String::from_utf8_lossy(&fallback.stderr),
+    );
+    let fallback_json: serde_json::Value = serde_json::from_slice(&fallback.stdout).expect("parse fallback json");
+    assert_eq!(fallback_json["status"], "pass");
+    assert_eq!(fallback_json["used_daemon"], false);
+}
+
+#[test]
+fn pre_commit_shared_cas_reuses_node_outputs_and_receipts_across_worktrees() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let wt_a = temp.path().join("wt-a");
+    let wt_b = temp.path().join("wt-b");
+    let wt_c = temp.path().join("wt-c");
+    let shared_cas = temp.path().join("shared-cas");
+    let run_counter = temp.path().join("gate-runs.log");
+
+    fs::create_dir_all(wt_a.join("src")).expect("mkdir src");
+    fs::create_dir_all(wt_a.join("workflows")).expect("mkdir workflows");
+    git(&wt_a, &["init", "-q"]);
+
+    let wf = format!(
+        r#"{{
+  meta = {{
+    name = "cas-cross-worktree",
+    description = "Cross-worktree shared proof CAS test",
+    created = "2026-12-28T00:00:00Z",
+    modified = "2026-12-28T00:00:00Z",
+  }},
+  nodes = [
+    {{
+      id = 1,
+      label = "subtree-gate",
+      x = 0,
+      y = 0,
+      input_ports = [],
+      output_ports = [
+        {{ id = 11, label = "stdout", type_tag = "string" }},
+        {{ id = 12, label = "stderr", type_tag = "string" }},
+        {{ id = 13, label = "exit", type_tag = "exitcode" }},
+      ],
+    }},
+  ],
+  edges = [],
+  configs = [
+    {{
+      node_id = 1,
+      kind = "shell",
+      command = "echo ran >> '{}' && echo gate-ok",
+      cwd = [],
+      env = [
+        {{ key = "LATTICE_CACHE_SCOPE", value = "src" }},
+      ],
+      secret_env = [],
+      http_method = "",
+      url = "",
+      headers = [],
+      body = [],
+      file_operation = "",
+      file_path = "",
+      file_content = [],
+      overwrite = false,
+      allowed_roots = [],
+      timeout_secs = 30,
+      pipe_stdin = false,
+    }},
+  ],
+}}
+"#,
+        run_counter.display()
+    );
+
+    fs::write(wt_a.join("src/lib.rs"), "pub fn cas_demo() -> u32 { 7 }\n").expect("write src");
+    fs::write(wt_a.join("workflows/pre-commit.ncl"), wf).expect("write wf");
+    git(&wt_a, &["add", "src/lib.rs", "workflows/pre-commit.ncl"]);
+    git(&wt_a, &["commit", "-q", "-m", "initial"]);
+
+    // Create fresh linked worktrees B and C on the exact same commit tree.
+    git(&wt_a, &["worktree", "add", "-q", "--detach", wt_b.to_str().unwrap(), "HEAD"]);
+    git(&wt_a, &["worktree", "add", "-q", "--detach", wt_c.to_str().unwrap(), "HEAD"]);
+
+    // 1. Run in Worktree A -> populates shared CAS nodes & receipt.
+    let run_a = lattice_cmd()
+        .args(["pre-commit", "--repo"])
+        .arg(&wt_a)
+        .args(["--shared-cas"])
+        .arg(&shared_cas)
+        .arg("--json")
+        .output()
+        .expect("run in wt-a");
+    assert!(
+        run_a.status.success(),
+        "wt-a run failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&run_a.stdout),
+        String::from_utf8_lossy(&run_a.stderr),
+    );
+    let json_a: serde_json::Value = serde_json::from_slice(&run_a.stdout).expect("parse wt-a json");
+    assert_eq!(json_a["workflow_run"]["cache_hits"], 0);
+    assert_eq!(
+        fs::read_to_string(&run_counter).expect("read counter").lines().count(),
+        1,
+        "gate should have executed once in wt-a"
+    );
+
+    // 2. Run in fresh Worktree B -> instant shared CAS cache hit, gate command NEVER re-executes!
+    let run_b = lattice_cmd()
+        .args(["pre-commit", "--repo"])
+        .arg(&wt_b)
+        .args(["--shared-cas"])
+        .arg(&shared_cas)
+        .arg("--json")
+        .output()
+        .expect("run in wt-b");
+    assert!(
+        run_b.status.success(),
+        "wt-b run failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&run_b.stdout),
+        String::from_utf8_lossy(&run_b.stderr),
+    );
+    let json_b: serde_json::Value = serde_json::from_slice(&run_b.stdout).expect("parse wt-b json");
+    assert!(
+        json_b["workflow_run"]["cache_hits"].as_u64().unwrap_or(0) > 0,
+        "fresh Worktree B must get shared CAS cache hit: {json_b}"
+    );
+    assert_eq!(
+        fs::read_to_string(&run_counter).expect("read counter after wt-b").lines().count(),
+        1,
+        "gate must NOT re-execute in Worktree B on shared CAS hit"
+    );
+
+    // 3. Verify receipt in fresh Worktree C (which NEVER ran `lattice pre-commit`) via shared CAS!
+    let verify_c = lattice_cmd()
+        .args(["pre-commit", "verify-receipt", "--repo"])
+        .arg(&wt_c)
+        .args(["--shared-cas"])
+        .arg(&shared_cas)
+        .args(["--gate", "subtree-gate", "--json"])
+        .output()
+        .expect("verify-receipt in wt-c");
+    assert!(
+        verify_c.status.success(),
+        "verify-receipt in fresh Worktree C must succeed via shared CAS: stdout={} stderr={}",
+        String::from_utf8_lossy(&verify_c.stdout),
+        String::from_utf8_lossy(&verify_c.stderr),
+    );
+    let json_c: serde_json::Value = serde_json::from_slice(&verify_c.stdout).expect("parse verify-c json");
+    assert_eq!(json_c["verified"], true);
 }

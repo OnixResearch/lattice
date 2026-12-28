@@ -360,7 +360,12 @@ impl<'a> BranchState<'a> {
             }
         }
 
-        if let Some(cached_outputs) = self.cache.get(&input_hash) {
+        if let Some(cached_outputs) = self
+            .cache
+            .get(&input_hash)
+            .cloned()
+            .or_else(|| self.executor.lookup_cache_fallback(&input_hash))
+        {
             debug!(node = ?node_id, "cache hit, skipping execution");
             let Some(node) = self.workflow.graph.node(node_id) else {
                 let step = failed_product_step(node_id, input_hash, "cached node is missing from workflow graph");
@@ -373,7 +378,7 @@ impl<'a> BranchState<'a> {
                 self.record_terminal_without_session(step, None);
                 return DispatchOutcome::SettledSynchronously;
             }
-            let step = completed_step_result(node_id, input_hash, node, cached_outputs.clone(), true);
+            let step = completed_step_result(node_id, input_hash, node, cached_outputs, true);
             self.record_completed_step(step, None);
             return DispatchOutcome::SettledSynchronously;
         }
