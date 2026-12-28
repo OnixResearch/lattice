@@ -139,6 +139,17 @@ let shell_config_scoped = fun nid timeout cache_scope cmd =>
     cmd
 in
 
+let shell_config_scoped_sandbox = fun nid timeout cache_scope cmd =>
+  shell_config_env
+    nid
+    timeout
+    [
+      { key = "LATTICE_CACHE_SCOPE", value = cache_scope },
+      { key = "LATTICE_STAGED_WORKTREE", value = "1" },
+    ]
+    cmd
+in
+
 let route_config = fun nid branch_label pred => {
   node_id = nid,
   kind = "condition",
@@ -173,6 +184,12 @@ let core_paths = [
 ] in
 let pre_commit_paths = [
   "src/pre_commit.rs",
+  "src/pre_commit_shadow.rs",
+  "src/pre_commit_daemon.rs",
+  "src/pre_commit_cas.rs",
+  "src/pre_commit_fleet.rs",
+  "src/pre_commit_remediation.rs",
+  "src/pre_commit_semantic.rs",
   "src/main.rs",
   "src/lib.rs",
   "src/error.rs",
@@ -189,6 +206,7 @@ let pre_commit_paths = [
   "src/nickel",
   "crates/lattice-core",
   "tests/test_pre_commit_hook.rs",
+  "tests/test_pre_commit_v4_guards.rs",
   "Cargo.toml",
   "Cargo.lock",
 ] in
@@ -233,7 +251,7 @@ let merge_settled = 20 in
   {
     meta = {
       name = "lattice-pre-commit",
-      description = "V3 diff-routed concurrent pre-commit DAG for Lattice: native Rust classify, hygiene + vault-policy shield, single-source LATTICE_CACHE_SCOPE targeted test gates, plus diff-routed octet-guard and mneme-check nodes.",
+      description = "V4 diff-routed concurrent pre-commit DAG for Lattice: zero-fork in-process classify, hygiene + vault-policy + claim-fence shield, staged-index shadow worktree (LATTICE_STAGED_WORKTREE=1) targeted test gates, plus diff-routed octet-guard and mneme-check nodes.",
       created = "2026-12-28T00:00:00Z",
       modified = "2026-12-28T00:00:00Z",
     },
@@ -288,16 +306,10 @@ let merge_settled = 20 in
       { source = check_mneme * 10 + 1, target = 205 },
     ],
     configs = [
-      shell_config classify 30 m%"
-        set -eu
-        lattice pre-commit classify \
-          --rule core=%{core_scope} \
-          --rule pre_commit=%{pre_commit_scope} \
-          --rule resume=%{resume_scope} \
-          --rule octet_guard=%{octet_guard_scope}/:.rs \
-          --rule mneme=*.mneme,*.adoc \
-          --json
-      "%,
+      shell_config
+        classify
+        30
+        "lattice pre-commit classify --rule core=%{core_scope} --rule pre_commit=%{pre_commit_scope} --rule resume=%{resume_scope} --rule octet_guard=%{octet_guard_scope}/:.rs --rule mneme=*.mneme,*.adoc --json",
       shell_config hygiene 30 m%"
         set -eu
         lattice pre-commit hygiene \
@@ -307,27 +319,28 @@ let merge_settled = 20 in
         lattice pre-commit hygiene \
           --ban-host-paths \
           --exclude-path tests/
+        lattice pre-commit claim-fence
       "%,
       route_config route_core "run_core" "json_eq:/has_core=true",
       route_config route_pre_commit "run_pre_commit" "json_eq:/has_pre_commit=true",
       route_config route_resume "run_resume" "json_eq:/has_resume=true",
       route_config route_octet_guard "run_octet_guard" "json_eq:/has_octet_guard=true",
       route_config route_mneme "run_mneme" "json_eq:/has_mneme=true",
-      shell_config_scoped check_core 180 core_scope m%"
+      shell_config_scoped_sandbox check_core 180 core_scope m%"
         set -eu
         if ! command -v clang >/dev/null 2>&1 && command -v cc >/dev/null 2>&1; then
           export CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=cc
         fi
         CARGO_INCREMENTAL=0 cargo test --locked -j 4 -p lattice-core
       "%,
-      shell_config_scoped check_pre_commit 240 pre_commit_scope m%"
+      shell_config_scoped_sandbox check_pre_commit 240 pre_commit_scope m%"
         set -eu
         if ! command -v clang >/dev/null 2>&1 && command -v cc >/dev/null 2>&1; then
           export CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=cc
         fi
-        env -u LATTICE_PRE_COMMIT_ACTIVE -u LATTICE_PRE_COMMIT_FIX -u GIT_DIR -u GIT_WORK_TREE -u GIT_INDEX_FILE -u GIT_COMMON_DIR -u GIT_OBJECT_DIRECTORY -u GIT_ALTERNATE_OBJECT_DIRECTORIES CARGO_INCREMENTAL=0 cargo test --locked -j 4 --test test_pre_commit_hook
+        env -u LATTICE_PRE_COMMIT_ACTIVE -u LATTICE_PRE_COMMIT_FIX -u GIT_DIR -u GIT_WORK_TREE -u GIT_INDEX_FILE -u GIT_COMMON_DIR -u GIT_OBJECT_DIRECTORY -u GIT_ALTERNATE_OBJECT_DIRECTORIES CARGO_INCREMENTAL=0 cargo test --locked -j 4 --test test_pre_commit_hook --test test_pre_commit_v4_guards
       "%,
-      shell_config_scoped check_resume 240 resume_scope m%"
+      shell_config_scoped_sandbox check_resume 240 resume_scope m%"
         set -eu
         if ! command -v clang >/dev/null 2>&1 && command -v cc >/dev/null 2>&1; then
           export CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=cc

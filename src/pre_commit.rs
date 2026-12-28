@@ -57,6 +57,23 @@ use crate::pre_commit_daemon::discover_daemon_socket;
 use crate::pre_commit_daemon::parse_builtin_pre_commit_command;
 use crate::pre_commit_daemon::run_pre_commit_daemon;
 use crate::pre_commit_daemon::try_run_via_daemon;
+use crate::pre_commit_fleet::PreCommitFleetSyncArgs;
+use crate::pre_commit_fleet::PreCommitPreludeArgs;
+use crate::pre_commit_fleet::run_pre_commit_fleet_sync;
+use crate::pre_commit_fleet::run_pre_commit_prelude;
+use crate::pre_commit_remediation::RemediationViolation;
+use crate::pre_commit_remediation::parse_node_violations;
+use crate::pre_commit_remediation::write_mneme_lab_bundle;
+use crate::pre_commit_semantic::PreCommitClaimFenceArgs;
+use crate::pre_commit_semantic::PreCommitCommitMsgArgs;
+use crate::pre_commit_semantic::PreCommitImpactTestsArgs;
+use crate::pre_commit_semantic::PreCommitSchemaDiffArgs;
+use crate::pre_commit_semantic::evaluate_claim_fence;
+use crate::pre_commit_semantic::evaluate_schema_diff;
+use crate::pre_commit_semantic::run_claim_fence;
+use crate::pre_commit_semantic::run_commit_msg_trailer;
+use crate::pre_commit_semantic::run_impact_tests;
+use crate::pre_commit_semantic::run_schema_diff;
 use crate::pre_commit_shadow::PRE_COMMIT_REAL_REPO_ROOT_ENV;
 use crate::pre_commit_shadow::PRE_COMMIT_SHADOW_DIR_ENV;
 use crate::pre_commit_shadow::StagedShadowWorktree;
@@ -115,6 +132,18 @@ pub enum PreCommitSubcommand {
     NickelCheck(PreCommitNickelCheckArgs),
     /// Run the resident `lattice-guardd` Unix socket daemon holding compiled pre-commit workflows warm in RAM.
     Daemon(PreCommitDaemonArgs),
+    /// Print, write (`--write`), or drift-check (`--check`) the canonical Fleet Nickel Prelude for pre-commit DAGs.
+    Prelude(PreCommitPreludeArgs),
+    /// Discover git repositories and audit/sync hooks, pre-commit workflows, and live guard daemons across the fleet.
+    FleetSync(PreCommitFleetSyncArgs),
+    /// Detect breaking JSON Schema mutations in staged `*.schema.json` files against `HEAD`.
+    SchemaDiff(PreCommitSchemaDiffArgs),
+    /// Enforce active Kiln claim-scope fences against all staged files.
+    ClaimFence(PreCommitClaimFenceArgs),
+    /// Idempotently append a `Lattice-Receipt:` attestation trailer to a git commit message file.
+    CommitMsg(PreCommitCommitMsgArgs),
+    /// Analyze staged Rust diffs (`-U0`) to emit deterministic minimal `cargo test` filters.
+    ImpactTests(PreCommitImpactTestsArgs),
 }
 
 /// CLI arguments for `lattice pre-commit classify`.
@@ -390,6 +419,9 @@ struct PreCommitIncidentReport {
     run_id: u64,
     timestamp_epoch_secs: u64,
     failed_nodes: Vec<PreCommitFailedNodeJson>,
+    violations: Vec<RemediationViolation>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    mneme_bundle_path: Option<String>,
     replay_hint: String,
 }
 
@@ -643,6 +675,65 @@ async fn run_pre_commit_inner(args: &PreCommitCommandArgs) -> Result<bool, Strin
             ),
             PreCommitSubcommand::NickelCheck(sub) => run_nickel_check(sub, args.repo.as_deref(), args.json),
             PreCommitSubcommand::Daemon(sub) => run_pre_commit_daemon(sub).await,
+            PreCommitSubcommand::Prelude(sub) => {
+                let mut forwarded = sub.clone();
+                forwarded.json = forwarded.json || args.json;
+                run_pre_commit_prelude(&forwarded)
+                    .map(|code| code == 0)
+                    .map_err(|err| err.to_string())
+            }
+            PreCommitSubcommand::FleetSync(sub) => {
+                let mut forwarded = sub.clone();
+                forwarded.json = forwarded.json || args.json;
+                run_pre_commit_fleet_sync(&forwarded)
+                    .map(|code| code == 0)
+                    .map_err(|err| err.to_string())
+            }
+            PreCommitSubcommand::SchemaDiff(sub) => {
+                let mut forwarded = sub.clone();
+                if forwarded.repo.is_none() {
+                    forwarded.repo = args.repo.clone();
+                }
+                forwarded.json = forwarded.json || args.json;
+                run_schema_diff(&forwarded)
+                    .map(|code| code == 0)
+                    .map_err(|err| err.to_string())
+            }
+            PreCommitSubcommand::ClaimFence(sub) => {
+                let mut forwarded = sub.clone();
+                if forwarded.repo.is_none() {
+                    forwarded.repo = args.repo.clone();
+                }
+                forwarded.json = forwarded.json || args.json;
+                run_claim_fence(&forwarded)
+                    .map(|code| code == 0)
+                    .map_err(|err| err.to_string())
+            }
+            PreCommitSubcommand::CommitMsg(sub) => {
+                let mut forwarded = sub.clone();
+                if forwarded.repo.is_none() {
+                    forwarded.repo = args.repo.clone();
+                }
+                if forwarded.cache_dir.is_none() {
+                    forwarded.cache_dir = args.cache_dir.clone();
+                }
+                if forwarded.shared_cas.is_none() && !args.no_shared_cas {
+                    forwarded.shared_cas = resolve_shared_cas_dir(args.shared_cas.as_deref(), false, None);
+                }
+                run_commit_msg_trailer(&forwarded)
+                    .map(|code| code == 0)
+                    .map_err(|err| err.to_string())
+            }
+            PreCommitSubcommand::ImpactTests(sub) => {
+                let mut forwarded = sub.clone();
+                if forwarded.repo.is_none() {
+                    forwarded.repo = args.repo.clone();
+                }
+                forwarded.json = forwarded.json || args.json;
+                run_impact_tests(&forwarded)
+                    .map(|code| code == 0)
+                    .map_err(|err| err.to_string())
+            }
         };
     }
 
@@ -965,6 +1056,7 @@ async fn run_pre_commit_pass(ctx: &PreCommitExecContext<'_>) -> Result<PreCommit
                     workflow_revision: String::new(),
                     run_id: 0,
                     failed_nodes,
+                    violations: Vec::new(),
                     replay_hint: "lattice pre-commit --no-run-workflow --json".to_owned(),
                 },
             );
@@ -1701,11 +1793,12 @@ struct FailureIncidentInput {
     workflow_revision: String,
     run_id: u64,
     failed_nodes: Vec<PreCommitFailedNodeJson>,
+    violations: Vec<RemediationViolation>,
     replay_hint: String,
 }
 
 fn write_failure_incident(cache_dir: &Path, input: FailureIncidentInput) -> Result<PathBuf, String> {
-    let scrubbed_nodes = input
+    let scrubbed_nodes: Vec<PreCommitFailedNodeJson> = input
         .failed_nodes
         .into_iter()
         .map(|node| PreCommitFailedNodeJson {
@@ -1714,8 +1807,16 @@ fn write_failure_incident(cache_dir: &Path, input: FailureIncidentInput) -> Resu
             error: scrub_secret_markers(&node.error),
         })
         .collect();
+    let violations = if input.violations.is_empty() {
+        scrubbed_nodes
+            .iter()
+            .flat_map(|node| parse_node_violations(&node.label, "", "", &node.error, scrub_secret_markers))
+            .collect()
+    } else {
+        input.violations
+    };
     let incident_path = cache_dir.join("incidents").join("last-failure.json");
-    let incident = PreCommitIncidentReport {
+    let mut incident = PreCommitIncidentReport {
         schema: PRE_COMMIT_INCIDENT_SCHEMA,
         tree_oid: input.tree_oid,
         staged_key: input.staged_key,
@@ -1725,8 +1826,15 @@ fn write_failure_incident(cache_dir: &Path, input: FailureIncidentInput) -> Resu
         run_id: input.run_id,
         timestamp_epoch_secs: current_epoch_secs(),
         failed_nodes: scrubbed_nodes,
+        violations,
+        mneme_bundle_path: None,
         replay_hint: input.replay_hint,
     };
+    if let Ok(incident_json) = serde_json::to_value(&incident)
+        && let Ok(bundle_path) = write_mneme_lab_bundle(cache_dir, &incident_json)
+    {
+        incident.mneme_bundle_path = Some(bundle_path.display().to_string());
+    }
     write_json_atomic_with_mode(&incident_path, &incident, Some(0o600))?;
     Ok(incident_path)
 }
@@ -1889,6 +1997,7 @@ async fn execute_pre_commit_workflow(
                             label: format!("step2-load:{rel_display}"),
                             error: error.clone(),
                         }],
+                        violations: Vec::new(),
                         replay_hint,
                     },
                 );
@@ -1933,6 +2042,7 @@ async fn execute_pre_commit_workflow(
                     label: format!("step2-static:{rel_display}"),
                     error: msg.clone(),
                 }],
+                violations: Vec::new(),
                 replay_hint,
             },
         );
@@ -2031,7 +2141,7 @@ async fn execute_pre_commit_workflow(
     };
 
     let outcome = executor.run_authorized_until_approval(&workflow, &cache, &authority).await;
-    let _failed_shell_outputs = executor.take_failed_shell_outputs();
+    let failed_shell_outputs = executor.take_failed_shell_outputs();
     drop(shadow_guard);
 
     let mut nodes_completed = 0usize;
@@ -2173,6 +2283,20 @@ async fn execute_pre_commit_workflow(
         receipt_path_str = Some(receipt_path.display().to_string());
     } else {
         remove_stale_receipt(&cache_dir, &staged_identity.tree_oid);
+        let mut parsed_violations = Vec::new();
+        for failed in &failed_nodes {
+            let (stdout, stderr) = failed_shell_outputs
+                .get(&NodeId(failed.node_id))
+                .map(|(out, err)| (out.as_str(), err.as_str()))
+                .unwrap_or(("", ""));
+            parsed_violations.extend(parse_node_violations(
+                &failed.label,
+                stdout,
+                stderr,
+                &failed.error,
+                scrub_secret_markers,
+            ));
+        }
         let incident_path = write_failure_incident(
             &cache_dir,
             FailureIncidentInput {
@@ -2183,6 +2307,7 @@ async fn execute_pre_commit_workflow(
                 workflow_revision: raw_workflow_revision,
                 run_id: run_id.0,
                 failed_nodes: failed_nodes.clone(),
+                violations: parsed_violations,
                 replay_hint,
             },
         )?;
@@ -2380,6 +2505,106 @@ enum BuiltinPreCommitSubcommand {
     Classify(PreCommitClassifyArgs),
     Hygiene(PreCommitHygieneArgs),
     NickelCheck(PreCommitNickelCheckArgs),
+    SchemaDiff(PreCommitSchemaDiffArgs),
+    ClaimFence(PreCommitClaimFenceArgs),
+}
+
+fn execute_schema_diff_captured(
+    args: &PreCommitSchemaDiffArgs,
+    fallback_repo: Option<&Path>,
+) -> Result<CapturedBuiltinOutput, String> {
+    let mut effective = args.clone();
+    if effective.repo.is_none() {
+        effective.repo = fallback_repo.map(Path::to_path_buf);
+    }
+    let report = evaluate_schema_diff(&effective).map_err(|err| err.to_string())?;
+    let failed = report.breaking_count > 0 && !effective.allow_breaking;
+    let mut stdout = String::new();
+    let mut stderr = String::new();
+    if effective.json {
+        let text = serde_json::to_string_pretty(&report)
+            .map_err(|error| format!("failed to serialize schema-diff JSON: {error}"))?;
+        stdout.push_str(&text);
+        stdout.push('\n');
+    } else if failed {
+        use std::fmt::Write as _;
+        for change in report.changes.iter().filter(|c| c.breaking) {
+            let _ = writeln!(
+                stderr,
+                "lattice pre-commit schema-diff [FAIL] {} {} [{}]: {}",
+                change.file, change.pointer, change.kind, change.detail
+            );
+        }
+    } else {
+        use std::fmt::Write as _;
+        let _ = writeln!(
+            stdout,
+            "lattice pre-commit schema-diff: {} ({} file(s), {} breaking, {} non-breaking)",
+            report.status.to_uppercase(),
+            report.checked_files.len(),
+            report.breaking_count,
+            report.non_breaking_count
+        );
+    }
+    Ok(CapturedBuiltinOutput {
+        stdout,
+        stderr,
+        exit_code: if failed { 1 } else { 0 },
+    })
+}
+
+fn execute_claim_fence_captured(
+    args: &PreCommitClaimFenceArgs,
+    fallback_repo: Option<&Path>,
+    env: &HashMap<String, String>,
+) -> Result<CapturedBuiltinOutput, String> {
+    let mut effective = args.clone();
+    if effective.repo.is_none() {
+        effective.repo = fallback_repo.map(Path::to_path_buf);
+    }
+    if effective.session.is_none() {
+        effective.session = env
+            .get("KILN_SESSION_ID")
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
+    }
+    if effective.scopes.is_empty()
+        && let Some(raw_scopes) = env.get("KILN_CLAIM_SCOPES").filter(|s| !s.trim().is_empty())
+    {
+        effective.scopes.push(raw_scopes.clone());
+    }
+    let report = evaluate_claim_fence(&effective).map_err(|err| err.to_string())?;
+    let mut stdout = String::new();
+    let mut stderr = String::new();
+    if effective.json {
+        let text = serde_json::to_string_pretty(&report)
+            .map_err(|error| format!("failed to serialize claim-fence JSON: {error}"))?;
+        stdout.push_str(&text);
+        stdout.push('\n');
+    } else if !report.active {
+        stdout.push_str("lattice pre-commit claim-fence: INACTIVE (no scopes or KILN_SESSION_ID set)\n");
+    } else if report.passed {
+        use std::fmt::Write as _;
+        let _ = writeln!(
+            stdout,
+            "lattice pre-commit claim-fence: PASS ({} staged file(s) inside {} scope(s))",
+            report.staged_count,
+            report.scopes.len()
+        );
+    } else {
+        use std::fmt::Write as _;
+        for path in &report.outside_fence {
+            let _ = writeln!(
+                stderr,
+                "lattice pre-commit claim-fence [FAIL]: staged file outside claimed fence: {path}"
+            );
+        }
+    }
+    Ok(CapturedBuiltinOutput {
+        stdout,
+        stderr,
+        exit_code: if report.passed { 0 } else { 1 },
+    })
 }
 
 fn execute_builtin_pre_commit_in_process(
@@ -2406,6 +2631,11 @@ fn execute_builtin_pre_commit_in_process(
         .filter(|s| !s.is_empty())
         .map(Path::new)
         .or_else(|| env.get(PRE_COMMIT_REPO_ENV).map(|s| Path::new(s.as_str())));
+    let real_repo_fallback = env
+        .get(PRE_COMMIT_REAL_REPO_ROOT_ENV)
+        .filter(|s| !s.is_empty())
+        .map(|s| Path::new(s.as_str()))
+        .or(fallback_repo);
 
     let result = match parsed.subcommand {
         BuiltinPreCommitSubcommand::Classify(sub) => execute_classify_captured(&sub, fallback_repo, &git_env),
@@ -2413,6 +2643,8 @@ fn execute_builtin_pre_commit_in_process(
         BuiltinPreCommitSubcommand::NickelCheck(sub) => {
             execute_nickel_check_captured(&sub, fallback_repo, false, &git_env)
         }
+        BuiltinPreCommitSubcommand::SchemaDiff(sub) => execute_schema_diff_captured(&sub, real_repo_fallback),
+        BuiltinPreCommitSubcommand::ClaimFence(sub) => execute_claim_fence_captured(&sub, real_repo_fallback, env),
     };
 
     Some(match result {
@@ -3984,7 +4216,10 @@ fn is_helper_module_path(rel_path: &str) -> bool {
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("");
-    matches!(file_name, "shared.ncl" | "common.ncl" | "lib.ncl" | "helpers.ncl")
+    matches!(
+        file_name,
+        "shared.ncl" | "common.ncl" | "lib.ncl" | "helpers.ncl" | "prelude.ncl" | "pre-commit-prelude.ncl"
+    )
         || rel_path.contains("/lib/")
         || rel_path.contains("/contracts/")
 }

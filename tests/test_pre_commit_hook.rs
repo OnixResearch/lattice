@@ -2569,3 +2569,159 @@ fn pre_commit_shared_cas_reuses_node_outputs_and_receipts_across_worktrees() {
     let json_c: serde_json::Value = serde_json::from_slice(&verify_c.stdout).expect("parse verify-c json");
     assert_eq!(json_c["verified"], true);
 }
+
+#[test]
+fn pre_commit_v4_cli_subcommands_and_structured_remediation_incident_with_mneme_bundle() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let repo = temp.path().join("repo");
+    fs::create_dir_all(repo.join("workflows")).expect("mkdir workflows");
+    fs::create_dir_all(repo.join("src")).expect("mkdir src");
+    git(&repo, &["init", "-q"]);
+
+    // 1. Verify `lattice pre-commit prelude --write` & `--check` work end-to-end.
+    let prelude_path = repo.join("workflows/pre-commit-prelude.ncl");
+    let write_out = lattice_cmd()
+        .args(["pre-commit", "prelude", "--write"])
+        .arg(&prelude_path)
+        .arg("--json")
+        .output()
+        .expect("run prelude --write");
+    assert!(
+        write_out.status.success(),
+        "prelude --write failed: {}",
+        String::from_utf8_lossy(&write_out.stderr)
+    );
+    let check_out = lattice_cmd()
+        .args(["pre-commit", "prelude", "--check"])
+        .arg(&prelude_path)
+        .arg("--json")
+        .output()
+        .expect("run prelude --check");
+    assert!(
+        check_out.status.success(),
+        "prelude --check failed: {}",
+        String::from_utf8_lossy(&check_out.stderr)
+    );
+
+    // 2. Verify `fleet-sync` (audit -> drift, then `--apply` -> ready), `impact-tests` CLI wiring.
+    let fleet_audit = lattice_cmd()
+        .args(["pre-commit", "fleet-sync", "--root"])
+        .arg(temp.path())
+        .arg("--json")
+        .output()
+        .expect("run fleet-sync audit");
+    assert!(!fleet_audit.status.success(), "fresh repo without hooks should report drift");
+    let fleet_audit_json: serde_json::Value =
+        serde_json::from_slice(&fleet_audit.stdout).expect("fleet audit json");
+    assert_eq!(fleet_audit_json["schema"], "lattice.pre-commit-fleet-sync.v1");
+    assert_eq!(fleet_audit_json["drifted_count"], 1);
+
+    let fleet_apply = lattice_cmd()
+        .args(["pre-commit", "fleet-sync", "--root"])
+        .arg(temp.path())
+        .args(["--apply", "--json"])
+        .output()
+        .expect("run fleet-sync --apply");
+    assert!(
+        fleet_apply.status.success(),
+        "fleet-sync --apply failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&fleet_apply.stdout),
+        String::from_utf8_lossy(&fleet_apply.stderr),
+    );
+    let fleet_json: serde_json::Value = serde_json::from_slice(&fleet_apply.stdout).expect("fleet apply json");
+    assert_eq!(fleet_json["schema"], "lattice.pre-commit-fleet-sync.v1");
+    assert_eq!(fleet_json["drifted_count"], 0);
+
+    let impact_out = lattice_cmd()
+        .args(["pre-commit", "impact-tests", "--repo"])
+        .arg(&repo)
+        .arg("--json")
+        .output()
+        .expect("run impact-tests");
+    assert!(impact_out.status.success(), "impact-tests failed");
+    let impact_json: serde_json::Value = serde_json::from_slice(&impact_out.stdout).expect("impact json");
+    assert_eq!(impact_json["schema"], "lattice.pre-commit-impact-tests.v1");
+
+    // 3. Trigger a failing hygiene node in Step 2 DAG -> verify `incidents/last-failure.json`
+    //    contains structured `violations[]` (with secrets scrubbed) + `mneme_bundle_path`!
+    let failing_wf = r#"{
+  meta = {
+    name = "v4-remediation-incident-test",
+    description = "Verify structured remediation violations and Mneme bundle export on failure",
+    created = "2026-12-28T00:00:00Z",
+    modified = "2026-12-28T00:00:00Z",
+  },
+  nodes = [
+    {
+      id = 1,
+      label = "hygiene-shield",
+      x = 0,
+      y = 0,
+      input_ports = [],
+      output_ports = [
+        { id = 11, label = "stdout", type_tag = "string" },
+        { id = 12, label = "stderr", type_tag = "string" },
+        { id = 13, label = "exit", type_tag = "exitcode" },
+      ],
+    },
+  ],
+  edges = [],
+  configs = [
+    {
+      node_id = 1,
+      kind = "shell",
+      command = "lattice pre-commit hygiene --ban-secrets --json",
+      cwd = [],
+      env = [],
+      secret_env = [],
+      http_method = "",
+      url = "",
+      headers = [],
+      body = [],
+      file_operation = "",
+      file_path = "",
+      file_content = [],
+      overwrite = false,
+      allowed_roots = [],
+      timeout_secs = 30,
+      pipe_stdin = false,
+    },
+  ],
+}
+"#;
+    let fake_aws = concat!("AK", "IA0123456789ABCDEF");
+    fs::write(repo.join("src/leak.txt"), format!("token = {fake_aws}\n")).expect("write leak");
+    fs::write(repo.join("workflows/pre-commit.ncl"), failing_wf).expect("write failing wf");
+    git(&repo, &["add", "src/leak.txt", "workflows/pre-commit.ncl"]);
+
+    let fail_run = lattice_cmd()
+        .args(["pre-commit", "--repo"])
+        .arg(&repo)
+        .arg("--json")
+        .output()
+        .expect("run failing pre-commit");
+    assert!(!fail_run.status.success(), "leaked AWS key must fail pre-commit");
+    let fail_json: serde_json::Value = serde_json::from_slice(&fail_run.stdout).expect("parse fail json");
+    let incident_path = fail_json["workflow_run"]["incident_path"]
+        .as_str()
+        .expect("incident_path must be emitted");
+    let incident_raw = fs::read_to_string(incident_path).expect("read incident");
+    assert!(
+        !incident_raw.contains(fake_aws),
+        "incident must never contain raw secret: {incident_raw}"
+    );
+    let incident: serde_json::Value = serde_json::from_str(&incident_raw).expect("parse incident");
+    let violations = incident["violations"].as_array().expect("violations array");
+    assert!(!violations.is_empty(), "incident must include parsed violations[]: {incident}");
+    assert_eq!(violations[0]["rule"], "ban-secrets");
+    assert_eq!(violations[0]["file"], "src/leak.txt");
+    assert_eq!(violations[0]["line"], 1);
+
+    let bundle_path = incident["mneme_bundle_path"]
+        .as_str()
+        .expect("mneme_bundle_path must be written on failure");
+    let bundle_raw = fs::read_to_string(bundle_path).expect("read mneme bundle");
+    let bundle: serde_json::Value = serde_json::from_str(&bundle_raw).expect("parse mneme bundle");
+    assert_eq!(bundle["schema"], "mneme.lab-run.v1");
+    assert!(!bundle_raw.contains(fake_aws), "mneme bundle must never leak secret");
+}
