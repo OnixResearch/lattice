@@ -1947,12 +1947,44 @@ impl Executor {
                     && matches!(effect, EffectExecution::Product(_) | EffectExecution::Compatibility)
                     && let Some(hook) = self.in_process_shell_hook.as_ref().map(std::sync::Arc::clone)
                 {
+                    if self.cancellation_requested() {
+                        self.cancellation_observed
+                            .store(true, std::sync::atomic::Ordering::Release);
+                        return Err("shell command cancelled".to_owned());
+                    }
                     let cmd = resolved_command.value.clone();
                     let cwd_arg = resolved_cwd_value.clone();
                     let env_arg = resolved_env.clone();
-                    tokio::task::spawn_blocking(move || hook(&cmd, cwd_arg.as_deref(), &env_arg))
-                        .await
-                        .map_err(|_| PROCESS_TASK_FAILURE_DIAGNOSTIC.to_owned())?
+                    let mut join =
+                        tokio::task::spawn_blocking(move || hook(&cmd, cwd_arg.as_deref(), &env_arg));
+                    let has_timeout = *timeout_secs > 0;
+                    let timeout_sleep = tokio::time::sleep(std::time::Duration::from_secs(
+                        (*timeout_secs).max(1),
+                    ));
+                    tokio::pin!(timeout_sleep);
+                    let mut cancel_poll =
+                        tokio::time::interval(std::time::Duration::from_millis(25));
+                    cancel_poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+                    loop {
+                        tokio::select! {
+                            res = &mut join => {
+                                break res.map_err(|_| PROCESS_TASK_FAILURE_DIAGNOSTIC.to_owned())?;
+                            }
+                            () = &mut timeout_sleep, if has_timeout => {
+                                join.abort();
+                                return Err(format!("shell command timed out after {}s", *timeout_secs));
+                            }
+                            _ = cancel_poll.tick() => {
+                                if self.cancellation_requested() {
+                                    join.abort();
+                                    self.cancellation_observed
+                                        .store(true, std::sync::atomic::Ordering::Release);
+                                    return Err("shell command cancelled".to_owned());
+                                }
+                            }
+                        }
+                    }
                 } else {
                     None
                 };

@@ -2,15 +2,16 @@
 //!
 //! Materializes and incrementally syncs a persistent, lock-protected shadow worktree at
 //! `<git-dir>/lattice-precommit-worktree` matching the exact staged index tree `T`
-//! (`git write-tree`). Unstaged edits in the developer's working tree never enter the
-//! shadow directory, so nodes executed in the shadow worktree verify the exact staged tree
-//! cleanly (`node_is_dirty = false`, `worktree_clean = true`).
+//! (`git write-tree`). Metadata markers (`lattice-precommit-worktree.oid` and
+//! `lattice-precommit-worktree.manifest`) live as sibling files in `<git-dir>` outside the
+//! shadow directory so `git status --porcelain` inside the shadow worktree is 100% clean.
 
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::fs;
 use std::fs::File;
 use std::fs::OpenOptions;
+use std::io::Read as _;
 use std::io::Write as _;
 use std::path::Component;
 use std::path::Path;
@@ -31,8 +32,19 @@ pub const PRE_COMMIT_SHADOW_DIR_ENV: &str = "LATTICE_SHADOW_WORKTREE_DIR";
 
 const SHADOW_DIR_NAME: &str = "lattice-precommit-worktree";
 const SHADOW_LOCK_NAME: &str = "lattice-precommit-worktree.lock";
-const SHADOW_TREE_OID_FILE: &str = ".lattice-shadow-tree-oid";
-const SHADOW_MANIFEST_FILE: &str = ".lattice-shadow-manifest";
+const SHADOW_TREE_OID_NAME: &str = "lattice-precommit-worktree.oid";
+const SHADOW_MANIFEST_NAME: &str = "lattice-precommit-worktree.manifest";
+const LEGACY_SHADOW_TREE_OID_FILE: &str = ".lattice-shadow-tree-oid";
+const LEGACY_SHADOW_MANIFEST_FILE: &str = ".lattice-shadow-manifest";
+
+const GIT_ENV_KEYS: [&str; 6] = [
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_INDEX_FILE",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_COMMON_DIR",
+];
 
 /// Persistent, lock-guarded shadow worktree synchronized to an exact staged git tree OID.
 pub struct StagedShadowWorktree {
@@ -58,6 +70,8 @@ impl StagedShadowWorktree {
         let git_index_file = resolve_git_index_file(repo_root, git_env)?;
         let shadow_dir = resolve_git_path(repo_root, git_env, SHADOW_DIR_NAME)?;
         let lock_path = resolve_git_path(repo_root, git_env, SHADOW_LOCK_NAME)?;
+        let oid_marker_path = resolve_git_path(repo_root, git_env, SHADOW_TREE_OID_NAME)?;
+        let manifest_path = resolve_git_path(repo_root, git_env, SHADOW_MANIFEST_NAME)?;
 
         if let Some(parent) = lock_path.parent() {
             fs::create_dir_all(parent).map_err(|error| {
@@ -79,43 +93,84 @@ impl StagedShadowWorktree {
             format!("failed to create shadow worktree dir {}: {error}", shadow_dir.display())
         })?;
 
-        let oid_marker_path = shadow_dir.join(SHADOW_TREE_OID_FILE);
-        let manifest_path = shadow_dir.join(SHADOW_MANIFEST_FILE);
+        // Clean up legacy in-worktree metadata files from pre-hardening runs so `git status` is clean.
+        let _ = fs::remove_file(shadow_dir.join(LEGACY_SHADOW_TREE_OID_FILE));
+        let _ = fs::remove_file(shadow_dir.join(LEGACY_SHADOW_MANIFEST_FILE));
 
-        // Fast path: shadow directory already matches exact staged `tree_oid`.
-        if let Ok(existing_oid) = fs::read_to_string(&oid_marker_path)
+        let marker_existed = oid_marker_path.is_file();
+
+        // Fast path: shadow directory claims to match exact staged `tree_oid`.
+        // Always clean untracked files (preserving `target/`) and verify no tracked files were
+        // mutated in-place before reusing!
+        if marker_existed
+            && let Ok(existing_oid) = fs::read_to_string(&oid_marker_path)
             && existing_oid.trim() == tree_oid
             && manifest_path.is_file()
         {
+            clean_shadow_untracked(&shadow_dir, &git_dir, &git_index_file, git_env)?;
+            let mutated = list_mutated_tracked_paths(&shadow_dir, &git_dir, &git_index_file, git_env)?;
+            if mutated.is_empty() {
+                return Ok(Self {
+                    shadow_dir,
+                    git_dir,
+                    git_index_file,
+                    tree_oid: tree_oid.to_owned(),
+                    reused: true,
+                    _lock_file: lock_file,
+                });
+            }
+            // Repair in-place mutated tracked files before reuse.
+            let _ = fs::remove_file(&oid_marker_path);
+            let mut repair_paths: Vec<&str> = Vec::with_capacity(mutated.len());
+            for rel in &mutated {
+                if is_safe_shadow_rel_path(rel) {
+                    remove_existing_path_if_present(&shadow_dir.join(rel))?;
+                    repair_paths.push(rel.as_str());
+                }
+            }
+            if !repair_paths.is_empty() {
+                checkout_index_paths(repo_root, git_env, &shadow_dir, &repair_paths)?;
+            }
+            write_text_atomic(&oid_marker_path, &format!("{tree_oid}\n"))?;
             return Ok(Self {
                 shadow_dir,
                 git_dir,
                 git_index_file,
                 tree_oid: tree_oid.to_owned(),
-                reused: true,
+                reused: false,
                 _lock_file: lock_file,
             });
         }
 
-        // Remove stale marker before mutating so an interrupted sync never masquerades as valid.
-        let _ = fs::remove_file(&oid_marker_path);
+        // Crash recovery: ONLY trust `previous_manifest` if `oid_marker` existed BEFORE deleting it;
+        // otherwise a prior sync was interrupted mid-flight so force a clean wipe (preserving `target/`)
+        // and full checkout.
+        let previous_manifest = if marker_existed {
+            let _ = fs::remove_file(&oid_marker_path);
+            read_manifest(&manifest_path)
+        } else {
+            None
+        };
 
         let staged_entries = list_staged_index_entries(repo_root, git_env)?;
-        let previous_manifest = read_manifest(&manifest_path);
 
-        // 1. Prune tracked files removed from the staged index.
+        // 1. Prune tracked files removed from the staged index, or wipe on missing/untrusted manifest.
+        let mut mutated_set: BTreeSet<String> = BTreeSet::new();
         if let Some(prev) = &previous_manifest {
             for old_path in prev.keys() {
                 if !staged_entries.contains_key(old_path) {
                     prune_shadow_file(&shadow_dir, old_path)?;
                 }
             }
+            clean_shadow_untracked(&shadow_dir, &git_dir, &git_index_file, git_env)?;
+            for rel in list_mutated_tracked_paths(&shadow_dir, &git_dir, &git_index_file, git_env)? {
+                mutated_set.insert(rel);
+            }
         } else {
-            // No prior manifest: wipe existing shadow entries except `target` and `.lattice-shadow-*`.
             clean_untracked_shadow_root(&shadow_dir)?;
         }
 
-        // 2. Determine which paths need checkout (new, changed mode/oid, or missing on disk).
+        // 2. Determine which paths need checkout (new, changed mode/oid, missing, or mutated in-place).
         let mut to_checkout: Vec<&str> = Vec::new();
         for (rel_path, entry) in &staged_entries {
             if !is_safe_shadow_rel_path(rel_path) {
@@ -126,9 +181,9 @@ impl StagedShadowWorktree {
                 .as_ref()
                 .and_then(|prev| prev.get(rel_path))
                 .is_some_and(|old_entry| old_entry == entry)
+                && !mutated_set.contains(rel_path)
                 && fs::symlink_metadata(&target_path).is_ok();
             if !unchanged {
-                // Remove existing conflicting entry (e.g. symlink/file/dir type change) before checkout.
                 remove_existing_path_if_present(&target_path)?;
                 to_checkout.push(rel_path.as_str());
             }
@@ -139,7 +194,7 @@ impl StagedShadowWorktree {
             checkout_index_paths(repo_root, git_env, &shadow_dir, &to_checkout)?;
         }
 
-        // 4. Persist manifest and tree OID marker atomically.
+        // 4. Persist manifest and tree OID marker atomically outside `shadow_dir`.
         write_manifest_atomic(&manifest_path, &staged_entries)?;
         write_text_atomic(&oid_marker_path, &format!("{tree_oid}\n"))?;
 
@@ -221,9 +276,82 @@ struct StageIndexEntry {
 }
 
 fn apply_git_env(cmd: &mut Command, git_env: &BTreeMap<String, String>) {
+    for key in GIT_ENV_KEYS {
+        cmd.env_remove(key);
+    }
     for (k, v) in git_env {
         cmd.env(k, v);
     }
+}
+
+fn apply_shadow_worktree_git_env(
+    cmd: &mut Command,
+    git_dir: &Path,
+    git_index_file: &Path,
+    shadow_dir: &Path,
+    git_env: &BTreeMap<String, String>,
+) {
+    apply_git_env(cmd, git_env);
+    cmd.env("GIT_DIR", git_dir)
+        .env("GIT_INDEX_FILE", git_index_file)
+        .env("GIT_WORK_TREE", shadow_dir)
+        .env("GIT_OPTIONAL_LOCKS", "0");
+}
+
+fn clean_shadow_untracked(
+    shadow_dir: &Path,
+    git_dir: &Path,
+    git_index_file: &Path,
+    git_env: &BTreeMap<String, String>,
+) -> Result<(), String> {
+    let mut cmd = Command::new("git");
+    cmd.arg("-C")
+        .arg(shadow_dir)
+        .args(["clean", "-fdx", "-e", "/target"]);
+    apply_shadow_worktree_git_env(&mut cmd, git_dir, git_index_file, shadow_dir, git_env);
+    let out = cmd
+        .output()
+        .map_err(|error| format!("failed to clean untracked shadow files: {error}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "git clean -fdx in shadow worktree failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    Ok(())
+}
+
+fn list_mutated_tracked_paths(
+    shadow_dir: &Path,
+    git_dir: &Path,
+    git_index_file: &Path,
+    git_env: &BTreeMap<String, String>,
+) -> Result<Vec<String>, String> {
+    let mut cmd = Command::new("git");
+    cmd.args(["-c", "core.quotePath=false", "-c", "diff.renames=false"])
+        .arg("-C")
+        .arg(shadow_dir)
+        .args(["diff", "--no-ext-diff", "--no-renames", "--name-only", "-z"]);
+    apply_shadow_worktree_git_env(&mut cmd, git_dir, git_index_file, shadow_dir, git_env);
+    let out = cmd
+        .output()
+        .map_err(|error| format!("failed to check shadow worktree mutations: {error}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "git diff in shadow worktree failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    let mut paths = Vec::new();
+    for raw in out.stdout.split(|&b| b == 0) {
+        if raw.is_empty() {
+            continue;
+        }
+        let path = std::str::from_utf8(raw)
+            .map_err(|_| "shadow worktree git diff returned non-UTF-8 path".to_owned())?;
+        paths.push(path.to_owned());
+    }
+    Ok(paths)
 }
 
 fn resolve_git_path(
@@ -276,10 +404,6 @@ fn resolve_git_index_file(
 ) -> Result<PathBuf, String> {
     if let Some(explicit) = git_env.get("GIT_INDEX_FILE").filter(|v| !v.is_empty()) {
         let path = PathBuf::from(explicit);
-        return Ok(if path.is_absolute() { path } else { repo_root.join(path) });
-    }
-    if let Some(env_val) = std::env::var_os("GIT_INDEX_FILE").filter(|v| !v.is_empty()) {
-        let path = PathBuf::from(env_val);
         return Ok(if path.is_absolute() { path } else { repo_root.join(path) });
     }
     resolve_git_path(repo_root, git_env, "index")
@@ -341,11 +465,7 @@ fn parse_ls_files_stage_z(bytes: &[u8]) -> Result<BTreeMap<String, StageIndexEnt
 }
 
 fn is_safe_shadow_rel_path(rel_path: &str) -> bool {
-    if rel_path.is_empty()
-        || rel_path.starts_with(".lattice-shadow-")
-        || rel_path == "target"
-        || rel_path.starts_with("target/")
-    {
+    if rel_path.is_empty() || rel_path == "target" || rel_path.starts_with("target/") {
         return false;
     }
     let path = Path::new(rel_path);
@@ -399,8 +519,7 @@ fn clean_untracked_shadow_root(shadow_dir: &Path) -> Result<(), String> {
         let entry = entry_res
             .map_err(|error| format!("failed to read entry in {}: {error}", shadow_dir.display()))?;
         let name = entry.file_name();
-        let name_str = name.to_string_lossy();
-        if name_str == "target" || name_str.starts_with(".lattice-shadow-") {
+        if name == "target" {
             continue;
         }
         remove_existing_path_if_present(&entry.path())?;
@@ -434,9 +553,20 @@ fn checkout_index_paths(
     let mut child = cmd
         .spawn()
         .map_err(|error| format!("failed to spawn git checkout-index for shadow worktree: {error}"))?;
-    if let Some(mut stdin) = child.stdin.take() {
-        // Ensure parent directories are clean if a former file became a directory prefix.
+
+    // Drain stderr concurrently on a reader thread while streaming paths into stdin so large
+    // batches (>64 KiB pipe buffer) can never deadlock.
+    let stderr_handle = child.stderr.take().map(|mut stderr_pipe| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = stderr_pipe.read_to_end(&mut buf);
+            buf
+        })
+    });
+
+    let write_res: Result<(), String> = if let Some(mut stdin) = child.stdin.take() {
         let mut parent_dirs: BTreeSet<&Path> = BTreeSet::new();
+        let mut res = Ok(());
         for rel in paths {
             let mut p = Path::new(rel).parent();
             while let Some(dir) = p {
@@ -451,19 +581,31 @@ fn checkout_index_paths(
                 }
                 p = dir.parent();
             }
-            stdin
+            if let Err(error) = stdin
                 .write_all(rel.as_bytes())
                 .and_then(|()| stdin.write_all(&[0]))
-                .map_err(|error| format!("failed to stream paths to git checkout-index: {error}"))?;
+            {
+                res = Err(format!("failed to stream paths to git checkout-index: {error}"));
+                break;
+            }
         }
-    }
-    let out = child
-        .wait_with_output()
+        res
+    } else {
+        Ok(())
+    };
+
+    let status = child
+        .wait()
         .map_err(|error| format!("failed to wait for git checkout-index: {error}"))?;
-    if !out.status.success() {
+    let stderr_bytes = stderr_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+
+    write_res?;
+    if !status.success() {
         return Err(format!(
             "git checkout-index for shadow worktree failed: {}",
-            String::from_utf8_lossy(&out.stderr).trim()
+            String::from_utf8_lossy(&stderr_bytes).trim()
         ));
     }
     Ok(())
@@ -534,16 +676,7 @@ mod tests {
 
     fn git(repo: &Path, args: &[&str]) -> String {
         let mut cmd = Command::new("git");
-        for key in [
-            "GIT_DIR",
-            "GIT_WORK_TREE",
-            "GIT_INDEX_FILE",
-            "GIT_COMMON_DIR",
-            "GIT_OBJECT_DIRECTORY",
-            "GIT_ALTERNATE_OBJECT_DIRECTORIES",
-        ] {
-            cmd.env_remove(key);
-        }
+        apply_git_env(&mut cmd, &BTreeMap::new());
         let out = cmd
             .arg("-C")
             .arg(repo)
@@ -580,10 +713,37 @@ mod tests {
         let tree_oid_1 = git(repo, &["write-tree"]);
         let empty_env = BTreeMap::new();
 
-        // 1. Initial sync materializes staged content only.
+        // 1. Initial sync materializes staged content only and keeps metadata OUTSIDE shadow_dir.
         {
             let shadow = StagedShadowWorktree::sync(repo, &tree_oid_1, &empty_env).expect("initial sync");
             assert!(!shadow.reused(), "first sync should checkout");
+            assert!(!shadow.shadow_dir().join(LEGACY_SHADOW_TREE_OID_FILE).exists());
+            assert!(!shadow.shadow_dir().join(LEGACY_SHADOW_MANIFEST_FILE).exists());
+            assert!(shadow.git_dir().join(SHADOW_TREE_OID_NAME).is_file());
+            assert!(shadow.git_dir().join(SHADOW_MANIFEST_NAME).is_file());
+
+            // `git status --porcelain` inside shadow must show zero untracked/modified files.
+            let mut status_cmd = Command::new("git");
+            apply_shadow_worktree_git_env(
+                &mut status_cmd,
+                shadow.git_dir(),
+                shadow.git_index_file(),
+                shadow.shadow_dir(),
+                &empty_env,
+            );
+            let status_out = status_cmd
+                .arg("-C")
+                .arg(shadow.shadow_dir())
+                .args(["status", "--porcelain"])
+                .output()
+                .expect("git status in shadow");
+            assert!(status_out.status.success());
+            let status_text = String::from_utf8_lossy(&status_out.stdout);
+            assert!(
+                !status_text.contains(".lattice-shadow"),
+                "shadow worktree must not contain metadata markers: {status_text}"
+            );
+
             assert_eq!(
                 fs::read_to_string(shadow.shadow_dir().join("src/lib.rs")).expect("read shadow lib"),
                 "pub fn ok() -> i32 { 42 }\n"
@@ -598,6 +758,7 @@ mod tests {
         {
             let shadow = StagedShadowWorktree::sync(repo, &tree_oid_1, &empty_env).expect("fast sync");
             assert!(shadow.reused(), "same tree_oid must hit fast path");
+            assert!(shadow.shadow_dir().join("target/keep.txt").is_file());
         }
 
         // 3. Delete src/old.rs from staged index, update src/lib.rs, re-sync -> prunes old.rs and preserves target/.
@@ -630,6 +791,57 @@ mod tests {
             fs::read_to_string(repo.join("src/lib.rs")).expect("read worktree"),
             "STILL BROKEN UNSTAGED"
         );
+    }
+
+    #[test]
+    fn shadow_worktree_cleans_untracked_repairs_mutations_and_recovers_from_missing_oid_marker() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let repo = temp.path();
+        git(repo, &["init", "-q"]);
+
+        fs::create_dir_all(repo.join("src")).unwrap();
+        fs::write(repo.join("src/lib.rs"), "pub fn clean() -> i32 { 1 }\n").unwrap();
+        git(repo, &["add", "src/lib.rs"]);
+        let tree_oid = git(repo, &["write-tree"]);
+        let empty_env = BTreeMap::new();
+
+        let (shadow_dir, git_dir) = {
+            let shadow = StagedShadowWorktree::sync(repo, &tree_oid, &empty_env).expect("sync 1");
+            fs::create_dir_all(shadow.shadow_dir().join("target")).unwrap();
+            fs::write(shadow.shadow_dir().join("target/artifact"), "ok").unwrap();
+            (shadow.shadow_dir().to_path_buf(), shadow.git_dir().to_path_buf())
+        };
+
+        // 1. Pollute shadow dir with an untracked file AND an in-place mutation of tracked src/lib.rs.
+        fs::write(shadow_dir.join("stray-output.tmp"), "dirty").unwrap();
+        fs::write(shadow_dir.join("src/lib.rs"), "MUTATED IN PLACE").unwrap();
+
+        {
+            let shadow = StagedShadowWorktree::sync(repo, &tree_oid, &empty_env).expect("sync repair");
+            assert!(!shadow.reused(), "mutated shadow must repair tracked files");
+            assert!(!shadow_dir.join("stray-output.tmp").exists(), "untracked file must be cleaned");
+            assert_eq!(
+                fs::read_to_string(shadow_dir.join("src/lib.rs")).unwrap(),
+                "pub fn clean() -> i32 { 1 }\n"
+            );
+            assert!(shadow_dir.join("target/artifact").is_file(), "target/ must be preserved");
+        }
+
+        // 2. Simulate interrupted sync: remove oid marker while leaving manifest + stale file.
+        fs::remove_file(git_dir.join(SHADOW_TREE_OID_NAME)).unwrap();
+        fs::write(shadow_dir.join("leftover.txt"), "from crashed sync").unwrap();
+        fs::write(shadow_dir.join("src/lib.rs"), "HALF WRITTEN").unwrap();
+
+        {
+            let shadow = StagedShadowWorktree::sync(repo, &tree_oid, &empty_env).expect("crash recovery");
+            assert!(!shadow.reused());
+            assert!(!shadow_dir.join("leftover.txt").exists(), "crash recovery must wipe leftover files");
+            assert_eq!(
+                fs::read_to_string(shadow_dir.join("src/lib.rs")).unwrap(),
+                "pub fn clean() -> i32 { 1 }\n"
+            );
+            assert!(shadow_dir.join("target/artifact").is_file(), "crash recovery must preserve target/");
+        }
     }
 
     #[test]

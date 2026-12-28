@@ -2725,3 +2725,534 @@ fn pre_commit_v4_cli_subcommands_and_structured_remediation_incident_with_mneme_
     assert_eq!(bundle["schema"], "mneme.lab-run.v1");
     assert!(!bundle_raw.contains(fake_aws), "mneme bundle must never leak secret");
 }
+
+#[test]
+fn pre_commit_v4_hardening_cas_isolation_keyed_receipts_fix_mode_and_fleet_loop_primitives() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let shared_cas = temp.path().join("shared-cas");
+    let run_counter = temp.path().join("runs.log");
+
+    let make_wf = |name: &str, cmd: &str, extra_env: &str| {
+        format!(
+            r#"{{
+  meta = {{
+    name = "{name}",
+    description = "V4 hardening integration test workflow",
+    created = "2026-12-28T00:00:00Z",
+    modified = "2026-12-28T00:00:00Z",
+  }},
+  nodes = [
+    {{
+      id = 1,
+      label = "gate-one",
+      x = 0,
+      y = 0,
+      input_ports = [],
+      output_ports = [
+        {{ id = 11, label = "stdout", type_tag = "string" }},
+        {{ id = 12, label = "stderr", type_tag = "string" }},
+        {{ id = 13, label = "exit", type_tag = "exitcode" }},
+      ],
+    }},
+  ],
+  edges = [],
+  configs = [
+    {{
+      node_id = 1,
+      kind = "shell",
+      command = "{cmd}",
+      cwd = [],
+      env = [
+        {extra_env}
+      ],
+      secret_env = [],
+      http_method = "",
+      url = "",
+      headers = [],
+      body = [],
+      file_operation = "",
+      file_path = "",
+      file_content = [],
+      overwrite = false,
+      allowed_roots = [],
+      timeout_secs = 30,
+      pipe_stdin = false,
+    }},
+  ],
+}}
+"#
+        )
+    };
+
+    // 1. Cross-repo CAS isolation: two UNRELATED repos with identical workflow + files MUST NOT collide!
+    let repo_a = temp.path().join("repo-a");
+    let repo_b = temp.path().join("repo-b");
+    let wf_body = make_wf(
+        "same-wf",
+        &format!("echo ran >> '{}' && echo ok", run_counter.display()),
+        r#"{ key = "LATTICE_CACHE_SCOPE", value = "src" }"#,
+    );
+    for (repo, msg) in [(&repo_a, "init repo a"), (&repo_b, "init repo b")] {
+        fs::create_dir_all(repo.join("src")).unwrap();
+        fs::create_dir_all(repo.join("workflows")).unwrap();
+        git(repo, &["init", "-q"]);
+        fs::write(repo.join("src/lib.rs"), "pub fn x() -> u32 { 1 }\n").unwrap();
+        fs::write(repo.join("workflows/pre-commit.ncl"), &wf_body).unwrap();
+        git(repo, &["add", "src/lib.rs", "workflows/pre-commit.ncl"]);
+        git(repo, &["commit", "-q", "-m", msg]);
+    }
+
+    let out_a = lattice_cmd()
+        .args(["pre-commit", "--repo"])
+        .arg(&repo_a)
+        .args(["--shared-cas"])
+        .arg(&shared_cas)
+        .arg("--json")
+        .output()
+        .unwrap();
+    assert!(out_a.status.success(), "repo_a failed: {}", String::from_utf8_lossy(&out_a.stderr));
+    let out_b = lattice_cmd()
+        .args(["pre-commit", "--repo"])
+        .arg(&repo_b)
+        .args(["--shared-cas"])
+        .arg(&shared_cas)
+        .arg("--json")
+        .output()
+        .unwrap();
+    assert!(out_b.status.success(), "repo_b failed: {}", String::from_utf8_lossy(&out_b.stderr));
+    let json_b: serde_json::Value = serde_json::from_slice(&out_b.stdout).unwrap();
+    assert_eq!(
+        json_b["workflow_run"]["cache_hits"], 0,
+        "unrelated repo_b must NOT hit repo_a's shared CAS entry: {json_b}"
+    );
+    assert_eq!(
+        fs::read_to_string(&run_counter).unwrap().lines().count(),
+        2,
+        "gate must execute independently in both unrelated repos"
+    );
+
+    // 2. `--workflow other.ncl` MUST NOT overwrite default `workflows/pre-commit.ncl` CAS receipt!
+    let other_wf = make_wf("other-wf", "echo other-ok", "");
+    fs::write(repo_a.join("workflows/other.ncl"), &other_wf).unwrap();
+    let other_run = lattice_cmd()
+        .args(["pre-commit", "--repo"])
+        .arg(&repo_a)
+        .args(["--workflow", "workflows/other.ncl", "--shared-cas"])
+        .arg(&shared_cas)
+        .arg("--json")
+        .output()
+        .unwrap();
+    assert!(other_run.status.success(), "other workflow run failed");
+
+    // Verify default `workflows/pre-commit.ncl` receipt STILL verifies via keyed shared CAS!
+    let attest_out = lattice_cmd()
+        .args(["pre-commit", "proof-attest", "--repo"])
+        .arg(&repo_a)
+        .args(["--shared-cas"])
+        .arg(&shared_cas)
+        .arg("--json")
+        .output()
+        .unwrap();
+    assert!(
+        attest_out.status.success(),
+        "proof-attest for default workflow must still succeed via keyed CAS: stdout={} stderr={}",
+        String::from_utf8_lossy(&attest_out.stdout),
+        String::from_utf8_lossy(&attest_out.stderr),
+    );
+    let attest_json: serde_json::Value = serde_json::from_slice(&attest_out.stdout).unwrap();
+    assert_eq!(attest_json["schema"], "lattice.pre-commit-proof-attest.v1");
+    assert_eq!(attest_json["verified"], true);
+    let proof_hash = attest_json["proof_blake3"].as_str().expect("proof_blake3");
+    assert!(proof_hash.starts_with("blake3:"));
+    assert_eq!(proof_hash.len(), "blake3:".len() + 64);
+
+    // 3. `cas-export` + `cas-import` round-trip into a brand-new CAS dir, then `proof-attest` in fresh worktree!
+    let bundle_path = temp.path().join("cas-bundle.json");
+    let export_out = lattice_cmd()
+        .args(["pre-commit", "cas-export", "--shared-cas"])
+        .arg(&shared_cas)
+        .args(["--out"])
+        .arg(&bundle_path)
+        .arg("--json")
+        .output()
+        .unwrap();
+    assert!(
+        export_out.status.success(),
+        "cas-export failed: {}",
+        String::from_utf8_lossy(&export_out.stderr)
+    );
+    let export_json: serde_json::Value = serde_json::from_slice(&export_out.stdout).unwrap();
+    assert_eq!(export_json["schema"], "lattice.pre-commit-cas-export.v1");
+    assert!(export_json["exported_nodes"].as_u64().unwrap() >= 1);
+    assert!(export_json["exported_receipts"].as_u64().unwrap() >= 1);
+
+    let imported_cas = temp.path().join("imported-cas");
+    let import_out = lattice_cmd()
+        .args(["pre-commit", "cas-import", "--shared-cas"])
+        .arg(&imported_cas)
+        .args(["--bundle"])
+        .arg(&bundle_path)
+        .arg("--json")
+        .output()
+        .unwrap();
+    assert!(
+        import_out.status.success(),
+        "cas-import failed: {}",
+        String::from_utf8_lossy(&import_out.stderr)
+    );
+    let import_json: serde_json::Value = serde_json::from_slice(&import_out.stdout).unwrap();
+    assert_eq!(import_json["schema"], "lattice.pre-commit-cas-import.v1");
+    assert!(import_json["imported_receipts"].as_u64().unwrap() >= 1);
+
+    let wt_verify = temp.path().join("wt-imported-verify");
+    git(&repo_a, &["worktree", "add", "-q", "--detach", wt_verify.to_str().unwrap(), "HEAD"]);
+    let attest_imported = lattice_cmd()
+        .args(["pre-commit", "proof-attest", "--repo"])
+        .arg(&wt_verify)
+        .args(["--shared-cas"])
+        .arg(&imported_cas)
+        .arg("--json")
+        .output()
+        .unwrap();
+    assert!(
+        attest_imported.status.success(),
+        "proof-attest from imported CAS bundle must pass: stdout={} stderr={}",
+        String::from_utf8_lossy(&attest_imported.stdout),
+        String::from_utf8_lossy(&attest_imported.stderr),
+    );
+    let attest_imp_json: serde_json::Value = serde_json::from_slice(&attest_imported.stdout).unwrap();
+    assert_eq!(attest_imp_json["proof_blake3"], attest_json["proof_blake3"]);
+
+    // 4. `--fix` mode MUST disable shadow worktree so auto-fixers edit the real working tree!
+    let fix_repo = temp.path().join("fix-repo");
+    fs::create_dir_all(fix_repo.join("workflows")).unwrap();
+    git(&fix_repo, &["init", "-q"]);
+    let fix_wf = make_wf(
+        "fix-shadow-test",
+        "echo fixed > healed.txt",
+        r#"{ key = "LATTICE_STAGED_WORKTREE", value = "1" }"#,
+    );
+    fs::write(fix_repo.join("workflows/pre-commit.ncl"), &fix_wf).unwrap();
+    git(&fix_repo, &["add", "workflows/pre-commit.ncl"]);
+    let fix_run = lattice_cmd()
+        .args(["pre-commit", "--repo"])
+        .arg(&fix_repo)
+        .args(["--fix", "--staged-sandbox", "--no-shared-cas", "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        fix_run.status.success(),
+        "fix run failed: {}",
+        String::from_utf8_lossy(&fix_run.stderr)
+    );
+    assert!(
+        fix_repo.join("healed.txt").is_file(),
+        "--fix must execute in real working tree, never hidden inside shadow worktree"
+    );
+
+    // 5. Partial staging with built-in index-only commands MUST keep `worktree_clean = true`!
+    let partial_repo = temp.path().join("partial-repo");
+    fs::create_dir_all(partial_repo.join("workflows")).unwrap();
+    fs::create_dir_all(partial_repo.join("src")).unwrap();
+    git(&partial_repo, &["init", "-q"]);
+    let builtin_only_wf = make_wf(
+        "index-only-clean",
+        "lattice pre-commit hygiene --ban-secrets --json",
+        "",
+    );
+    fs::write(partial_repo.join("workflows/pre-commit.ncl"), &builtin_only_wf).unwrap();
+    fs::write(partial_repo.join("src/app.rs"), "pub fn staged() {}\n").unwrap();
+    git(&partial_repo, &["add", "workflows/pre-commit.ncl", "src/app.rs"]);
+    // Create an unstaged edit on the staged file (partial staging!).
+    fs::write(partial_repo.join("src/app.rs"), "pub fn unstaged_dirty() {}\n").unwrap();
+    let partial_run = lattice_cmd()
+        .args(["pre-commit", "--repo"])
+        .arg(&partial_repo)
+        .args(["--no-shared-cas", "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        partial_run.status.success(),
+        "partial staging index-only run failed: {}",
+        String::from_utf8_lossy(&partial_run.stderr)
+    );
+    let partial_json: serde_json::Value = serde_json::from_slice(&partial_run.stdout).unwrap();
+    let receipt_path = partial_json["workflow_run"]["receipt_path"]
+        .as_str()
+        .expect("receipt_path");
+    let receipt: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(receipt_path).unwrap()).unwrap();
+    assert_eq!(
+        receipt["worktree_clean"], true,
+        "built-in index-only command must not poison worktree_clean under partial staging: {receipt}"
+    );
+
+    // 6. `mneme-ingest` CLI skips gracefully when `mneme` is absent from PATH.
+    let ingest_store = temp.path().join("ingest-store");
+    fs::create_dir_all(ingest_store.join("mneme-observations")).unwrap();
+    let ingest_out = lattice_cmd()
+        .args(["pre-commit", "mneme-ingest", "--store"])
+        .arg(&ingest_store)
+        .arg("--json")
+        .env("PATH", temp.path().join("empty-bin"))
+        .output()
+        .unwrap();
+    assert!(
+        ingest_out.status.success(),
+        "mneme-ingest must exit 0 gracefully when mneme missing: {}",
+        String::from_utf8_lossy(&ingest_out.stderr)
+    );
+    let ingest_json: serde_json::Value = serde_json::from_slice(&ingest_out.stdout).unwrap();
+    assert_eq!(ingest_json["schema"], "lattice.pre-commit-mneme-ingest.v1");
+    assert_eq!(ingest_json["status"], "skipped");
+
+    // 7. Failing run deletes stale shared CAS receipt!
+    let cas_del_repo = temp.path().join("cas-del-repo");
+    let cas_del_dir = temp.path().join("cas-del");
+    let toggle_flag = temp.path().join("fail-now.flag");
+    fs::create_dir_all(cas_del_repo.join("workflows")).unwrap();
+    git(&cas_del_repo, &["init", "-q"]);
+    let toggle_wf = make_wf(
+        "cas-delete-stale-test",
+        &format!("test ! -f '{}'", toggle_flag.display()),
+        "",
+    );
+    fs::write(cas_del_repo.join("workflows/pre-commit.ncl"), &toggle_wf).unwrap();
+    git(&cas_del_repo, &["add", "workflows/pre-commit.ncl"]);
+    git(&cas_del_repo, &["commit", "-q", "-m", "init cas delete test"]);
+    let pass_out = lattice_cmd()
+        .args(["pre-commit", "--repo"])
+        .arg(&cas_del_repo)
+        .args(["--shared-cas"])
+        .arg(&cas_del_dir)
+        .arg("--json")
+        .output()
+        .unwrap();
+    assert!(pass_out.status.success());
+    let wt_cas_del = temp.path().join("wt-cas-del");
+    git(
+        &cas_del_repo,
+        &["worktree", "add", "-q", "--detach", wt_cas_del.to_str().unwrap(), "HEAD"],
+    );
+    // Verify receipt passes via shared CAS before failure.
+    assert!(
+        lattice_cmd()
+            .args(["pre-commit", "verify-receipt", "--repo"])
+            .arg(&wt_cas_del)
+            .args(["--shared-cas"])
+            .arg(&cas_del_dir)
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    // Flip flag so next run fails with `--no-cache` -> MUST delete stale CAS receipt too!
+    fs::write(&toggle_flag, "1").unwrap();
+    let fail_out = lattice_cmd()
+        .args(["pre-commit", "--repo"])
+        .arg(&cas_del_repo)
+        .args(["--no-cache", "--shared-cas"])
+        .arg(&cas_del_dir)
+        .arg("--json")
+        .output()
+        .unwrap();
+    assert!(!fail_out.status.success());
+    assert!(
+        !lattice_cmd()
+            .args(["pre-commit", "verify-receipt", "--repo"])
+            .arg(&wt_cas_del)
+            .args(["--shared-cas"])
+            .arg(&cas_del_dir)
+            .output()
+            .unwrap()
+            .status
+            .success(),
+        "stale shared CAS receipt must be deleted after a failing run"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn pre_commit_daemon_propagates_errors_invalidates_json_assets_and_ingests_mneme_async() {
+    use std::os::unix::fs::PermissionsExt as _;
+    use std::time::Duration;
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let repo = temp.path().join("repo");
+    fs::create_dir_all(repo.join("workflows")).unwrap();
+    fs::create_dir_all(repo.join("src")).unwrap();
+    git(&repo, &["init", "-q"]);
+
+    let wf_with_json_import = r#"
+let cfg = import "config.json" in
+{
+  meta = {
+    name = cfg.name,
+    description = "Daemon JSON import cache invalidation & async mneme ingest test",
+    created = "2026-12-28T00:00:00Z",
+    modified = "2026-12-28T00:00:00Z",
+  },
+  nodes = [
+    {
+      id = 1,
+      label = "hygiene-gate",
+      x = 0,
+      y = 0,
+      input_ports = [],
+      output_ports = [
+        { id = 11, label = "stdout", type_tag = "string" },
+        { id = 12, label = "stderr", type_tag = "string" },
+        { id = 13, label = "exit", type_tag = "exitcode" },
+      ],
+    },
+  ],
+  edges = [],
+  configs = [
+    {
+      node_id = 1,
+      kind = "shell",
+      command = "lattice pre-commit hygiene --ban-secrets --json",
+      cwd = [],
+      env = [],
+      secret_env = [],
+      http_method = "",
+      url = "",
+      headers = [],
+      body = [],
+      file_operation = "",
+      file_path = "",
+      file_content = [],
+      overwrite = false,
+      allowed_roots = [],
+      timeout_secs = 30,
+      pipe_stdin = false,
+    },
+  ],
+}
+"#;
+    fs::write(repo.join("workflows/config.json"), r#"{"name": "wf-v1"}"#).unwrap();
+    fs::write(repo.join("workflows/pre-commit.ncl"), wf_with_json_import).unwrap();
+    fs::write(repo.join("src/ok.txt"), "clean\n").unwrap();
+    git(&repo, &["add", "workflows/config.json", "workflows/pre-commit.ncl", "src/ok.txt"]);
+
+    let sock_path = temp.path().join("guardd-harden.sock");
+    let mut daemon = lattice_cmd()
+        .args(["pre-commit", "daemon", "--socket"])
+        .arg(&sock_path)
+        .args(["--idle-secs", "60"])
+        .spawn()
+        .expect("spawn lattice-guardd");
+
+    let mut ready = false;
+    for _ in 0..100 {
+        if sock_path.exists() {
+            ready = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(ready, "daemon failed to bind");
+
+    // 1. Cold run with config.json = wf-v1.
+    let r1 = lattice_cmd()
+        .args(["pre-commit", "--repo"])
+        .arg(&repo)
+        .args(["--daemon-socket"])
+        .arg(&sock_path)
+        .args(["--no-shared-cas", "--json"])
+        .output()
+        .unwrap();
+    assert!(r1.status.success(), "r1 failed: {}", String::from_utf8_lossy(&r1.stderr));
+    let j1: serde_json::Value = serde_json::from_slice(&r1.stdout).unwrap();
+    assert_eq!(j1["used_daemon"], true);
+    assert_eq!(j1["workflow_run"]["workflow_name"], "wf-v1");
+
+    // 2. Stage edit to `workflows/config.json` -> MUST invalidate daemon Step 2 workflow cache!
+    fs::write(repo.join("workflows/config.json"), r#"{"name": "wf-v2"}"#).unwrap();
+    git(&repo, &["add", "workflows/config.json"]);
+    let r2 = lattice_cmd()
+        .args(["pre-commit", "--repo"])
+        .arg(&repo)
+        .args(["--daemon-socket"])
+        .arg(&sock_path)
+        .args(["--no-shared-cas", "--json"])
+        .output()
+        .unwrap();
+    assert!(r2.status.success(), "r2 failed: {}", String::from_utf8_lossy(&r2.stderr));
+    let j2: serde_json::Value = serde_json::from_slice(&r2.stdout).unwrap();
+    assert_eq!(j2["used_daemon"], true);
+    assert_eq!(
+        j2["workflow_run"]["workflow_name"], "wf-v2",
+        "staged JSON asset change must invalidate daemon workflow cache: {j2}"
+    );
+    assert_eq!(j2["daemon_cache_hit"], false);
+
+    // 3. Request targeting nonexistent explicit workflow -> daemon returns ok=false and client returns error directly!
+    let err_out = lattice_cmd()
+        .args(["pre-commit", "--repo"])
+        .arg(&repo)
+        .args(["--daemon-socket"])
+        .arg(&sock_path)
+        .args(["--workflow", "workflows/does-not-exist.ncl", "--no-shared-cas"])
+        .output()
+        .unwrap();
+    assert!(!err_out.status.success());
+    let err_stderr = String::from_utf8_lossy(&err_out.stderr);
+    assert!(
+        err_stderr.contains("pre-commit workflow not found"),
+        "expected daemon error propagated directly: {err_stderr}"
+    );
+
+    // 4. Failing run with LATTICE_MNEME_INGEST=1 triggers detached background Mneme ingestion!
+    let fake_bin = temp.path().join("fake-bin");
+    let fake_vault = temp.path().join("fake-vault");
+    let ingest_marker = temp.path().join("ingested.marker");
+    fs::create_dir_all(&fake_bin).unwrap();
+    fs::create_dir_all(&fake_vault).unwrap();
+    fs::write(fake_vault.join("ledger.sqlite3"), b"sqlite").unwrap();
+    let fake_mneme = fake_bin.join("mneme");
+    fs::write(
+        &fake_mneme,
+        format!("#!/bin/sh\necho \"$*\" > '{}'\nexit 0\n", ingest_marker.display()),
+    )
+    .unwrap();
+    fs::set_permissions(&fake_mneme, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let fake_aws = concat!("AK", "IA0123456789ABCDEF");
+    fs::write(repo.join("src/secret.txt"), format!("k={fake_aws}\n")).unwrap();
+    git(&repo, &["add", "src/secret.txt"]);
+    let orig_path = std::env::var("PATH").unwrap_or_default();
+    let combined_path = format!("{}:{orig_path}", fake_bin.display());
+
+    let fail_ingest = lattice_cmd()
+        .args(["pre-commit", "--repo"])
+        .arg(&repo)
+        .args(["--daemon-socket"])
+        .arg(&sock_path)
+        .args(["--no-shared-cas", "--json"])
+        .env("PATH", &combined_path)
+        .env("MNEME_VAULT", &fake_vault)
+        .env("LATTICE_MNEME_INGEST", "1")
+        .output()
+        .unwrap();
+    assert!(!fail_ingest.status.success());
+
+    // Poll briefly for detached background ingest thread to invoke fake `mneme lab ingest`.
+    let mut ingested = false;
+    for _ in 0..80 {
+        if ingest_marker.is_file() {
+            ingested = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(
+        ingested,
+        "lattice-guardd with LATTICE_MNEME_INGEST=1 must asynchronously invoke mneme lab ingest"
+    );
+    let logged = fs::read_to_string(&ingest_marker).unwrap();
+    assert!(logged.contains("lab ingest"), "unexpected mneme args: {logged}");
+
+    let _ = daemon.kill();
+    let _ = daemon.wait();
+}

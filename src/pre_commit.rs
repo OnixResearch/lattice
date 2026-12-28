@@ -42,8 +42,14 @@ use crate::engine::workflow::Workflow;
 use crate::headless::local_authority::LocalExactWorkflowAuthorityProvider;
 use crate::orchestration::workflow_revision;
 use crate::pre_commit_cas::PRE_COMMIT_CAS_ENV;
+use crate::pre_commit_cas::PreCommitCasExportArgs;
+use crate::pre_commit_cas::PreCommitCasImportArgs;
 use crate::pre_commit_cas::SharedPreCommitCas;
+use crate::pre_commit_cas::resolve_repo_identity;
 use crate::pre_commit_cas::resolve_shared_cas_dir;
+use crate::pre_commit_cas::resolve_shared_cas_dir_with_env;
+use crate::pre_commit_cas::run_cas_export;
+use crate::pre_commit_cas::run_cas_import;
 use crate::pre_commit_daemon::CachedEvaluatedWorkflow;
 use crate::pre_commit_daemon::DaemonCache;
 use crate::pre_commit_daemon::DaemonPreCommitRequest;
@@ -58,8 +64,10 @@ use crate::pre_commit_daemon::parse_builtin_pre_commit_command;
 use crate::pre_commit_daemon::run_pre_commit_daemon;
 use crate::pre_commit_daemon::try_run_via_daemon;
 use crate::pre_commit_fleet::PreCommitFleetSyncArgs;
+use crate::pre_commit_fleet::PreCommitMnemeIngestArgs;
 use crate::pre_commit_fleet::PreCommitPreludeArgs;
 use crate::pre_commit_fleet::run_pre_commit_fleet_sync;
+use crate::pre_commit_fleet::run_pre_commit_mneme_ingest;
 use crate::pre_commit_fleet::run_pre_commit_prelude;
 use crate::pre_commit_remediation::RemediationViolation;
 use crate::pre_commit_remediation::parse_node_violations;
@@ -68,8 +76,8 @@ use crate::pre_commit_semantic::PreCommitClaimFenceArgs;
 use crate::pre_commit_semantic::PreCommitCommitMsgArgs;
 use crate::pre_commit_semantic::PreCommitImpactTestsArgs;
 use crate::pre_commit_semantic::PreCommitSchemaDiffArgs;
-use crate::pre_commit_semantic::evaluate_claim_fence;
-use crate::pre_commit_semantic::evaluate_schema_diff;
+use crate::pre_commit_semantic::evaluate_claim_fence_with_env;
+use crate::pre_commit_semantic::evaluate_schema_diff_with_env;
 use crate::pre_commit_semantic::run_claim_fence;
 use crate::pre_commit_semantic::run_commit_msg_trailer;
 use crate::pre_commit_semantic::run_impact_tests;
@@ -107,6 +115,9 @@ pub const PRE_COMMIT_VERIFY_RECEIPT_SCHEMA: &str = "lattice.pre-commit-verify-re
 /// Wire schema identifier for `lattice pre-commit nickel-check --json`.
 pub const PRE_COMMIT_NICKEL_CHECK_SCHEMA: &str = "lattice.pre-commit-nickel-check.v1";
 
+/// Wire schema identifier for `lattice pre-commit proof-attest --json`.
+pub const PRE_COMMIT_PROOF_ATTEST_SCHEMA: &str = "lattice.pre-commit-proof-attest.v1";
+
 const HOOK_BEGIN_MARKER: &str = "# BEGIN LATTICE-PRE-COMMIT-HOOK";
 const HOOK_END_MARKER: &str = "# END LATTICE-PRE-COMMIT-HOOK";
 const DEFAULT_PRE_COMMIT_WORKFLOW: &str = "workflows/pre-commit.ncl";
@@ -115,9 +126,18 @@ const PRE_COMMIT_REPO_ENV: &str = "LATTICE_PRE_COMMIT_REPO";
 const PRE_COMMIT_STAGED_KEY_ENV: &str = "LATTICE_STAGED_KEY";
 const PRE_COMMIT_CACHE_SCOPE_ENV: &str = "LATTICE_CACHE_SCOPE";
 const PRE_COMMIT_FIX_ENV: &str = "LATTICE_PRE_COMMIT_FIX";
+const PRE_COMMIT_INDEX_ONLY_ENV: &str = "LATTICE_INDEX_ONLY";
 const MAX_PRE_COMMIT_CACHE_ENTRIES: usize = 4_096;
 const DEFAULT_RECEIPT_MAX_AGE_SECS: u64 = 900;
 const RECEIPT_FUTURE_SKEW_SECS: u64 = 60;
+const GIT_ENV_KEYS: [&str; 6] = [
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_INDEX_FILE",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_COMMON_DIR",
+];
 
 /// Native zero-Python helper subcommands under `lattice pre-commit`.
 #[derive(Subcommand, Debug, Clone)]
@@ -144,6 +164,14 @@ pub enum PreCommitSubcommand {
     CommitMsg(PreCommitCommitMsgArgs),
     /// Analyze staged Rust diffs (`-U0`) to emit deterministic minimal `cargo test` filters.
     ImpactTests(PreCommitImpactTestsArgs),
+    /// Ingest pending Mneme pre-commit observation bundles via `mneme lab ingest`.
+    MnemeIngest(PreCommitMnemeIngestArgs),
+    /// Export clean shared CAS node outputs and verified receipts as a self-verifying BLAKE3 JSON bundle.
+    CasExport(PreCommitCasExportArgs),
+    /// Verify and atomically import a BLAKE3 CAS bundle into the local shared CAS.
+    CasImport(PreCommitCasImportArgs),
+    /// Verify a tree receipt and emit a canonical BLAKE3 proof attestation (`lattice.pre-commit-proof-attest.v1`) for Kiln/CI.
+    ProofAttest(PreCommitProofAttestArgs),
 }
 
 /// CLI arguments for `lattice pre-commit classify`.
@@ -272,6 +300,47 @@ pub struct PreCommitNickelCheckArgs {
     pub include_assets: Vec<String>,
 
     /// Emit machine-readable JSON (`lattice.pre-commit-nickel-check.v1`).
+    #[arg(long)]
+    pub json: bool,
+}
+
+/// CLI arguments for `lattice pre-commit proof-attest`.
+#[derive(Args, Debug, Clone)]
+pub struct PreCommitProofAttestArgs {
+    /// Repository directory (defaults to enclosing git worktree root or `.`).
+    #[arg(long, value_name = "DIR")]
+    pub repo: Option<PathBuf>,
+
+    /// Git tree OID to attest (defaults to `git rev-parse HEAD^{tree}`).
+    #[arg(long, value_name = "OID")]
+    pub tree: Option<String>,
+
+    /// Required gate node label that must appear in the receipt's `passed_nodes` (repeatable).
+    #[arg(long = "gate", value_name = "LABEL")]
+    pub gates: Vec<String>,
+
+    /// Maximum allowed receipt age in seconds (default: 900).
+    #[arg(long, default_value_t = DEFAULT_RECEIPT_MAX_AGE_SECS, value_name = "N")]
+    pub max_age_secs: u64,
+
+    /// Persistent store directory containing `receipts/<tree_oid>.json` (defaults to `<git-dir>/lattice-precommit-store`).
+    #[arg(long, value_name = "DIR")]
+    pub cache_dir: Option<PathBuf>,
+
+    /// Expected pre-commit workflow path to verify `workflow_path` and `workflow_revision` against
+    /// (defaults to `workflows/pre-commit.ncl`).
+    #[arg(long, value_name = "PATH")]
+    pub workflow: Option<PathBuf>,
+
+    /// Shared cross-worktree proof CAS directory fallback for verified receipts.
+    #[arg(long, env = PRE_COMMIT_CAS_ENV, value_name = "DIR")]
+    pub shared_cas: Option<PathBuf>,
+
+    /// Disable shared cross-worktree proof CAS lookup for this attestation.
+    #[arg(long)]
+    pub no_shared_cas: bool,
+
+    /// Emit machine-readable JSON (`lattice.pre-commit-proof-attest.v1`).
     #[arg(long)]
     pub json: bool,
 }
@@ -441,6 +510,8 @@ pub struct PreCommitWorkflowRunReport {
     pub receipt_path: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub incident_path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mneme_bundle_path: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -499,6 +570,25 @@ struct PreCommitVerifyReceiptReport {
     skipped_nodes: Vec<String>,
 }
 
+/// Machine-readable attestation emitted by `lattice pre-commit proof-attest --json`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PreCommitProofAttestReport {
+    pub schema: String,
+    pub verified: bool,
+    pub tree_oid: String,
+    pub workflow_path: String,
+    pub workflow_revision: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub proof_blake3: Option<String>,
+    pub passed_nodes: Vec<String>,
+    pub skipped_nodes: Vec<String>,
+    pub receipt_path: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub age_secs: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
 #[derive(Debug, Serialize)]
 struct NickelCheckItemJson {
     mode: &'static str,
@@ -545,15 +635,54 @@ struct PreCommitPassOutcome {
     daemon_cache_hit: bool,
 }
 
+const CALLER_PASSTHROUGH_ENV_KEYS: &[&str] = &[
+    "PKG_CONFIG_PATH",
+    "LIBRARY_PATH",
+    "LD_LIBRARY_PATH",
+    "RUSTUP_TOOLCHAIN",
+    "RUSTUP_HOME",
+    "CARGO_HOME",
+    "CARGO_INCREMENTAL",
+    "MNEME_VAULT",
+    "LATTICE_NO_SHARED_CAS",
+    PRE_COMMIT_CAS_ENV,
+    "LATTICE_MNEME_INGEST",
+    "XDG_CACHE_HOME",
+    "KILN_CLAIM_SCOPES",
+    "KILN_SESSION_ID",
+    "CARGO_TARGET_DIR",
+];
+
+fn absolutize_colon_paths(raw: &str, base_dir: &Path) -> String {
+    raw.split(':')
+        .filter(|part| !part.is_empty())
+        .map(|part| {
+            let p = PathBuf::from(part);
+            let abs = if p.is_absolute() { p } else { base_dir.join(p) };
+            abs.display().to_string()
+        })
+        .collect::<Vec<_>>()
+        .join(":")
+}
+
 fn collect_caller_env(repo_root: &Path) -> BTreeMap<String, String> {
     let mut env = BTreeMap::new();
     for key in [
         "PATH",
-        "CARGO_TARGET_DIR",
-        "KILN_CLAIM_SCOPES",
-        "KILN_SESSION_ID",
+        "PKG_CONFIG_PATH",
+        "LIBRARY_PATH",
+        "LD_LIBRARY_PATH",
+        "RUSTUP_TOOLCHAIN",
+        "RUSTUP_HOME",
+        "CARGO_HOME",
+        "CARGO_INCREMENTAL",
+        "MNEME_VAULT",
+        "LATTICE_NO_SHARED_CAS",
         PRE_COMMIT_CAS_ENV,
         "LATTICE_MNEME_INGEST",
+        "XDG_CACHE_HOME",
+        "KILN_CLAIM_SCOPES",
+        "KILN_SESSION_ID",
         PRE_COMMIT_ACTIVE_ENV,
     ] {
         if let Ok(val) = std::env::var(key)
@@ -562,41 +691,48 @@ fn collect_caller_env(repo_root: &Path) -> BTreeMap<String, String> {
             env.insert(key.to_owned(), val);
         }
     }
-    for git_key in [
-        "GIT_DIR",
-        "GIT_INDEX_FILE",
-        "GIT_WORK_TREE",
-        "GIT_COMMON_DIR",
-        "GIT_OBJECT_DIRECTORY",
-        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
-    ] {
+    if let Ok(val) = std::env::var("CARGO_TARGET_DIR")
+        && !val.is_empty()
+    {
+        let p = PathBuf::from(&val);
+        let abs = if p.is_absolute() { p } else { repo_root.join(p) };
+        env.insert("CARGO_TARGET_DIR".to_owned(), abs.display().to_string());
+    }
+    let cwd_base = std::env::current_dir().unwrap_or_else(|_| repo_root.to_path_buf());
+    for git_key in GIT_ENV_KEYS {
         if let Ok(val) = std::env::var(git_key)
             && !val.is_empty()
         {
-            let p = PathBuf::from(&val);
-            let abs = if p.is_absolute() {
-                p
+            let resolved = if git_key == "GIT_ALTERNATE_OBJECT_DIRECTORIES" {
+                absolutize_colon_paths(&val, &cwd_base)
             } else {
-                std::env::current_dir()
-                    .unwrap_or_else(|_| repo_root.to_path_buf())
-                    .join(p)
+                let p = PathBuf::from(&val);
+                let abs = if p.is_absolute() { p } else { cwd_base.join(p) };
+                abs.display().to_string()
             };
-            env.insert(git_key.to_owned(), abs.display().to_string());
+            if !resolved.is_empty() {
+                env.insert(git_key.to_owned(), resolved);
+            }
         }
     }
     env
 }
 
+fn collect_process_git_env() -> BTreeMap<String, String> {
+    let mut out = BTreeMap::new();
+    for key in GIT_ENV_KEYS {
+        if let Ok(val) = std::env::var(key)
+            && !val.is_empty()
+        {
+            out.insert(key.to_owned(), val);
+        }
+    }
+    out
+}
+
 fn extract_git_env(env: &BTreeMap<String, String>) -> BTreeMap<String, String> {
     let mut out = BTreeMap::new();
-    for key in [
-        "GIT_DIR",
-        "GIT_INDEX_FILE",
-        "GIT_WORK_TREE",
-        "GIT_COMMON_DIR",
-        "GIT_OBJECT_DIRECTORY",
-        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
-    ] {
+    for key in GIT_ENV_KEYS {
         if let Some(val) = env.get(key).filter(|v| !v.is_empty()) {
             out.insert(key.to_owned(), val.clone());
         }
@@ -605,6 +741,9 @@ fn extract_git_env(env: &BTreeMap<String, String>) -> BTreeMap<String, String> {
 }
 
 fn apply_git_env(cmd: &mut Command, git_env: &BTreeMap<String, String>) {
+    for key in GIT_ENV_KEYS {
+        cmd.env_remove(key);
+    }
     for (k, v) in git_env {
         cmd.env(k, v);
     }
@@ -734,6 +873,34 @@ async fn run_pre_commit_inner(args: &PreCommitCommandArgs) -> Result<bool, Strin
                     .map(|code| code == 0)
                     .map_err(|err| err.to_string())
             }
+            PreCommitSubcommand::MnemeIngest(sub) => {
+                let mut forwarded = sub.clone();
+                if forwarded.repo.is_none() {
+                    forwarded.repo = args.repo.clone();
+                }
+                if forwarded.store.is_none() {
+                    forwarded.store = args.cache_dir.clone();
+                }
+                forwarded.json = forwarded.json || args.json;
+                run_pre_commit_mneme_ingest(&forwarded)
+                    .map(|code| code == 0)
+                    .map_err(|err| err.to_string())
+            }
+            PreCommitSubcommand::CasExport(sub) => {
+                run_cas_export(sub, args.shared_cas.as_deref(), args.json)
+            }
+            PreCommitSubcommand::CasImport(sub) => {
+                run_cas_import(sub, args.shared_cas.as_deref(), args.json)
+            }
+            PreCommitSubcommand::ProofAttest(sub) => run_proof_attest(
+                sub,
+                args.repo.as_deref(),
+                args.cache_dir.as_deref(),
+                args.workflow.as_deref(),
+                args.shared_cas.as_deref(),
+                args.no_shared_cas,
+                args.json,
+            ),
         };
     }
 
@@ -773,12 +940,18 @@ async fn run_pre_commit_inner(args: &PreCommitCommandArgs) -> Result<bool, Strin
         };
         if let Ok(resp) =
             try_run_via_daemon(&socket_path, &req, daemon_client_read_timeout(args.no_run_workflow)).await
-            && resp.ok
-            && let Some(mut report) = resp.report
         {
-            report.used_daemon = true;
-            emit_report(args.json, &report)?;
-            return Ok(resp.passed);
+            if resp.ok {
+                let mut report = resp
+                    .report
+                    .ok_or_else(|| "lattice-guardd returned ok response without report".to_owned())?;
+                report.used_daemon = true;
+                emit_report(args.json, &report)?;
+                return Ok(resp.passed);
+            }
+            return Err(resp
+                .error
+                .unwrap_or_else(|| "lattice-guardd reported an unspecified error".to_owned()));
         }
     }
 
@@ -1010,11 +1183,22 @@ async fn run_pre_commit_pass(ctx: &PreCommitExecContext<'_>) -> Result<PreCommit
 
     let static_failed_count = file_reports.iter().filter(|r| !r.passed).count();
     if static_failed_count > 0 {
-        if let Ok(cache_dir) = resolve_pre_commit_cache_dir(repo_root, args.cache_dir.as_deref()) {
+        if let Ok(cache_dir) =
+            resolve_pre_commit_cache_dir_with_env(repo_root, args.cache_dir.as_deref(), &git_env)
+        {
+            let shared_cas = resolve_shared_cas_dir_with_env(
+                args.shared_cas.as_deref(),
+                args.no_shared_cas,
+                caller_env,
+            )
+            .map(|dir| {
+                let repo_id = resolve_repo_identity(repo_root, &git_env);
+                SharedPreCommitCas::for_repo_and_env(dir, repo_id, caller_env)
+            });
             let staged_identity = compute_staged_index_identity_with_env(repo_root, &git_env).ok();
             let (tree_oid, staged_key) = match staged_identity {
                 Some(id) => {
-                    remove_stale_receipt(&cache_dir, &id.tree_oid);
+                    remove_stale_receipt(&cache_dir, shared_cas.as_ref(), &id.tree_oid, None, None);
                     (id.tree_oid, id.staged_key)
                 }
                 None => ("unknown".to_owned(), "unknown".to_owned()),
@@ -1071,15 +1255,15 @@ async fn run_pre_commit_pass(ctx: &PreCommitExecContext<'_>) -> Result<PreCommit
 
     let recursion_active = caller_env
         .get(PRE_COMMIT_ACTIVE_ENV)
-        .is_some_and(|v| !v.is_empty())
-        || std::env::var_os(PRE_COMMIT_ACTIVE_ENV).is_some_and(|v| !v.is_empty());
+        .is_some_and(|v| !v.is_empty());
 
     // Step 2: Execute the repository's declarative pre-commit workflow DAG (explicit `--workflow`
     // or auto-discovered `workflows/pre-commit.ncl`) if static checks passed and recursion guard
     // is not active.
     let (workflow_run, restaged_during_fix, step2_cache_hit) = if !args.no_run_workflow
         && !recursion_active
-        && let Some(wf_target) = resolve_pre_commit_workflow_target(repo_root, args.workflow.as_deref())?
+        && let Some(wf_target) =
+            resolve_pre_commit_workflow_target_with_env(repo_root, args.workflow.as_deref(), &git_env)?
     {
         let (run, restaged, hit) =
             execute_pre_commit_workflow(ctx, &wf_target, &staged_files, &git_env).await?;
@@ -1166,10 +1350,6 @@ fn classify_workflow_target(repo_root: &Path, explicit: Option<&Path>) -> Workfl
     WorkflowTarget::External(abs)
 }
 
-fn is_tracked_in_index(repo_root: &Path, rel_path: &str) -> Result<bool, String> {
-    is_tracked_in_index_with_env(repo_root, rel_path, &BTreeMap::new())
-}
-
 fn is_tracked_in_index_with_env(
     repo_root: &Path,
     rel_path: &str,
@@ -1186,15 +1366,16 @@ fn is_tracked_in_index_with_env(
     Ok(output.status.success())
 }
 
-fn resolve_pre_commit_workflow_target(
+fn resolve_pre_commit_workflow_target_with_env(
     repo_root: &Path,
     explicit: Option<&Path>,
+    git_env: &BTreeMap<String, String>,
 ) -> Result<Option<WorkflowTarget>, String> {
     if let Some(path) = explicit {
         let target = classify_workflow_target(repo_root, Some(path));
         let exists = match &target {
             WorkflowTarget::RepoRelative(rel) => {
-                repo_root.join(rel).is_file() || is_tracked_in_index(repo_root, rel)?
+                repo_root.join(rel).is_file() || is_tracked_in_index_with_env(repo_root, rel, git_env)?
             }
             WorkflowTarget::External(abs) => abs.is_file(),
         };
@@ -1204,7 +1385,9 @@ fn resolve_pre_commit_workflow_target(
         return Ok(Some(target));
     }
     let default_rel = DEFAULT_PRE_COMMIT_WORKFLOW;
-    if repo_root.join(default_rel).is_file() || is_tracked_in_index(repo_root, default_rel)? {
+    if repo_root.join(default_rel).is_file()
+        || is_tracked_in_index_with_env(repo_root, default_rel, git_env)?
+    {
         Ok(Some(WorkflowTarget::RepoRelative(default_rel.to_owned())))
     } else {
         Ok(None)
@@ -1212,6 +1395,15 @@ fn resolve_pre_commit_workflow_target(
 }
 
 fn resolve_pre_commit_cache_dir(repo_root: &Path, explicit: Option<&Path>) -> Result<PathBuf, String> {
+    let git_env = collect_process_git_env();
+    resolve_pre_commit_cache_dir_with_env(repo_root, explicit, &git_env)
+}
+
+fn resolve_pre_commit_cache_dir_with_env(
+    repo_root: &Path,
+    explicit: Option<&Path>,
+    git_env: &BTreeMap<String, String>,
+) -> Result<PathBuf, String> {
     if let Some(dir) = explicit {
         return Ok(if dir.is_absolute() {
             dir.to_path_buf()
@@ -1219,10 +1411,12 @@ fn resolve_pre_commit_cache_dir(repo_root: &Path, explicit: Option<&Path>) -> Re
             repo_root.join(dir)
         });
     }
-    let out = Command::new("git")
-        .arg("-C")
+    let mut cmd = Command::new("git");
+    cmd.arg("-C")
         .arg(repo_root)
-        .args(["rev-parse", "--git-path", "lattice-precommit-store"])
+        .args(["rev-parse", "--git-path", "lattice-precommit-store"]);
+    apply_git_env(&mut cmd, git_env);
+    let out = cmd
         .output()
         .map_err(|error| format!("failed to resolve git pre-commit cache dir: {error}"))?;
     if !out.status.success() {
@@ -1322,6 +1516,7 @@ fn check_worktree_dirty_for_paths(
     repo_root: &Path,
     paths: &[String],
     check_untracked: bool,
+    git_env: &BTreeMap<String, String>,
 ) -> Result<Option<String>, String> {
     if paths.is_empty() {
         return Ok(None);
@@ -1333,6 +1528,7 @@ fn check_worktree_dirty_for_paths(
         for path in chunk {
             cmd.arg(path);
         }
+        apply_git_env(&mut cmd, git_env);
         let status = cmd
             .status()
             .map_err(|error| format!("failed to check worktree diff: {error}"))?;
@@ -1358,6 +1554,7 @@ fn check_worktree_dirty_for_paths(
             for path in chunk {
                 cmd.arg(path);
             }
+            apply_git_env(&mut cmd, git_env);
             let out = cmd
                 .output()
                 .map_err(|error| format!("failed to check untracked files in scope: {error}"))?;
@@ -1390,6 +1587,7 @@ fn check_worktree_dirty_for_paths(
             for path in chunk {
                 cmd.arg(path);
             }
+            apply_git_env(&mut cmd, git_env);
             let out = cmd
                 .output()
                 .map_err(|error| format!("failed to hash worktree diff: {error}"))?;
@@ -1464,7 +1662,12 @@ struct ShellContextInput<'a> {
     git_env: &'a BTreeMap<String, String>,
 }
 
-fn workflow_needs_shadow_worktree(workflow: &Workflow, staged_sandbox: bool) -> bool {
+fn workflow_needs_shadow_worktree(workflow: &Workflow, staged_sandbox: bool, fix_mode: bool) -> bool {
+    // Never run `--fix` auto-healers inside the shadow worktree while the developer's working
+    // tree remains unedited!
+    if fix_mode {
+        return false;
+    }
     if staged_sandbox {
         return workflow
             .graph
@@ -1477,6 +1680,19 @@ fn workflow_needs_shadow_worktree(workflow: &Workflow, staged_sandbox: bool) -> 
             Some(NodeConfig::Shell { env, .. }) if StagedShadowWorktree::node_requests_shadow(env)
         )
     })
+}
+
+fn node_is_index_only(command: &str, env: &HashMap<String, String>) -> bool {
+    if parse_builtin_pre_commit_command(command).is_some() {
+        return true;
+    }
+    if env.get(PRE_COMMIT_INDEX_ONLY_ENV).is_some_and(|raw| {
+        let trimmed = raw.trim();
+        trimmed == "1" || trimmed.eq_ignore_ascii_case("true")
+    }) {
+        return true;
+    }
+    command.lines().any(|line| line.trim() == "# lattice:index-only")
 }
 
 fn inject_pre_commit_shell_context(
@@ -1508,19 +1724,25 @@ fn inject_pre_commit_shell_context(
             pipe_stdin,
         }) = workflow.node_config(node_id).cloned()
         {
-            let use_shadow = input.shadow.is_some()
+            let use_shadow = !fix_mode
+                && input.shadow.is_some()
                 && (input.staged_sandbox || StagedShadowWorktree::node_requests_shadow(&env));
+            let is_clean_index_only = use_shadow || node_is_index_only(&command, &env);
 
             let node_staged_key = match env.get(PRE_COMMIT_CACHE_SCOPE_ENV).cloned() {
                 Some(scope) if !scope.trim().is_empty() => {
                     let scope_paths = split_scope_paths(&scope);
                     if scope_paths.is_empty() {
-                        if use_shadow {
+                        if is_clean_index_only {
                             staged_key.to_owned()
                         } else {
                             if !staged_files_dirty_checked {
-                                staged_files_dirty =
-                                    check_worktree_dirty_for_paths(repo_root, staged_files, false)?;
+                                staged_files_dirty = check_worktree_dirty_for_paths(
+                                    repo_root,
+                                    staged_files,
+                                    false,
+                                    input.git_env,
+                                )?;
                                 staged_files_dirty_checked = true;
                             }
                             if let Some(dirty_hash) = &staged_files_dirty {
@@ -1541,14 +1763,18 @@ fn inject_pre_commit_shell_context(
                                 computed
                             }
                         };
-                        if use_shadow {
+                        if is_clean_index_only {
                             format!("subtree:{digest}")
                         } else {
                             let dirty_opt = match scope_dirty_cache.get(&canonical_scope) {
                                 Some(cached) => cached.clone(),
                                 None => {
-                                    let computed =
-                                        check_worktree_dirty_for_paths(repo_root, &scope_paths, true)?;
+                                    let computed = check_worktree_dirty_for_paths(
+                                        repo_root,
+                                        &scope_paths,
+                                        true,
+                                        input.git_env,
+                                    )?;
                                     scope_dirty_cache.insert(canonical_scope, computed.clone());
                                     computed
                                 }
@@ -1563,12 +1789,16 @@ fn inject_pre_commit_shell_context(
                     }
                 }
                 _ => {
-                    if use_shadow {
+                    if is_clean_index_only {
                         staged_key.to_owned()
                     } else {
                         if !staged_files_dirty_checked {
-                            staged_files_dirty =
-                                check_worktree_dirty_for_paths(repo_root, staged_files, false)?;
+                            staged_files_dirty = check_worktree_dirty_for_paths(
+                                repo_root,
+                                staged_files,
+                                false,
+                                input.git_env,
+                            )?;
                             staged_files_dirty_checked = true;
                         }
                         if let Some(dirty_hash) = &staged_files_dirty {
@@ -1582,16 +1812,11 @@ fn inject_pre_commit_shell_context(
             };
 
             // Propagate relevant caller env vars (important when running inside `lattice-guardd`).
-            for passthrough_key in [
-                "KILN_CLAIM_SCOPES",
-                "KILN_SESSION_ID",
-                "LATTICE_MNEME_INGEST",
-                "CARGO_TARGET_DIR",
-            ] {
-                if !env.contains_key(passthrough_key)
-                    && let Some(val) = input.caller_env.get(passthrough_key)
+            for passthrough_key in CALLER_PASSTHROUGH_ENV_KEYS {
+                if !env.contains_key(*passthrough_key)
+                    && let Some(val) = input.caller_env.get(*passthrough_key)
                 {
-                    env.insert(passthrough_key.to_owned(), val.clone());
+                    env.insert((*passthrough_key).to_owned(), val.clone());
                 }
             }
 
@@ -1631,9 +1856,7 @@ fn inject_pre_commit_shell_context(
                     "GIT_WORK_TREE".to_owned(),
                     shadow.shadow_dir().display().to_string(),
                 );
-                if !env.contains_key("CARGO_TARGET_DIR")
-                    && std::env::var_os("CARGO_TARGET_DIR").is_none_or(|v| v.is_empty())
-                {
+                if !env.contains_key("CARGO_TARGET_DIR") {
                     env.insert(
                         "CARGO_TARGET_DIR".to_owned(),
                         repo_root.join("target").display().to_string(),
@@ -1779,9 +2002,18 @@ fn write_json_atomic_with_mode<T: Serialize>(path: &Path, value: &T, unix_mode: 
     Ok(())
 }
 
-fn remove_stale_receipt(cache_dir: &Path, tree_oid: &str) {
+fn remove_stale_receipt(
+    cache_dir: &Path,
+    shared_cas: Option<&SharedPreCommitCas>,
+    tree_oid: &str,
+    workflow_path: Option<&str>,
+    workflow_revision: Option<&str>,
+) {
     let receipt_path = cache_dir.join("receipts").join(format!("{tree_oid}.json"));
     let _ = fs::remove_file(receipt_path);
+    if let Some(cas) = shared_cas {
+        cas.remove_receipt(tree_oid, workflow_path, workflow_revision);
+    }
 }
 
 struct FailureIncidentInput {
@@ -1796,7 +2028,10 @@ struct FailureIncidentInput {
     replay_hint: String,
 }
 
-fn write_failure_incident(cache_dir: &Path, input: FailureIncidentInput) -> Result<PathBuf, String> {
+fn write_failure_incident(
+    cache_dir: &Path,
+    input: FailureIncidentInput,
+) -> Result<(PathBuf, Option<String>), String> {
     let scrubbed_nodes: Vec<PreCommitFailedNodeJson> = input
         .failed_nodes
         .into_iter()
@@ -1829,13 +2064,16 @@ fn write_failure_incident(cache_dir: &Path, input: FailureIncidentInput) -> Resu
         mneme_bundle_path: None,
         replay_hint: input.replay_hint,
     };
+    let mut mneme_bundle_path_str = None;
     if let Ok(incident_json) = serde_json::to_value(&incident)
         && let Ok(bundle_path) = write_mneme_lab_bundle(cache_dir, &incident_json)
     {
-        incident.mneme_bundle_path = Some(bundle_path.display().to_string());
+        let display = bundle_path.display().to_string();
+        incident.mneme_bundle_path = Some(display.clone());
+        mneme_bundle_path_str = Some(display);
     }
     write_json_atomic_with_mode(&incident_path, &incident, Some(0o600))?;
-    Ok(incident_path)
+    Ok((incident_path, mneme_bundle_path_str))
 }
 
 fn compute_step2_workflow_source_digest(
@@ -1850,15 +2088,18 @@ fn compute_step2_workflow_source_digest(
                     return Err(format!("staged pre-commit workflow {rel} is not valid UTF-8"));
                 };
                 let mut hasher = blake3::Hasher::new();
-                hasher.update(b"lattice.step2.staged.v1\0");
+                hasher.update(b"lattice.step2.staged.v2\0");
                 hasher.update(rel.as_bytes());
                 hasher.update(b"\0");
                 hasher.update(staged_src.as_bytes());
                 if source_needs_filesystem_context(&staged_src) {
-                    let ncl_digest =
-                        compute_subtree_digest_with_env(repo_root, &["*.ncl".to_owned()], git_env)?;
+                    let patterns: Vec<String> = INDEX_MATERIALIZE_PATTERNS
+                        .iter()
+                        .map(|p| (*p).to_owned())
+                        .collect();
+                    let imports_digest = compute_subtree_digest_with_env(repo_root, &patterns, git_env)?;
                     hasher.update(b"\0imports:");
-                    hasher.update(ncl_digest.as_bytes());
+                    hasher.update(imports_digest.as_bytes());
                 }
                 Ok(Some(hasher.finalize().to_hex().to_string()))
             } else {
@@ -1950,7 +2191,16 @@ async fn execute_pre_commit_workflow(
     let started = Instant::now();
     let rel_display = wf_target.display_path();
     let staged_identity = compute_staged_index_identity_with_env(repo_root, git_env)?;
-    let cache_dir = resolve_pre_commit_cache_dir(repo_root, args.cache_dir.as_deref())?;
+    let cache_dir = resolve_pre_commit_cache_dir_with_env(repo_root, args.cache_dir.as_deref(), git_env)?;
+    let shared_cas = resolve_shared_cas_dir_with_env(
+        args.shared_cas.as_deref(),
+        args.no_shared_cas,
+        caller_env,
+    )
+    .map(|dir| {
+        let repo_identity = resolve_repo_identity(repo_root, git_env);
+        SharedPreCommitCas::for_repo_and_env(dir, repo_identity, caller_env)
+    });
     let replay_hint = format!(
         "lattice pre-commit --no-cache --workflow {}",
         posix_shell_quote(&rel_display)
@@ -1981,7 +2231,13 @@ async fn execute_pre_commit_workflow(
         let wf = match load_step2_workflow(repo_root, wf_target, git_env) {
             Ok(wf) => wf,
             Err(error) => {
-                remove_stale_receipt(&cache_dir, &staged_identity.tree_oid);
+                remove_stale_receipt(
+                    &cache_dir,
+                    shared_cas.as_ref(),
+                    &staged_identity.tree_oid,
+                    Some(&rel_display),
+                    None,
+                );
                 let _ = write_failure_incident(
                     &cache_dir,
                     FailureIncidentInput {
@@ -2026,7 +2282,14 @@ async fn execute_pre_commit_workflow(
             .collect::<Vec<_>>()
             .join("; ");
         let msg = format!("pre-commit workflow {rel_display} failed static validation: {detail}");
-        remove_stale_receipt(&cache_dir, &staged_identity.tree_oid);
+        let rev_for_cleanup = check.workflow_revision.clone();
+        remove_stale_receipt(
+            &cache_dir,
+            shared_cas.as_ref(),
+            &staged_identity.tree_oid,
+            Some(&rel_display),
+            rev_for_cleanup.as_deref(),
+        );
         let _ = write_failure_incident(
             &cache_dir,
             FailureIncidentInput {
@@ -2052,8 +2315,8 @@ async fn execute_pre_commit_workflow(
     // deterministically compare against the committed workflow blob in `<tree_oid>`.
     let raw_workflow_revision = check.workflow_revision.unwrap_or_default();
 
-    // Lazily materialize & lock the staged-index shadow worktree only if needed.
-    let shadow_guard = if workflow_needs_shadow_worktree(&workflow, args.staged_sandbox) {
+    // Lazily materialize & lock the staged-index shadow worktree only if needed (never in `--fix` mode).
+    let shadow_guard = if workflow_needs_shadow_worktree(&workflow, args.staged_sandbox, fix_mode) {
         Some(StagedShadowWorktree::sync(
             repo_root,
             &staged_identity.tree_oid,
@@ -2103,13 +2366,6 @@ async fn execute_pre_commit_workflow(
     let subworkflow_shell = crate::engine::RepositorySubworkflowRunnerShell::product(workflow_catalog)
         .with_local_effect_authority(store.clone(), local_roots)
         .with_required_shell_success();
-
-    let shared_cas = resolve_shared_cas_dir(
-        args.shared_cas.as_deref(),
-        args.no_shared_cas,
-        caller_env.get(PRE_COMMIT_CAS_ENV).map(String::as_str),
-    )
-    .map(SharedPreCommitCas::new);
 
     let slots = args.jobs.max(1);
     let frontier_policy = lattice_core::scheduling::CapacityPolicy {
@@ -2239,15 +2495,23 @@ async fn execute_pre_commit_workflow(
     let now_secs = current_epoch_secs();
     let mut receipt_path_str = None;
     let mut incident_path_str = None;
+    let mut mneme_bundle_path_str = None;
 
     if restaged_during_fix {
-        remove_stale_receipt(&cache_dir, &staged_identity.tree_oid);
+        remove_stale_receipt(
+            &cache_dir,
+            shared_cas.as_ref(),
+            &staged_identity.tree_oid,
+            Some(&rel_display),
+            Some(&raw_workflow_revision),
+        );
     } else if succeeded {
         let post_fix_dirty = if fix_mode {
-            let staged_dirty = check_worktree_dirty_for_paths(repo_root, staged_files, false)?.is_some();
+            let staged_dirty =
+                check_worktree_dirty_for_paths(repo_root, staged_files, false, git_env)?.is_some();
             let scope_dirty = if !staged_dirty && !executed_scope_paths.is_empty() {
                 let scope_vec: Vec<String> = executed_scope_paths.into_iter().collect();
-                check_worktree_dirty_for_paths(repo_root, &scope_vec, true)?.is_some()
+                check_worktree_dirty_for_paths(repo_root, &scope_vec, true, git_env)?.is_some()
             } else {
                 false
             };
@@ -2264,7 +2528,7 @@ async fn execute_pre_commit_workflow(
             schema: PRE_COMMIT_RECEIPT_SCHEMA.to_owned(),
             tree_oid: tree_oid.clone(),
             workflow_path: rel_display.clone(),
-            workflow_revision: raw_workflow_revision,
+            workflow_revision: raw_workflow_revision.clone(),
             succeeded: true,
             strict,
             run_sim,
@@ -2277,11 +2541,17 @@ async fn execute_pre_commit_workflow(
         if strict && run_sim && worktree_clean
             && let Some(cas) = &shared_cas
         {
-            let _ = cas.put_receipt(&tree_oid, &receipt);
+            let _ = cas.put_keyed_receipt(&tree_oid, &rel_display, &raw_workflow_revision, &receipt);
         }
         receipt_path_str = Some(receipt_path.display().to_string());
     } else {
-        remove_stale_receipt(&cache_dir, &staged_identity.tree_oid);
+        remove_stale_receipt(
+            &cache_dir,
+            shared_cas.as_ref(),
+            &staged_identity.tree_oid,
+            Some(&rel_display),
+            Some(&raw_workflow_revision),
+        );
         let mut parsed_violations = Vec::new();
         for failed in &failed_nodes {
             let (stdout, stderr) = failed_shell_outputs
@@ -2296,7 +2566,7 @@ async fn execute_pre_commit_workflow(
                 scrub_secret_markers,
             ));
         }
-        let incident_path = write_failure_incident(
+        let (incident_path, bundle_path) = write_failure_incident(
             &cache_dir,
             FailureIncidentInput {
                 tree_oid: staged_identity.tree_oid,
@@ -2311,6 +2581,7 @@ async fn execute_pre_commit_workflow(
             },
         )?;
         incident_path_str = Some(incident_path.display().to_string());
+        mneme_bundle_path_str = bundle_path;
     }
 
     Ok((
@@ -2327,6 +2598,7 @@ async fn execute_pre_commit_workflow(
             failed_nodes,
             receipt_path: receipt_path_str,
             incident_path: incident_path_str,
+            mneme_bundle_path: mneme_bundle_path_str,
         },
         restaged_during_fix,
         daemon_cache_hit,
@@ -2511,12 +2783,13 @@ enum BuiltinPreCommitSubcommand {
 fn execute_schema_diff_captured(
     args: &PreCommitSchemaDiffArgs,
     fallback_repo: Option<&Path>,
+    git_env: &BTreeMap<String, String>,
 ) -> Result<CapturedBuiltinOutput, String> {
     let mut effective = args.clone();
     if effective.repo.is_none() {
         effective.repo = fallback_repo.map(Path::to_path_buf);
     }
-    let report = evaluate_schema_diff(&effective).map_err(|err| err.to_string())?;
+    let report = evaluate_schema_diff_with_env(&effective, git_env).map_err(|err| err.to_string())?;
     let failed = report.breaking_count > 0 && !effective.allow_breaking;
     let mut stdout = String::new();
     let mut stderr = String::new();
@@ -2556,23 +2829,20 @@ fn execute_claim_fence_captured(
     args: &PreCommitClaimFenceArgs,
     fallback_repo: Option<&Path>,
     env: &HashMap<String, String>,
+    git_env: &BTreeMap<String, String>,
 ) -> Result<CapturedBuiltinOutput, String> {
     let mut effective = args.clone();
     if effective.repo.is_none() {
         effective.repo = fallback_repo.map(Path::to_path_buf);
     }
-    if effective.session.is_none() {
-        effective.session = env
-            .get("KILN_SESSION_ID")
-            .map(|s| s.trim().to_owned())
-            .filter(|s| !s.is_empty());
+    let mut claim_env = BTreeMap::new();
+    for key in ["KILN_SESSION_ID", "KILN_CLAIM_SCOPES"] {
+        if let Some(val) = env.get(key).filter(|s| !s.trim().is_empty()) {
+            claim_env.insert(key.to_owned(), val.clone());
+        }
     }
-    if effective.scopes.is_empty()
-        && let Some(raw_scopes) = env.get("KILN_CLAIM_SCOPES").filter(|s| !s.trim().is_empty())
-    {
-        effective.scopes.push(raw_scopes.clone());
-    }
-    let report = evaluate_claim_fence(&effective).map_err(|err| err.to_string())?;
+    let report =
+        evaluate_claim_fence_with_env(&effective, &claim_env, git_env).map_err(|err| err.to_string())?;
     let mut stdout = String::new();
     let mut stderr = String::new();
     if effective.json {
@@ -2581,7 +2851,12 @@ fn execute_claim_fence_captured(
         stdout.push_str(&text);
         stdout.push('\n');
     } else if !report.active {
-        stdout.push_str("lattice pre-commit claim-fence: INACTIVE (no scopes or KILN_SESSION_ID set)\n");
+        use std::fmt::Write as _;
+        if let Some(note) = &report.note {
+            let _ = writeln!(stdout, "lattice pre-commit claim-fence: INACTIVE ({note})");
+        } else {
+            stdout.push_str("lattice pre-commit claim-fence: INACTIVE (no scopes or KILN_SESSION_ID set)\n");
+        }
     } else if report.passed {
         use std::fmt::Write as _;
         let _ = writeln!(
@@ -2614,14 +2889,7 @@ fn execute_builtin_pre_commit_in_process(
     let argv = parse_builtin_pre_commit_command(command)?;
     let parsed = BuiltinPreCommitCli::try_parse_from(&argv[1..]).ok()?;
     let mut git_env = BTreeMap::new();
-    for key in [
-        "GIT_DIR",
-        "GIT_INDEX_FILE",
-        "GIT_WORK_TREE",
-        "GIT_COMMON_DIR",
-        "GIT_OBJECT_DIRECTORY",
-        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
-    ] {
+    for key in GIT_ENV_KEYS {
         if let Some(val) = env.get(key).filter(|v| !v.is_empty()) {
             git_env.insert(key.to_owned(), val.clone());
         }
@@ -2642,8 +2910,12 @@ fn execute_builtin_pre_commit_in_process(
         BuiltinPreCommitSubcommand::NickelCheck(sub) => {
             execute_nickel_check_captured(&sub, fallback_repo, false, &git_env)
         }
-        BuiltinPreCommitSubcommand::SchemaDiff(sub) => execute_schema_diff_captured(&sub, real_repo_fallback),
-        BuiltinPreCommitSubcommand::ClaimFence(sub) => execute_claim_fence_captured(&sub, real_repo_fallback, env),
+        BuiltinPreCommitSubcommand::SchemaDiff(sub) => {
+            execute_schema_diff_captured(&sub, real_repo_fallback, &git_env)
+        }
+        BuiltinPreCommitSubcommand::ClaimFence(sub) => {
+            execute_claim_fence_captured(&sub, real_repo_fallback, env, &git_env)
+        }
     };
 
     Some(match result {
@@ -2661,7 +2933,8 @@ fn execute_builtin_pre_commit_in_process(
 }
 
 fn run_classify(args: &PreCommitClassifyArgs, fallback_repo: Option<&Path>) -> Result<bool, String> {
-    let out = execute_classify_captured(args, fallback_repo, &BTreeMap::new())?;
+    let git_env = collect_process_git_env();
+    let out = execute_classify_captured(args, fallback_repo, &git_env)?;
     if !out.stderr.is_empty() {
         eprint!("{}", out.stderr);
     }
@@ -3425,7 +3698,8 @@ fn run_hygiene(
     fallback_repo: Option<&Path>,
     parent_json: bool,
 ) -> Result<bool, String> {
-    let out = execute_hygiene_captured(args, fallback_repo, parent_json, &BTreeMap::new())?;
+    let git_env = collect_process_git_env();
+    let out = execute_hygiene_captured(args, fallback_repo, parent_json, &git_env)?;
     if !out.stderr.is_empty() {
         eprint!("{}", out.stderr);
     }
@@ -3712,6 +3986,296 @@ fn verify_receipt_failure(
     Ok(false)
 }
 
+struct VerifyReceiptInput<'a> {
+    repo: Option<&'a Path>,
+    tree: Option<&'a str>,
+    gates: &'a [String],
+    max_age_secs: u64,
+    cache_dir: Option<&'a Path>,
+    workflow: Option<&'a Path>,
+    shared_cas: Option<&'a Path>,
+    no_shared_cas: bool,
+}
+
+struct VerifiedReceiptOutcome {
+    verified: bool,
+    tree_oid: String,
+    workflow_path: String,
+    workflow_revision: String,
+    receipt_path: PathBuf,
+    age_secs: Option<u64>,
+    reason: Option<String>,
+    passed_nodes: Vec<String>,
+    skipped_nodes: Vec<String>,
+}
+
+/// Compute canonical `blake3:<64hex>` proof attestation over
+/// `(tree_oid, workflow_path, workflow_revision, sorted passed_nodes)`.
+#[must_use]
+pub fn compute_proof_attest_blake3(
+    tree_oid: &str,
+    workflow_path: &str,
+    workflow_revision: &str,
+    passed_nodes: &[String],
+) -> String {
+    let mut canonical_nodes: Vec<&str> = passed_nodes.iter().map(String::as_str).collect();
+    canonical_nodes.sort_unstable();
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"lattice.pre-commit-proof-attest.v1\0");
+    hasher.update(tree_oid.trim().as_bytes());
+    hasher.update(b"\0");
+    hasher.update(workflow_path.trim().trim_start_matches("./").as_bytes());
+    hasher.update(b"\0");
+    hasher.update(workflow_revision.trim().as_bytes());
+    hasher.update(b"\0");
+    for node in canonical_nodes {
+        hasher.update(node.as_bytes());
+        hasher.update(b"\0");
+    }
+    format!("blake3:{}", hasher.finalize().to_hex())
+}
+
+fn verify_receipt_core(input: &VerifyReceiptInput<'_>) -> Result<VerifiedReceiptOutcome, String> {
+    let repo_root = resolve_repo_root(input.repo)?;
+    let tree_oid = resolve_head_tree_oid(&repo_root, input.tree)?;
+    let cache_dir = resolve_pre_commit_cache_dir(&repo_root, input.cache_dir)?;
+
+    let expected_target = classify_workflow_target(&repo_root, input.workflow);
+    let expected_workflow_path = expected_target.display_path();
+    let target_wf_res = match &expected_target {
+        WorkflowTarget::RepoRelative(rel) => load_workflow_from_tree(&repo_root, &tree_oid, rel),
+        WorkflowTarget::External(abs) => load_workflow_from_nickel_file(abs),
+    };
+    let expected_rev = target_wf_res
+        .as_ref()
+        .ok()
+        .and_then(|wf| workflow_revision(wf).ok())
+        .map(|rev| rev.content_hash.as_str().to_owned())
+        .unwrap_or_default();
+
+    let local_receipt_path = cache_dir.join("receipts").join(format!("{tree_oid}.json"));
+    let local_matches_workflow = local_receipt_path.is_file()
+        && fs::read_to_string(&local_receipt_path)
+            .ok()
+            .and_then(|raw| serde_json::from_str::<PreCommitReceipt>(&raw).ok())
+            .is_some_and(|r| r.workflow_path.trim().trim_start_matches("./") == expected_workflow_path);
+
+    let cas_candidate = if !local_matches_workflow {
+        resolve_shared_cas_dir(input.shared_cas, input.no_shared_cas, None)
+            .map(SharedPreCommitCas::new)
+            .and_then(|cas| {
+                if !expected_rev.is_empty() {
+                    cas.get_keyed_receipt_path_if_exists(
+                        &tree_oid,
+                        &expected_workflow_path,
+                        &expected_rev,
+                    )
+                } else {
+                    cas.get_receipt_path_if_exists(&tree_oid)
+                }
+            })
+    } else {
+        None
+    };
+
+    let receipt_path = if local_matches_workflow {
+        local_receipt_path
+    } else if let Some(cas_path) = cas_candidate {
+        cas_path
+    } else {
+        local_receipt_path
+    };
+
+    let fail_with = |age_secs: Option<u64>,
+                     passed_nodes: Vec<String>,
+                     skipped_nodes: Vec<String>,
+                     wf_rev: String,
+                     reason: String| {
+        Ok(VerifiedReceiptOutcome {
+            verified: false,
+            tree_oid: tree_oid.clone(),
+            workflow_path: expected_workflow_path.clone(),
+            workflow_revision: wf_rev,
+            receipt_path: receipt_path.clone(),
+            age_secs,
+            reason: Some(reason),
+            passed_nodes,
+            skipped_nodes,
+        })
+    };
+
+    if !receipt_path.is_file() {
+        return fail_with(
+            None,
+            Vec::new(),
+            Vec::new(),
+            expected_rev,
+            format!("receipt not found at {}", receipt_path.display()),
+        );
+    }
+
+    let raw = match fs::read_to_string(&receipt_path) {
+        Ok(text) => text,
+        Err(error) => {
+            return fail_with(
+                None,
+                Vec::new(),
+                Vec::new(),
+                expected_rev,
+                format!("failed to read receipt: {error}"),
+            );
+        }
+    };
+    let receipt: PreCommitReceipt = match serde_json::from_str(&raw) {
+        Ok(parsed) => parsed,
+        Err(error) => {
+            return fail_with(
+                None,
+                Vec::new(),
+                Vec::new(),
+                expected_rev,
+                format!("invalid receipt JSON: {error}"),
+            );
+        }
+    };
+
+    if receipt.schema != PRE_COMMIT_RECEIPT_SCHEMA {
+        return fail_with(
+            None,
+            receipt.passed_nodes,
+            receipt.skipped_nodes,
+            receipt.workflow_revision,
+            format!("unexpected receipt schema '{}'", receipt.schema),
+        );
+    }
+    if receipt.tree_oid != tree_oid {
+        return fail_with(
+            None,
+            receipt.passed_nodes,
+            receipt.skipped_nodes,
+            receipt.workflow_revision,
+            format!("receipt tree_oid '{}' does not match requested tree", receipt.tree_oid),
+        );
+    }
+    if !receipt.succeeded {
+        return fail_with(
+            None,
+            receipt.passed_nodes,
+            receipt.skipped_nodes,
+            receipt.workflow_revision,
+            "receipt indicates pre-commit workflow did not succeed".to_owned(),
+        );
+    }
+    if !receipt.strict {
+        return fail_with(
+            None,
+            receipt.passed_nodes,
+            receipt.skipped_nodes,
+            receipt.workflow_revision,
+            "receipt was generated without strict validation (--no-strict)".to_owned(),
+        );
+    }
+    if !receipt.run_sim {
+        return fail_with(
+            None,
+            receipt.passed_nodes,
+            receipt.skipped_nodes,
+            receipt.workflow_revision,
+            "receipt was generated without branch simulation (--no-sim)".to_owned(),
+        );
+    }
+    if !receipt.worktree_clean {
+        return fail_with(
+            None,
+            receipt.passed_nodes,
+            receipt.skipped_nodes,
+            receipt.workflow_revision,
+            "receipt was generated against a dirty working tree in a checked scope".to_owned(),
+        );
+    }
+
+    let now_secs = current_epoch_secs();
+    if receipt.timestamp_epoch_secs > now_secs.saturating_add(RECEIPT_FUTURE_SKEW_SECS) {
+        return fail_with(
+            None,
+            receipt.passed_nodes,
+            receipt.skipped_nodes,
+            receipt.workflow_revision,
+            "receipt timestamp is in the future".to_owned(),
+        );
+    }
+    let age_secs = now_secs.saturating_sub(receipt.timestamp_epoch_secs);
+    if age_secs > input.max_age_secs {
+        return fail_with(
+            Some(age_secs),
+            receipt.passed_nodes,
+            receipt.skipped_nodes,
+            receipt.workflow_revision,
+            format!("receipt expired: age {}s exceeds max_age_secs {}s", age_secs, input.max_age_secs),
+        );
+    }
+
+    let receipt_workflow_path = receipt.workflow_path.trim().trim_start_matches("./");
+    if receipt_workflow_path != expected_workflow_path {
+        return fail_with(
+            Some(age_secs),
+            receipt.passed_nodes,
+            receipt.skipped_nodes,
+            receipt.workflow_revision,
+            format!(
+                "receipt workflow_path '{}' does not match expected '{}'",
+                receipt.workflow_path, expected_workflow_path
+            ),
+        );
+    }
+
+    if let Err(error) = target_wf_res {
+        return fail_with(
+            Some(age_secs),
+            receipt.passed_nodes,
+            receipt.skipped_nodes,
+            receipt.workflow_revision,
+            format!("failed to load target workflow '{}': {error}", expected_workflow_path),
+        );
+    }
+    if expected_rev.is_empty() || expected_rev != receipt.workflow_revision {
+        return fail_with(
+            Some(age_secs),
+            receipt.passed_nodes,
+            receipt.skipped_nodes,
+            receipt.workflow_revision.clone(),
+            format!(
+                "workflow_revision drift: receipt '{}' != target tree '{}'",
+                receipt.workflow_revision, expected_rev
+            ),
+        );
+    }
+
+    for gate in input.gates {
+        if !receipt.passed_nodes.iter().any(|node| node == gate) {
+            return fail_with(
+                Some(age_secs),
+                receipt.passed_nodes,
+                receipt.skipped_nodes,
+                receipt.workflow_revision,
+                format!("required gate '{gate}' not present in receipt passed_nodes"),
+            );
+        }
+    }
+
+    Ok(VerifiedReceiptOutcome {
+        verified: true,
+        tree_oid,
+        workflow_path: expected_workflow_path,
+        workflow_revision: receipt.workflow_revision,
+        receipt_path,
+        age_secs: Some(age_secs),
+        reason: None,
+        passed_nodes: receipt.passed_nodes,
+        skipped_nodes: receipt.skipped_nodes,
+    })
+}
+
 fn run_verify_receipt(
     args: &PreCommitVerifyReceiptArgs,
     fallback_repo: Option<&Path>,
@@ -3722,238 +4286,109 @@ fn run_verify_receipt(
     parent_json: bool,
 ) -> Result<bool, String> {
     let as_json = args.json || parent_json;
-    let repo_root = resolve_repo_root(args.repo.as_deref().or(fallback_repo))?;
-    let tree_oid = resolve_head_tree_oid(&repo_root, args.tree.as_deref())?;
-    let cache_dir = resolve_pre_commit_cache_dir(&repo_root, args.cache_dir.as_deref().or(fallback_cache_dir))?;
-    let local_receipt_path = cache_dir.join("receipts").join(format!("{tree_oid}.json"));
-    let receipt_path = if local_receipt_path.is_file() {
-        local_receipt_path
-    } else {
-        let no_shared_cas = args.no_shared_cas || parent_no_shared_cas;
-        let cas_dir = resolve_shared_cas_dir(
-            args.shared_cas.as_deref().or(fallback_shared_cas),
-            no_shared_cas,
-            None,
-        );
-        cas_dir
-            .map(SharedPreCommitCas::new)
-            .and_then(|cas| cas.get_receipt_path_if_exists(&tree_oid))
-            .unwrap_or(local_receipt_path)
-    };
+    let outcome = verify_receipt_core(&VerifyReceiptInput {
+        repo: args.repo.as_deref().or(fallback_repo),
+        tree: args.tree.as_deref(),
+        gates: &args.gates,
+        max_age_secs: args.max_age_secs,
+        cache_dir: args.cache_dir.as_deref().or(fallback_cache_dir),
+        workflow: args.workflow.as_deref().or(fallback_workflow),
+        shared_cas: args.shared_cas.as_deref().or(fallback_shared_cas),
+        no_shared_cas: args.no_shared_cas || parent_no_shared_cas,
+    })?;
 
-    if !receipt_path.is_file() {
+    if !outcome.verified {
         return verify_receipt_failure(
             as_json,
-            tree_oid,
-            &receipt_path,
-            None,
-            Vec::new(),
-            Vec::new(),
-            format!("receipt not found at {}", receipt_path.display()),
+            outcome.tree_oid,
+            &outcome.receipt_path,
+            outcome.age_secs,
+            outcome.passed_nodes,
+            outcome.skipped_nodes,
+            outcome
+                .reason
+                .unwrap_or_else(|| "receipt verification failed".to_owned()),
         );
-    }
-
-    let raw = match fs::read_to_string(&receipt_path) {
-        Ok(text) => text,
-        Err(error) => {
-            return verify_receipt_failure(
-                as_json,
-                tree_oid,
-                &receipt_path,
-                None,
-                Vec::new(),
-                Vec::new(),
-                format!("failed to read receipt: {error}"),
-            );
-        }
-    };
-    let receipt: PreCommitReceipt = match serde_json::from_str(&raw) {
-        Ok(parsed) => parsed,
-        Err(error) => {
-            return verify_receipt_failure(
-                as_json,
-                tree_oid,
-                &receipt_path,
-                None,
-                Vec::new(),
-                Vec::new(),
-                format!("invalid receipt JSON: {error}"),
-            );
-        }
-    };
-
-    if receipt.schema != PRE_COMMIT_RECEIPT_SCHEMA {
-        return verify_receipt_failure(
-            as_json,
-            tree_oid,
-            &receipt_path,
-            None,
-            receipt.passed_nodes,
-            receipt.skipped_nodes,
-            format!("unexpected receipt schema '{}'", receipt.schema),
-        );
-    }
-    if receipt.tree_oid != tree_oid {
-        return verify_receipt_failure(
-            as_json,
-            tree_oid,
-            &receipt_path,
-            None,
-            receipt.passed_nodes,
-            receipt.skipped_nodes,
-            format!("receipt tree_oid '{}' does not match requested tree", receipt.tree_oid),
-        );
-    }
-    if !receipt.succeeded {
-        return verify_receipt_failure(
-            as_json,
-            tree_oid,
-            &receipt_path,
-            None,
-            receipt.passed_nodes,
-            receipt.skipped_nodes,
-            "receipt indicates pre-commit workflow did not succeed".to_owned(),
-        );
-    }
-    if !receipt.strict {
-        return verify_receipt_failure(
-            as_json,
-            tree_oid,
-            &receipt_path,
-            None,
-            receipt.passed_nodes,
-            receipt.skipped_nodes,
-            "receipt was generated without strict validation (--no-strict)".to_owned(),
-        );
-    }
-    if !receipt.run_sim {
-        return verify_receipt_failure(
-            as_json,
-            tree_oid,
-            &receipt_path,
-            None,
-            receipt.passed_nodes,
-            receipt.skipped_nodes,
-            "receipt was generated without branch simulation (--no-sim)".to_owned(),
-        );
-    }
-    if !receipt.worktree_clean {
-        return verify_receipt_failure(
-            as_json,
-            tree_oid,
-            &receipt_path,
-            None,
-            receipt.passed_nodes,
-            receipt.skipped_nodes,
-            "receipt was generated against a dirty working tree in a checked scope".to_owned(),
-        );
-    }
-
-    let now_secs = current_epoch_secs();
-    if receipt.timestamp_epoch_secs > now_secs.saturating_add(RECEIPT_FUTURE_SKEW_SECS) {
-        return verify_receipt_failure(
-            as_json,
-            tree_oid,
-            &receipt_path,
-            None,
-            receipt.passed_nodes,
-            receipt.skipped_nodes,
-            "receipt timestamp is in the future".to_owned(),
-        );
-    }
-    let age_secs = now_secs.saturating_sub(receipt.timestamp_epoch_secs);
-    if age_secs > args.max_age_secs {
-        return verify_receipt_failure(
-            as_json,
-            tree_oid,
-            &receipt_path,
-            Some(age_secs),
-            receipt.passed_nodes,
-            receipt.skipped_nodes,
-            format!("receipt expired: age {}s exceeds max_age_secs {}s", age_secs, args.max_age_secs),
-        );
-    }
-
-    let expected_target = classify_workflow_target(&repo_root, args.workflow.as_deref().or(fallback_workflow));
-    let expected_workflow_path = expected_target.display_path();
-    let receipt_workflow_path = receipt.workflow_path.trim().trim_start_matches("./");
-    if receipt_workflow_path != expected_workflow_path {
-        return verify_receipt_failure(
-            as_json,
-            tree_oid,
-            &receipt_path,
-            Some(age_secs),
-            receipt.passed_nodes,
-            receipt.skipped_nodes,
-            format!(
-                "receipt workflow_path '{}' does not match expected '{}'",
-                receipt.workflow_path, expected_workflow_path
-            ),
-        );
-    }
-
-    let target_wf = match &expected_target {
-        WorkflowTarget::RepoRelative(rel) => load_workflow_from_tree(&repo_root, &tree_oid, rel),
-        WorkflowTarget::External(abs) => load_workflow_from_nickel_file(abs),
-    };
-    let target_wf = match target_wf {
-        Ok(wf) => wf,
-        Err(error) => {
-            return verify_receipt_failure(
-                as_json,
-                tree_oid,
-                &receipt_path,
-                Some(age_secs),
-                receipt.passed_nodes,
-                receipt.skipped_nodes,
-                format!("failed to load target workflow '{}': {error}", expected_workflow_path),
-            );
-        }
-    };
-    let current_rev = workflow_revision(&target_wf)
-        .map(|rev| rev.content_hash.as_str().to_owned())
-        .unwrap_or_default();
-    if current_rev.is_empty() || current_rev != receipt.workflow_revision {
-        return verify_receipt_failure(
-            as_json,
-            tree_oid,
-            &receipt_path,
-            Some(age_secs),
-            receipt.passed_nodes,
-            receipt.skipped_nodes,
-            format!(
-                "workflow_revision drift: receipt '{}' != target tree '{}'",
-                receipt.workflow_revision, current_rev
-            ),
-        );
-    }
-
-    for gate in &args.gates {
-        if !receipt.passed_nodes.iter().any(|node| node == gate) {
-            return verify_receipt_failure(
-                as_json,
-                tree_oid,
-                &receipt_path,
-                Some(age_secs),
-                receipt.passed_nodes,
-                receipt.skipped_nodes,
-                format!("required gate '{gate}' not present in receipt passed_nodes"),
-            );
-        }
     }
 
     let report = PreCommitVerifyReceiptReport {
         schema: PRE_COMMIT_VERIFY_RECEIPT_SCHEMA,
         verified: true,
-        tree_oid,
-        receipt_path: receipt_path.display().to_string(),
-        age_secs: Some(age_secs),
+        tree_oid: outcome.tree_oid,
+        receipt_path: outcome.receipt_path.display().to_string(),
+        age_secs: outcome.age_secs,
         reason: None,
-        passed_nodes: receipt.passed_nodes,
-        skipped_nodes: receipt.skipped_nodes,
+        passed_nodes: outcome.passed_nodes,
+        skipped_nodes: outcome.skipped_nodes,
     };
     emit_verify_receipt_report(as_json, &report)?;
     Ok(true)
+}
+
+fn run_proof_attest(
+    args: &PreCommitProofAttestArgs,
+    fallback_repo: Option<&Path>,
+    fallback_cache_dir: Option<&Path>,
+    fallback_workflow: Option<&Path>,
+    fallback_shared_cas: Option<&Path>,
+    parent_no_shared_cas: bool,
+    parent_json: bool,
+) -> Result<bool, String> {
+    let as_json = args.json || parent_json;
+    let outcome = verify_receipt_core(&VerifyReceiptInput {
+        repo: args.repo.as_deref().or(fallback_repo),
+        tree: args.tree.as_deref(),
+        gates: &args.gates,
+        max_age_secs: args.max_age_secs,
+        cache_dir: args.cache_dir.as_deref().or(fallback_cache_dir),
+        workflow: args.workflow.as_deref().or(fallback_workflow),
+        shared_cas: args.shared_cas.as_deref().or(fallback_shared_cas),
+        no_shared_cas: args.no_shared_cas || parent_no_shared_cas,
+    })?;
+
+    let proof_blake3 = outcome.verified.then(|| {
+        compute_proof_attest_blake3(
+            &outcome.tree_oid,
+            &outcome.workflow_path,
+            &outcome.workflow_revision,
+            &outcome.passed_nodes,
+        )
+    });
+
+    let report = PreCommitProofAttestReport {
+        schema: PRE_COMMIT_PROOF_ATTEST_SCHEMA.to_owned(),
+        verified: outcome.verified,
+        tree_oid: outcome.tree_oid,
+        workflow_path: outcome.workflow_path,
+        workflow_revision: outcome.workflow_revision,
+        proof_blake3,
+        passed_nodes: outcome.passed_nodes,
+        skipped_nodes: outcome.skipped_nodes,
+        receipt_path: outcome.receipt_path.display().to_string(),
+        age_secs: outcome.age_secs,
+        reason: outcome.reason,
+    };
+
+    if as_json {
+        let text = serde_json::to_string_pretty(&report)
+            .map_err(|error| format!("failed to serialize proof-attest JSON: {error}"))?;
+        println!("{text}");
+    } else if report.verified {
+        println!(
+            "lattice pre-commit proof-attest: PASS (tree={}, proof={}, passed_nodes={})",
+            report.tree_oid,
+            report.proof_blake3.as_deref().unwrap_or(""),
+            report.passed_nodes.len()
+        );
+    } else {
+        eprintln!(
+            "lattice pre-commit proof-attest: FAIL (tree={}): {}",
+            report.tree_oid,
+            report.reason.as_deref().unwrap_or("proof attestation failed")
+        );
+    }
+
+    Ok(report.verified)
 }
 
 fn normalize_repo_rel_path(raw: &str, flag_name: &str) -> Result<String, String> {
@@ -3993,7 +4428,8 @@ fn run_nickel_check(
     fallback_repo: Option<&Path>,
     parent_json: bool,
 ) -> Result<bool, String> {
-    let out = execute_nickel_check_captured(args, fallback_repo, parent_json, &BTreeMap::new())?;
+    let git_env = collect_process_git_env();
+    let out = execute_nickel_check_captured(args, fallback_repo, parent_json, &git_env)?;
     if !out.stderr.is_empty() {
         eprint!("{}", out.stderr);
     }
@@ -4244,7 +4680,8 @@ fn elapsed_millis(started: Instant) -> u64 {
 }
 
 fn resolve_repo_root(explicit: Option<&Path>) -> Result<PathBuf, String> {
-    resolve_repo_root_with_env(explicit, &BTreeMap::new())
+    let git_env = collect_process_git_env();
+    resolve_repo_root_with_env(explicit, &git_env)
 }
 
 fn resolve_repo_root_with_env(
@@ -4768,18 +5205,30 @@ fn materialize_patterns_with_git_env(
     let mut child = checkout_cmd
         .spawn()
         .map_err(|error| format!("failed to spawn git checkout-index --stdin -z: {error}"))?;
-    if let Some(mut stdin) = child.stdin.take() {
+    let stderr_handle = child.stderr.take().map(|mut stderr_pipe| {
+        std::thread::spawn(move || {
+            use std::io::Read as _;
+            let mut buf = Vec::new();
+            let _ = stderr_pipe.read_to_end(&mut buf);
+            buf
+        })
+    });
+    let write_res = if let Some(mut stdin) = child.stdin.take() {
         stdin
             .write_all(&list_out.stdout)
-            .map_err(|error| format!("failed to stream staged index paths to git checkout-index: {error}"))?;
-    }
-    let out = child
-        .wait_with_output()
+            .map_err(|error| format!("failed to stream staged index paths to git checkout-index: {error}"))
+    } else {
+        Ok(())
+    };
+    let status = child
+        .wait()
         .map_err(|error| format!("failed to wait for git checkout-index: {error}"))?;
-    if !out.status.success() {
+    let stderr_bytes = stderr_handle.and_then(|h| h.join().ok()).unwrap_or_default();
+    write_res?;
+    if !status.success() {
         return Err(format!(
             "git checkout-index failed: {}",
-            String::from_utf8_lossy(&out.stderr).trim()
+            String::from_utf8_lossy(&stderr_bytes).trim()
         ));
     }
     Ok(tmp)
@@ -5150,5 +5599,51 @@ fi
             node_execution_cache_key(NodeId(3), &dirty_scoped_cfg, &inputs_a),
             "dirty subtree key must never collide with clean subtree cache key"
         );
+    }
+
+    #[test]
+    fn absolutize_colon_paths_splits_git_alternate_object_directories() {
+        let base = Path::new("/tmp/repo-root");
+        assert_eq!(
+            absolutize_colon_paths("rel/a:/abs/b:./rel/c", base),
+            "/tmp/repo-root/rel/a:/abs/b:/tmp/repo-root/./rel/c"
+        );
+    }
+
+    #[test]
+    fn node_is_index_only_recognizes_builtins_env_and_marker() {
+        let empty = HashMap::new();
+        assert!(node_is_index_only("lattice pre-commit classify --json", &empty));
+        assert!(node_is_index_only("lattice pre-commit hygiene --ban-secrets", &empty));
+        assert!(node_is_index_only("lattice pre-commit schema-diff --json", &empty));
+        assert!(node_is_index_only("lattice pre-commit claim-fence --json", &empty));
+        assert!(node_is_index_only(
+            "# lattice:index-only\nset -eu\ngit diff --cached --name-only\n",
+            &empty
+        ));
+        assert!(!node_is_index_only("cargo test --locked", &empty));
+
+        let mut env = HashMap::new();
+        env.insert(PRE_COMMIT_INDEX_ONLY_ENV.to_owned(), "1".to_owned());
+        assert!(node_is_index_only("cargo-octet guard --stdin", &env));
+    }
+
+    #[test]
+    fn proof_attest_blake3_is_canonical_and_order_independent() {
+        let h1 = compute_proof_attest_blake3(
+            "0123456789abcdef0123456789abcdef01234567",
+            "workflows/pre-commit.ncl",
+            "rev-abc",
+            &["gate-b".to_owned(), "gate-a".to_owned()],
+        );
+        let h2 = compute_proof_attest_blake3(
+            "0123456789abcdef0123456789abcdef01234567",
+            "./workflows/pre-commit.ncl",
+            "rev-abc",
+            &["gate-a".to_owned(), "gate-b".to_owned()],
+        );
+        assert_eq!(h1, h2);
+        assert!(h1.starts_with("blake3:"));
+        assert_eq!(h1.len(), "blake3:".len() + 64);
     }
 }

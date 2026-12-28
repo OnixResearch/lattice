@@ -31,6 +31,8 @@ use crate::error::Error;
 use crate::error::Result;
 use crate::pre_commit::PRE_COMMIT_HYGIENE_SCHEMA;
 use crate::pre_commit::PRE_COMMIT_NICKEL_CHECK_SCHEMA;
+use crate::pre_commit_semantic::PRE_COMMIT_CLAIM_FENCE_SCHEMA;
+use crate::pre_commit_semantic::PRE_COMMIT_SCHEMA_DIFF_SCHEMA;
 
 /// Wire schema identifier for async Mneme lab observation bundles.
 pub const MNEME_LAB_RUN_SCHEMA: &str = "mneme.lab-run.v1";
@@ -168,6 +170,8 @@ pub fn parse_node_violations(
         }
         parse_hygiene_text(node_label, stream, &mut raw);
         parse_nickel_check_text(node_label, stream, &mut raw);
+        parse_schema_diff_text(node_label, stream, &mut raw);
+        parse_claim_fence_text(node_label, stream, &mut raw);
         parse_octet_text(node_label, stream, &mut raw);
     }
 
@@ -347,15 +351,26 @@ fn scrub_violation(v: RemediationViolation, scrub: &impl Fn(&str) -> String) -> 
     }
 }
 
+fn is_generic_exit_status_error(msg: &str) -> bool {
+    let lower = msg.to_ascii_lowercase();
+    lower.starts_with("shell command exited with status")
+        || lower.starts_with("command exited with status")
+        || lower.starts_with("process exited with status")
+        || lower.starts_with("exited with status")
+}
+
 fn first_non_empty_fallback(error: &str, stderr: &str, stdout: &str) -> String {
     let trimmed_error = error.trim();
-    if !trimmed_error.is_empty() {
+    if !trimmed_error.is_empty() && !is_generic_exit_status_error(trimmed_error) {
         return trimmed_error.to_owned();
     }
     for stream in [stderr, stdout] {
         if let Some(line) = stream.lines().map(str::trim).find(|line| !line.is_empty()) {
             return line.to_owned();
         }
+    }
+    if !trimmed_error.is_empty() {
+        return trimmed_error.to_owned();
     }
     "node execution failed".to_owned()
 }
@@ -443,6 +458,14 @@ fn parse_json_value(node_label: &str, value: &Value, out: &mut Vec<RemediationVi
                 parse_vein_json(node_label, obj, out);
                 return;
             }
+            PRE_COMMIT_SCHEMA_DIFF_SCHEMA => {
+                parse_schema_diff_json(node_label, obj, out);
+                return;
+            }
+            PRE_COMMIT_CLAIM_FENCE_SCHEMA => {
+                parse_claim_fence_json(node_label, obj, out);
+                return;
+            }
             s if s.contains("octet") => {
                 parse_octet_json(node_label, obj, out);
                 return;
@@ -526,11 +549,105 @@ fn parse_nickel_check_json(
     }
 }
 
+fn is_vein_entry_blocking(entry: &Value) -> bool {
+    if let Some(blocking) = entry.get("blocking").and_then(Value::as_bool) {
+        return blocking;
+    }
+    if let Some(severity) = entry.get("severity").and_then(Value::as_str) {
+        let lower = severity.trim().to_ascii_lowercase();
+        if matches!(lower.as_str(), "info" | "note" | "warning" | "warn" | "advisory" | "hint") {
+            return false;
+        }
+    }
+    true
+}
+
+fn push_vein_finding(
+    node_label: &str,
+    finding: &Value,
+    default_file: Option<&String>,
+    out: &mut Vec<RemediationViolation>,
+) {
+    if !is_vein_entry_blocking(finding) {
+        return;
+    }
+    let file = finding
+        .get("file")
+        .or_else(|| finding.get("path"))
+        .and_then(Value::as_str)
+        .map(ToOwned::to_owned)
+        .or_else(|| default_file.cloned());
+    let line = finding
+        .get("line")
+        .and_then(Value::as_u64)
+        .or_else(|| finding.pointer("/span/line").and_then(Value::as_u64));
+    let rule = finding
+        .get("mneme_rule_id")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| finding.get("kind").and_then(Value::as_str).filter(|s| !s.trim().is_empty()))
+        .or_else(|| finding.get("rule").and_then(Value::as_str).filter(|s| !s.trim().is_empty()))
+        .or_else(|| finding.get("code").and_then(Value::as_str).filter(|s| !s.trim().is_empty()))
+        .or_else(|| finding.get("id").and_then(Value::as_str).filter(|s| !s.trim().is_empty()))
+        .unwrap_or("vein-finding")
+        .to_owned();
+    let message = finding
+        .get("message")
+        .or_else(|| finding.get("detail"))
+        .or_else(|| finding.get("summary"))
+        .and_then(Value::as_str)
+        .unwrap_or("vein finding")
+        .to_owned();
+    let has_repair = finding.get("suggested_repair").is_some_and(|val| match val {
+        Value::Null => false,
+        Value::String(s) => !s.trim().is_empty(),
+        Value::Bool(b) => *b,
+        Value::Array(arr) => !arr.is_empty(),
+        Value::Object(map) => !map.is_empty(),
+        Value::Number(_) => true,
+    });
+    let explicit_auto_fixable = finding
+        .get("auto_fixable")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let explicit_fix_cmd = finding
+        .get("fix_command")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .map(ToOwned::to_owned);
+    let auto_fixable = has_repair || explicit_auto_fixable || explicit_fix_cmd.is_some();
+    let fix_command = explicit_fix_cmd
+        .or_else(|| auto_fixable.then(|| "vein pre-commit --fix".to_owned()));
+    out.push(RemediationViolation {
+        node_label: node_label.to_owned(),
+        file,
+        line,
+        rule,
+        message,
+        auto_fixable,
+        fix_command,
+    });
+}
+
 fn parse_vein_json(
     node_label: &str,
     obj: &serde_json::Map<String, Value>,
     out: &mut Vec<RemediationViolation>,
 ) {
+    // Prefer explicit `remediation[]` entries (filtering `blocking == true`) when present.
+    if let Some(remediations) = obj.get("remediation").and_then(Value::as_array) {
+        let mut added_from_remediation = false;
+        for entry in remediations {
+            if entry.get("blocking").and_then(Value::as_bool) == Some(true) {
+                push_vein_finding(node_label, entry, None, out);
+                added_from_remediation = true;
+            }
+        }
+        if added_from_remediation {
+            return;
+        }
+    }
+
     let Some(files) = obj.get("files").and_then(Value::as_array) else {
         return;
     };
@@ -544,59 +661,63 @@ fn parse_vein_json(
             continue;
         };
         for finding in findings {
-            let file = finding
-                .get("file")
-                .or_else(|| finding.get("path"))
-                .and_then(Value::as_str)
-                .map(ToOwned::to_owned)
-                .or_else(|| default_file.clone());
-            let line = finding
-                .get("line")
-                .and_then(Value::as_u64)
-                .or_else(|| finding.pointer("/span/line").and_then(Value::as_u64));
-            let rule = finding
-                .get("rule")
-                .or_else(|| finding.get("code"))
-                .or_else(|| finding.get("id"))
-                .and_then(Value::as_str)
-                .unwrap_or("vein-finding")
-                .to_owned();
-            let message = finding
-                .get("message")
-                .or_else(|| finding.get("detail"))
-                .and_then(Value::as_str)
-                .unwrap_or("vein finding")
-                .to_owned();
-            let has_repair = finding.get("suggested_repair").is_some_and(|val| match val {
-                Value::Null => false,
-                Value::String(s) => !s.trim().is_empty(),
-                Value::Bool(b) => *b,
-                Value::Array(arr) => !arr.is_empty(),
-                Value::Object(map) => !map.is_empty(),
-                Value::Number(_) => true,
-            });
-            let explicit_auto_fixable = finding
-                .get("auto_fixable")
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
-            let explicit_fix_cmd = finding
-                .get("fix_command")
-                .and_then(Value::as_str)
-                .filter(|s| !s.trim().is_empty())
-                .map(ToOwned::to_owned);
-            let auto_fixable = has_repair || explicit_auto_fixable || explicit_fix_cmd.is_some();
-            let fix_command = explicit_fix_cmd
-                .or_else(|| auto_fixable.then(|| "vein pre-commit --fix".to_owned()));
-            out.push(RemediationViolation {
-                node_label: node_label.to_owned(),
-                file,
-                line,
-                rule,
-                message,
-                auto_fixable,
-                fix_command,
-            });
+            push_vein_finding(node_label, finding, default_file.as_ref(), out);
         }
+    }
+}
+
+fn parse_schema_diff_json(
+    node_label: &str,
+    obj: &serde_json::Map<String, Value>,
+    out: &mut Vec<RemediationViolation>,
+) {
+    let Some(changes) = obj.get("changes").and_then(Value::as_array) else {
+        return;
+    };
+    for change in changes {
+        if !change.get("breaking").and_then(Value::as_bool).unwrap_or(false) {
+            continue;
+        }
+        let file = change.get("file").and_then(Value::as_str).map(ToOwned::to_owned);
+        let pointer = change.get("pointer").and_then(Value::as_str).unwrap_or("/");
+        let kind = change.get("kind").and_then(Value::as_str).unwrap_or("breaking");
+        let detail = change
+            .get("detail")
+            .and_then(Value::as_str)
+            .unwrap_or("breaking schema change");
+        out.push(RemediationViolation {
+            node_label: node_label.to_owned(),
+            file,
+            line: None,
+            rule: format!("schema-diff:{kind}"),
+            message: format!("{pointer}: {detail}"),
+            auto_fixable: false,
+            fix_command: None,
+        });
+    }
+}
+
+fn parse_claim_fence_json(
+    node_label: &str,
+    obj: &serde_json::Map<String, Value>,
+    out: &mut Vec<RemediationViolation>,
+) {
+    let Some(outside) = obj.get("outside_fence").and_then(Value::as_array) else {
+        return;
+    };
+    for item in outside {
+        let Some(path) = item.as_str() else {
+            continue;
+        };
+        out.push(RemediationViolation {
+            node_label: node_label.to_owned(),
+            file: Some(path.to_owned()),
+            line: None,
+            rule: "claim-fence".to_owned(),
+            message: format!("staged file outside claimed fence: {path}"),
+            auto_fixable: false,
+            fix_command: None,
+        });
     }
 }
 
@@ -851,6 +972,61 @@ fn parse_nickel_check_text(node_label: &str, text: &str, out: &mut Vec<Remediati
     }
 }
 
+fn parse_schema_diff_text(node_label: &str, text: &str, out: &mut Vec<RemediationViolation>) {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    let re = RE.get_or_init(|| {
+        Regex::new(r"^lattice pre-commit schema-diff \[FAIL\] (\S+) (\S+) \[([^\]]+)\]:\s*(.+)$")
+            .expect("valid schema-diff text regex")
+    });
+    for line in text.lines() {
+        let trimmed = line.trim();
+        let Some(caps) = re.captures(trimmed) else {
+            continue;
+        };
+        let file = caps.get(1).map(|m| m.as_str().to_owned());
+        let pointer = caps.get(2).map_or("/", |m| m.as_str());
+        let kind = caps.get(3).map_or("breaking", |m| m.as_str());
+        let detail = caps.get(4).map_or("breaking schema change", |m| m.as_str());
+        out.push(RemediationViolation {
+            node_label: node_label.to_owned(),
+            file,
+            line: None,
+            rule: format!("schema-diff:{kind}"),
+            message: format!("{pointer}: {detail}"),
+            auto_fixable: false,
+            fix_command: None,
+        });
+    }
+}
+
+fn parse_claim_fence_text(node_label: &str, text: &str, out: &mut Vec<RemediationViolation>) {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    let re = RE.get_or_init(|| {
+        Regex::new(r"^lattice pre-commit claim-fence \[FAIL\]:\s*staged file outside claimed fence:\s*(.+)$")
+            .expect("valid claim-fence text regex")
+    });
+    for line in text.lines() {
+        let trimmed = line.trim();
+        let Some(caps) = re.captures(trimmed) else {
+            continue;
+        };
+        let path = caps.get(1).map(|m| m.as_str().trim().to_owned());
+        let message = match &path {
+            Some(p) => format!("staged file outside claimed fence: {p}"),
+            None => "staged file outside claimed fence".to_owned(),
+        };
+        out.push(RemediationViolation {
+            node_label: node_label.to_owned(),
+            file: path,
+            line: None,
+            rule: "claim-fence".to_owned(),
+            message,
+            auto_fixable: false,
+            fix_command: None,
+        });
+    }
+}
+
 fn parse_octet_text(node_label: &str, text: &str, out: &mut Vec<RemediationViolation>) {
     static COLON_RE: OnceLock<Regex> = OnceLock::new();
     static BRACKET_RE: OnceLock<Regex> = OnceLock::new();
@@ -1050,5 +1226,129 @@ mod tests {
         assert_eq!(violations[0].fix_command.as_deref(), Some("vein pre-commit --fix"));
         assert!(!violations[1].auto_fixable);
         assert_eq!(violations[1].fix_command, None);
+    }
+
+    #[test]
+    fn parses_vein_mneme_rule_id_kind_filters_non_blocking_and_handles_schema_diff_claim_fence_fallback() {
+        // 1. Vein with `mneme_rule_id`, `kind`, and `blocking: false` filtering.
+        let vein_json = serde_json::json!({
+            "schema": VEIN_PRE_COMMIT_SCHEMA,
+            "files": [
+                {
+                    "path": "src/a.rs",
+                    "findings": [
+                        {
+                            "mneme_rule_id": "mneme:no-sentinel",
+                            "kind": "sentinel_leak",
+                            "line": 10,
+                            "blocking": true,
+                            "message": "blocking sentinel"
+                        },
+                        {
+                            "kind": "advisory_hint",
+                            "line": 20,
+                            "blocking": false,
+                            "message": "non-blocking hint"
+                        },
+                        {
+                            "kind": "duplicate_helper",
+                            "line": 30,
+                            "message": "use shared crate"
+                        }
+                    ]
+                }
+            ]
+        })
+        .to_string();
+        let vein_v = parse_node_violations("vein", &vein_json, "", "", scrub_secret_markers);
+        assert_eq!(vein_v.len(), 2);
+        assert_eq!(vein_v[0].rule, "mneme:no-sentinel");
+        assert_eq!(vein_v[1].rule, "duplicate_helper");
+
+        // 2. Vein with `remediation[]` blocking array.
+        let vein_rem = serde_json::json!({
+            "schema": VEIN_PRE_COMMIT_SCHEMA,
+            "remediation": [
+                {
+                    "blocking": false,
+                    "kind": "info_only",
+                    "file": "src/b.rs",
+                    "message": "ignored"
+                },
+                {
+                    "blocking": true,
+                    "mneme_rule_id": "mneme:guard-1",
+                    "file": "src/b.rs",
+                    "line": 9,
+                    "message": "must fix",
+                    "suggested_repair": "fix it"
+                }
+            ]
+        })
+        .to_string();
+        let rem_v = parse_node_violations("vein", &vein_rem, "", "", scrub_secret_markers);
+        assert_eq!(rem_v.len(), 1);
+        assert_eq!(rem_v[0].rule, "mneme:guard-1");
+        assert!(rem_v[0].auto_fixable);
+
+        // 3. schema-diff JSON + text dedup.
+        let sd_json = serde_json::json!({
+            "schema": PRE_COMMIT_SCHEMA_DIFF_SCHEMA,
+            "status": "fail",
+            "allow_breaking": false,
+            "checked_files": ["api.schema.json"],
+            "breaking_count": 1,
+            "non_breaking_count": 1,
+            "changes": [
+                {
+                    "file": "api.schema.json",
+                    "pointer": "/properties/old",
+                    "kind": "property_removed",
+                    "breaking": true,
+                    "detail": "removed property `old`"
+                },
+                {
+                    "file": "api.schema.json",
+                    "pointer": "/properties/new",
+                    "kind": "property_added",
+                    "breaking": false,
+                    "detail": "added property `new`"
+                }
+            ]
+        })
+        .to_string();
+        let sd_text = "lattice pre-commit schema-diff [FAIL] api.schema.json /properties/old [property_removed]: removed property `old`";
+        let sd_v = parse_node_violations("schema-diff", &sd_json, sd_text, "", scrub_secret_markers);
+        assert_eq!(sd_v.len(), 1);
+        assert_eq!(sd_v[0].rule, "schema-diff:property_removed");
+        assert_eq!(sd_v[0].file.as_deref(), Some("api.schema.json"));
+
+        // 4. claim-fence JSON + text dedup.
+        let cf_json = serde_json::json!({
+            "schema": PRE_COMMIT_CLAIM_FENCE_SCHEMA,
+            "status": "fail",
+            "active": true,
+            "scopes": ["src/allowed"],
+            "staged_count": 1,
+            "outside_fence": ["src/other.rs"],
+            "passed": false
+        })
+        .to_string();
+        let cf_text = "lattice pre-commit claim-fence [FAIL]: staged file outside claimed fence: src/other.rs";
+        let cf_v = parse_node_violations("claim-fence", &cf_json, cf_text, "", scrub_secret_markers);
+        assert_eq!(cf_v.len(), 1);
+        assert_eq!(cf_v[0].rule, "claim-fence");
+        assert_eq!(cf_v[0].file.as_deref(), Some("src/other.rs"));
+
+        // 5. Fallback prefers stderr/stdout over generic exit status error.
+        let fb = parse_node_violations(
+            "custom-test",
+            "",
+            "error: assertion failed in module foo\nstack trace...",
+            "shell command exited with status 1",
+            scrub_secret_markers,
+        );
+        assert_eq!(fb.len(), 1);
+        assert_eq!(fb[0].message, "error: assertion failed in module foo");
     }
 }

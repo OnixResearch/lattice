@@ -181,7 +181,8 @@ pub fn default_daemon_socket_path() -> Option<PathBuf> {
 #[cfg(unix)]
 fn is_unix_socket(path: &Path) -> bool {
     use std::os::unix::fs::FileTypeExt as _;
-    fs::metadata(path).is_ok_and(|meta| meta.file_type().is_socket())
+    // Use `symlink_metadata` so symlinks are never followed.
+    fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_socket())
 }
 
 #[cfg(not(unix))]
@@ -192,7 +193,7 @@ fn is_unix_socket(_path: &Path) -> bool {
 /// Discover an active `lattice-guardd` Unix socket path.
 ///
 /// Precedence: `--daemon-socket` > `$LATTICE_GUARDD_SOCKET` > `$XDG_RUNTIME_DIR/lattice-guardd.sock`
-/// > `~/.cache/lattice/guardd.sock`, filtering `is_socket()`.
+/// > `~/.cache/lattice/guardd.sock`, filtering `is_socket()` without following symlinks.
 #[must_use]
 pub fn discover_daemon_socket(explicit: Option<&Path>, no_daemon: bool) -> Option<PathBuf> {
     if no_daemon {
@@ -237,6 +238,33 @@ pub fn daemon_client_read_timeout(no_run_workflow: bool) -> Duration {
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum BoundedLineOutcome {
+    Eof,
+    Line(String),
+    TooLarge,
+}
+
+async fn read_bounded_line<R: tokio::io::AsyncRead + Unpin>(
+    reader: R,
+    max_bytes: usize,
+) -> std::io::Result<BoundedLineOutcome> {
+    use tokio::io::AsyncBufReadExt as _;
+    use tokio::io::AsyncReadExt as _;
+    use tokio::io::BufReader;
+
+    let mut limited = BufReader::new(reader.take((max_bytes + 1) as u64));
+    let mut line = String::new();
+    let n = limited.read_line(&mut line).await?;
+    if n == 0 {
+        return Ok(BoundedLineOutcome::Eof);
+    }
+    if n > max_bytes || line.len() > max_bytes {
+        return Ok(BoundedLineOutcome::TooLarge);
+    }
+    Ok(BoundedLineOutcome::Line(line))
+}
+
 /// Attempt to execute a pre-commit request over the `lattice-guardd` Unix domain socket.
 #[cfg(unix)]
 pub async fn try_run_via_daemon(
@@ -244,10 +272,15 @@ pub async fn try_run_via_daemon(
     request: &DaemonPreCommitRequest,
     read_timeout: Duration,
 ) -> Result<DaemonPreCommitResponse, String> {
-    use tokio::io::AsyncBufReadExt as _;
     use tokio::io::AsyncWriteExt as _;
-    use tokio::io::BufReader;
     use tokio::net::UnixStream;
+
+    if !is_unix_socket(socket_path) {
+        return Err(format!(
+            "refusing to connect to non-socket path {}",
+            socket_path.display()
+        ));
+    }
 
     let stream = tokio::time::timeout(DAEMON_CONNECT_TIMEOUT, UnixStream::connect(socket_path))
         .await
@@ -265,22 +298,23 @@ pub async fn try_run_via_daemon(
         .map_err(|error| format!("failed to write request to lattice-guardd: {error}"))?;
     let _ = writer.shutdown().await;
 
-    let mut buf_reader = BufReader::new(reader);
-    let mut line = String::new();
-    let read_res = tokio::time::timeout(read_timeout, async {
-        let n = buf_reader.read_line(&mut line).await?;
-        Ok::<usize, std::io::Error>(n)
-    })
+    let line = match tokio::time::timeout(
+        read_timeout,
+        read_bounded_line(reader, MAX_DAEMON_FRAME_BYTES),
+    )
     .await
     .map_err(|_| format!("timed out waiting for lattice-guardd response after {}s", read_timeout.as_secs()))?
-    .map_err(|error| format!("failed to read lattice-guardd response: {error}"))?;
+    .map_err(|error| format!("failed to read lattice-guardd response: {error}"))?
+    {
+        BoundedLineOutcome::Eof => {
+            return Err("lattice-guardd closed connection without responding".to_owned());
+        }
+        BoundedLineOutcome::TooLarge => {
+            return Err("lattice-guardd response exceeded max frame size".to_owned());
+        }
+        BoundedLineOutcome::Line(line) => line,
+    };
 
-    if read_res == 0 {
-        return Err("lattice-guardd closed connection without responding".to_owned());
-    }
-    if line.len() > MAX_DAEMON_FRAME_BYTES {
-        return Err("lattice-guardd response exceeded max frame size".to_owned());
-    }
     let response: DaemonPreCommitResponse = serde_json::from_str(line.trim())
         .map_err(|error| format!("invalid lattice-guardd JSON response: {error}"))?;
     if response.schema != PRE_COMMIT_DAEMON_SCHEMA {
@@ -306,18 +340,27 @@ struct SocketCleanupGuard {
 #[cfg(unix)]
 impl Drop for SocketCleanupGuard {
     fn drop(&mut self) {
-        let _ = fs::remove_file(&self.path);
+        if is_unix_socket(&self.path) {
+            let _ = fs::remove_file(&self.path);
+        }
     }
+}
+
+fn caller_wants_mneme_ingest(caller_env: &BTreeMap<String, String>) -> bool {
+    caller_env.get("LATTICE_MNEME_INGEST").is_some_and(|raw| {
+        let t = raw.trim();
+        t == "1" || t.eq_ignore_ascii_case("true")
+    })
 }
 
 /// Run the resident `lattice-guardd` multi-client Unix domain socket server.
 #[cfg(unix)]
 pub async fn run_pre_commit_daemon(args: &PreCommitDaemonArgs) -> Result<bool, String> {
+    use std::os::unix::fs::FileTypeExt as _;
+    use std::os::unix::fs::MetadataExt as _;
     use std::os::unix::fs::PermissionsExt as _;
 
-    use tokio::io::AsyncBufReadExt as _;
     use tokio::io::AsyncWriteExt as _;
-    use tokio::io::BufReader;
     use tokio::net::UnixListener;
     use tokio::net::UnixStream;
 
@@ -327,17 +370,32 @@ pub async fn run_pre_commit_daemon(args: &PreCommitDaemonArgs) -> Result<bool, S
             .ok_or_else(|| "unable to determine default lattice-guardd socket path".to_owned())?,
     };
 
-    if let Some(parent) = socket_path.parent() {
-        let created = !parent.exists();
+    let my_uid = nix::unistd::Uid::effective().as_raw();
+
+    if let Some(parent) = socket_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
         fs::create_dir_all(parent).map_err(|error| {
             format!("failed to create lattice-guardd socket dir {}: {error}", parent.display())
         })?;
-        if created {
-            let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
+        // Enforce 0700 on parent dir when owned by us (never touching sticky shared dirs like /tmp).
+        if let Ok(meta) = fs::symlink_metadata(parent)
+            && meta.uid() == my_uid
+            && (meta.mode() & 0o1000 == 0)
+        {
+            fs::set_permissions(parent, fs::Permissions::from_mode(0o700)).map_err(|error| {
+                format!("failed to chmod 0700 socket parent dir {}: {error}", parent.display())
+            })?;
         }
     }
 
-    if fs::symlink_metadata(&socket_path).is_ok() {
+    if let Ok(meta) = fs::symlink_metadata(&socket_path) {
+        if !meta.file_type().is_socket() {
+            return Err(format!(
+                "refusing to unlink non-socket path at {}",
+                socket_path.display()
+            ));
+        }
         // Check if an existing daemon is actively listening on this socket.
         let alive = matches!(
             tokio::time::timeout(Duration::from_millis(250), UnixStream::connect(&socket_path)).await,
@@ -385,21 +443,38 @@ pub async fn run_pre_commit_daemon(args: &PreCommitDaemonArgs) -> Result<bool, S
             accept_res = listener.accept() => {
                 match accept_res {
                     Ok((stream, _addr)) => {
+                        match stream.peer_cred() {
+                            Ok(cred) if cred.uid() == my_uid => {}
+                            Ok(cred) => {
+                                eprintln!(
+                                    "lattice-guardd: rejecting unauthorized peer uid {} (expected {})",
+                                    cred.uid(),
+                                    my_uid
+                                );
+                                continue;
+                            }
+                            Err(error) => {
+                                eprintln!("lattice-guardd: rejecting connection with unreadable peer_cred: {error}");
+                                continue;
+                            }
+                        }
+
                         *last_activity.lock() = Instant::now();
                         active_connections.fetch_add(1, Ordering::AcqRel);
                         let cache_clone = Arc::clone(&cache);
                         let active_clone = Arc::clone(&active_connections);
                         let activity_clone = Arc::clone(&last_activity);
+                        let runtime_handle = tokio::runtime::Handle::current();
                         tokio::spawn(async move {
                             let (reader, mut writer) = stream.into_split();
-                            let mut buf_reader = BufReader::new(reader);
-                            let mut line = String::new();
+                            let mut async_ingest_job: Option<(PathBuf, BTreeMap<String, String>)> = None;
+
                             let response = match tokio::time::timeout(
                                 Duration::from_secs(5),
-                                buf_reader.read_line(&mut line),
+                                read_bounded_line(reader, MAX_DAEMON_FRAME_BYTES),
                             ).await {
-                                Ok(Ok(0)) => None,
-                                Ok(Ok(n)) if n > MAX_DAEMON_FRAME_BYTES => Some(DaemonPreCommitResponse {
+                                Ok(Ok(BoundedLineOutcome::Eof)) => None,
+                                Ok(Ok(BoundedLineOutcome::TooLarge)) => Some(DaemonPreCommitResponse {
                                     schema: PRE_COMMIT_DAEMON_SCHEMA.to_owned(),
                                     ok: false,
                                     passed: false,
@@ -407,30 +482,85 @@ pub async fn run_pre_commit_daemon(args: &PreCommitDaemonArgs) -> Result<bool, S
                                     error: Some("request exceeded maximum frame size".to_owned()),
                                     daemon_cache_hit: false,
                                 }),
-                                Ok(Ok(_)) => match serde_json::from_str::<DaemonPreCommitRequest>(line.trim()) {
-                                    Ok(req) => {
-                                        if req.schema != PRE_COMMIT_DAEMON_SCHEMA {
-                                            Some(DaemonPreCommitResponse {
-                                                schema: PRE_COMMIT_DAEMON_SCHEMA.to_owned(),
-                                                ok: false,
-                                                passed: false,
-                                                report: None,
-                                                error: Some(format!("unsupported daemon request schema '{}'", req.schema)),
-                                                daemon_cache_hit: false,
-                                            })
-                                        } else {
-                                            Some(crate::pre_commit::handle_daemon_pre_commit_request(req, cache_clone).await)
+                                Ok(Ok(BoundedLineOutcome::Line(line))) => {
+                                    match serde_json::from_str::<DaemonPreCommitRequest>(line.trim()) {
+                                        Ok(req) => {
+                                            if req.schema != PRE_COMMIT_DAEMON_SCHEMA {
+                                                Some(DaemonPreCommitResponse {
+                                                    schema: PRE_COMMIT_DAEMON_SCHEMA.to_owned(),
+                                                    ok: false,
+                                                    passed: false,
+                                                    report: None,
+                                                    error: Some(format!("unsupported daemon request schema '{}'", req.schema)),
+                                                    daemon_cache_hit: false,
+                                                })
+                                            } else {
+                                                let wants_ingest = caller_wants_mneme_ingest(&req.caller_env);
+                                                let ingest_env = if wants_ingest {
+                                                    Some(req.caller_env.clone())
+                                                } else {
+                                                    None
+                                                };
+                                                let resp = if matches!(
+                                                    runtime_handle.runtime_flavor(),
+                                                    tokio::runtime::RuntimeFlavor::MultiThread
+                                                ) {
+                                                    let handle_clone = runtime_handle.clone();
+                                                    match tokio::task::spawn_blocking(move || {
+                                                        handle_clone.block_on(
+                                                            crate::pre_commit::handle_daemon_pre_commit_request(
+                                                                req,
+                                                                cache_clone,
+                                                            ),
+                                                        )
+                                                    })
+                                                    .await
+                                                    {
+                                                        Ok(resp) => resp,
+                                                        Err(join_err) => DaemonPreCommitResponse {
+                                                            schema: PRE_COMMIT_DAEMON_SCHEMA.to_owned(),
+                                                            ok: false,
+                                                            passed: false,
+                                                            report: None,
+                                                            error: Some(format!(
+                                                                "daemon worker task failed: {join_err}"
+                                                            )),
+                                                            daemon_cache_hit: false,
+                                                        },
+                                                    }
+                                                } else {
+                                                    crate::pre_commit::handle_daemon_pre_commit_request(
+                                                        req,
+                                                        cache_clone,
+                                                    )
+                                                    .await
+                                                };
+
+                                                if let Some(env_for_ingest) = ingest_env
+                                                    && let Some(bundle_path) = resp
+                                                        .report
+                                                        .as_ref()
+                                                        .and_then(|r| r.workflow_run.as_ref())
+                                                        .and_then(|w| w.mneme_bundle_path.as_ref())
+                                                {
+                                                    async_ingest_job = Some((
+                                                        PathBuf::from(bundle_path),
+                                                        env_for_ingest,
+                                                    ));
+                                                }
+                                                Some(resp)
+                                            }
                                         }
+                                        Err(error) => Some(DaemonPreCommitResponse {
+                                            schema: PRE_COMMIT_DAEMON_SCHEMA.to_owned(),
+                                            ok: false,
+                                            passed: false,
+                                            report: None,
+                                            error: Some(format!("invalid request JSON: {error}")),
+                                            daemon_cache_hit: false,
+                                        }),
                                     }
-                                    Err(error) => Some(DaemonPreCommitResponse {
-                                        schema: PRE_COMMIT_DAEMON_SCHEMA.to_owned(),
-                                        ok: false,
-                                        passed: false,
-                                        report: None,
-                                        error: Some(format!("invalid request JSON: {error}")),
-                                        daemon_cache_hit: false,
-                                    }),
-                                },
+                                }
                                 Ok(Err(error)) => Some(DaemonPreCommitResponse {
                                     schema: PRE_COMMIT_DAEMON_SCHEMA.to_owned(),
                                     ok: false,
@@ -456,6 +586,20 @@ pub async fn run_pre_commit_daemon(args: &PreCommitDaemonArgs) -> Result<bool, S
                                 let _ = writer.write_all(&encoded).await;
                                 let _ = writer.shutdown().await;
                             }
+
+                            // Spawn detached background Mneme ingestion AFTER flushing the client
+                            // response so zero milliseconds are added to commit latency.
+                            if let Some((bundle_path, env_for_ingest)) = async_ingest_job {
+                                let _ = std::thread::Builder::new()
+                                    .name("lattice-mneme-ingest".to_owned())
+                                    .spawn(move || {
+                                        let _ = crate::pre_commit_fleet::ingest_single_mneme_bundle_with_env(
+                                            &bundle_path,
+                                            &env_for_ingest,
+                                        );
+                                    });
+                            }
+
                             *activity_clone.lock() = Instant::now();
                             active_clone.fetch_sub(1, Ordering::AcqRel);
                         });
@@ -504,8 +648,9 @@ const BUILTIN_SUBCOMMANDS: &[&str] = &[
 /// into argv tokens for zero-fork in-process execution.
 ///
 /// Returns `None` (triggering clean fallback to `sh -c`) if the command contains any shell
-/// metacharacters (`|`, `&&`, `||`, `;`, `>`, `<`, `$(`, `` ` ``, `\n`, `\r`, unquoted `$`/`&`/`(`/`)`/`{`/`}`,
-/// unclosed quotes) or does not start with one of the supported built-in subcommands.
+/// metacharacters (`|`, `&&`, `||`, `;`, `>`, `<`, `$(`, `` ` ``, `\n`, `\r`, unquoted
+/// `$`/`&`/`(`/`)`/`{`/`}`/`*`/`?`/`[`/`]`, leading unquoted `~`, unclosed quotes) or does
+/// not start with one of the supported built-in subcommands.
 #[must_use]
 pub fn parse_builtin_pre_commit_command(command: &str) -> Option<Vec<String>> {
     let trimmed = command.trim();
@@ -575,7 +720,10 @@ pub fn parse_builtin_pre_commit_command(command: &str) -> Option<Vec<String>> {
                 current.push(next);
                 in_token = true;
             }
-            '|' | '&' | ';' | '>' | '<' | '$' | '(' | ')' | '{' | '}' => {
+            '|' | '&' | ';' | '>' | '<' | '$' | '(' | ')' | '{' | '}' | '*' | '?' | '[' | ']' => {
+                return None;
+            }
+            '~' if !in_token => {
                 return None;
             }
             '#' if !in_token => {
@@ -636,6 +784,22 @@ mod tests {
         assert!(parse_builtin_pre_commit_command("lattice pre-commit schema-diff --json").is_some());
         assert!(parse_builtin_pre_commit_command("lattice pre-commit claim-fence --json").is_some());
 
+        // Quoted glob & tilde stay literal and MUST still parse.
+        assert!(
+            parse_builtin_pre_commit_command("lattice pre-commit classify --rule a='*.rs,?[0-9]' --json")
+                .is_some()
+        );
+        assert!(
+            parse_builtin_pre_commit_command("lattice pre-commit hygiene --repo '~literal' --json")
+                .is_some()
+        );
+
+        // Unquoted glob metacharacters and leading unquoted `~` MUST fall back to shell!
+        assert!(parse_builtin_pre_commit_command("lattice pre-commit classify --rule a=*.rs --json").is_none());
+        assert!(parse_builtin_pre_commit_command("lattice pre-commit classify --rule a=src/?.rs --json").is_none());
+        assert!(parse_builtin_pre_commit_command("lattice pre-commit classify --rule a=src/[ab].rs --json").is_none());
+        assert!(parse_builtin_pre_commit_command("lattice pre-commit hygiene --repo ~/my-repo").is_none());
+
         // Compound / shell-meta commands MUST return None (fallback to subprocess).
         assert!(parse_builtin_pre_commit_command("lattice pre-commit hygiene --ban-secrets && echo ok").is_none());
         assert!(parse_builtin_pre_commit_command("lattice pre-commit classify --json | jq .").is_none());
@@ -646,5 +810,47 @@ mod tests {
         assert!(parse_builtin_pre_commit_command("lattice pre-commit classify --rule a=$(id)").is_none());
         assert!(parse_builtin_pre_commit_command("lattice pre-commit verify-receipt --json").is_none());
         assert!(parse_builtin_pre_commit_command("echo hello").is_none());
+    }
+
+    #[tokio::test]
+    async fn read_bounded_line_rejects_oversized_frames_before_oom() {
+        let oversized = vec![b'x'; 128];
+        let outcome = read_bounded_line(oversized.as_slice(), 32)
+            .await
+            .expect("read bounded");
+        assert_eq!(outcome, BoundedLineOutcome::TooLarge);
+
+        let valid = b"{\"ok\":true}\n";
+        let ok = read_bounded_line(valid.as_slice(), 32)
+            .await
+            .expect("read valid");
+        assert_eq!(ok, BoundedLineOutcome::Line("{\"ok\":true}\n".to_owned()));
+
+        let empty: &[u8] = b"";
+        let eof = read_bounded_line(empty, 32).await.expect("read eof");
+        assert_eq!(eof, BoundedLineOutcome::Eof);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn daemon_refuses_to_unlink_regular_file_or_symlink() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let regular_file = temp.path().join("important.txt");
+        fs::write(&regular_file, "keep me").expect("write file");
+
+        let err = run_pre_commit_daemon(&PreCommitDaemonArgs {
+            socket: Some(regular_file.clone()),
+            idle_secs: 1,
+        })
+        .await
+        .expect_err("must refuse regular file");
+        assert!(err.contains("non-socket"), "unexpected error: {err}");
+        assert_eq!(fs::read_to_string(&regular_file).unwrap(), "keep me");
+
+        let sock_path = temp.path().join("real.sock");
+        let _listener = std::os::unix::net::UnixListener::bind(&sock_path).expect("bind sock");
+        let symlink_path = temp.path().join("link.sock");
+        std::os::unix::fs::symlink(&sock_path, &symlink_path).expect("symlink");
+        assert!(!is_unix_socket(&symlink_path), "symlink to socket must NOT pass is_unix_socket");
     }
 }
