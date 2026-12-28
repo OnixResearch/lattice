@@ -40,8 +40,8 @@ interfaces.
 - Component operation-pack source-closure admission now walks the actual
   capability-relative tree and requires an exact manifest file path, byte
   length, and BLAKE3 match; Vein remediation severity prefers
-  `mneme_severity`; and the vendored Mantle snapshot has no trailing-EOF
-  whitespace warning.
+  `mneme_severity`; and the vendored Mantle `spacewasm-reference` README
+  trailing blank lines were removed upstream.
 - Complete `complete-tui-nickel-authoring-parity` and re-enable all 3 TUI PTY
   regression tests in `tests/test_tui_ux_completion.rs`:
   - Reordered `FocusPanel::Canvas` contextual help in

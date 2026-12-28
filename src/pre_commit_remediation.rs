@@ -588,7 +588,7 @@ fn is_vein_entry_blocking(entry: &Value) -> bool {
     // Mneme severity is authoritative when both fields are present; generic
     // severity is only a legacy fallback.
     for key in ["mneme_severity", "severity"] {
-        if let Some(severity) = entry.get(key).and_then(Value::as_str) {
+        if let Some(severity) = non_empty_str(entry, key) {
             return !is_vein_advisory_severity(severity);
         }
     }
@@ -1757,5 +1757,6 @@ mod tests {
         assert!(is_vein_entry_blocking(&serde_json::json!({"severity": "warning", "mneme_severity": "error"})));
         assert!(!is_vein_entry_blocking(&serde_json::json!({"severity": "error", "mneme_severity": "warning"})));
         assert!(!is_vein_entry_blocking(&serde_json::json!({"blocking": false, "severity": "error"})));
+        assert!(!is_vein_entry_blocking(&serde_json::json!({"severity": "warning", "mneme_severity": "  "})));
     }
 }
