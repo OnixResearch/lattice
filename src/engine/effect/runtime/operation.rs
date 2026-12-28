@@ -49,6 +49,10 @@ pub(crate) fn execute_authorized_process(
     if process_exceeds_limits(&request.process, runtime) {
         return Ok(Err(crate::agent_node::ProcessError::InvalidRequest(RUNTIME_LIMIT_DIAGNOSTIC)));
     }
+    if request.requires_mutation {
+        crate::operation::runtime::mantle::ensure_authorized_build_dirs(&request.process)
+            .map_err(|_| crate::engine::effect::dispatch::Error::AdapterRejected)?;
+    }
     Ok(crate::process::shell::run_bounded_clear_environment_with_cancellation(
         &request.process,
         runtime,

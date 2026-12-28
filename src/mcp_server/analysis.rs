@@ -625,6 +625,12 @@ fn summarize_node_authorities(workflow: &Workflow, node: &Node) -> NodeAuthority
                             allowed_roots.insert(root.to_owned());
                         }
                     }
+                    if is_mutating
+                        && let Ok(target) = crate::operation::runtime::mantle::MantleTarget::parse(&plan.target)
+                    {
+                        allowed_roots.insert(target.effective_build_store_dir());
+                        allowed_roots.insert(target.effective_build_state_dir());
+                    }
                 }
                 NodeConfig::Condition(_)
                 | NodeConfig::Merge(_)

@@ -4,13 +4,20 @@ use std::path::Path;
 use std::path::PathBuf;
 
 use lattice::agent_node::ProcessOutput;
+use lattice::credentials::EmptyCredentialProvider;
 use lattice::credentials::EnvironmentCredentialProvider;
+use lattice::engine::effect::authority;
+use lattice::engine::effect::choregraph as effect_choregraph;
+use lattice::engine::effect::dispatch;
 use lattice::engine::effect::execution::RunContextProvider as _;
+use lattice::engine::effect::execution::StoreAttempts;
+use lattice::engine::effect::runtime as effect_runtime;
 use lattice::engine::effect::standalone;
 use lattice::engine::executor::Executor;
 use lattice::engine::executor::NodeStatus;
 use lattice::engine::executor::RunId;
 use lattice::engine::runner;
+use lattice::engine::workflow::NodeConfig;
 use lattice::engine::workflow::Workflow;
 use lattice::engine::workflow::WorkflowTimestamp;
 use lattice::headless::local_authority::LocalExactWorkflowAuthorityProvider;
@@ -35,9 +42,11 @@ use lattice::workflow_format::PortableNodeConfig;
 use lattice::workflow_format::PortablePort;
 use lattice::workflow_format::PortableWorkflow;
 use lattice::workflow_format::PortableWorkflowMeta;
+use lattice::workflow_format::choregraph as choregraph_format;
 use lattice::workflow_format::load_workflow_nickel_file;
 use lattice::workflow_format::portable_to_nickel;
 use lattice::workflow_format::portable_to_workflow;
+use lattice::workflow_format::workflow_to_portable;
 
 const TEST_PUBKEY_HEX: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 const WRONG_PUBKEY_HEX: &str = "0000000000000000000000000000000000000000000000000000000000000000";
@@ -492,13 +501,14 @@ fn observation_covers_high1_high2_low1_medium1_medium2_medium3_invariants() {
     });
     assert_eq!(oversized_obs.class, ObservationClass::DeterministicFailure);
 
-    // HIGH-1 & LOW-1: real split stdout/stderr, checked == 0 fails closed, >4096 OK lines succeeds.
+    // HIGH-1, LOW-1 & MEDIUM-NEW-2: real split stdout/stderr, exact single-entry match,
+    // checked == 0 fails closed, substring false-positive fails closed, >4096 lines never truncates.
     let verify_store_plan = harness
         .plan(
             "verify",
             args(&[
                 ("target_kind", serde_json::json!("store")),
-                ("target_path", serde_json::json!("/mantle/store/pkg")),
+                ("target_path", serde_json::json!("/mantle/store/abc-pkg")),
             ]),
             false,
         )
@@ -513,6 +523,44 @@ fn observation_covers_high1_high2_low1_medium1_medium2_medium3_invariants() {
     let split_out = split_ok.output.expect("split store output");
     assert_eq!(split_out["verified"], true);
     assert_eq!(split_out["checked"], 1);
+
+    let prefixed_ok = mantle::observe(&verify_store_plan, &ProcessOutput {
+        status_code: Some(0),
+        stdout: b"OK /mantle/store/abc-pkg  trusted_signatures=1/1\n".to_vec(),
+        stderr: b"1 checked, 0 mismatches\n".to_vec(),
+    });
+    assert_eq!(prefixed_ok.class, ObservationClass::Completed);
+    assert_eq!(prefixed_ok.output.expect("prefixed store output")["verified"], true);
+
+    // MEDIUM-NEW-2: when `abc-my-app` exists, verifying non-existent `/mantle/store/app`
+    // (substring of `my-app`) MUST fail closed (`DeterministicFailure`, `verified: false`).
+    let verify_substring_plan = harness
+        .plan(
+            "verify",
+            args(&[
+                ("target_kind", serde_json::json!("store")),
+                ("target_path", serde_json::json!("/mantle/store/app")),
+            ]),
+            false,
+        )
+        .expect("substring store verify plan");
+    let substring_false_pos = mantle::observe(&verify_substring_plan, &ProcessOutput {
+        status_code: Some(0),
+        stdout: b"OK abc-my-app  trusted_signatures=1/1\n".to_vec(),
+        stderr: b"1 checked, 0 mismatches\n".to_vec(),
+    });
+    assert_eq!(substring_false_pos.class, ObservationClass::DeterministicFailure);
+    let sub_out = substring_false_pos.output.expect("substring structured output");
+    assert_eq!(sub_out["verified"], false);
+    assert_eq!(sub_out["checked"], 1);
+
+    let prefixed_substring_false_pos = mantle::observe(&verify_substring_plan, &ProcessOutput {
+        status_code: Some(0),
+        stdout: b"OK /mantle/store/abc-my-app  trusted_signatures=1/1\n".to_vec(),
+        stderr: b"1 checked, 0 mismatches\n".to_vec(),
+    });
+    assert_eq!(prefixed_substring_false_pos.class, ObservationClass::DeterministicFailure);
+    assert_eq!(prefixed_substring_false_pos.output.expect("prefixed substring out")["verified"], false);
 
     let zero_checked = mantle::observe(&verify_store_plan, &ProcessOutput {
         status_code: Some(0),
@@ -534,7 +582,8 @@ fn observation_covers_high1_high2_low1_medium1_medium2_medium3_invariants() {
     assert_eq!(mismatch_out["verified"], false);
     assert_eq!(mismatch_out["mismatches"], 1);
 
-    // LOW-1: 5000 OK lines must not truncate before trailing summary line.
+    // LOW-1 + MEDIUM-NEW-2: 5000 OK lines must parse without premature truncation AND fail closed
+    // because single-entry store verify requires `checked == 1 && ok_lines == 1`.
     let mut five_thousand_ok = String::new();
     for idx in 0..5_000_u32 {
         five_thousand_ok.push_str(&format!("OK entry-{idx:04}  trusted_signatures=1/1\n"));
@@ -544,10 +593,10 @@ fn observation_covers_high1_high2_low1_medium1_medium2_medium3_invariants() {
         stdout: five_thousand_ok.into_bytes(),
         stderr: b"5000 checked, 0 mismatches\n".to_vec(),
     });
-    assert_eq!(many_lines.class, ObservationClass::Completed);
-    let many_out = many_lines.output.expect("5000 lines output");
+    assert_eq!(many_lines.class, ObservationClass::DeterministicFailure);
+    let many_out = many_lines.output.expect("5000 lines structured output without truncation");
     assert_eq!(many_out["checked"], 5_000);
-    assert_eq!(many_out["verified"], true);
+    assert_eq!(many_out["verified"], false);
 
     // HIGH-2: binary verify supports ELF64 & non-ELF64 JSON, fails closed whenever verified != true.
     let verify_bin_plan = harness
@@ -733,6 +782,16 @@ fn workflow_security_boundaries_close_high3_high4_medium4_low3_nit1() {
     assert!(audit.missing_authorities.contains(&"filesystem_write".to_string()));
     let build_summary = audit.per_node.values().find(|summary| summary.label == "build").expect("build node summary");
     assert!(build_summary.allowed_roots.contains(&nonexistent_repo.to_string()));
+    assert!(
+        build_summary
+            .allowed_roots
+            .contains(&format!("{nonexistent_repo}/{}", mantle::DEFAULT_BUILD_STORE_SUBDIR))
+    );
+    assert!(
+        build_summary
+            .allowed_roots
+            .contains(&format!("{nonexistent_repo}/{}", mantle::DEFAULT_BUILD_STATE_SUBDIR))
+    );
     assert!(build_summary.abilities.contains(&"process/mutate".to_string()));
     assert!(build_summary.abilities.contains(&"local_mutation".to_string()));
     assert!(build_summary.abilities.contains(&"filesystem_write".to_string()));
@@ -1298,6 +1357,26 @@ fn real_mantle_binary_verifies_all_six_methods_and_security_invariants() {
     let sv_miss_out = store_verify_missing.output.expect("missing store verify output");
     assert_eq!(sv_miss_out["verified"], false);
     assert_eq!(sv_miss_out["checked"], 0);
+
+    // MEDIUM-NEW-2 against real mantle: verifying a substring ("smoke") of the real built store
+    // entry (`<hash>-lattice-mantle-op-smoke`) MUST fail closed even though `mantle store verify`
+    // matches 1 entry by substring and exits 0!
+    let store_verify_substring = harness.run_read_only(
+        &harness
+            .plan(
+                "verify",
+                args(&[
+                    ("target_kind", serde_json::json!("store")),
+                    ("target_path", serde_json::json!("/mantle/store/smoke")),
+                ]),
+                false,
+            )
+            .expect("substring real store verify plan"),
+    );
+    assert_eq!(store_verify_substring.record.state, operation::RunState::Failed);
+    let sv_sub_out = store_verify_substring.output.expect("substring real store verify output");
+    assert_eq!(sv_sub_out["verified"], false);
+    assert_eq!(sv_sub_out["checked"], 1);
     let signing_key_mtime_after = std::fs::metadata(harness.state_dir.join("signing-key"))
         .expect("signing-key still exists")
         .modified()
@@ -1456,4 +1535,220 @@ fn real_mantle_binary_verifies_all_six_methods_and_security_invariants() {
     );
     assert_eq!(tampered_res.record.state, operation::RunState::Failed);
     assert_eq!(tampered_res.output.expect("tampered elf out")["verified"], false);
+}
+
+struct ExactProcessAuthorityFacts {
+    expected_binding: authority::IntentBinding,
+}
+
+impl dispatch::AuthorityFactsProvider for ExactProcessAuthorityFacts {
+    fn load(&self, binding: &authority::IntentBinding) -> Result<authority::AuthorizationFacts, dispatch::Error> {
+        if binding != &self.expected_binding {
+            return Err(dispatch::Error::AuthorityDenied);
+        }
+        let receipt_ref = "blake3:4444444444444444444444444444444444444444444444444444444444444444".to_owned();
+        Ok(authority::AuthorizationFacts {
+            binding: binding.clone(),
+            evidence: authority::Evidence::VerifiedUcan(basalt::authority_core::AuthorityInput {
+                schema: basalt::authority_core::AUTHORITY_INPUT_SCHEMA.to_owned(),
+                request: basalt::authority_core::AuthorityRequest {
+                    contract_id: "lattice-process".to_owned(),
+                    resource: binding.resource.as_str().to_owned(),
+                    ability: binding.ability.as_str().to_owned(),
+                    request_ref: binding.request.as_str().to_owned(),
+                },
+                verified_grants: vec![basalt::authority_core::VerifiedGrantRef {
+                    grant_ref: binding.intent.as_str().to_owned(),
+                    verification_receipt_ref: receipt_ref.clone(),
+                    resource: binding.resource.as_str().to_owned(),
+                    ability: binding.ability.as_str().to_owned(),
+                    kind: basalt::authority_core::VerifiedGrantKind::Direct,
+                }],
+                verification_receipts: vec![basalt::authority_core::UcanVerificationReceiptRef {
+                    receipt_ref,
+                    request_ref: binding.request.as_str().to_owned(),
+                    verified_grant_refs: vec![binding.intent.as_str().to_owned()],
+                    disposition: basalt::authority_core::VerificationRefDisposition::Current,
+                }],
+                policy_refs: vec![dispatch::trusted_policy_ref("lattice-process")],
+                caveat: basalt::authority_core::AuthorityCaveatDisposition::Satisfied,
+                replay: basalt::authority_core::AuthorityReplayDisposition::Admitted,
+                claims: vec![basalt::authority_core::AuthorityClaim::ExactRequest],
+                non_claims: basalt::authority_core::REQUIRED_AUTHORITY_NON_CLAIMS.map(str::to_owned).to_vec(),
+            }),
+            trusted_policy_ref: dispatch::trusted_policy_ref("lattice-process"),
+            scope_requirement: authority::ScopeRequirement::UnscopedPermitted,
+            scope_snapshot: None,
+            revocation: authority::RevocationDisposition::Current,
+        })
+    }
+}
+
+struct NoScopeFacts;
+
+impl dispatch::ScopeSnapshotProvider for NoScopeFacts {
+    fn load_current(
+        &self,
+        _binding: &authority::IntentBinding,
+    ) -> Result<Option<authority::ScopeSnapshotFacts>, dispatch::Error> {
+        Ok(None)
+    }
+}
+
+#[tokio::test]
+async fn execute_authorized_node_enforces_process_mutate_and_confined_default_build_dirs() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let repo_root = dir.path().join("repo");
+    let outside_dir = dir.path().join("outside");
+    std::fs::create_dir_all(&repo_root).expect("create repo");
+    std::fs::create_dir_all(&outside_dir).expect("create outside");
+    let canonical_repo = std::fs::canonicalize(&repo_root).expect("canonical repo");
+    std::fs::write(
+        canonical_repo.join("drv.ncl"),
+        "{\n  name = \"lattice-med-polish-build\",\n  system = \"x86_64-linux\",\n  builder = \"/bin/sh\",\n  args = [\"-c\", \"echo ok > $out\"],\n}\n",
+    )
+    .expect("write drv.ncl");
+
+    let contract_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("contracts/workflow.ncl");
+    let repo_lit = serde_json::to_string(canonical_repo.to_str().expect("utf8")).expect("repo lit");
+    let wf_ncl = format!(
+        r#"let W = import {contract:?} in
+{{
+  meta = {{ name = "mantle-build-confined", description = "Verify MEDIUM-NEW-1 and MEDIUM-NEW-3" }},
+  nodes = [
+    {{ id = 0, label = "build", output_ports = [{{ id = 10, label = "output", type_tag = "json" }}] }},
+  ],
+  edges = [],
+  configs = [ W.mantle_build_config 0 {repo_lit} "drv.ncl" ],
+}} | W.Workflow
+"#,
+        contract = contract_path.to_str().expect("contract utf8"),
+    );
+    let wf_path = dir.path().join("mantle-build-confined.ncl");
+    std::fs::write(&wf_path, wf_ncl).expect("write build workflow");
+    let workflow = load_workflow_nickel_file(&wf_path).expect("load build workflow");
+    let node_id = workflow.graph.nodes().next().expect("build node").id;
+    let NodeConfig::Operation(plan) = workflow.node_config(node_id).expect("build config") else {
+        panic!("expected NodeConfig::Operation");
+    };
+
+    // MEDIUM-NEW-3: omitted store_dir/state_dir must default to confined subpaths under
+    // repository_root without mutating the filesystem prior to authorization.
+    let expected_store = canonical_repo.join(mantle::DEFAULT_BUILD_STORE_SUBDIR);
+    let expected_state = canonical_repo.join(mantle::DEFAULT_BUILD_STATE_SUBDIR);
+    let prepared =
+        operation::runtime::prepare_process_request_with_roots(plan, &EmptyCredentialProvider, None, &BTreeMap::new())
+            .expect("prepare confined build request");
+    assert!(prepared.requires_mutation);
+    let store_flag_pos = prepared.process.args.iter().position(|arg| arg == "--store").expect("--store flag");
+    assert_eq!(prepared.process.args[store_flag_pos + 1], expected_store.to_str().expect("utf8"));
+    let state_flag_pos = prepared.process.args.iter().position(|arg| arg == "--state-dir").expect("--state-dir flag");
+    assert_eq!(prepared.process.args[state_flag_pos + 1], expected_state.to_str().expect("utf8"));
+    assert!(!canonical_repo.join(".mantle").exists(), "confinement must not create dirs before authorization");
+
+    // MEDIUM-NEW-3 symlink defense: a symlinked `.mantle` escaping repository_root must fail closed.
+    let escape_repo = dir.path().join("escape-repo");
+    std::fs::create_dir_all(&escape_repo).expect("create escape repo");
+    std::fs::write(escape_repo.join("drv.ncl"), "{ name = \"x\" }\n").expect("write escape drv");
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&outside_dir, escape_repo.join(".mantle")).expect("symlink .mantle");
+    let escape_plan = mantle::admit_portable_spec(&mantle::PortableMantleOperation {
+        method: "build".to_string(),
+        repository_root: escape_repo.to_str().expect("utf8").to_string(),
+        arguments: args(&[("target", serde_json::json!("drv.ncl"))]),
+        store_dir: None,
+        state_dir: None,
+        allow_mutation: true,
+    })
+    .expect("admit escape build plan");
+    assert!(
+        mantle::process_request(&escape_plan).is_err(),
+        "symlinked .mantle directory escaping repository_root must fail closed"
+    );
+
+    // MEDIUM-NEW-1: lower exact Choregraph IntentBinding (`process/mutate`) and exercise
+    // `Executor::execute_authorized_node` with BOTH `process/execute` (must fail) and
+    // `process/mutate` (must succeed)!
+    let payload_ref = effect_runtime::process_plan_identity(&prepared.process);
+    let request_ref = effect_runtime::dispatch_request_identity(&payload_ref);
+    let lowered = choregraph_format::lower_portable(&workflow_to_portable(&workflow)).expect("lower workflow");
+    let choregraph_node = format!("lattice-node/{}", node_id.0);
+    let context = effect_choregraph::TransitionContext {
+        machine: authority::MachineIdentity::new("machine-mantle-build".to_owned()).expect("machine"),
+        workflow_revision: authority::WorkflowRevisionIdentity::new("rev-mantle-build".to_owned()).expect("rev"),
+        run: authority::RunIdentity::new("run-mantle-build".to_owned()).expect("run"),
+        authority: authority::AuthorityIdentity::new("auth-mantle-build".to_owned()).expect("auth"),
+        scope: authority::CollaborationScopeBinding::Unscoped,
+    };
+    let ready = choregraph_core::concrete::event::ConcreteEvent::new(
+        choregraph_node.clone(),
+        choregraph_core::model::semantics::Action::MarkReady,
+    );
+    let effect_choregraph::TransitionResult::Accepted { next: ready_state, .. } =
+        effect_choregraph::transition(&lowered.machine, &lowered.machine.initial_state(), &ready, &context)
+    else {
+        panic!("mark-ready transition must succeed");
+    };
+    let start = effect_choregraph::requested_event(effect_choregraph::EventRequest {
+        declaration_key: format!("lattice-effect-{}", node_id.0),
+        node_id: choregraph_node,
+        source_node_id: node_id.0.to_string(),
+        action: choregraph_core::model::semantics::Action::Start,
+        request_ref,
+        payload_ref,
+    });
+    let effect_choregraph::TransitionResult::Accepted { bindings, .. } =
+        effect_choregraph::transition(&lowered.machine, &ready_state, &start, &context)
+    else {
+        panic!("start transition must return concrete binding");
+    };
+    let mutate_binding = bindings.into_iter().next().expect("concrete build binding");
+    assert_eq!(mutate_binding.ability.as_str(), "process/mutate");
+
+    let mut execute_binding = mutate_binding.clone();
+    execute_binding.ability = authority::AbilityIdentity::new("process/execute".to_owned()).expect("execute ability");
+
+    let store = Store::new(dir.path().join("authorized-build.redb")).expect("effect store");
+    let dispatch_shell = dispatch::Shell::new(
+        Box::new(ExactProcessAuthorityFacts {
+            expected_binding: mutate_binding.clone(),
+        }),
+        Box::new(NoScopeFacts),
+        Box::new(StoreAttempts::new(store)),
+        Box::new(effect_runtime::ConfiguredRoots::new(BTreeMap::new())),
+    );
+    let executor = Executor::new();
+
+    // 1. `"process/execute"` binding MUST be rejected by `Executor::execute_authorized_node`!
+    let rejected = executor
+        .execute_authorized_node(&workflow, node_id, &HashMap::new(), &execute_binding, &dispatch_shell)
+        .await;
+    assert!(
+        matches!(rejected.status, NodeStatus::Failed { ref error } if error.contains("binding does not match")),
+        "process/execute binding must be rejected for mantle.workspace:build, got: {:?}",
+        rejected.status
+    );
+    assert!(!canonical_repo.join(".mantle").exists(), "rejected build must not create .mantle dirs");
+
+    // 2. `"process/mutate"` binding MUST succeed and build strictly inside confined `.mantle/`!
+    let completed = executor
+        .execute_authorized_node(&workflow, node_id, &HashMap::new(), &mutate_binding, &dispatch_shell)
+        .await;
+    let NodeStatus::Completed { outputs, cached } = completed.status else {
+        panic!("authorized mantle build with process/mutate binding must complete, got: {:?}", completed.status);
+    };
+    assert!(!cached);
+    let out_json: serde_json::Value =
+        serde_json::from_str(&outputs.values().next().expect("build output").as_display_string())
+            .expect("parse build output json");
+    assert_eq!(out_json["method"], "build");
+    let built_path = out_json["store_path"].as_str().expect("store_path");
+    assert!(
+        Path::new(built_path).starts_with(&expected_store),
+        "built store path {built_path} must live inside confined {}",
+        expected_store.display()
+    );
+    assert!(Path::new(built_path).exists(), "built store artifact must exist");
+    assert!(expected_state.join("signing-key").exists(), "state dir must be confined inside repo/.mantle/state");
+    assert!(!Path::new("/tmp/.local/state/crunch").exists(), "must NEVER touch /tmp/.local/state/crunch");
 }

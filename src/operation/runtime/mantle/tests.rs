@@ -147,12 +147,28 @@ fn builds_verified_argv_for_all_six_methods() {
     let build_file =
         build_mantle_arguments(MantleMethod::Build, &json_args(&[("target", serde_json::json!("pkg.ncl"))]), &target)
             .expect("build file argv");
-    assert_eq!(build_file, vec!["build", "/tmp/mantle-repo/pkg.ncl", "--json"]);
+    assert_eq!(build_file, vec![
+        "build",
+        "/tmp/mantle-repo/pkg.ncl",
+        "--json",
+        "--store",
+        "/tmp/mantle-repo/.mantle/store",
+        "--state-dir",
+        "/tmp/mantle-repo/.mantle/state",
+    ]);
 
     let build_sel =
         build_mantle_arguments(MantleMethod::Build, &json_args(&[("target", serde_json::json!(".#default"))]), &target)
             .expect("build selector argv");
-    assert_eq!(build_sel, vec!["build", ".#default", "--json"]);
+    assert_eq!(build_sel, vec![
+        "build",
+        ".#default",
+        "--json",
+        "--store",
+        "/tmp/mantle-repo/.mantle/store",
+        "--state-dir",
+        "/tmp/mantle-repo/.mantle/state",
+    ]);
 }
 
 #[test]

@@ -10,6 +10,8 @@ pub const MANTLE_LOGICAL_EXECUTABLE_PATH: &str = "/mantle/runtime/mantle";
 pub const MANTLE_LOGICAL_EXECUTOR_DOMAIN: &str = "lattice.mantle-runtime-logical.v1";
 pub const STORE_DIR_TARGET: &str = "store_dir";
 pub const STATE_DIR_TARGET: &str = "state_dir";
+pub const DEFAULT_BUILD_STORE_SUBDIR: &str = ".mantle/store";
+pub const DEFAULT_BUILD_STATE_SUBDIR: &str = ".mantle/state";
 
 pub const DEFAULT_SEARCH_LIMIT: u32 = 25;
 pub const MAX_SEARCH_LIMIT: u32 = 200;

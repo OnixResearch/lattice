@@ -5,6 +5,7 @@
 
 const PATHINFO_DB_FILENAME: &str = "pathinfo.redb";
 const SIGNING_KEY_FILENAME: &str = "signing-key";
+const MAX_MISSING_DIR_DEPTH: usize = 16;
 
 pub(super) struct ConfinedExecution {
     pub target: super::values::MantleTarget,
@@ -34,10 +35,20 @@ pub(super) fn confine_runtime_invocation(
     let allow_create = method.is_mutating();
     let canonical_store_dir = match &target.store_dir {
         Some(dir) => Some(confine_optional_dir(dir, &allowed_roots, allow_create)?),
+        None if allow_create => Some(confine_default_build_dir(
+            &canonical_repo_path,
+            super::types::DEFAULT_BUILD_STORE_SUBDIR,
+            &allowed_roots,
+        )?),
         None => None,
     };
     let canonical_state_dir = match &target.state_dir {
         Some(dir) => Some(confine_optional_dir(dir, &allowed_roots, allow_create)?),
+        None if allow_create => Some(confine_default_build_dir(
+            &canonical_repo_path,
+            super::types::DEFAULT_BUILD_STATE_SUBDIR,
+            &allowed_roots,
+        )?),
         None => None,
     };
 
@@ -110,36 +121,81 @@ fn canonicalize_non_symlink_dir(path: &std::path::Path) -> Result<std::path::Pat
     std::fs::canonicalize(path).map_err(|_| super::types::MantleError::InvalidRootPath)
 }
 
+fn confine_default_build_dir(
+    canonical_repo: &std::path::Path,
+    subpath: &str,
+    allowed_roots: &[std::path::PathBuf],
+) -> Result<super::values::AdmittedRoot, super::types::MantleError> {
+    let candidate = canonical_repo.join(subpath);
+    let candidate_str = candidate.to_str().ok_or(super::types::MantleError::StorePathOutsideAdmittedRoots)?;
+    let parsed = super::values::AdmittedRoot::parse(candidate_str)?;
+    confine_optional_dir(&parsed, allowed_roots, true)
+}
+
 fn confine_optional_dir(
     dir: &super::values::AdmittedRoot,
     allowed_roots: &[std::path::PathBuf],
     allow_create: bool,
 ) -> Result<super::values::AdmittedRoot, super::types::MantleError> {
     let raw_path = std::path::Path::new(dir.as_str());
-    let canonical = match std::fs::symlink_metadata(raw_path) {
-        Ok(metadata) => {
-            if metadata.file_type().is_symlink() {
-                return Err(super::types::MantleError::SymlinkEscape);
-            }
-            if !metadata.is_dir() {
-                return Err(super::types::MantleError::StorePathOutsideAdmittedRoots);
-            }
-            std::fs::canonicalize(raw_path).map_err(|_| super::types::MantleError::StorePathOutsideAdmittedRoots)?
-        }
-        Err(_) if allow_create => {
-            let parent = raw_path.parent().ok_or(super::types::MantleError::StorePathOutsideAdmittedRoots)?;
-            let name = raw_path.file_name().ok_or(super::types::MantleError::StorePathOutsideAdmittedRoots)?;
-            let canonical_parent = canonicalize_non_symlink_dir(parent)
-                .map_err(|_| super::types::MantleError::StorePathOutsideAdmittedRoots)?;
-            canonical_parent.join(name)
-        }
-        Err(_) => return Err(super::types::MantleError::StorePathOutsideAdmittedRoots),
+    let canonical = if allow_create {
+        resolve_creatable_dir(raw_path)?
+    } else {
+        canonicalize_existing_dir(raw_path)?
     };
     if !allowed_roots.iter().any(|root| canonical.starts_with(root)) {
         return Err(super::types::MantleError::StorePathOutsideAdmittedRoots);
     }
     let canonical_str = canonical.to_str().ok_or(super::types::MantleError::StorePathOutsideAdmittedRoots)?;
     super::values::AdmittedRoot::parse(canonical_str)
+}
+
+pub(super) fn canonicalize_existing_dir(
+    raw_path: &std::path::Path,
+) -> Result<std::path::PathBuf, super::types::MantleError> {
+    let metadata =
+        std::fs::symlink_metadata(raw_path).map_err(|_| super::types::MantleError::StorePathOutsideAdmittedRoots)?;
+    if metadata.file_type().is_symlink() {
+        return Err(super::types::MantleError::SymlinkEscape);
+    }
+    if !metadata.is_dir() {
+        return Err(super::types::MantleError::StorePathOutsideAdmittedRoots);
+    }
+    std::fs::canonicalize(raw_path).map_err(|_| super::types::MantleError::StorePathOutsideAdmittedRoots)
+}
+
+pub(super) fn resolve_creatable_dir(
+    raw_path: &std::path::Path,
+) -> Result<std::path::PathBuf, super::types::MantleError> {
+    let mut cursor = raw_path;
+    let mut missing = Vec::new();
+    for _ in 0..=MAX_MISSING_DIR_DEPTH {
+        match std::fs::symlink_metadata(cursor) {
+            Ok(metadata) => {
+                if metadata.file_type().is_symlink() {
+                    return Err(super::types::MantleError::SymlinkEscape);
+                }
+                if !metadata.is_dir() {
+                    return Err(super::types::MantleError::StorePathOutsideAdmittedRoots);
+                }
+                let mut canonical = std::fs::canonicalize(cursor)
+                    .map_err(|_| super::types::MantleError::StorePathOutsideAdmittedRoots)?;
+                for component in missing.into_iter().rev() {
+                    canonical.push(component);
+                }
+                debug_assert!(canonical.is_absolute());
+                return Ok(canonical);
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                let name = cursor.file_name().ok_or(super::types::MantleError::StorePathOutsideAdmittedRoots)?;
+                let parent = cursor.parent().ok_or(super::types::MantleError::StorePathOutsideAdmittedRoots)?;
+                missing.push(name.to_os_string());
+                cursor = parent;
+            }
+            Err(_) => return Err(super::types::MantleError::StorePathOutsideAdmittedRoots),
+        }
+    }
+    Err(super::types::MantleError::StorePathOutsideAdmittedRoots)
 }
 
 /// Require an existing, already-initialized `store_dir` and `state_dir` (with `pathinfo.redb`

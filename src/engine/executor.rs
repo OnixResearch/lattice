@@ -57,6 +57,7 @@ const EFFECT_OPERATION_FILE: &str = "lattice/file";
 const EFFECT_OPERATION_TYPED: &str = "lattice/operation";
 const EFFECT_OPERATION_AGENT: &str = "lattice/agent";
 const EFFECT_ABILITY_PROCESS: &str = "process/execute";
+const EFFECT_ABILITY_PROCESS_MUTATE: &str = "process/mutate";
 const EFFECT_ABILITY_NETWORK: &str = "network/request";
 const EFFECT_ABILITY_FILE_READ: &str = "file/read";
 const EFFECT_ABILITY_FILE_WRITE: &str = "file/write";
@@ -857,7 +858,11 @@ fn effect_ability(config: &NodeConfig) -> Option<&'static str> {
             FileOperationKind::Write => EFFECT_ABILITY_FILE_WRITE,
             FileOperationKind::Append => EFFECT_ABILITY_FILE_APPEND,
         }),
-        NodeConfig::Operation(_) => Some(EFFECT_ABILITY_PROCESS),
+        NodeConfig::Operation(plan) => Some(if crate::operation::runtime::mantle::is_mutating_plan(plan) {
+            EFFECT_ABILITY_PROCESS_MUTATE
+        } else {
+            EFFECT_ABILITY_PROCESS
+        }),
         NodeConfig::Agent(_) => Some(EFFECT_ABILITY_AGENT),
         NodeConfig::ImageInput { .. }
         | NodeConfig::Condition(_)

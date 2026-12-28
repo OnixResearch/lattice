@@ -6,6 +6,9 @@
 
 pub const MANTLE_BIN_ENV_VAR: &str = "MANTLE_BIN";
 const MANTLE_PROGRAM_NAME: &str = "mantle";
+const BUILD_SUBCOMMAND: &str = "build";
+const STORE_FLAG: &str = "--store";
+const STATE_DIR_FLAG: &str = "--state-dir";
 #[cfg(unix)]
 const EXECUTABLE_PERMISSION_MASK: u32 = 0o111;
 
@@ -174,4 +177,41 @@ fn build_target(spec: &PortableMantleOperation) -> Result<super::values::MantleT
         store_dir,
         state_dir,
     })
+}
+
+/// Materialize the authorized `--store` and `--state-dir` directories strictly AFTER mutation
+/// authorization succeeds, re-verifying canonical non-symlink confinement before creation.
+pub fn ensure_authorized_build_dirs(
+    process: &crate::agent_node::ProcessRequest,
+) -> Result<(), super::types::MantleError> {
+    if process.args.first().map(String::as_str) != Some(BUILD_SUBCOMMAND) {
+        return Ok(());
+    }
+    for flag in [STORE_FLAG, STATE_DIR_FLAG] {
+        let raw_dir =
+            extract_flag_value(&process.args, flag).ok_or(super::types::MantleError::StorePathOutsideAdmittedRoots)?;
+        let parsed = super::values::AdmittedRoot::parse(raw_dir)?;
+        let dir_path = std::path::Path::new(parsed.as_str());
+        let resolved = super::confinement::resolve_creatable_dir(dir_path)?;
+        if resolved != dir_path {
+            return Err(super::types::MantleError::SymlinkEscape);
+        }
+        std::fs::create_dir_all(dir_path).map_err(|_| super::types::MantleError::StorePathOutsideAdmittedRoots)?;
+        let canonical = super::confinement::canonicalize_existing_dir(dir_path)?;
+        if canonical != dir_path {
+            return Err(super::types::MantleError::SymlinkEscape);
+        }
+        debug_assert!(canonical.is_dir());
+    }
+    Ok(())
+}
+
+fn extract_flag_value<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        if arg == flag {
+            return iter.next().map(String::as_str);
+        }
+    }
+    None
 }

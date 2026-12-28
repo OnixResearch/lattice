@@ -158,7 +158,8 @@ impl MantleInvocation {
                     super::values::SafeBuildTarget::FlakeSelector(selector) => selector.clone(),
                 };
                 argv.extend(["build".into(), rendered, "--json".into()]);
-                push_store_flags(&mut argv, target);
+                argv.extend(["--store".into(), target.effective_build_store_dir()]);
+                argv.extend(["--state-dir".into(), target.effective_build_state_dir()]);
             }
         }
         debug_assert!(!argv.is_empty());

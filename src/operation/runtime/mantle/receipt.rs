@@ -4,6 +4,7 @@ const STORE_VERIFY_OK_PREFIX: &str = "OK ";
 const STORE_VERIFY_CHECKED_SEP: &str = " checked, ";
 const STORE_VERIFY_MISMATCH_SUFFIX: &str = " mismatches";
 const BINARY_CHECK_COUNT: u64 = 1;
+const SINGLE_STORE_ENTRY_COUNT: u64 = 1;
 const MIN_FAILURE_MISMATCHES: u64 = 1;
 const ZERO_COUNT: u64 = 0;
 
@@ -14,14 +15,20 @@ pub(super) struct VerifyOutcome {
 
 pub(super) fn normalize_verify(
     output: &crate::agent_node::ProcessOutput,
-    target_kind: super::types::VerifyTargetKind,
+    verify_target: &super::args::VerifyTarget,
 ) -> Result<VerifyOutcome, super::types::MantleError> {
-    let (is_verified, checked, mismatches, receipt_blake3) = match target_kind {
-        super::types::VerifyTargetKind::Binary => parse_binary_verify(&output.stdout)?,
-        super::types::VerifyTargetKind::Store => parse_store_verify(output)?,
+    let (target_kind, is_verified, checked, mismatches, receipt_blake3) = match verify_target {
+        super::args::VerifyTarget::Binary(_) => {
+            let (is_verified, checked, mismatches, receipt_blake3) = parse_binary_verify(&output.stdout)?;
+            (super::types::VerifyTargetKind::Binary, is_verified, checked, mismatches, receipt_blake3)
+        }
+        super::args::VerifyTarget::Store(expected_entry) => {
+            let (is_verified, checked, mismatches, receipt_blake3) = parse_store_verify(output, expected_entry)?;
+            (super::types::VerifyTargetKind::Store, is_verified, checked, mismatches, receipt_blake3)
+        }
     };
     debug_assert!(crate::operation::identity::validate(&receipt_blake3));
-    debug_assert!(!is_verified || (checked > ZERO_COUNT && mismatches == ZERO_COUNT));
+    debug_assert!(!is_verified || (checked == SINGLE_STORE_ENTRY_COUNT && mismatches == ZERO_COUNT));
     let value = serde_json::json!({
         "checked": checked,
         "method": "verify",
@@ -70,18 +77,22 @@ fn parse_binary_verify(stdout: &[u8]) -> Result<(bool, u64, u64, String), super:
 
 fn parse_store_verify(
     output: &crate::agent_node::ProcessOutput,
+    expected_entry: &super::verify_values::StoreEntryName,
 ) -> Result<(bool, u64, u64, String), super::types::MantleError> {
     if output.stderr.is_empty()
         && !output.stdout.is_empty()
         && let Ok(raw) = serde_json::from_slice::<serde_json::Value>(&output.stdout)
         && raw.is_object()
     {
-        return parse_store_verify_json(&raw);
+        return parse_store_verify_json(&raw, expected_entry);
     }
-    parse_store_verify_streams(&output.stdout, &output.stderr)
+    parse_store_verify_streams(&output.stdout, &output.stderr, expected_entry)
 }
 
-fn parse_store_verify_json(raw: &serde_json::Value) -> Result<(bool, u64, u64, String), super::types::MantleError> {
+fn parse_store_verify_json(
+    raw: &serde_json::Value,
+    expected_entry: &super::verify_values::StoreEntryName,
+) -> Result<(bool, u64, u64, String), super::types::MantleError> {
     if super::super::output_contains_prohibited_field(raw) {
         return Err(super::types::MantleError::ProhibitedOutputField);
     }
@@ -101,7 +112,13 @@ fn parse_store_verify_json(raw: &serde_json::Value) -> Result<(bool, u64, u64, S
     if raw_verified && (checked == ZERO_COUNT || mismatches != ZERO_COUNT) {
         return Err(super::types::MantleError::InvalidOutputShape);
     }
-    let is_verified = raw_verified && checked > ZERO_COUNT && mismatches == ZERO_COUNT;
+    let entry_matched = object
+        .get("path")
+        .or_else(|| object.get("store_path"))
+        .or_else(|| object.get("entry"))
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(|token| entry_token_matches(token, expected_entry));
+    let is_verified = raw_verified && checked == SINGLE_STORE_ENTRY_COUNT && mismatches == ZERO_COUNT && entry_matched;
     let canonical = serde_json::json!({
         "checked": checked,
         "mismatches": mismatches,
@@ -111,10 +128,12 @@ fn parse_store_verify_json(raw: &serde_json::Value) -> Result<(bool, u64, u64, S
 }
 
 /// Parse real `mantle store verify` streams (`OK <entry> ...` on stdout and
-/// `<N> checked, <M> mismatches` on stderr) without premature line-count truncation.
+/// `<N> checked, <M> mismatches` on stderr) without premature line-count truncation,
+/// enforcing exact single-entry match against `expected_entry`.
 fn parse_store_verify_streams(
     stdout: &[u8],
     stderr: &[u8],
+    expected_entry: &super::verify_values::StoreEntryName,
 ) -> Result<(bool, u64, u64, String), super::types::MantleError> {
     let stdout_text = std::str::from_utf8(stdout).map_err(|_| super::types::MantleError::MalformedJsonOutput)?;
     let stderr_text = std::str::from_utf8(stderr).map_err(|_| super::types::MantleError::MalformedJsonOutput)?;
@@ -128,8 +147,14 @@ fn parse_store_verify_streams(
         }
     };
 
-    let (ok_lines, has_non_ok_line) = count_stdout_verify_entries(stdout_text, summary_in_stdout);
-    let is_verified = checked > ZERO_COUNT && mismatches == ZERO_COUNT && !has_non_ok_line && ok_lines == checked;
+    let (ok_lines, matched_entries, has_non_ok_line) =
+        count_stdout_verify_entries(stdout_text, expected_entry, summary_in_stdout);
+    let is_verified = checked == SINGLE_STORE_ENTRY_COUNT
+        && ok_lines == SINGLE_STORE_ENTRY_COUNT
+        && matched_entries == SINGLE_STORE_ENTRY_COUNT
+        && mismatches == ZERO_COUNT
+        && !has_non_ok_line;
+    debug_assert!(!is_verified || (checked == SINGLE_STORE_ENTRY_COUNT && mismatches == ZERO_COUNT));
     let canonical = serde_json::json!({
         "checked": checked,
         "mismatches": mismatches,
@@ -159,8 +184,13 @@ fn parse_summary_line(line: &str) -> Option<(u64, u64)> {
     Some((checked, mismatches))
 }
 
-fn count_stdout_verify_entries(stdout_text: &str, skip_last_summary: bool) -> (u64, bool) {
+fn count_stdout_verify_entries(
+    stdout_text: &str,
+    expected_entry: &super::verify_values::StoreEntryName,
+    skip_last_summary: bool,
+) -> (u64, u64, bool) {
     let mut ok_lines = ZERO_COUNT;
+    let mut matched_entries = ZERO_COUNT;
     let mut has_non_ok_line = false;
     let mut skipped_summary = false;
     for line in stdout_text.lines().rev() {
@@ -174,9 +204,38 @@ fn count_stdout_verify_entries(stdout_text: &str, skip_last_summary: bool) -> (u
         }
         if trimmed.starts_with(STORE_VERIFY_OK_PREFIX) {
             ok_lines = ok_lines.saturating_add(1);
+            if ok_line_matches_entry(trimmed, expected_entry) {
+                matched_entries = matched_entries.saturating_add(1);
+            }
         } else {
             has_non_ok_line = true;
         }
     }
-    (ok_lines, has_non_ok_line)
+    debug_assert!(matched_entries <= ok_lines);
+    (ok_lines, matched_entries, has_non_ok_line)
+}
+
+fn ok_line_matches_entry(trimmed_line: &str, expected_entry: &super::verify_values::StoreEntryName) -> bool {
+    let Some(rest) = trimmed_line.strip_prefix(STORE_VERIFY_OK_PREFIX) else {
+        return false;
+    };
+    if rest.starts_with(char::is_whitespace) {
+        return false;
+    }
+    let Some(entry_token) = rest.split_whitespace().next() else {
+        return false;
+    };
+    entry_token_matches(entry_token, expected_entry)
+}
+
+fn entry_token_matches(entry_token: &str, expected_entry: &super::verify_values::StoreEntryName) -> bool {
+    let expected = expected_entry.as_str();
+    debug_assert!(!expected.is_empty());
+    debug_assert!(!expected.contains('/'));
+    if entry_token == expected {
+        return true;
+    }
+    entry_token
+        .rsplit_once('/')
+        .is_some_and(|(prefix, basename)| prefix.starts_with('/') && basename == expected)
 }

@@ -42,7 +42,12 @@ impl AdmittedRoot {
     }
 
     pub fn join_relative(&self, rel: &SafeRelPath) -> String {
-        let joined = std::path::Path::new(&self.0).join(rel.as_str());
+        self.join_subpath(rel.as_str())
+    }
+
+    pub fn join_subpath(&self, subpath: &str) -> String {
+        let joined = std::path::Path::new(&self.0).join(subpath);
+        debug_assert!(!subpath.is_empty());
         debug_assert!(joined.starts_with(&self.0));
         debug_assert!(joined.is_absolute());
         joined.to_string_lossy().into_owned()
@@ -257,6 +262,20 @@ impl MantleTarget {
             store_dir,
             state_dir,
         })
+    }
+
+    pub fn effective_build_store_dir(&self) -> String {
+        self.store_dir.as_ref().map_or_else(
+            || self.repository_root.join_subpath(super::types::DEFAULT_BUILD_STORE_SUBDIR),
+            |dir| dir.as_str().to_string(),
+        )
+    }
+
+    pub fn effective_build_state_dir(&self) -> String {
+        self.state_dir.as_ref().map_or_else(
+            || self.repository_root.join_subpath(super::types::DEFAULT_BUILD_STATE_SUBDIR),
+            |dir| dir.as_str().to_string(),
+        )
     }
 }
 

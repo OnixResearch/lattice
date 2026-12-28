@@ -98,7 +98,7 @@ fn normalize_invocation_output(
                 "operation Mantle sbom output passed its declared contract",
             ))
         }
-        super::args::MantleInvocation::Verify { target_kind, .. } => normalize_verify_with_status(output, *target_kind),
+        super::args::MantleInvocation::Verify { verify_target, .. } => normalize_verify(output, verify_target),
         super::args::MantleInvocation::Build { .. } => {
             require_exit_zero(output.status_code)?;
             Ok((
@@ -142,14 +142,14 @@ fn normalize_doctor_with_status(
     }
 }
 
-fn normalize_verify_with_status(
+fn normalize_verify(
     output: &crate::agent_node::ProcessOutput,
-    target_kind: super::types::VerifyTargetKind,
+    verify_target: &super::args::VerifyTarget,
 ) -> Result<(super::super::ObservationClass, serde_json::Value, &'static str), super::types::MantleError> {
     if !matches!(output.status_code, Some(SUCCESS_EXIT_CODE | VERIFY_FAILURE_EXIT_CODE)) {
         return Err(super::types::MantleError::NonZeroExit(output.status_code));
     }
-    let outcome = super::receipt::normalize_verify(output, target_kind)?;
+    let outcome = super::receipt::normalize_verify(output, verify_target)?;
     if outcome.is_verified {
         require_exit_zero(output.status_code)?;
         Ok((super::super::ObservationClass::Completed, outcome.value, "operation Mantle verification succeeded"))
@@ -157,7 +157,7 @@ fn normalize_verify_with_status(
         Ok((
             super::super::ObservationClass::DeterministicFailure,
             outcome.value,
-            "operation Mantle verification failed closed (unverified, mismatched, or zero entries checked)",
+            "operation Mantle verification failed closed (unverified, mismatched, or unexpected entry)",
         ))
     }
 }
