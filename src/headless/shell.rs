@@ -120,12 +120,13 @@ pub(super) async fn run_workflow_snapshot_with_executor_factory(
     }
 
     let started_epoch_ms = super::run_started_epoch_ms();
-    let workflow_catalog = std::sync::Arc::new(crate::engine::WorkflowCatalogRepository::from_repository(store)?);
-    let subworkflow_shell = crate::engine::RepositorySubworkflowRunnerShell::product(workflow_catalog);
-    let mut executor = executor_factory().with_subworkflow_runner_shell(Box::new(subworkflow_shell));
     let authority = authority_provider
         .load(run_id, Some(store.clone()))
         .map_err(|error| super::HeadlessRunError::Validation(vec![authority_context_diagnostic(error.to_string())]))?;
+    let workflow_catalog = std::sync::Arc::new(crate::engine::WorkflowCatalogRepository::from_repository(store)?);
+    let subworkflow_shell = crate::engine::RepositorySubworkflowRunnerShell::product(workflow_catalog)
+        .with_root_bindings(authority.root_bindings());
+    let mut executor = executor_factory().with_subworkflow_runner_shell(Box::new(subworkflow_shell));
     let cache = std::collections::HashMap::new();
     let outcome = executor.run_authorized_until_approval(&workflow, &cache, &authority).await;
     let facts = record::SnapshotRunFacts {

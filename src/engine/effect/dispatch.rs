@@ -31,6 +31,9 @@ pub trait ConfiguredRootRegistry: Send + Sync {
     fn root_path(&self, _root_id: &str) -> Option<&std::path::Path> {
         None
     }
+    fn root_bindings(&self) -> std::collections::BTreeMap<String, std::path::PathBuf> {
+        std::collections::BTreeMap::new()
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -163,6 +166,10 @@ impl Shell {
 
     pub fn root_path(&self, root_id: &str) -> Option<&std::path::Path> {
         self.roots.root_path(root_id)
+    }
+
+    pub fn root_bindings(&self) -> std::collections::BTreeMap<String, std::path::PathBuf> {
+        self.roots.root_bindings()
     }
 
     pub fn record_outcome(

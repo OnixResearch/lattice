@@ -2307,19 +2307,35 @@ async fn execute_headless_snapshot_with_overrides(
     Some(result)
 }
 
-fn workflow_requires_effect_authority(workflow: &lattice::engine::Workflow) -> bool {
-    workflow.graph.nodes().any(|node| {
-        matches!(
-            workflow.node_config(node.id),
+fn workflow_requires_effect_authority(store: &Store, workflow: &lattice::engine::Workflow) -> bool {
+    fn visit(
+        store: &Store,
+        workflow: &lattice::engine::Workflow,
+        visiting: &mut std::collections::BTreeSet<String>,
+    ) -> bool {
+        if !visiting.insert(workflow.meta.name.clone()) {
+            return false;
+        }
+        let requires = workflow.graph.nodes().any(|node| match workflow.node_config(node.id) {
             Some(
                 lattice::engine::workflow::NodeConfig::Shell { .. }
-                    | lattice::engine::workflow::NodeConfig::Http { .. }
-                    | lattice::engine::workflow::NodeConfig::File { .. }
-                    | lattice::engine::workflow::NodeConfig::Operation(_)
-                    | lattice::engine::workflow::NodeConfig::Agent(_)
-            )
-        )
-    })
+                | lattice::engine::workflow::NodeConfig::Http { .. }
+                | lattice::engine::workflow::NodeConfig::File { .. }
+                | lattice::engine::workflow::NodeConfig::Operation(_)
+                | lattice::engine::workflow::NodeConfig::Agent(_),
+            ) => true,
+            Some(lattice::engine::workflow::NodeConfig::Subworkflow(config)) => store
+                .load_workflow(&config.workflow_name)
+                .ok()
+                .flatten()
+                .is_some_and(|child| visit(store, &child, visiting)),
+            _ => false,
+        });
+        visiting.remove(&workflow.meta.name);
+        requires
+    }
+    let mut visiting = std::collections::BTreeSet::new();
+    visit(store, workflow, &mut visiting)
 }
 
 fn preflight_headless_snapshot_run(
@@ -2365,7 +2381,7 @@ fn preflight_headless_snapshot_run(
                     message: error.to_string(),
                 }])
             })?;
-    } else if require_effect_authority && workflow_requires_effect_authority(workflow) {
+    } else if require_effect_authority && workflow_requires_effect_authority(store, workflow) {
         return Err(headless::HeadlessRunError::Validation(vec![
             workflow_validation::WorkflowDiagnostic {
                 code: workflow_validation::WorkflowDiagnosticCode::RunnerRuntimeFailure,

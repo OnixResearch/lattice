@@ -313,4 +313,8 @@ impl super::dispatch::ConfiguredRootRegistry for ConfiguredRoots {
     fn root_path(&self, root_id: &str) -> Option<&std::path::Path> {
         self.paths.get(root_id).map(std::path::PathBuf::as_path)
     }
+
+    fn root_bindings(&self) -> std::collections::BTreeMap<String, std::path::PathBuf> {
+        self.paths.clone()
+    }
 }

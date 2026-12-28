@@ -123,7 +123,8 @@ async fn execute_remaining(
         .map_err(|_| Error::AuthorityUnavailable)
         .inspect_err(|_| mark_uncertain(store, &prepared.signalled, &command.owner))?;
     let workflow_catalog = std::sync::Arc::new(crate::engine::WorkflowCatalogRepository::from_repository(store)?);
-    let subworkflow_shell = crate::engine::RepositorySubworkflowRunnerShell::product(workflow_catalog);
+    let subworkflow_shell = crate::engine::RepositorySubworkflowRunnerShell::product(workflow_catalog)
+        .with_root_bindings(authority.root_bindings());
     let mut executor = runtime
         .executor(&prepared.workflow, Box::new(subworkflow_shell))
         .inspect_err(|_| mark_uncertain(store, &prepared.signalled, &command.owner))?;

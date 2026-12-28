@@ -252,11 +252,20 @@ fn effective_subworkflow_hash_inner<R: WorkflowRepository + ?Sized>(
                     crate::engine::workflow::NodeConfig::File { allowed_roots, .. }
                     | crate::engine::workflow::NodeConfig::ImageInput { allowed_roots, .. },
                 ) => {
-                    for root_id in allowed_roots {
-                        if let Some(path) = root_bindings.get(root_id)
-                            && path.as_path() != std::path::Path::new(root_id)
-                        {
-                            child_roots.insert(root_id.clone(), path.clone());
+                    let has_dynamic_root = allowed_roots.iter().any(|root_id| root_id.contains("{{"));
+                    if has_dynamic_root {
+                        for (root_id, path) in root_bindings {
+                            if path.as_path() != std::path::Path::new(root_id) {
+                                child_roots.insert(root_id.clone(), path.clone());
+                            }
+                        }
+                    } else {
+                        for root_id in allowed_roots {
+                            if let Some(path) = root_bindings.get(root_id)
+                                && path.as_path() != std::path::Path::new(root_id)
+                            {
+                                child_roots.insert(root_id.clone(), path.clone());
+                            }
                         }
                     }
                 }

@@ -97,16 +97,17 @@ async fn run_executor_from_checkpoint(
     context: CheckpointRunContext,
 ) -> Result<super::SnapshotRunOutcome, crate::headless::HeadlessRunError> {
     let started_epoch_ms = crate::headless::run_started_epoch_ms();
+    let authority = authority_provider.load(context.run_id, Some(store.clone())).map_err(|error| {
+        crate::headless::HeadlessRunError::Validation(vec![super::authority_context_diagnostic(error.to_string())])
+    })?;
     let workflow_catalog = std::sync::Arc::new(crate::engine::WorkflowCatalogRepository::from_repository(store)?);
-    let subworkflow_shell = crate::engine::RepositorySubworkflowRunnerShell::product(workflow_catalog);
+    let subworkflow_shell = crate::engine::RepositorySubworkflowRunnerShell::product(workflow_catalog)
+        .with_root_bindings(authority.root_bindings());
     let executor = executor.with_subworkflow_runner_shell(Box::new(subworkflow_shell));
     let mut executor = match context.progress {
         Some(sender) => executor.with_progress_sender(sender),
         None => executor,
     };
-    let authority = authority_provider.load(context.run_id, Some(store.clone())).map_err(|error| {
-        crate::headless::HeadlessRunError::Validation(vec![super::authority_context_diagnostic(error.to_string())])
-    })?;
     let cache = std::collections::HashMap::new();
     let outcome = executor
         .run_authorized_from_checkpoint(&context.workflow, &cache, &authority, &context.completed)

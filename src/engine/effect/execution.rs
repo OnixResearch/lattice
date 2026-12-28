@@ -70,6 +70,11 @@ impl RunContext {
             dispatch,
         }
     }
+
+    #[must_use]
+    pub fn root_bindings(&self) -> std::collections::BTreeMap<String, std::path::PathBuf> {
+        self.dispatch.root_bindings()
+    }
 }
 
 pub struct Session {
