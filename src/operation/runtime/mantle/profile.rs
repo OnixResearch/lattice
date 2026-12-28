@@ -1,4 +1,5 @@
-//! Closed operation-catalog profile and schema contracts for `mantle.workspace`.
+//! Closed operation-catalog profile, pure logical runtime identity, and plan admission
+//! contracts for `mantle.workspace`.
 
 const MANTLE_TIMEOUT_SECONDS: u64 = 300;
 const MANTLE_INPUT_BYTES: usize = 8_192;
@@ -10,20 +11,32 @@ const MANTLE_STORAGE_BYTES: u64 = 1_073_741_824;
 const MANTLE_CPU_MILLISECONDS: u64 = 300_000;
 const MANTLE_WALL_MILLISECONDS: u64 = 300_000;
 
-const FIELD_MAX_TINY: usize = 16;
-const FIELD_MAX_SMALL: usize = 32;
-const FIELD_MAX_MEDIUM: usize = 64;
-const FIELD_MAX_LABEL: usize = 128;
-const FIELD_MAX_PATH: usize = 256;
-const FIELD_MAX_STORE_PATH: usize = 1_024;
-const FIELD_MAX_PAYLOAD: usize = 65_536;
-
 const PREFLIGHT_CHECKS: [crate::operation::model::PreflightCheck; 4] = [
     crate::operation::model::PreflightCheck::RuntimeAvailable,
     crate::operation::model::PreflightCheck::ExecutableAvailable,
     crate::operation::model::PreflightCheck::RepositoryRootAdmitted,
     crate::operation::model::PreflightCheck::CredentialReferencesValid,
 ];
+
+/// Pure deterministic logical executor identity used at workflow load/lint/plan time
+/// (zero host filesystem, PATH, or environment I/O).
+pub fn logical_executor_identity() -> String {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(super::types::MANTLE_LOGICAL_EXECUTOR_DOMAIN.as_bytes());
+    hasher.update(&[0]);
+    hasher.update(super::types::MANTLE_RUNTIME_KEY.as_bytes());
+    let identity = format!("{}{}", crate::operation::model::BLAKE3_PREFIX, hasher.finalize().to_hex());
+    debug_assert!(crate::operation::identity::validate(&identity));
+    identity
+}
+
+/// Returns true when `plan` carries the pure logical workflow runtime identity whose
+/// concrete `mantle` binary is resolved strictly from the trusted host runtime on execution.
+pub fn is_logical_runtime_plan(plan: &crate::operation::model::InvocationPlan) -> bool {
+    super::uses_runtime(plan)
+        && plan.runtime.executable_path == super::types::MANTLE_LOGICAL_EXECUTABLE_PATH
+        && plan.runtime.executor_identity == logical_executor_identity()
+}
 
 pub fn requirements() -> crate::operation::backend::ExecutionRequirements {
     crate::operation::backend::ExecutionRequirements {
@@ -108,13 +121,20 @@ pub fn operation_type(
     Ok(definition)
 }
 
-pub fn catalog(executable: &std::path::Path) -> Result<crate::operation::model::Catalog, crate::operation::Error> {
-    let executor_identity = crate::operation::identity::executor_file(executable)?;
-    let definition = operation_type(&executor_identity)?;
+/// Pure, zero-I/O catalog builder for an explicit BLAKE3 executor identity.
+pub fn catalog_for_identity(
+    executor_identity: &str,
+) -> Result<crate::operation::model::Catalog, crate::operation::Error> {
+    let definition = operation_type(executor_identity)?;
     Ok(crate::operation::model::Catalog {
         schema: crate::operation::model::CATALOG_SCHEMA.to_string(),
         types: vec![definition],
     })
+}
+
+pub fn catalog(executable: &std::path::Path) -> Result<crate::operation::model::Catalog, crate::operation::Error> {
+    let executor_identity = crate::operation::identity::executor_file(executable)?;
+    catalog_for_identity(&executor_identity)
 }
 
 pub fn instance(
@@ -157,6 +177,69 @@ pub fn instance(
     })
 }
 
+/// Strictly validate a `mantle.workspace` `InvocationPlan` against the canonical profile,
+/// closing direct `NodeConfig::Operation` bypasses of schema, bounds, capabilities, and
+/// untrusted workflow executable selection.
+pub fn validate_plan_profile(
+    plan: &crate::operation::model::InvocationPlan,
+    require_logical_runtime: bool,
+) -> Result<(super::types::MantleMethod, super::values::MantleTarget), super::types::MantleError> {
+    if plan.type_id != super::types::MANTLE_TYPE_ID || !super::uses_runtime(plan) {
+        return Err(super::types::MantleError::PlanAdmissionViolation);
+    }
+    if require_logical_runtime && !is_logical_runtime_plan(plan) {
+        return Err(super::types::MantleError::PlanAdmissionViolation);
+    }
+    crate::operation::planning::validate_plan_identity(plan)
+        .map_err(|_| super::types::MantleError::PlanAdmissionViolation)?;
+    let method = super::types::MantleMethod::parse(&plan.method)?;
+    let target = super::values::MantleTarget::parse(&plan.target)?;
+    let _ = super::args::MantleInvocation::decode(method, &plan.arguments, &target)?;
+    let raw_catalog = catalog_for_identity(&plan.runtime.executor_identity)
+        .map_err(|_| super::types::MantleError::PlanAdmissionViolation)?;
+    let validated_catalog = crate::operation::catalog::validate(raw_catalog)
+        .map_err(|_| super::types::MantleError::PlanAdmissionViolation)?;
+    let validated_type = validated_catalog
+        .types
+        .get(super::types::MANTLE_TYPE_ID)
+        .ok_or(super::types::MantleError::PlanAdmissionViolation)?;
+    let canonical_method = validated_type
+        .definition
+        .methods
+        .iter()
+        .find(|entry| entry.name == method.as_str())
+        .ok_or(super::types::MantleError::PlanAdmissionViolation)?;
+    let expected_method_id = validated_type.method_identities.get(method.as_str()).map(String::as_str);
+    let expected_output_id = validated_type.output_schema_identities.get(method.as_str()).map(String::as_str);
+    let is_profile_exact = type_is_supported(&validated_type.definition)
+        && plan.type_revision == validated_type.definition.revision
+        && expected_method_id == Some(plan.method_identity.as_str())
+        && expected_output_id == Some(plan.output_contract_identity.as_str())
+        && plan.output_contract == canonical_method.output
+        && plan.execution_requirements == validated_type.definition.execution_requirements
+        && plan.capabilities == canonical_method.capabilities
+        && plan.bounds == validated_type.definition.bounds
+        && plan.required_non_claims == validated_type.definition.required_non_claims
+        && plan.credentials.is_empty();
+    let is_runtime_exact = plan.runtime.available
+        && std::path::Path::new(&plan.runtime.executable_path).is_absolute()
+        && plan.runtime.maximum_bounds.timeout_seconds >= plan.bounds.timeout_seconds
+        && plan.runtime.maximum_bounds.input_bytes >= plan.bounds.input_bytes
+        && plan.runtime.maximum_bounds.output_bytes >= plan.bounds.output_bytes
+        && plan.runtime.maximum_bounds.artifact_bytes >= plan.bounds.artifact_bytes;
+    let arg_diags = crate::operation::schema::validate_value(
+        &canonical_method.arguments,
+        &serde_json::Value::Object(plan.arguments.clone().into_iter().collect()),
+        "plan.arguments",
+        crate::operation::model::DiagnosticCode::InvalidValue,
+    );
+    let arg_bytes_ok = serde_json::to_vec(&plan.arguments).is_ok_and(|bytes| bytes.len() <= plan.bounds.input_bytes);
+    if !is_profile_exact || !is_runtime_exact || !arg_diags.is_empty() || !arg_bytes_ok {
+        return Err(super::types::MantleError::PlanAdmissionViolation);
+    }
+    Ok((method, target))
+}
+
 fn method_matches_profile(
     candidate: &crate::operation::model::Method,
     expected_method: super::types::MantleMethod,
@@ -175,8 +258,8 @@ fn method_definition(method: super::types::MantleMethod) -> crate::operation::mo
     crate::operation::model::Method {
         name: method.as_str().to_string(),
         description: method_description(method).to_string(),
-        arguments: argument_contract(method),
-        output: output_contract(method),
+        arguments: super::contracts::argument_contract(method),
+        output: super::contracts::output_contract(method),
         preflight: PREFLIGHT_CHECKS.to_vec(),
         capabilities: method.required_capabilities().to_vec(),
         side_effect: method.side_effect(),
@@ -191,109 +274,5 @@ const fn method_description(method: super::types::MantleMethod) -> &'static str 
         super::types::MantleMethod::Sbom => "Generate a deterministic CycloneDX or SPDX SBOM from an admitted lockfile",
         super::types::MantleMethod::Search => "Search local Mantle store paths and indexed binaries without mutation",
         super::types::MantleMethod::Verify => "Verify an admitted Mantle store path or binary provenance offline",
-    }
-}
-
-fn field(
-    name: &'static str,
-    value_type: crate::operation::model::ValueType,
-    required: bool,
-    max_bytes: usize,
-) -> crate::operation::model::FieldContract {
-    crate::operation::model::FieldContract {
-        name: name.to_string(),
-        value_type,
-        required,
-        max_bytes,
-    }
-}
-
-fn record(fields: Vec<crate::operation::model::FieldContract>) -> crate::operation::model::RecordContract {
-    crate::operation::model::RecordContract {
-        fields,
-        deny_unknown_fields: true,
-    }
-}
-
-fn argument_contract(method: super::types::MantleMethod) -> crate::operation::model::RecordContract {
-    match method {
-        super::types::MantleMethod::Build => record(vec![field(
-            "target",
-            crate::operation::model::ValueType::String,
-            true,
-            FIELD_MAX_PATH,
-        )]),
-        super::types::MantleMethod::Doctor => record(vec![field(
-            "profile",
-            crate::operation::model::ValueType::String,
-            false,
-            FIELD_MAX_SMALL,
-        )]),
-        super::types::MantleMethod::Eval => record(vec![
-            field("field", crate::operation::model::ValueType::String, false, FIELD_MAX_LABEL),
-            field("path", crate::operation::model::ValueType::String, true, FIELD_MAX_PATH),
-        ]),
-        super::types::MantleMethod::Sbom => record(vec![
-            field("format", crate::operation::model::ValueType::String, false, FIELD_MAX_SMALL),
-            field("lockfile", crate::operation::model::ValueType::String, true, FIELD_MAX_PATH),
-        ]),
-        super::types::MantleMethod::Search => record(vec![
-            field("limit", crate::operation::model::ValueType::Integer, false, FIELD_MAX_TINY),
-            field("query", crate::operation::model::ValueType::String, true, FIELD_MAX_PATH),
-        ]),
-        super::types::MantleMethod::Verify => record(vec![
-            field("target_kind", crate::operation::model::ValueType::String, true, FIELD_MAX_TINY),
-            field("target_path", crate::operation::model::ValueType::String, true, FIELD_MAX_STORE_PATH),
-        ]),
-    }
-}
-
-fn output_contract(method: super::types::MantleMethod) -> crate::operation::model::RecordContract {
-    match method {
-        super::types::MantleMethod::Build => record(vec![
-            field("blake3", crate::operation::model::ValueType::String, true, FIELD_MAX_LABEL),
-            field("derivation_digest", crate::operation::model::ValueType::String, true, FIELD_MAX_PATH),
-            field("method", crate::operation::model::ValueType::String, true, FIELD_MAX_SMALL),
-            field("receipt", crate::operation::model::ValueType::Object, true, FIELD_MAX_PAYLOAD),
-            field("receipt_blake3", crate::operation::model::ValueType::String, true, FIELD_MAX_LABEL),
-            field("store_path", crate::operation::model::ValueType::String, true, FIELD_MAX_STORE_PATH),
-        ]),
-        super::types::MantleMethod::Doctor => record(vec![
-            field("checks", crate::operation::model::ValueType::Array, true, FIELD_MAX_PAYLOAD),
-            field("checks_count", crate::operation::model::ValueType::Integer, true, FIELD_MAX_TINY),
-            field("method", crate::operation::model::ValueType::String, true, FIELD_MAX_SMALL),
-            field("ok", crate::operation::model::ValueType::Boolean, true, FIELD_MAX_TINY),
-            field("profile", crate::operation::model::ValueType::String, true, FIELD_MAX_SMALL),
-            field("receipt_blake3", crate::operation::model::ValueType::String, true, FIELD_MAX_LABEL),
-            field("schema", crate::operation::model::ValueType::String, true, FIELD_MAX_LABEL),
-        ]),
-        super::types::MantleMethod::Eval => record(vec![
-            field("method", crate::operation::model::ValueType::String, true, FIELD_MAX_SMALL),
-            field("receipt_blake3", crate::operation::model::ValueType::String, true, FIELD_MAX_LABEL),
-            field("value", crate::operation::model::ValueType::Object, false, FIELD_MAX_PAYLOAD),
-            field("value_bytes", crate::operation::model::ValueType::Integer, true, FIELD_MAX_TINY),
-            field("value_kind", crate::operation::model::ValueType::String, true, FIELD_MAX_SMALL),
-        ]),
-        super::types::MantleMethod::Sbom => record(vec![
-            field("component_count", crate::operation::model::ValueType::Integer, true, FIELD_MAX_TINY),
-            field("format", crate::operation::model::ValueType::String, true, FIELD_MAX_SMALL),
-            field("method", crate::operation::model::ValueType::String, true, FIELD_MAX_SMALL),
-            field("receipt_blake3", crate::operation::model::ValueType::String, true, FIELD_MAX_LABEL),
-            field("spec_version", crate::operation::model::ValueType::String, true, FIELD_MAX_MEDIUM),
-        ]),
-        super::types::MantleMethod::Search => record(vec![
-            field("hit_count", crate::operation::model::ValueType::Integer, true, FIELD_MAX_TINY),
-            field("hits", crate::operation::model::ValueType::Array, true, FIELD_MAX_PAYLOAD),
-            field("method", crate::operation::model::ValueType::String, true, FIELD_MAX_SMALL),
-            field("receipt_blake3", crate::operation::model::ValueType::String, true, FIELD_MAX_LABEL),
-        ]),
-        super::types::MantleMethod::Verify => record(vec![
-            field("checked", crate::operation::model::ValueType::Integer, true, FIELD_MAX_TINY),
-            field("method", crate::operation::model::ValueType::String, true, FIELD_MAX_SMALL),
-            field("mismatches", crate::operation::model::ValueType::Integer, true, FIELD_MAX_TINY),
-            field("receipt_blake3", crate::operation::model::ValueType::String, true, FIELD_MAX_LABEL),
-            field("target_kind", crate::operation::model::ValueType::String, true, FIELD_MAX_TINY),
-            field("verified", crate::operation::model::ValueType::Boolean, true, FIELD_MAX_TINY),
-        ]),
     }
 }

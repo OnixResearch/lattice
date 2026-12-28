@@ -2,7 +2,14 @@
 set -eu
 case "${1:-}" in
   eval)
-    printf '%s\n' '{"status":"ok","evaluated":true}'
+    case "$*" in
+      *"--field version"*)
+        printf '%s\n' '"0.1.0"'
+        ;;
+      *)
+        printf '%s\n' '{"status":"ok","evaluated":true}'
+        ;;
+    esac
     ;;
   search)
     printf '%s\n' '[{"attr":"ripgrep","binary":"rg","store_path":"/mantle/store/fixture-ripgrep","status":"local","score":1000}]'
@@ -22,7 +29,15 @@ case "${1:-}" in
     ;;
   store)
     if [ "${2:-}" = "verify" ]; then
-      printf '%s\n' '{"verified":true,"checked":1,"mismatches":0}'
+      case "$*" in
+        *"nonexistent"*)
+          printf '%s\n' '0 checked, 0 mismatches' >&2
+          ;;
+        *)
+          printf '%s\n' 'OK fixture-pkg  trusted_signatures=1/1'
+          printf '%s\n' '1 checked, 0 mismatches' >&2
+          ;;
+      esac
     else
       printf '%s\n' '{"error":"unsupported store subcommand"}'
       unsupported_exit=2
@@ -30,7 +45,14 @@ case "${1:-}" in
     fi
     ;;
   verify)
-    printf '%s\n' '{"header":{"format":"Elf64","arch_hint":"x86_64"},"verification":{"elf_path":"fixture","verified":true,"valid_trusted_signers":["fixture"],"rejected_signatures":[],"failure_reasons":[]}}'
+    case "$*" in
+      *"--trusted-pubkey"*)
+        printf '%s\n' '{"header":{"format":"Elf64","arch_hint":"x86_64"},"verification":{"elf_path":"fixture","verified":true,"valid_trusted_signers":["fixture"],"rejected_signatures":[],"failure_reasons":[]}}'
+        ;;
+      *)
+        printf '%s\n' '{"header":{"format":"Elf64","arch_hint":"x86_64"},"verification":{"elf_path":"fixture","verified":false,"valid_trusted_signers":[],"rejected_signatures":[],"failure_reasons":["no trusted pubkey configured"]}}'
+        ;;
+    esac
     ;;
   build)
     printf '%s\n' '{"schema":"crunch-build-report-v1","counts":{"succeeded_total":1,"built_total":1,"cached_total":0,"failed_total":0},"outcomes":[{"drv_key":"/mantle/store/fixture-target.drv","label":"fixture-target","cached":false,"outputs":[{"name":"out","path":"/mantle/store/fixture-target-out","artifact_attestation":{"logical_path":"/mantle/store/fixture-target-out","path":"/tmp/fixture-attestation.json"}}]}],"failed":[]}'

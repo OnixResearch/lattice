@@ -149,12 +149,8 @@ impl<'a> BranchState<'a> {
             &runner_states,
             &mut branch_skipped_nodes,
         );
-        let has_waived_merge_edges = checkpoint_has_waived_merge_edges(
-            request.workflow,
-            &checkpoint_nodes,
-            request.runner_plan,
-            &runner_states,
-        );
+        let has_waived_merge_edges =
+            checkpoint_has_waived_merge_edges(request.workflow, &checkpoint_nodes, request.runner_plan, &runner_states);
         Self {
             executor: request.executor,
             workflow: request.workflow,
@@ -360,11 +356,9 @@ impl<'a> BranchState<'a> {
             }
         }
 
-        if let Some(cached_outputs) = self
-            .cache
-            .get(&input_hash)
-            .cloned()
-            .or_else(|| self.executor.lookup_cache_fallback(&input_hash))
+        if !Executor::node_cache_disabled(self.workflow, node_id)
+            && let Some(cached_outputs) =
+                self.cache.get(&input_hash).cloned().or_else(|| self.executor.lookup_cache_fallback(&input_hash))
         {
             debug!(node = ?node_id, "cache hit, skipping execution");
             let Some(node) = self.workflow.graph.node(node_id) else {
@@ -414,9 +408,7 @@ impl<'a> BranchState<'a> {
         let step = match self.product_session.as_ref() {
             Some(session) => match session.lock().finish(step.node_id, &step.status) {
                 Ok(()) => step,
-                Err(error) => {
-                    failed_product_step(step.node_id, step.input_hash, &choregraph_execution_error(error))
-                }
+                Err(error) => failed_product_step(step.node_id, step.input_hash, &choregraph_execution_error(error)),
             },
             None => step,
         };
@@ -519,11 +511,7 @@ impl<'a> BranchState<'a> {
     }
 
     fn into_results(mut self, run_id: RunId, suspension: Option<ApprovalSuspensionPoint>) -> BranchFrontierOutcome {
-        let results = self
-            .topo
-            .iter()
-            .filter_map(|node_id| self.results_by_node.remove(&node_id.0))
-            .collect();
+        let results = self.topo.iter().filter_map(|node_id| self.results_by_node.remove(&node_id.0)).collect();
         BranchFrontierOutcome {
             outcome: ApprovalRunOutcome {
                 run_id,
@@ -547,7 +535,8 @@ pub(super) async fn run(request: BranchFrontierRequest<'_>) -> BranchFrontierOut
 
         if let Some(suspension) = pending_approval {
             let gate_pos = state.topo_index.get(&suspension.node_id.0).copied().unwrap_or(usize::MAX);
-            ready_nodes.retain(|ready| state.topo_index.get(&ready.node_id.0).copied().unwrap_or(usize::MAX) < gate_pos);
+            ready_nodes
+                .retain(|ready| state.topo_index.get(&ready.node_id.0).copied().unwrap_or(usize::MAX) < gate_pos);
             if ready_nodes.is_empty() {
                 if let Some((step, reservation, duration_millis)) = in_flight.next().await {
                     let step: StepResult = step;
@@ -575,10 +564,7 @@ pub(super) async fn run(request: BranchFrontierRequest<'_>) -> BranchFrontierOut
             }
         };
 
-        let mut ready_by_id = ready_nodes
-            .into_iter()
-            .map(|ready| (ready.node_id.0, ready))
-            .collect::<HashMap<_, _>>();
+        let mut ready_by_id = ready_nodes.into_iter().map(|ready| (ready.node_id.0, ready)).collect::<HashMap<_, _>>();
         let mut dispatched_count = 0_u32;
 
         for selected in plan.selected_nodes {
@@ -650,10 +636,7 @@ pub(super) async fn run(request: BranchFrontierRequest<'_>) -> BranchFrontierOut
 }
 
 fn direct_predecessors_map(runner_plan: &runner::RunnerWorkflow, topo: &[NodeId]) -> BTreeMap<u64, Vec<u64>> {
-    let mut map = topo
-        .iter()
-        .map(|node_id| (node_id.0, BTreeSet::new()))
-        .collect::<BTreeMap<_, _>>();
+    let mut map = topo.iter().map(|node_id| (node_id.0, BTreeSet::new())).collect::<BTreeMap<_, _>>();
     for edge in &runner_plan.edges {
         if let Some(preds) = map.get_mut(&edge.target_node) {
             preds.insert(edge.source_node);
@@ -669,9 +652,7 @@ fn direct_predecessors_map(runner_plan: &runner::RunnerWorkflow, topo: &[NodeId]
             preds.insert(source_node);
         }
     }
-    map.into_iter()
-        .map(|(node_id, preds)| (node_id, preds.into_iter().collect()))
-        .collect()
+    map.into_iter().map(|(node_id, preds)| (node_id, preds.into_iter().collect())).collect()
 }
 
 fn gather_node_inputs(

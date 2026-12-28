@@ -1,5 +1,7 @@
 use super::*;
 
+const SAMPLE_PUBKEY_HEX: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
 fn sample_target() -> MantleTarget {
     MantleTarget {
         repository_root: AdmittedRoot::parse("/tmp/mantle-repo").expect("admitted repo root"),
@@ -52,8 +54,11 @@ fn builds_verified_argv_for_all_six_methods() {
         "eval",
         "/tmp/mantle-repo/mantle.ncl",
         "--json",
+        "--allow-root",
+        "/tmp/mantle-repo",
+        "--no-cache",
         "--field",
-        "packages.default"
+        "packages.default",
     ]);
 
     let search_argv = build_mantle_arguments(
@@ -85,7 +90,29 @@ fn builds_verified_argv_for_all_six_methods() {
         "/tmp/mantle-repo/Cargo.lock",
         "--format",
         "spdx",
-        "--json"
+        "--name",
+        "workspace",
+        "--json",
+    ]);
+
+    let sbom_named_argv = build_mantle_arguments(
+        MantleMethod::Sbom,
+        &json_args(&[
+            ("lockfile", serde_json::json!("crates/foo/Cargo.lock")),
+            ("name", serde_json::json!("custom-proj")),
+        ]),
+        &target,
+    )
+    .expect("named sbom argv");
+    assert_eq!(sbom_named_argv, vec![
+        "sbom",
+        "--lock",
+        "/tmp/mantle-repo/crates/foo/Cargo.lock",
+        "--format",
+        "cyclonedx",
+        "--name",
+        "custom-proj",
+        "--json",
     ]);
 
     let store_verify = build_mantle_arguments(
@@ -97,18 +124,25 @@ fn builds_verified_argv_for_all_six_methods() {
         &target,
     )
     .expect("store verify argv");
-    assert_eq!(store_verify, vec!["store", "verify", "--json", "/mantle/store/abc-pkg"]);
+    assert_eq!(store_verify, vec!["store", "verify", "--json", "abc-pkg"]);
 
     let bin_verify = build_mantle_arguments(
         MantleMethod::Verify,
         &json_args(&[
             ("target_kind", serde_json::json!("binary")),
             ("target_path", serde_json::json!("target/release/app")),
+            ("trusted_pubkeys", serde_json::json!([SAMPLE_PUBKEY_HEX])),
         ]),
         &target,
     )
     .expect("binary verify argv");
-    assert_eq!(bin_verify, vec!["verify", "--json", "/tmp/mantle-repo/target/release/app"]);
+    assert_eq!(bin_verify, vec![
+        "verify",
+        "--json",
+        "--trusted-pubkey",
+        SAMPLE_PUBKEY_HEX,
+        "/tmp/mantle-repo/target/release/app",
+    ]);
 
     let build_file =
         build_mantle_arguments(MantleMethod::Build, &json_args(&[("target", serde_json::json!("pkg.ncl"))]), &target)
@@ -122,7 +156,7 @@ fn builds_verified_argv_for_all_six_methods() {
 }
 
 #[test]
-fn rejects_path_traversal_flag_injection_nul_and_invalid_inputs() {
+fn rejects_path_traversal_flag_injection_unknown_args_and_invalid_inputs() {
     let target = sample_target();
     assert_eq!(
         build_mantle_arguments(
@@ -139,6 +173,17 @@ fn rejects_path_traversal_flag_injection_nul_and_invalid_inputs() {
     assert_eq!(
         build_mantle_arguments(MantleMethod::Eval, &json_args(&[("path", serde_json::json!("a\0b.ncl"))]), &target),
         Err(MantleError::NullByteRejected)
+    );
+    assert_eq!(
+        build_mantle_arguments(
+            MantleMethod::Eval,
+            &json_args(&[
+                ("path", serde_json::json!("a.ncl")),
+                ("extra_unknown", serde_json::json!(true)),
+            ]),
+            &target
+        ),
+        Err(MantleError::UnknownArgument)
     );
     assert_eq!(
         build_mantle_arguments(MantleMethod::Search, &json_args(&[("query", serde_json::json!("--help"))]), &target),
@@ -200,6 +245,42 @@ fn rejects_path_traversal_flag_injection_nul_and_invalid_inputs() {
         ),
         Err(MantleError::StorePathOutsideAdmittedRoots)
     );
+    // LOW-4: target_kind = "store" must NEVER admit workspace files inside repository_root.
+    assert_eq!(
+        build_mantle_arguments(
+            MantleMethod::Verify,
+            &json_args(&[
+                ("target_kind", serde_json::json!("store")),
+                ("target_path", serde_json::json!("/tmp/mantle-repo/Cargo.toml")),
+            ]),
+            &target,
+        ),
+        Err(MantleError::StorePathOutsideAdmittedRoots)
+    );
+    assert_eq!(
+        build_mantle_arguments(
+            MantleMethod::Verify,
+            &json_args(&[
+                ("target_kind", serde_json::json!("store")),
+                ("target_path", serde_json::json!("sub/file")),
+            ]),
+            &target,
+        ),
+        Err(MantleError::StorePathOutsideAdmittedRoots)
+    );
+    // Invalid pubkey format rejected fail-closed.
+    assert_eq!(
+        build_mantle_arguments(
+            MantleMethod::Verify,
+            &json_args(&[
+                ("target_kind", serde_json::json!("binary")),
+                ("target_path", serde_json::json!("bin/app")),
+                ("trusted_pubkeys", serde_json::json!(["not-a-64-hex-key"])),
+            ]),
+            &target,
+        ),
+        Err(MantleError::InvalidTrustedPubkey)
+    );
     assert_eq!(
         build_mantle_arguments(MantleMethod::Build, &json_args(&[("target", serde_json::json!("--impure"))]), &target),
         Err(MantleError::FlagInjection)
@@ -258,4 +339,22 @@ fn executable_resolver_honors_env_override_and_fails_closed() {
 
     let missing = resolve_executable_with_sources(None, None, || None);
     assert_eq!(missing, Err(MantleError::ExecutableNotFound));
+}
+
+#[test]
+fn admit_portable_spec_is_pure_and_zero_io_for_nonexistent_paths() {
+    let spec = PortableMantleOperation {
+        method: "eval".to_string(),
+        repository_root: "/nonexistent/ci/workspace/path".to_string(),
+        arguments: json_args(&[("path", serde_json::json!("mantle.ncl"))]),
+        store_dir: None,
+        state_dir: None,
+        allow_mutation: false,
+    };
+    let plan_a = admit_portable_spec(&spec).expect("pure zero-IO admission must succeed");
+    let plan_b = admit_portable_spec(&spec).expect("deterministic repeated admission");
+    assert_eq!(plan_a, plan_b);
+    assert!(is_logical_runtime_plan(&plan_a));
+    assert_eq!(plan_a.runtime.executable_path, MANTLE_LOGICAL_EXECUTABLE_PATH);
+    assert_eq!(plan_a.runtime.executor_identity, logical_executor_identity());
 }

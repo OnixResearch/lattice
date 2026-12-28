@@ -10,6 +10,7 @@ const LOCAL_MUTATION_AUTHORITY_DOMAIN: &[u8] = b"lattice.operation-local-mutatio
 const LOCAL_AUTHORITY_CONTRACT: &str = "lattice-process";
 const TYPED_OPERATION_EFFECT: &str = "lattice/operation";
 const PROCESS_EXECUTE_ABILITY: &str = "process/execute";
+const PROCESS_MUTATE_ABILITY: &str = "process/mutate";
 const PROCESS_RESOURCE_PREFIX: &str = "lattice://process/";
 const DIRECT_OPERATION_NODE_INDEX: u64 = 0;
 
@@ -46,6 +47,8 @@ pub struct LocalReadOnlyAuthorityProvider {
     plan_identity: String,
     expected_payload: String,
     expected_resource: String,
+    expected_ability: &'static str,
+    admitted_roots: std::collections::BTreeMap<String, std::path::PathBuf>,
 }
 
 impl LocalReadOnlyAuthorityProvider {
@@ -54,8 +57,16 @@ impl LocalReadOnlyAuthorityProvider {
         instance: &super::model::ValidatedInstance,
         plan: &super::model::InvocationPlan,
     ) -> Result<Self, super::Error> {
-        let provider = admit_local_provider(catalog, instance, plan, false)?;
-        Ok(provider)
+        Self::new_with_roots(catalog, instance, plan, std::collections::BTreeMap::new())
+    }
+
+    pub fn new_with_roots(
+        catalog: &super::model::ValidatedCatalog,
+        instance: &super::model::ValidatedInstance,
+        plan: &super::model::InvocationPlan,
+        admitted_roots: std::collections::BTreeMap<String, std::path::PathBuf>,
+    ) -> Result<Self, super::Error> {
+        admit_local_provider(catalog, instance, plan, false, admitted_roots)
     }
 }
 
@@ -72,8 +83,17 @@ impl LocalMutationAuthorityProvider {
         instance: &super::model::ValidatedInstance,
         plan: &super::model::InvocationPlan,
     ) -> Result<Self, super::Error> {
+        Self::new_with_roots(catalog, instance, plan, std::collections::BTreeMap::new())
+    }
+
+    pub fn new_with_roots(
+        catalog: &super::model::ValidatedCatalog,
+        instance: &super::model::ValidatedInstance,
+        plan: &super::model::InvocationPlan,
+        admitted_roots: std::collections::BTreeMap<String, std::path::PathBuf>,
+    ) -> Result<Self, super::Error> {
         Ok(Self {
-            inner: admit_local_provider(catalog, instance, plan, true)?,
+            inner: admit_local_provider(catalog, instance, plan, true, admitted_roots)?,
         })
     }
 }
@@ -83,6 +103,7 @@ fn admit_local_provider(
     instance: &super::model::ValidatedInstance,
     plan: &super::model::InvocationPlan,
     allow_mutation: bool,
+    admitted_roots: std::collections::BTreeMap<String, std::path::PathBuf>,
 ) -> Result<LocalReadOnlyAuthorityProvider, super::Error> {
     super::planning::validate_plan_admission(plan, catalog, instance)?;
     if crate::render::operation::uses_runtime(plan) {
@@ -95,17 +116,25 @@ fn admit_local_provider(
         .get(&plan.type_id)
         .and_then(|ty| ty.definition.methods.iter().find(|method| method.name == plan.method))
         .is_some_and(|method| method.side_effect == super::model::SideEffectClass::Mutation);
-    if !allow_mutation && (is_catalog_mutation || super::runtime::mantle::is_mutating_plan(plan)) {
+    let is_mutating = is_catalog_mutation || super::runtime::mantle::is_mutating_plan(plan);
+    if !allow_mutation && is_mutating {
         return Err(super::Error::Invalid(
             "mutating operations require explicit local mutation authority, not the local read-only grant".to_string(),
         ));
     }
-    let process = super::runtime::process_request_plan(plan)
+    let process = super::runtime::process_request_plan_with_roots(plan, &admitted_roots)
         .map_err(|observation| super::Error::Invalid(observation.diagnostic))?;
+    let expected_ability = if is_mutating {
+        PROCESS_MUTATE_ABILITY
+    } else {
+        PROCESS_EXECUTE_ABILITY
+    };
     Ok(LocalReadOnlyAuthorityProvider {
         plan_identity: plan.identity.clone(),
         expected_payload: crate::engine::effect::runtime::process_plan_identity(&process),
         expected_resource: format!("{PROCESS_RESOURCE_PREFIX}{DIRECT_OPERATION_NODE_INDEX}"),
+        expected_ability,
+        admitted_roots,
     })
 }
 
@@ -152,10 +181,14 @@ fn load_local_run_context(
             plan_identity: provider.plan_identity.clone(),
             expected_payload: provider.expected_payload.clone(),
             expected_resource: provider.expected_resource.clone(),
+            expected_ability: provider.expected_ability,
         }),
         Box::new(NoScopeSnapshot),
         attempts,
-        Box::new(crate::engine::effect::runtime::ConfiguredRoots::new(std::collections::BTreeMap::new())),
+        Box::new(crate::engine::effect::runtime::ConfiguredRoots::new_with_paths(
+            std::collections::BTreeMap::new(),
+            provider.admitted_roots.clone(),
+        )),
     );
     Ok(crate::engine::effect::execution::RunContext::new(
         crate::engine::effect::authority::RunIdentity::new(run_reference)?,
@@ -170,6 +203,7 @@ struct LocalAuthorityFacts {
     plan_identity: String,
     expected_payload: String,
     expected_resource: String,
+    expected_ability: &'static str,
 }
 
 impl crate::engine::effect::dispatch::AuthorityFactsProvider for LocalAuthorityFacts {
@@ -178,7 +212,7 @@ impl crate::engine::effect::dispatch::AuthorityFactsProvider for LocalAuthorityF
         binding: &crate::engine::effect::authority::IntentBinding,
     ) -> Result<crate::engine::effect::authority::AuthorizationFacts, crate::engine::effect::dispatch::Error> {
         let is_operation_exact = binding.operation.as_str() == TYPED_OPERATION_EFFECT;
-        let is_ability_exact = binding.ability.as_str() == PROCESS_EXECUTE_ABILITY;
+        let is_ability_exact = binding.ability.as_str() == self.expected_ability;
         let is_resource_exact = binding.resource.as_str() == self.expected_resource;
         let is_payload_exact = binding.payload.as_str() == self.expected_payload;
         let is_operation_and_ability_exact = is_operation_exact && is_ability_exact;
@@ -198,7 +232,7 @@ impl crate::engine::effect::dispatch::AuthorityFactsProvider for LocalAuthorityF
                     request: basalt::authority_core::AuthorityRequest {
                         contract_id: LOCAL_AUTHORITY_CONTRACT.to_string(),
                         resource: self.expected_resource.clone(),
-                        ability: PROCESS_EXECUTE_ABILITY.to_string(),
+                        ability: self.expected_ability.to_string(),
                         request_ref: binding.request.as_str().to_string(),
                     },
                 },
@@ -271,7 +305,13 @@ fn execute_authorized(
     if session.mark_ready(node_id).is_err() {
         return super::runtime::unknown("operation authority readiness transition failed");
     }
-    let process_request = match super::runtime::prepare_process_request(request.plan, request.credentials, None) {
+    let admitted_roots = session.dispatch().root_bindings();
+    let process_request = match super::runtime::prepare_process_request_with_roots(
+        request.plan,
+        request.credentials,
+        None,
+        &admitted_roots,
+    ) {
         Ok(process_request) => process_request,
         Err(observation) => return observation,
     };

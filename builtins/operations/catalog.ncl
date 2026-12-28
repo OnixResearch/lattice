@@ -92,7 +92,7 @@ let contracts = import "../../policy/operation-contracts.ncl" in
     {
       id = "mantle.workspace",
       schema_version = 2,
-      revision = "b3:add2fe5446414dbcb6c8fd1ebcc094400a6cb47e8ef0c98de7d4db0c09b8bd62",
+      revision = "b3:31fc839aa48686db19b17613623191154b7985db7738b4f33145bba5cd64e43b",
       description = "Typed, authority-audited Mantle hermetic workspace operations",
       tags = ["build", "hermetic", "mantle"],
       methods = [
@@ -107,12 +107,13 @@ let contracts = import "../../policy/operation-contracts.ncl" in
           },
           output = {
             fields = [
-              { name = "blake3", value_type = "string", required = true, max_bytes = 128 },
               { name = "derivation_digest", value_type = "string", required = true, max_bytes = 256 },
               { name = "method", value_type = "string", required = true, max_bytes = 32 },
+              { name = "outputs", value_type = "array", required = true, max_bytes = 65536 },
               { name = "receipt", value_type = "object", required = true, max_bytes = 65536 },
               { name = "receipt_blake3", value_type = "string", required = true, max_bytes = 128 },
               { name = "store_path", value_type = "string", required = true, max_bytes = 1024 },
+              { name = "store_paths", value_type = "array", required = true, max_bytes = 65536 },
             ],
             deny_unknown_fields = true,
           },
@@ -171,6 +172,7 @@ let contracts = import "../../policy/operation-contracts.ncl" in
               { name = "receipt_blake3", value_type = "string", required = true, max_bytes = 128 },
               { name = "value", value_type = "object", required = false, max_bytes = 65536 },
               { name = "value_bytes", value_type = "integer", required = true, max_bytes = 16 },
+              { name = "value_json", value_type = "string", required = true, max_bytes = 65536 },
               { name = "value_kind", value_type = "string", required = true, max_bytes = 32 },
             ],
             deny_unknown_fields = true,
@@ -191,6 +193,7 @@ let contracts = import "../../policy/operation-contracts.ncl" in
             fields = [
               { name = "format", value_type = "string", required = false, max_bytes = 32 },
               { name = "lockfile", value_type = "string", required = true, max_bytes = 256 },
+              { name = "name", value_type = "string", required = false, max_bytes = 128 },
             ],
             deny_unknown_fields = true,
           },
@@ -248,6 +251,7 @@ let contracts = import "../../policy/operation-contracts.ncl" in
             fields = [
               { name = "target_kind", value_type = "string", required = true, max_bytes = 16 },
               { name = "target_path", value_type = "string", required = true, max_bytes = 1024 },
+              { name = "trusted_pubkeys", value_type = "array", required = false, max_bytes = 4096 },
             ],
             deny_unknown_fields = true,
           },
@@ -275,7 +279,7 @@ let contracts = import "../../policy/operation-contracts.ncl" in
       runtime = {
         kind = "process",
         key = "mantle-workspace-v1",
-        executor_identity = "b3:6ee4eb986a80725db9f745e62929de65bbfaf93e27aa38e43c3e594b17f9e6d7",
+        executor_identity = "b3:cb0f18aaf035054f7e04ea53a7abf582875a93b2137f7de651a840ada6c72826",
       },
       execution_requirements = {
         format = "native_binary",

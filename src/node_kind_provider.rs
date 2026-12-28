@@ -377,7 +377,14 @@ pub fn validate_config_for_kind(node_label: &str, config: &NodeConfig) -> Vec<No
             }
         }
         NodeConfig::Operation(plan) => {
-            if crate::operation::planning::validate_plan_identity(plan).is_err() {
+            let is_valid = if crate::operation::runtime::mantle::uses_runtime(plan)
+                || plan.type_id == crate::operation::runtime::mantle::MANTLE_TYPE_ID
+            {
+                crate::operation::runtime::mantle::validate_plan_profile(plan, true).is_ok()
+            } else {
+                crate::operation::planning::validate_plan_identity(plan).is_ok()
+            };
+            if !is_valid {
                 issues.push(issue(
                     NodeKindValidationCode::InvalidOperation,
                     format!("operation node '{node_label}' has an invalid invocation plan"),

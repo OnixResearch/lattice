@@ -57,6 +57,7 @@ pub struct Observation {
 pub struct AuthorizedProcessRequest {
     pub process: crate::agent_node::ProcessRequest,
     pub secret_values: Vec<String>,
+    pub requires_mutation: bool,
 }
 
 pub fn prepare_process_request(
@@ -64,12 +65,26 @@ pub fn prepare_process_request(
     credentials: &dyn crate::credentials::CredentialProvider,
     execution: Option<&crate::render::shell::HostExecution>,
 ) -> Result<AuthorizedProcessRequest, Observation> {
-    let mut process = process_request_plan(plan)?;
-    let observed_executor_identity =
-        super::identity::executor_file(std::path::Path::new(&plan.runtime.executable_path))
-            .map_err(|_| unknown("operation executor identity is unavailable"))?;
-    if observed_executor_identity != plan.runtime.executor_identity {
-        return Err(deterministic("operation executor identity changed after planning"));
+    prepare_process_request_with_roots(plan, credentials, execution, &std::collections::BTreeMap::new())
+}
+
+pub fn prepare_process_request_with_roots(
+    plan: &super::model::InvocationPlan,
+    credentials: &dyn crate::credentials::CredentialProvider,
+    execution: Option<&crate::render::shell::HostExecution>,
+    admitted_roots: &std::collections::BTreeMap<String, std::path::PathBuf>,
+) -> Result<AuthorizedProcessRequest, Observation> {
+    let mut process = process_request_plan_with_roots(plan, admitted_roots)?;
+    if mantle::is_logical_runtime_plan(plan) {
+        mantle::validate_executable_file(std::path::Path::new(&process.program))
+            .map_err(|_| unknown("operation host Mantle executable is unavailable"))?;
+    } else {
+        let observed_executor_identity =
+            super::identity::executor_file(std::path::Path::new(&plan.runtime.executable_path))
+                .map_err(|_| unknown("operation executor identity is unavailable"))?;
+        if observed_executor_identity != plan.runtime.executor_identity {
+            return Err(deterministic("operation executor identity changed after planning"));
+        }
     }
     validate_repository_root_observation(process.cwd.as_deref())?;
     if crate::render::operation::uses_runtime(plan) {
@@ -79,11 +94,23 @@ pub fn prepare_process_request(
             .map_err(|_| unknown("render execution is crossed or its host context could not be retained"))?;
     }
     let secret_values = request::resolve_credentials(plan, credentials)?;
-    Ok(AuthorizedProcessRequest { process, secret_values })
+    let requires_mutation = mantle::is_mutating_plan(plan);
+    Ok(AuthorizedProcessRequest {
+        process,
+        secret_values,
+        requires_mutation,
+    })
 }
 
 pub fn process_request_plan(
     plan: &super::model::InvocationPlan,
+) -> Result<crate::agent_node::ProcessRequest, Observation> {
+    process_request_plan_with_roots(plan, &std::collections::BTreeMap::new())
+}
+
+pub fn process_request_plan_with_roots(
+    plan: &super::model::InvocationPlan,
+    admitted_roots: &std::collections::BTreeMap<String, std::path::PathBuf>,
 ) -> Result<crate::agent_node::ProcessRequest, Observation> {
     super::planning::validate_plan_identity(plan).map_err(|_| deterministic("invocation plan identity is invalid"))?;
     if crate::render::operation::uses_runtime(plan) {
@@ -100,7 +127,7 @@ pub fn process_request_plan(
         return mneme::process_request(plan);
     }
     if mantle::uses_runtime(plan) {
-        return mantle::process_request(plan);
+        return mantle::process_request_with_roots(plan, admitted_roots);
     }
     if plan.runtime.kind != CAIRN_RUNTIME_KIND || plan.runtime.key != CAIRN_RUNTIME_KEY {
         return Err(deterministic("operation runtime binding is unsupported"));

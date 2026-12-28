@@ -6,11 +6,15 @@ pub const MANTLE_TYPE_ID: &str = "mantle.workspace";
 pub const MANTLE_RUNTIME_KIND: &str = "process";
 pub const MANTLE_RUNTIME_KEY: &str = "mantle-workspace-v1";
 pub const MANTLE_RECEIPT_DOMAIN: &str = "lattice.mantle-operation-receipt.v1";
+pub const MANTLE_LOGICAL_EXECUTABLE_PATH: &str = "/mantle/runtime/mantle";
+pub const MANTLE_LOGICAL_EXECUTOR_DOMAIN: &str = "lattice.mantle-runtime-logical.v1";
 pub const STORE_DIR_TARGET: &str = "store_dir";
 pub const STATE_DIR_TARGET: &str = "state_dir";
 
 pub const DEFAULT_SEARCH_LIMIT: u32 = 25;
 pub const MAX_SEARCH_LIMIT: u32 = 200;
+pub const MAX_TRUSTED_PUBKEYS: usize = 16;
+pub const TRUSTED_PUBKEY_HEX_LEN: usize = 64;
 pub(super) const NUL_CHAR: char = '\0';
 pub(super) const FLAG_PREFIX: char = '-';
 pub(super) const BACKSLASH: char = '\\';
@@ -21,9 +25,11 @@ pub enum MantleError {
     UnsupportedMethod,
     MissingArgument(&'static str),
     InvalidArgumentType(&'static str),
+    UnknownArgument,
     InvalidTargetKey,
     InvalidRootPath,
     PathTraversal,
+    SymlinkEscape,
     FlagInjection,
     NullByteRejected,
     EmptyValue(&'static str),
@@ -32,16 +38,21 @@ pub enum MantleError {
     InvalidSelector,
     InvalidFieldPath,
     InvalidSbomFormat,
+    InvalidProjectName,
     InvalidVerifyTargetKind,
+    InvalidTrustedPubkey,
     InvalidDoctorProfile,
     InvalidSearchLimit,
     StorePathOutsideAdmittedRoots,
+    StateDirUninitialized,
+    PlanAdmissionViolation,
     MutationAuthorityRequired,
     ExecutableNotFound,
     ExecutableNotValid,
     NonZeroExit(Option<i32>),
     MalformedJsonOutput,
     InvalidOutputShape,
+    EvalOutputTooLarge,
     ProhibitedOutputField,
     OutputContractViolation,
 }
@@ -54,11 +65,15 @@ impl std::fmt::Display for MantleError {
             Self::InvalidArgumentType(field) => {
                 write!(formatter, "operation Mantle argument `{field}` has invalid type")
             }
+            Self::UnknownArgument => write!(formatter, "operation Mantle argument contains an unsupported key"),
             Self::InvalidTargetKey => write!(formatter, "operation Mantle target contains an unsupported key"),
             Self::InvalidRootPath => {
                 write!(formatter, "operation Mantle root path must be an absolute normalized path")
             }
             Self::PathTraversal => write!(formatter, "operation Mantle path traversal is rejected"),
+            Self::SymlinkEscape => {
+                write!(formatter, "operation Mantle target resolved outside its canonical admitted root")
+            }
             Self::FlagInjection => write!(formatter, "operation Mantle leading-dash flag injection is rejected"),
             Self::NullByteRejected => write!(formatter, "operation Mantle NUL byte is rejected"),
             Self::EmptyValue(field) => write!(formatter, "operation Mantle `{field}` must not be empty"),
@@ -69,15 +84,25 @@ impl std::fmt::Display for MantleError {
             Self::InvalidSelector => write!(formatter, "operation Mantle flake selector is invalid"),
             Self::InvalidFieldPath => write!(formatter, "operation Mantle eval field path is invalid"),
             Self::InvalidSbomFormat => write!(formatter, "operation Mantle SBOM format must be cyclonedx or spdx"),
+            Self::InvalidProjectName => write!(formatter, "operation Mantle SBOM project name is invalid"),
             Self::InvalidVerifyTargetKind => {
                 write!(formatter, "operation Mantle verify target_kind must be store or binary")
+            }
+            Self::InvalidTrustedPubkey => {
+                write!(formatter, "operation Mantle trusted_pubkeys must be bounded 64-hex Ed25519 keys")
             }
             Self::InvalidDoctorProfile => {
                 write!(formatter, "operation Mantle doctor profile must be build or self-build")
             }
             Self::InvalidSearchLimit => write!(formatter, "operation Mantle search limit must be within 1..=200"),
             Self::StorePathOutsideAdmittedRoots => {
-                write!(formatter, "operation Mantle store path is outside admitted store roots")
+                write!(formatter, "operation Mantle store or state path is outside admitted roots")
+            }
+            Self::StateDirUninitialized => {
+                write!(formatter, "operation Mantle read-only store verify requires an existing initialized state_dir")
+            }
+            Self::PlanAdmissionViolation => {
+                write!(formatter, "operation Mantle invocation plan violates the canonical workspace profile")
             }
             Self::MutationAuthorityRequired => {
                 write!(formatter, "operation Mantle build requires explicit local mutation authority")
@@ -90,6 +115,9 @@ impl std::fmt::Display for MantleError {
             Self::NonZeroExit(None) => write!(formatter, "operation Mantle exited without a status code"),
             Self::MalformedJsonOutput => write!(formatter, "operation Mantle output is malformed JSON"),
             Self::InvalidOutputShape => write!(formatter, "operation Mantle output does not match expected schema"),
+            Self::EvalOutputTooLarge => {
+                write!(formatter, "operation Mantle eval output exceeds the bounded payload limit")
+            }
             Self::ProhibitedOutputField => {
                 write!(formatter, "operation Mantle output contains prohibited secret or overclaim fields")
             }

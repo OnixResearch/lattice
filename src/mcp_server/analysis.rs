@@ -280,10 +280,8 @@ pub fn default_plan_hook(workflow: &Workflow) -> Result<Value, String> {
         .collect::<Vec<_>>();
 
     let (critical_path_ids, estimated_max_timeout_ms) = compute_critical_path(workflow, &waves_ids);
-    let critical_path_nodes = critical_path_ids
-        .iter()
-        .map(|node_id| node_display_key(workflow, *node_id))
-        .collect::<Vec<_>>();
+    let critical_path_nodes =
+        critical_path_ids.iter().map(|node_id| node_display_key(workflow, *node_id)).collect::<Vec<_>>();
 
     let mut required_authorities = BTreeMap::new();
     for node in workflow.graph.nodes() {
@@ -393,10 +391,7 @@ pub fn default_sim_hook(workflow: &Workflow, request: &SimulationRequest) -> Res
 /// Inspect all required workflow authorities (shell, http, file, agent,
 /// credentials) and compare against optional granted authorities.
 #[must_use]
-pub fn audit_workflow_authorities(
-    workflow: &Workflow,
-    granted_authorities: Option<&[String]>,
-) -> AuthorityAuditReport {
+pub fn audit_workflow_authorities(workflow: &Workflow, granted_authorities: Option<&[String]>) -> AuthorityAuditReport {
     let mut per_node = BTreeMap::new();
     let mut required_authorities = BTreeSet::new();
     let mut required_abilities = BTreeSet::new();
@@ -446,12 +441,8 @@ pub fn audit_workflow_authorities(
         })
         .unwrap_or_default();
 
-    let normalized_granted: Option<BTreeSet<String>> = granted_authorities.map(|list| {
-        list.iter()
-            .map(|entry| entry.trim().to_owned())
-            .filter(|entry| !entry.is_empty())
-            .collect()
-    });
+    let normalized_granted: Option<BTreeSet<String>> = granted_authorities
+        .map(|list| list.iter().map(|entry| entry.trim().to_owned()).filter(|entry| !entry.is_empty()).collect());
 
     let (missing_authorities, excess_authorities) =
         compare_authorities(&required_authorities, &required_abilities, normalized_granted.as_ref());
@@ -509,6 +500,8 @@ fn is_required_covered(required: &str, granted: &BTreeSet<String>) -> bool {
     }
     match required {
         "shell" => granted.contains("process/execute") || granted.contains("lattice/shell"),
+        "local_mutation" => granted.contains("process/mutate") || granted.contains("local_mutation"),
+        "filesystem_write" => granted.contains("file/write") || granted.contains("filesystem_write"),
         "http" => granted.contains("network/request") || granted.contains("lattice/http"),
         "file" => {
             granted.contains("file/read")
@@ -521,11 +514,7 @@ fn is_required_covered(required: &str, granted: &BTreeSet<String>) -> bool {
     }
 }
 
-fn is_grant_used(
-    grant: &str,
-    required_authorities: &BTreeSet<String>,
-    required_abilities: &BTreeSet<String>,
-) -> bool {
+fn is_grant_used(grant: &str, required_authorities: &BTreeSet<String>, required_abilities: &BTreeSet<String>) -> bool {
     if required_authorities.contains(grant) || required_abilities.contains(grant) {
         return true;
     }
@@ -533,7 +522,8 @@ fn is_grant_used(
         return required_authorities.iter().any(|item| item.starts_with("credential:"));
     }
     let mapped_category = match grant {
-        "process/execute" | "lattice/shell" | "lattice/operation" => Some("shell"),
+        "process/execute" | "process_read" | "lattice/shell" | "lattice/operation" => Some("shell"),
+        "process/mutate" => Some("local_mutation"),
         "network/request" | "lattice/http" => Some("http"),
         "file/read" | "file/write" | "file/append" | "lattice/file" => Some("file"),
         "agent/execute" | "lattice/agent" => Some("agent"),
@@ -575,8 +565,7 @@ fn summarize_node_authorities(workflow: &Workflow, node: &Node) -> NodeAuthority
                     }
                 }
                 NodeConfig::ImageInput {
-                    allowed_roots: roots,
-                    ..
+                    allowed_roots: roots, ..
                 } => {
                     categories.insert("file".to_owned());
                     abilities.insert("file/read".to_owned());
@@ -588,9 +577,54 @@ fn summarize_node_authorities(workflow: &Workflow, node: &Node) -> NodeAuthority
                     categories.insert("agent".to_owned());
                     abilities.insert("agent/execute".to_owned());
                 }
-                NodeConfig::Operation(_) => {
-                    categories.insert("shell".to_owned());
-                    abilities.insert("process/execute".to_owned());
+                NodeConfig::Operation(plan) => {
+                    let is_mutating = crate::operation::runtime::mantle::is_mutating_plan(plan);
+                    for cap in &plan.capabilities {
+                        match cap {
+                            crate::operation::CapabilityClass::ProcessRead => {
+                                categories.insert("shell".to_owned());
+                                if !is_mutating {
+                                    abilities.insert("process/execute".to_owned());
+                                }
+                            }
+                            crate::operation::CapabilityClass::FileRead => {
+                                categories.insert("file".to_owned());
+                                abilities.insert("file/read".to_owned());
+                            }
+                            crate::operation::CapabilityClass::CredentialRead => {
+                                categories.insert("credentials".to_owned());
+                            }
+                        }
+                    }
+                    if plan.capabilities.is_empty() {
+                        categories.insert("shell".to_owned());
+                        if !is_mutating {
+                            abilities.insert("process/execute".to_owned());
+                        }
+                    }
+                    if is_mutating {
+                        categories.insert("local_mutation".to_owned());
+                        categories.insert("filesystem_write".to_owned());
+                        abilities.insert("process/mutate".to_owned());
+                        abilities.insert("local_mutation".to_owned());
+                        abilities.insert("filesystem_write".to_owned());
+                    } else if crate::operation::runtime::mantle::uses_runtime(plan) {
+                        abilities.insert("process_read".to_owned());
+                    }
+                    for root_key in [
+                        crate::operation::runtime::REPOSITORY_ROOT_TARGET,
+                        crate::operation::runtime::mantle::STORE_DIR_TARGET,
+                        crate::operation::runtime::mantle::STATE_DIR_TARGET,
+                    ] {
+                        if let Some(root) = plan
+                            .target
+                            .get(root_key)
+                            .and_then(serde_json::Value::as_str)
+                            .filter(|value| !value.is_empty())
+                        {
+                            allowed_roots.insert(root.to_owned());
+                        }
+                    }
                 }
                 NodeConfig::Condition(_)
                 | NodeConfig::Merge(_)
@@ -775,9 +809,7 @@ fn check_shell_and_timeout_hazards(workflow: &Workflow, strict: bool, diagnostic
         };
         match config {
             NodeConfig::Shell {
-                command,
-                timeout_secs,
-                ..
+                command, timeout_secs, ..
             } => {
                 if contains_template_interpolation(command) {
                     diagnostics.push(StructuredDiagnostic {
@@ -797,10 +829,7 @@ fn check_shell_and_timeout_hazards(workflow: &Workflow, strict: bool, diagnostic
                         code: "unbounded_execution".to_owned(),
                         node_id: Some(node.id.0),
                         port_id: None,
-                        message: format!(
-                            "shell node '{}' has timeout_secs = 0 (unbounded execution)",
-                            node.label,
-                        ),
+                        message: format!("shell node '{}' has timeout_secs = 0 (unbounded execution)", node.label,),
                     });
                 }
             }
@@ -811,10 +840,7 @@ fn check_shell_and_timeout_hazards(workflow: &Workflow, strict: bool, diagnostic
                         code: "unbounded_execution".to_owned(),
                         node_id: Some(node.id.0),
                         port_id: None,
-                        message: format!(
-                            "http node '{}' has timeout_secs = 0 (unbounded execution)",
-                            node.label,
-                        ),
+                        message: format!("http node '{}' has timeout_secs = 0 (unbounded execution)", node.label,),
                     });
                 }
             }
@@ -922,10 +948,8 @@ fn topological_waves(workflow: &Workflow) -> Result<Vec<Vec<NodeId>>, String> {
         }
     }
 
-    let mut ready: BTreeSet<NodeId> = in_degree
-        .iter()
-        .filter_map(|(&node_id, &deg)| (deg == 0).then_some(node_id))
-        .collect();
+    let mut ready: BTreeSet<NodeId> =
+        in_degree.iter().filter_map(|(&node_id, &deg)| (deg == 0).then_some(node_id)).collect();
     let mut waves = Vec::new();
     let mut visited_count: usize = 0;
     let total_nodes = workflow.graph.node_count();
@@ -988,10 +1012,7 @@ fn compute_critical_path(workflow: &Workflow, waves: &[Vec<NodeId>]) -> (Vec<Nod
                     }
                 }
             }
-            let total = (
-                chosen_base.0.saturating_add(node_ms),
-                chosen_base.1.saturating_add(1),
-            );
+            let total = (chosen_base.0.saturating_add(node_ms), chosen_base.1.saturating_add(1));
             best_score.insert(node_id, total);
             best_prev.insert(node_id, chosen_prev);
         }
@@ -1026,9 +1047,7 @@ fn estimated_node_timeout_ms(workflow: &Workflow, node_id: NodeId) -> u64 {
         NodeConfig::Shell { timeout_secs, .. } | NodeConfig::Http { timeout_secs, .. } => {
             timeout_secs.saturating_mul(MILLIS_PER_SECOND)
         }
-        NodeConfig::Agent(_) | NodeConfig::Operation(_) | NodeConfig::Subworkflow(_) => {
-            DEFAULT_ACTIVE_NODE_ESTIMATE_MS
-        }
+        NodeConfig::Agent(_) | NodeConfig::Operation(_) | NodeConfig::Subworkflow(_) => DEFAULT_ACTIVE_NODE_ESTIMATE_MS,
         NodeConfig::File { .. }
         | NodeConfig::ImageInput { .. }
         | NodeConfig::Condition(_)
@@ -1044,11 +1063,8 @@ fn collect_condition_arms(workflow: &Workflow, topo_order: &[NodeId]) -> Vec<(No
             continue;
         }
         if let Some(node) = workflow.graph.node(node_id) {
-            let arms: Vec<(PortId, String)> = node
-                .output_ports
-                .iter()
-                .map(|port| (port.id, port.label.clone()))
-                .collect();
+            let arms: Vec<(PortId, String)> =
+                node.output_ports.iter().map(|port| (port.id, port.label.clone())).collect();
             if !arms.is_empty() {
                 result.push((node_id, arms));
             }
@@ -1126,22 +1142,52 @@ fn simulate_one_scenario(
                 executed_nodes.push(key);
                 if let Some((chosen_port, chosen_label)) = chosen_arm_by_cond.get(&node_id) {
                     covered_branches.insert((node_id.0, chosen_label.clone()));
-                    propagate_condition_outputs(workflow, node_id, *chosen_port, &mut edge_signals, &mut control_signals);
+                    propagate_condition_outputs(
+                        workflow,
+                        node_id,
+                        *chosen_port,
+                        &mut edge_signals,
+                        &mut control_signals,
+                    );
                 } else {
-                    propagate_uniform_outputs(workflow, node_id, EdgeSignal::Active, &mut edge_signals, &mut control_signals);
+                    propagate_uniform_outputs(
+                        workflow,
+                        node_id,
+                        EdgeSignal::Active,
+                        &mut edge_signals,
+                        &mut control_signals,
+                    );
                 }
             }
             NodeSimOutcome::Skipped => {
                 skipped_nodes.push(key);
-                propagate_uniform_outputs(workflow, node_id, EdgeSignal::Skipped, &mut edge_signals, &mut control_signals);
+                propagate_uniform_outputs(
+                    workflow,
+                    node_id,
+                    EdgeSignal::Skipped,
+                    &mut edge_signals,
+                    &mut control_signals,
+                );
             }
             NodeSimOutcome::Failed => {
                 failed_nodes.push(key);
-                propagate_uniform_outputs(workflow, node_id, EdgeSignal::Failed, &mut edge_signals, &mut control_signals);
+                propagate_uniform_outputs(
+                    workflow,
+                    node_id,
+                    EdgeSignal::Failed,
+                    &mut edge_signals,
+                    &mut control_signals,
+                );
             }
             NodeSimOutcome::Deadlocked => {
                 deadlocked_nodes.push(key);
-                propagate_uniform_outputs(workflow, node_id, EdgeSignal::Skipped, &mut edge_signals, &mut control_signals);
+                propagate_uniform_outputs(
+                    workflow,
+                    node_id,
+                    EdgeSignal::Skipped,
+                    &mut edge_signals,
+                    &mut control_signals,
+                );
             }
         }
     }
@@ -1182,10 +1228,7 @@ fn collect_incoming_signals(
     let mut signals = Vec::new();
     for edge in workflow.graph.edges() {
         if workflow.graph.port_owner(edge.target) == Some(node_id) {
-            let signal = edge_signals
-                .get(&(edge.source, edge.target))
-                .copied()
-                .unwrap_or(EdgeSignal::Skipped);
+            let signal = edge_signals.get(&(edge.source, edge.target)).copied().unwrap_or(EdgeSignal::Skipped);
             signals.push(signal);
         }
     }
@@ -1288,11 +1331,7 @@ fn resolve_node_identifier(workflow: &Workflow, identifier: &str) -> Option<Node
             return Some(candidate);
         }
     }
-    workflow
-        .graph
-        .nodes()
-        .find(|node| node.label == identifier)
-        .map(|node| node.id)
+    workflow.graph.nodes().find(|node| node.label == identifier).map(|node| node.id)
 }
 
 fn node_display_key(workflow: &Workflow, node_id: NodeId) -> String {

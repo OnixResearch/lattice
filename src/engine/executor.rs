@@ -362,9 +362,16 @@ fn is_pre_commit_worktree_path_env(key: &str) -> bool {
     )
 }
 
-fn normalized_pre_commit_cwd<'a>(cwd: Option<&'a str>, env: &HashMap<String, String>) -> Option<std::borrow::Cow<'a, str>> {
+fn normalized_pre_commit_cwd<'a>(
+    cwd: Option<&'a str>,
+    env: &HashMap<String, String>,
+) -> Option<std::borrow::Cow<'a, str>> {
     let raw = cwd?;
-    for root_key in ["LATTICE_SHADOW_WORKTREE_DIR", "LATTICE_PRE_COMMIT_REPO", "LATTICE_REAL_REPO_ROOT"] {
+    for root_key in [
+        "LATTICE_SHADOW_WORKTREE_DIR",
+        "LATTICE_PRE_COMMIT_REPO",
+        "LATTICE_REAL_REPO_ROOT",
+    ] {
         if let Some(root) = env.get(root_key).map(|s| s.trim_end_matches('/')).filter(|s| !s.is_empty()) {
             let trimmed_raw = raw.trim_end_matches('/');
             if trimmed_raw == root {
@@ -1443,9 +1450,7 @@ struct ConfiguredNodeExecution<'a> {
 /// Optional in-process shell step interceptor (used by `lattice pre-commit` to dispatch built-in
 /// helper subcommands without spawning `sh -c` or re-execing `lattice`).
 pub type InProcessShellHook = std::sync::Arc<
-    dyn Fn(&str, Option<&str>, &HashMap<String, String>) -> Option<crate::agent_node::ProcessOutput>
-        + Send
-        + Sync,
+    dyn Fn(&str, Option<&str>, &HashMap<String, String>) -> Option<crate::agent_node::ProcessOutput> + Send + Sync,
 >;
 
 /// Runtime cwd/env overrides returned by an optional [`PreSpawnShellHook`].
@@ -1458,21 +1463,17 @@ pub struct ShellSpawnContext {
 /// Optional pre-spawn hook invoked ONLY on a cache miss right before spawning an external shell
 /// subprocess (never for skipped nodes, cache hits, or in-process built-in commands).
 pub type PreSpawnShellHook = std::sync::Arc<
-    dyn Fn(Option<&str>, &HashMap<String, String>) -> Result<Option<ShellSpawnContext>, String>
-        + Send
-        + Sync,
+    dyn Fn(Option<&str>, &HashMap<String, String>) -> Result<Option<ShellSpawnContext>, String> + Send + Sync,
 >;
 
 /// Optional predicate identifying shell nodes whose pre-spawn hook and execution must be
 /// serialized under a per-executor mutex (used to prevent concurrent shadow worktree races).
-pub type ExclusiveShellPredicate =
-    std::sync::Arc<dyn Fn(&HashMap<String, String>) -> bool + Send + Sync>;
+pub type ExclusiveShellPredicate = std::sync::Arc<dyn Fn(&HashMap<String, String>) -> bool + Send + Sync>;
 
 /// Optional secondary node-result cache lookup consulted after the in-memory/local cache
 /// (used by `lattice pre-commit` shared cross-worktree CAS).
-pub type NodeCacheFallback = std::sync::Arc<
-    dyn Fn(&ContentHash) -> Option<HashMap<PortId, crate::engine::value::Value>> + Send + Sync,
->;
+pub type NodeCacheFallback =
+    std::sync::Arc<dyn Fn(&ContentHash) -> Option<HashMap<PortId, crate::engine::value::Value>> + Send + Sync>;
 
 /// The executor.
 pub struct Executor {
@@ -1722,7 +1723,22 @@ impl Executor {
         self.cache_fallback.as_ref().and_then(|lookup| lookup(key))
     }
 
-    /// Drains redacted `(stdout, stderr)` captured from shell nodes that failed `require_successful_shells`.
+    /// Returns true when caching is disabled for `node_id` (either via `cache_policy = "disabled"`
+    /// or for `mantle.workspace` operations whose cache key does not hash external workspace
+    /// files).
+    pub(crate) fn node_cache_disabled(workflow: &Workflow, node_id: crate::engine::workflow::NodeId) -> bool {
+        let is_policy_disabled = workflow
+            .node_runner_settings(node_id)
+            .is_some_and(|settings| settings.cache_policy.eq_ignore_ascii_case("disabled"));
+        let is_mantle_operation = matches!(
+            workflow.node_config(node_id),
+            Some(NodeConfig::Operation(plan)) if crate::operation::runtime::mantle::uses_runtime(plan)
+        );
+        is_policy_disabled || is_mantle_operation
+    }
+
+    /// Drains redacted `(stdout, stderr)` captured from shell nodes that failed
+    /// `require_successful_shells`.
     pub fn take_failed_shell_outputs(&self) -> HashMap<crate::engine::workflow::NodeId, (String, String)> {
         std::mem::take(&mut *self.failed_shell_outputs.lock())
     }
@@ -1785,10 +1801,7 @@ impl Executor {
             return Some(explicit.clone());
         }
         if matches!(workflow.node_config(node_id), Some(NodeConfig::Shell { .. })) {
-            return Some(lattice_core::scheduling::ConflictState::Resolved(format!(
-                "shell:node:{}",
-                node_id.0
-            )));
+            return Some(lattice_core::scheduling::ConflictState::Resolved(format!("shell:node:{}", node_id.0)));
         }
         None
     }
@@ -1914,7 +1927,9 @@ impl Executor {
                 Some(expression_context),
                 |child_name| self.subworkflow_runner_shell.effective_child_hash(child_name),
                 |root_id| match &effect {
-                    EffectExecution::Exact { dispatch, .. } => dispatch.root_path(root_id).map(std::path::Path::to_path_buf),
+                    EffectExecution::Exact { dispatch, .. } => {
+                        dispatch.root_path(root_id).map(std::path::Path::to_path_buf)
+                    }
                     EffectExecution::Product(_) => {
                         dispatch.as_ref().and_then(|d| d.root_path(root_id)).map(std::path::Path::to_path_buf)
                     }
@@ -2022,22 +2037,17 @@ impl Executor {
                     && let Some(hook) = self.in_process_shell_hook.as_ref().map(std::sync::Arc::clone)
                 {
                     if self.cancellation_requested() {
-                        self.cancellation_observed
-                            .store(true, std::sync::atomic::Ordering::Release);
+                        self.cancellation_observed.store(true, std::sync::atomic::Ordering::Release);
                         return Err("shell command cancelled".to_owned());
                     }
                     let cmd = resolved_command.value.clone();
                     let cwd_arg = resolved_cwd_value.clone();
                     let env_arg = resolved_env.clone();
-                    let mut join =
-                        tokio::task::spawn_blocking(move || hook(&cmd, cwd_arg.as_deref(), &env_arg));
+                    let mut join = tokio::task::spawn_blocking(move || hook(&cmd, cwd_arg.as_deref(), &env_arg));
                     let has_timeout = *timeout_secs > 0;
-                    let timeout_sleep = tokio::time::sleep(std::time::Duration::from_secs(
-                        (*timeout_secs).max(1),
-                    ));
+                    let timeout_sleep = tokio::time::sleep(std::time::Duration::from_secs((*timeout_secs).max(1)));
                     tokio::pin!(timeout_sleep);
-                    let mut cancel_poll =
-                        tokio::time::interval(std::time::Duration::from_millis(25));
+                    let mut cancel_poll = tokio::time::interval(std::time::Duration::from_millis(25));
                     cancel_poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
                     loop {
@@ -2069,34 +2079,28 @@ impl Executor {
                     }
                     in_proc
                 } else {
-                    let _exclusive_shell_guard = if self
-                        .exclusive_shell_predicate
-                        .as_ref()
-                        .is_some_and(|predicate| predicate(&resolved_env))
-                    {
-                        Some(std::sync::Arc::clone(&self.exclusive_shell_lock).lock_owned().await)
-                    } else {
-                        None
-                    };
+                    let _exclusive_shell_guard =
+                        if self.exclusive_shell_predicate.as_ref().is_some_and(|predicate| predicate(&resolved_env)) {
+                            Some(std::sync::Arc::clone(&self.exclusive_shell_lock).lock_owned().await)
+                        } else {
+                            None
+                        };
                     if self.cancellation_requested() {
-                        self.cancellation_observed
-                            .store(true, std::sync::atomic::Ordering::Release);
+                        self.cancellation_observed.store(true, std::sync::atomic::Ordering::Release);
                         return Err("shell command cancelled".to_owned());
                     }
                     let mut spawn_cwd_override = None;
                     let mut spawn_env_override = None;
                     if let Some(hook) = self.pre_spawn_shell_hook.as_ref().map(std::sync::Arc::clone) {
                         if self.cancellation_requested() {
-                            self.cancellation_observed
-                                .store(true, std::sync::atomic::Ordering::Release);
+                            self.cancellation_observed.store(true, std::sync::atomic::Ordering::Release);
                             return Err("shell command cancelled".to_owned());
                         }
                         let cwd_arg = resolved_cwd_value.clone();
                         let env_arg = resolved_env.clone();
-                        let hook_res =
-                            tokio::task::spawn_blocking(move || hook(cwd_arg.as_deref(), &env_arg))
-                                .await
-                                .map_err(|_| PROCESS_TASK_FAILURE_DIAGNOSTIC.to_owned())??;
+                        let hook_res = tokio::task::spawn_blocking(move || hook(cwd_arg.as_deref(), &env_arg))
+                            .await
+                            .map_err(|_| PROCESS_TASK_FAILURE_DIAGNOSTIC.to_owned())??;
                         if let Some(ctx) = hook_res {
                             spawn_cwd_override = Some(ctx.cwd);
                             spawn_env_override = Some(ctx.env);
@@ -2143,8 +2147,9 @@ impl Executor {
                             )?;
                             let (binding, dispatch) = {
                                 let mut session = session.lock();
-                                let binding =
-                                    session.bind_effect(node_id, request.payload()).map_err(choregraph_execution_error)?;
+                                let binding = session
+                                    .bind_effect(node_id, request.payload())
+                                    .map_err(choregraph_execution_error)?;
                                 (binding, session.dispatch_handle())
                             };
                             let local_process = self.local_process.clone();
@@ -2168,7 +2173,8 @@ impl Executor {
                             result?
                         }
                         EffectExecution::Compatibility => {
-                            let subject = credentials::execution::node_subject(workflow, node_id).map_err(str::to_owned)?;
+                            let subject =
+                                credentials::execution::node_subject(workflow, node_id).map_err(str::to_owned)?;
                             let mut secrets = credentials::resolve_secret_env_in_context(
                                 node_credentials.unwrap_or(&NodeCredentialRefs::default()),
                                 self.credential_provider.as_ref(),
@@ -2233,8 +2239,7 @@ impl Executor {
                 let resolved_method = resolve_config_string(method, expression_context)?;
                 let resolved_url = resolve_config_string(url, expression_context)?;
                 let (resolved_headers, _) = resolve_config_map(headers, expression_context)?;
-                let resolved_body =
-                    resolve_optional_config_string(body, expression_context)?.map(|value| value.value);
+                let resolved_body = resolve_optional_config_string(body, expression_context)?.map(|value| value.value);
                 let request = http_request_plan(
                     node,
                     &resolved_method.value,
@@ -2349,8 +2354,7 @@ impl Executor {
                         let payload = crate::engine::effect::runtime::file_plan_identity(&request);
                         let (binding, dispatch) = {
                             let mut session = session.lock();
-                            let binding =
-                                session.bind_effect(node_id, &payload).map_err(choregraph_execution_error)?;
+                            let binding = session.bind_effect(node_id, &payload).map_err(choregraph_execution_error)?;
                             (binding, session.dispatch_handle())
                         };
                         let runtime = crate::engine::effect::runtime::Adapters::new(
@@ -2358,9 +2362,7 @@ impl Executor {
                             self.http_client.as_ref(),
                             &self.local_process,
                         );
-                        authorized_file_output(
-                            dispatch.dispatch(&runtime, binding, &request).map_err(dispatch_error)?,
-                        )?
+                        authorized_file_output(dispatch.dispatch(&runtime, binding, &request).map_err(dispatch_error)?)?
                     }
                     EffectExecution::Compatibility => {
                         self.file_system.execute(&plan).map_err(|error| error.to_string())?
@@ -2443,9 +2445,8 @@ impl Executor {
                         )?;
                         let (binding, dispatch) = {
                             let mut session = session.lock();
-                            let binding = session
-                                .bind_effect(node_id, recipe.payload())
-                                .map_err(choregraph_execution_error)?;
+                            let binding =
+                                session.bind_effect(node_id, recipe.payload()).map_err(choregraph_execution_error)?;
                             (binding, session.dispatch_handle())
                         };
                         let runtime = crate::engine::effect::runtime::Adapters::new_with_cancellation(
@@ -2476,7 +2477,8 @@ impl Executor {
                         .map_err(|error| error.to_string())?
                     }
                 };
-                agent_node::validate_response_mode(&response, settings.output_mode).map_err(|error| error.to_string())?;
+                agent_node::validate_response_mode(&response, settings.output_mode)
+                    .map_err(|error| error.to_string())?;
                 Ok(completed_step_result(
                     node_id,
                     input_hash,
@@ -2486,6 +2488,12 @@ impl Executor {
                 ))
             }
             NodeConfig::Operation(plan) => {
+                if crate::operation::runtime::mantle::uses_runtime(plan)
+                    || plan.type_id == crate::operation::runtime::mantle::MANTLE_TYPE_ID
+                {
+                    crate::operation::runtime::mantle::validate_plan_profile(plan, true)
+                        .map_err(|error| error.to_string())?;
+                }
                 let output_port = node
                     .output_ports
                     .first()
@@ -2511,10 +2519,16 @@ impl Executor {
                 } else {
                     None
                 };
-                let request = crate::operation::runtime::prepare_process_request(
+                let admitted_roots = match &effect {
+                    EffectExecution::Product(session) => session.lock().dispatch().root_bindings(),
+                    EffectExecution::Exact { dispatch, .. } => dispatch.root_bindings(),
+                    EffectExecution::Compatibility => BTreeMap::new(),
+                };
+                let request = crate::operation::runtime::prepare_process_request_with_roots(
                     plan,
                     self.credential_provider.as_ref(),
                     operation_context.as_ref(),
+                    &admitted_roots,
                 )
                 .map_err(|observation| observation.diagnostic)?;
                 let payload = crate::engine::effect::runtime::process_plan_identity(&request.process);
@@ -2595,11 +2609,8 @@ impl Executor {
                 let invocation =
                     crate::engine::child::build_invocation(&workflow.meta.name, parent_run_id, node, config, inputs)
                         .map_err(|error| error.to_string())?;
-                let execution = self
-                    .subworkflow_runner_shell
-                    .execute(&invocation)
-                    .await
-                    .map_err(|error| error.to_string())?;
+                let execution =
+                    self.subworkflow_runner_shell.execute(&invocation).await.map_err(|error| error.to_string())?;
                 let outputs = crate::engine::child::validate_and_map_execution(node, config, &invocation, execution)
                     .map_err(|error| error.to_string())?;
                 Ok(completed_step_result(node_id, input_hash, node, outputs, false))
@@ -3051,7 +3062,9 @@ fn checkpoint_has_waived_merge_edges(
             .expression_dependencies
             .iter()
             .filter(|dependency| dependency.consumer_node == node_id.0)
-            .any(|dependency| runner_states.get(&dependency.producer_node) != Some(&runner::RunnerStepState::Completed));
+            .any(|dependency| {
+                runner_states.get(&dependency.producer_node) != Some(&runner::RunnerStepState::Completed)
+            });
         let control_waived = runner_plan
             .control_dependencies
             .iter()

@@ -34,7 +34,8 @@
     },
     "lattice-process": {
       "abilities": [
-        "process/execute"
+        "process/execute",
+        "process/mutate"
       ],
       "description": "Admit one bounded local process effect.",
       "id": "lattice-process",

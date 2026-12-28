@@ -34,7 +34,12 @@ pub(crate) fn execute_authorized_process(
     Result<crate::agent_node::ProcessOutput, crate::agent_node::ProcessError>,
     crate::engine::effect::dispatch::Error,
 > {
-    let is_ability_match = authorized.attempt.binding.ability.as_str() == super::PROCESS_ABILITY;
+    let expected_ability = if request.requires_mutation {
+        super::PROCESS_MUTATE_ABILITY
+    } else {
+        super::PROCESS_ABILITY
+    };
+    let is_ability_match = authorized.attempt.binding.ability.as_str() == expected_ability;
     let is_payload_match =
         super::plan_identity(super::PROCESS_PLAN_DOMAIN, &super::process_plan_fields(&request.process))
             == authorized.attempt.binding.payload.as_str();

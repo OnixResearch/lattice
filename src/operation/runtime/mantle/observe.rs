@@ -1,9 +1,17 @@
 //! Pure output parser and contract-enforcing observer for `mantle.workspace`.
 
 const SUCCESS_EXIT_CODE: i32 = 0;
-const FIELD_MAX_PAYLOAD: usize = 65_536;
+const VERIFY_FAILURE_EXIT_CODE: i32 = 1;
+const DOCTOR_FAILED_CHECKS_EXIT_CODE: i32 = 3;
 const CYCLONEDX_FORMAT_MARKER: &str = "CycloneDX";
 const SPDX_VERSION_PREFIX: &str = "SPDX-";
+
+struct NormalizedOutcome {
+    class: super::super::ObservationClass,
+    value: serde_json::Value,
+    identity: String,
+    diagnostic: &'static str,
+}
 
 /// Classify one completed `mantle.workspace` process observation fail-closed.
 pub fn observe(
@@ -13,13 +21,13 @@ pub fn observe(
     let output_bytes = output.stdout.len();
     let stderr_bytes = output.stderr.len();
     match normalize_observation(plan, output) {
-        Ok((value, identity)) => super::super::Observation {
-            class: super::super::ObservationClass::Completed,
-            output: Some(value),
-            output_identity: Some(identity),
+        Ok(outcome) => super::super::Observation {
+            class: outcome.class,
+            output: Some(outcome.value),
+            output_identity: Some(outcome.identity),
             output_bytes,
             stderr_bytes,
-            diagnostic: "operation Mantle output passed its declared contract".to_string(),
+            diagnostic: outcome.diagnostic.to_string(),
             redacted: true,
         },
         Err(error) => super::super::deterministic_with_sizes(&error.to_string(), output_bytes, stderr_bytes),
@@ -29,19 +37,18 @@ pub fn observe(
 fn normalize_observation(
     plan: &crate::operation::model::InvocationPlan,
     output: &crate::agent_node::ProcessOutput,
-) -> Result<(serde_json::Value, String), super::types::MantleError> {
-    if output.status_code != Some(SUCCESS_EXIT_CODE) {
-        return Err(super::types::MantleError::NonZeroExit(output.status_code));
-    }
-    let method = super::types::MantleMethod::parse(&plan.method)?;
-    let target = super::values::MantleTarget::parse(&plan.target)?;
+) -> Result<NormalizedOutcome, super::types::MantleError> {
+    let (method, target) = super::profile::validate_plan_profile(plan, false)?;
     let invocation = super::args::MantleInvocation::decode(method, &plan.arguments, &target)?;
-    let normalized = normalize_invocation_output(&invocation, output)?;
-    if super::super::output_contains_prohibited_field(&normalized) {
+    let (class, normalized, diagnostic) = normalize_invocation_output(&invocation, output)?;
+    if !matches!(invocation, super::args::MantleInvocation::Eval { .. })
+        && super::super::output_contains_prohibited_field(&normalized)
+    {
         return Err(super::types::MantleError::ProhibitedOutputField);
     }
+    let canonical_contract = super::contracts::output_contract(method);
     let diagnostics = crate::operation::schema::validate_value(
-        &plan.output_contract,
+        &canonical_contract,
         &normalized,
         "output",
         crate::operation::model::DiagnosticCode::OutputRejected,
@@ -53,22 +60,105 @@ fn normalize_observation(
         .map_err(|_| super::types::MantleError::OutputContractViolation)?;
     debug_assert!(normalized.is_object());
     debug_assert!(crate::operation::identity::validate(&identity));
-    Ok((normalized, identity))
+    Ok(NormalizedOutcome {
+        class,
+        value: normalized,
+        identity,
+        diagnostic,
+    })
 }
 
 fn normalize_invocation_output(
     invocation: &super::args::MantleInvocation,
     output: &crate::agent_node::ProcessOutput,
-) -> Result<serde_json::Value, super::types::MantleError> {
+) -> Result<(super::super::ObservationClass, serde_json::Value, &'static str), super::types::MantleError> {
     match invocation {
-        super::args::MantleInvocation::Eval { .. } => normalize_eval(&output.stdout),
-        super::args::MantleInvocation::Search { limit, .. } => normalize_search(&output.stdout, *limit),
-        super::args::MantleInvocation::Doctor { .. } => normalize_doctor(&output.stdout),
-        super::args::MantleInvocation::Sbom { format, .. } => normalize_sbom(&output.stdout, *format),
-        super::args::MantleInvocation::Verify { target_kind, .. } => {
-            super::receipt::normalize_verify(output, *target_kind)
+        super::args::MantleInvocation::Eval { .. } => {
+            require_exit_zero(output.status_code)?;
+            Ok((
+                super::super::ObservationClass::Completed,
+                super::eval_observe::normalize_eval(&output.stdout)?,
+                "operation Mantle eval output passed its declared contract",
+            ))
         }
-        super::args::MantleInvocation::Build { .. } => super::receipt::normalize_build(&output.stdout),
+        super::args::MantleInvocation::Search { limit, .. } => {
+            require_exit_zero(output.status_code)?;
+            Ok((
+                super::super::ObservationClass::Completed,
+                normalize_search(&output.stdout, *limit)?,
+                "operation Mantle search output passed its declared contract",
+            ))
+        }
+        super::args::MantleInvocation::Doctor { .. } => normalize_doctor_with_status(output),
+        super::args::MantleInvocation::Sbom { format, .. } => {
+            require_exit_zero(output.status_code)?;
+            Ok((
+                super::super::ObservationClass::Completed,
+                normalize_sbom(&output.stdout, *format)?,
+                "operation Mantle sbom output passed its declared contract",
+            ))
+        }
+        super::args::MantleInvocation::Verify { target_kind, .. } => normalize_verify_with_status(output, *target_kind),
+        super::args::MantleInvocation::Build { .. } => {
+            require_exit_zero(output.status_code)?;
+            Ok((
+                super::super::ObservationClass::Completed,
+                super::build_receipt::normalize_build(&output.stdout)?,
+                "operation Mantle build output passed its declared contract",
+            ))
+        }
+    }
+}
+
+fn require_exit_zero(status_code: Option<i32>) -> Result<(), super::types::MantleError> {
+    if status_code != Some(SUCCESS_EXIT_CODE) {
+        return Err(super::types::MantleError::NonZeroExit(status_code));
+    }
+    Ok(())
+}
+
+fn normalize_doctor_with_status(
+    output: &crate::agent_node::ProcessOutput,
+) -> Result<(super::super::ObservationClass, serde_json::Value, &'static str), super::types::MantleError> {
+    if !matches!(output.status_code, Some(SUCCESS_EXIT_CODE | DOCTOR_FAILED_CHECKS_EXIT_CODE)) {
+        return Err(super::types::MantleError::NonZeroExit(output.status_code));
+    }
+    let (is_ok, normalized) = normalize_doctor(&output.stdout)?;
+    if output.status_code == Some(DOCTOR_FAILED_CHECKS_EXIT_CODE) && is_ok {
+        return Err(super::types::MantleError::NonZeroExit(output.status_code));
+    }
+    if is_ok {
+        Ok((
+            super::super::ObservationClass::Completed,
+            normalized,
+            "operation Mantle doctor preflight checks passed",
+        ))
+    } else {
+        Ok((
+            super::super::ObservationClass::DeterministicFailure,
+            normalized,
+            "operation Mantle doctor preflight reported failing checks",
+        ))
+    }
+}
+
+fn normalize_verify_with_status(
+    output: &crate::agent_node::ProcessOutput,
+    target_kind: super::types::VerifyTargetKind,
+) -> Result<(super::super::ObservationClass, serde_json::Value, &'static str), super::types::MantleError> {
+    if !matches!(output.status_code, Some(SUCCESS_EXIT_CODE | VERIFY_FAILURE_EXIT_CODE)) {
+        return Err(super::types::MantleError::NonZeroExit(output.status_code));
+    }
+    let outcome = super::receipt::normalize_verify(output, target_kind)?;
+    if outcome.is_verified {
+        require_exit_zero(output.status_code)?;
+        Ok((super::super::ObservationClass::Completed, outcome.value, "operation Mantle verification succeeded"))
+    } else {
+        Ok((
+            super::super::ObservationClass::DeterministicFailure,
+            outcome.value,
+            "operation Mantle verification failed closed (unverified, mismatched, or zero entries checked)",
+        ))
     }
 }
 
@@ -84,36 +174,6 @@ pub(super) fn parse_safe_json(stdout: &[u8]) -> Result<serde_json::Value, super:
 pub(super) fn receipt_digest(raw: &serde_json::Value) -> Result<String, super::types::MantleError> {
     crate::operation::identity::hash_value(super::types::MANTLE_RECEIPT_DOMAIN, raw)
         .map_err(|_| super::types::MantleError::MalformedJsonOutput)
-}
-
-fn json_value_kind(value: &serde_json::Value) -> &'static str {
-    match value {
-        serde_json::Value::Null => "null",
-        serde_json::Value::Bool(_) => "boolean",
-        serde_json::Value::Number(_) => "number",
-        serde_json::Value::String(_) => "string",
-        serde_json::Value::Array(_) => "array",
-        serde_json::Value::Object(_) => "object",
-    }
-}
-
-fn normalize_eval(stdout: &[u8]) -> Result<serde_json::Value, super::types::MantleError> {
-    let raw = parse_safe_json(stdout)?;
-    let receipt_blake3 = receipt_digest(&raw)?;
-    let value_kind = json_value_kind(&raw);
-    let encoded = serde_json::to_vec(&raw).map_err(|_| super::types::MantleError::MalformedJsonOutput)?;
-    let value_bytes = encoded.len();
-    let mut map = serde_json::Map::new();
-    map.insert("method".to_string(), serde_json::Value::String("eval".to_string()));
-    map.insert("receipt_blake3".to_string(), serde_json::Value::String(receipt_blake3));
-    if raw.is_object() && value_bytes <= FIELD_MAX_PAYLOAD {
-        map.insert("value".to_string(), raw);
-    }
-    map.insert("value_bytes".to_string(), serde_json::json!(value_bytes));
-    map.insert("value_kind".to_string(), serde_json::Value::String(value_kind.to_string()));
-    debug_assert!(map.contains_key("receipt_blake3"));
-    debug_assert!(map.contains_key("value_kind"));
-    Ok(serde_json::Value::Object(map))
 }
 
 fn normalize_search(
@@ -140,7 +200,7 @@ fn normalize_search(
     }))
 }
 
-fn normalize_doctor(stdout: &[u8]) -> Result<serde_json::Value, super::types::MantleError> {
+fn normalize_doctor(stdout: &[u8]) -> Result<(bool, serde_json::Value), super::types::MantleError> {
     let raw = parse_safe_json(stdout)?;
     let receipt_blake3 = receipt_digest(&raw)?;
     let object = raw.as_object().ok_or(super::types::MantleError::InvalidOutputShape)?;
@@ -165,15 +225,18 @@ fn normalize_doctor(stdout: &[u8]) -> Result<serde_json::Value, super::types::Ma
     let checks_count = checks.len();
     debug_assert!(!schema.is_empty());
     debug_assert!(!profile.is_empty());
-    Ok(serde_json::json!({
-        "checks": checks,
-        "checks_count": checks_count,
-        "method": "doctor",
-        "ok": is_ok,
-        "profile": profile,
-        "receipt_blake3": receipt_blake3,
-        "schema": schema,
-    }))
+    Ok((
+        is_ok,
+        serde_json::json!({
+            "checks": checks,
+            "checks_count": checks_count,
+            "method": "doctor",
+            "ok": is_ok,
+            "profile": profile,
+            "receipt_blake3": receipt_blake3,
+            "schema": schema,
+        }),
+    ))
 }
 
 fn normalize_sbom(

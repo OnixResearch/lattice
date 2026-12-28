@@ -21,7 +21,7 @@ let Policy = {
       id = "lattice-process",
       description = "Admit one bounded local process effect.",
       resource_prefixes = ["lattice://process/"],
-      abilities = ["process/execute"],
+      abilities = ["process/execute", "process/mutate"],
     },
     "lattice-network" = {
       id = "lattice-network",

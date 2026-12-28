@@ -77,7 +77,21 @@ fn effect_binding(slot: &str, source: String) -> choregraph_nickel::model::proje
 
 pub(crate) fn effect_contract(config: &super::PortableNodeConfig) -> Option<(&'static str, &'static str)> {
     match config.kind.as_str() {
-        "shell" | "operation" => Some((RESOURCE_PROCESS_PREFIX, "process/execute")),
+        "shell" => Some((RESOURCE_PROCESS_PREFIX, "process/execute")),
+        "operation" => {
+            let is_mutating =
+                config.operation_plan.first().is_some_and(crate::operation::runtime::mantle::is_mutating_plan)
+                    || config.mantle_operation.as_ref().is_some_and(|spec| {
+                        crate::operation::runtime::mantle::MantleMethod::parse(&spec.method)
+                            .is_ok_and(crate::operation::runtime::mantle::MantleMethod::is_mutating)
+                    });
+            let ability = if is_mutating {
+                "process/mutate"
+            } else {
+                "process/execute"
+            };
+            Some((RESOURCE_PROCESS_PREFIX, ability))
+        }
         "http" => Some((RESOURCE_NETWORK_PREFIX, "network/request")),
         "agent" => Some((RESOURCE_AGENT_PREFIX, "agent/execute")),
         "file" => Some((RESOURCE_FILE_PREFIX, match config.file_operation.as_str() {

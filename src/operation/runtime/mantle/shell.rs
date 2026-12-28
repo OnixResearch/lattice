@@ -1,7 +1,8 @@
-//! Imperative shell adapters for the `mantle.workspace` operation runtime.
+//! Imperative shell adapters and pure workflow admission for `mantle.workspace`.
 //!
-//! Isolates environment lookup (`MANTLE_BIN`), `PATH` resolution, executable
-//! file validation, and Nickel workflow spec admission from the pure core.
+//! Workflow admission (`admit_portable_spec`) is 100% pure / zero-I/O and binds a
+//! deterministic logical runtime identity; concrete `mantle` executable resolution
+//! (`MANTLE_BIN` / host `PATH`) occurs strictly at execution time from the trusted host.
 
 pub const MANTLE_BIN_ENV_VAR: &str = "MANTLE_BIN";
 const MANTLE_PROGRAM_NAME: &str = "mantle";
@@ -9,6 +10,9 @@ const MANTLE_PROGRAM_NAME: &str = "mantle";
 const EXECUTABLE_PERMISSION_MASK: u32 = 0o111;
 
 /// Declarative Nickel workflow specification admitted into a full BLAKE3-bound `InvocationPlan`.
+///
+/// Untrusted workflows can never choose an arbitrary executable binary; executable resolution
+/// is strictly host-owned at runtime.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PortableMantleOperation {
@@ -20,16 +24,14 @@ pub struct PortableMantleOperation {
     pub store_dir: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub state_dir: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub executable: Option<String>,
     #[serde(default)]
     pub allow_mutation: bool,
 }
 
-/// Resolve and validate the `mantle` executable:
-/// 1. `MANTLE_BIN` environment override (fails closed if set but invalid),
-/// 2. Explicit configured executable path (fails closed if invalid),
-/// 3. `mantle` discovered on `PATH`.
+/// Resolve and validate the trusted host `mantle` executable at execution time:
+/// 1. `MANTLE_BIN` host environment override (fails closed if set but invalid),
+/// 2. Explicit host-configured executable path (fails closed if invalid),
+/// 3. `mantle` discovered on host `PATH`.
 pub fn resolve_executable(
     configured: Option<&std::path::Path>,
 ) -> Result<std::path::PathBuf, super::types::MantleError> {
@@ -78,7 +80,10 @@ pub fn validate_executable_file(path: &std::path::Path) -> Result<std::path::Pat
     Ok(canonical)
 }
 
-/// Admit a declarative `PortableMantleOperation` into a BLAKE3-bound `InvocationPlan`.
+/// Pure, zero-I/O admission of a declarative `PortableMantleOperation` into a BLAKE3-bound
+/// `InvocationPlan` pinned to the deterministic logical Mantle runtime identity.
+///
+/// Does NOT stat `repository_root`, read `MANTLE_BIN`, scan `PATH`, or hash any host binary.
 pub fn admit_portable_spec(
     spec: &PortableMantleOperation,
 ) -> Result<crate::operation::model::InvocationPlan, crate::operation::Error> {
@@ -90,11 +95,8 @@ pub fn admit_portable_spec(
     let target = build_target(spec)?;
     let _ = super::args::MantleInvocation::decode(method, &spec.arguments, &target)
         .map_err(|error| crate::operation::Error::Invalid(error.to_string()))?;
-    let is_repo_admitted = directory_is_admitted(std::path::Path::new(target.repository_root.as_str()));
-    let configured_exe = spec.executable.as_deref().map(std::path::Path::new);
-    let executable =
-        resolve_executable(configured_exe).map_err(|error| crate::operation::Error::Invalid(error.to_string()))?;
-    let raw_catalog = super::profile::catalog(&executable)?;
+    let executor_identity = super::profile::logical_executor_identity();
+    let raw_catalog = super::profile::catalog_for_identity(&executor_identity)?;
     let raw_instances = super::profile::instance(&raw_catalog, &target)?;
     let instance_id = raw_instances
         .instances
@@ -104,7 +106,7 @@ pub fn admit_portable_spec(
     let validated_catalog = crate::operation::catalog::validate(raw_catalog)?;
     let mut validated_instances = crate::operation::instance::validate(raw_instances, &validated_catalog)?;
     let validated_instance = validated_instances.remove(&instance_id).ok_or(crate::operation::Error::Encoding)?;
-    let runtime = build_runtime_fact(&executable)?;
+    let runtime = build_logical_runtime_fact(executor_identity);
     let expected_catalog_identity = validated_catalog.identity.clone();
     let expected_instance_identity = validated_instance.identity.clone();
     let plan = crate::operation::planning::plan(crate::operation::model::PlanRequest {
@@ -121,27 +123,24 @@ pub fn admit_portable_spec(
         },
         preflight: crate::operation::model::PreflightFacts {
             executable_available: true,
-            repository_root_admitted: is_repo_admitted,
+            repository_root_admitted: true,
             credential_references_valid: true,
         },
     })?;
     crate::operation::planning::validate_plan_admission(&plan, &validated_catalog, &validated_instance)?;
     debug_assert!(super::uses_runtime(&plan));
+    debug_assert!(super::profile::is_logical_runtime_plan(&plan));
     debug_assert!(crate::operation::identity::validate(&plan.identity));
     Ok(plan)
 }
 
-fn build_runtime_fact(
-    executable: &std::path::Path,
-) -> Result<crate::operation::model::RuntimeFact, crate::operation::Error> {
-    let executor_identity = crate::operation::identity::executor_file(executable)?;
-    let executable_path = executable.to_str().ok_or(crate::operation::Error::FileAccess)?.to_string();
+fn build_logical_runtime_fact(executor_identity: String) -> crate::operation::model::RuntimeFact {
     let runtime_limits = crate::process::core::RuntimeConfig::default().limits;
-    Ok(crate::operation::model::RuntimeFact {
+    crate::operation::model::RuntimeFact {
         kind: super::types::MANTLE_RUNTIME_KIND.to_string(),
         key: super::types::MANTLE_RUNTIME_KEY.to_string(),
         executor_identity,
-        executable_path,
+        executable_path: super::types::MANTLE_LOGICAL_EXECUTABLE_PATH.to_string(),
         available: true,
         maximum_bounds: crate::operation::model::Bounds {
             timeout_seconds: runtime_limits.command_agent_timeout_secs,
@@ -152,7 +151,7 @@ fn build_runtime_fact(
                 .min(crate::operation::model::MAXIMUM_OPERATION_BYTES),
             artifact_bytes: crate::operation::model::MAXIMUM_OPERATION_BYTES,
         },
-    })
+    }
 }
 
 fn build_target(spec: &PortableMantleOperation) -> Result<super::values::MantleTarget, crate::operation::Error> {
@@ -175,9 +174,4 @@ fn build_target(spec: &PortableMantleOperation) -> Result<super::values::MantleT
         store_dir,
         state_dir,
     })
-}
-
-fn directory_is_admitted(path: &std::path::Path) -> bool {
-    path.is_absolute()
-        && std::fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_dir() && !metadata.file_type().is_symlink())
 }

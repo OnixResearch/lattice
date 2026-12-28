@@ -16,9 +16,9 @@ pub use receipt::reserve_attempt;
 pub const CHOREGRAPH_EFFECT_AUTHORITY_POLICY_JSON: &str =
     include_str!("../../../policy/generated/choregraph-effect-authority.json");
 pub const CHOREGRAPH_EFFECT_AUTHORITY_POLICY_BLAKE3: &str =
-    "0f63ce4bb3e707f53ea634a48211dad5215e1aeeec1209b25992020d6d2459ec";
+    "ea5979f543443ff7342fe87dd5eff91eabe06407f50a27518437773b8dd19b44";
 pub const CHOREGRAPH_EFFECT_AUTHORITY_POLICY_REF: &str =
-    "blake3:0f63ce4bb3e707f53ea634a48211dad5215e1aeeec1209b25992020d6d2459ec";
+    "blake3:ea5979f543443ff7342fe87dd5eff91eabe06407f50a27518437773b8dd19b44";
 pub const CHOREGRAPH_EFFECT_AUTHORITY_POLICY_SCHEMA: &str = basalt::SUPPORTED_SCHEMA_VERSION;
 pub const CHOREGRAPH_EFFECT_AUTHORITY_BINDING_SCHEMA: &str = "lattice.choregraph-effect-binding.v1";
 pub const CHOREGRAPH_EFFECT_SCOPE_SCHEMA: &str = "molten.collaboration-scope.snapshot.v1";

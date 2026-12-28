@@ -149,10 +149,11 @@ pub(crate) async fn run(request: RunRequest<'_>) -> RunOutcome {
                 continue;
             }
 
-            if let Some(cached_outputs) = cache
-                .get(&prepared.input_hash)
-                .cloned()
-                .or_else(|| executor.lookup_cache_fallback(&prepared.input_hash))
+            if !crate::engine::executor::Executor::node_cache_disabled(workflow, node_id)
+                && let Some(cached_outputs) = cache
+                    .get(&prepared.input_hash)
+                    .cloned()
+                    .or_else(|| executor.lookup_cache_fallback(&prepared.input_hash))
             {
                 let step = cached_step(workflow, &prepared, &cached_outputs, product_session.as_ref());
                 record_completion(

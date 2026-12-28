@@ -9,6 +9,7 @@ const FILE_READ_ABILITY: &str = "file/read";
 const FILE_WRITE_ABILITY: &str = "file/write";
 const FILE_APPEND_ABILITY: &str = "file/append";
 pub(super) const PROCESS_ABILITY: &str = "process/execute";
+pub(super) const PROCESS_MUTATE_ABILITY: &str = "process/mutate";
 const NETWORK_ABILITY: &str = "network/request";
 const FILE_PLAN_DOMAIN: &[u8] = b"lattice.effect.file-plan.v1";
 pub(super) const PROCESS_PLAN_DOMAIN: &[u8] = b"lattice.effect.process-plan.v1";
