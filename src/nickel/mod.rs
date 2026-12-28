@@ -377,6 +377,60 @@ pub fn evaluate_source(source: &str) -> Result<serde_json::Value, SafeError> {
     nickel_eval::evaluate_to_json_str(source).map_err(|error| SafeError::from_nickel_error(&error, None))
 }
 
+fn format_core_error(
+    files: &mut nickel_lang_core::files::Files,
+    error: nickel_lang_core::error::Error,
+    strip_root: Option<&std::path::Path>,
+) -> String {
+    let mut rendered = nickel_lang_core::error::report::report_as_str(
+        files,
+        error,
+        nickel_lang_core::error::report::ColorOpt::Never,
+    );
+    if let Some(root) = strip_root {
+        let root_str = root.to_string_lossy();
+        if !root_str.is_empty() {
+            let with_slash = format!("{}/", root_str.trim_end_matches('/'));
+            rendered = rendered.replace(&with_slash, "");
+            rendered = rendered.replace(root_str.as_ref(), ".");
+        }
+    }
+    rendered.trim().to_owned()
+}
+
+/// Typecheck a Nickel file in-process using `nickel-lang-core` (`TypecheckMode::Walk`),
+/// matching `nickel typecheck` semantics for contract libraries and typed modules.
+pub fn typecheck_file(path: &std::path::Path, strip_root: Option<&std::path::Path>) -> Result<(), String> {
+    use nickel_lang_core::eval::cache::CacheImpl;
+    use nickel_lang_core::program::{Program, ProgramBuilder};
+    use nickel_lang_core::typecheck::TypecheckMode;
+
+    let mut program: Program<CacheImpl> = ProgramBuilder::new()
+        .add_path(path)
+        .build()
+        .map_err(|err| format!("failed to load Nickel file: {err:?}"))?;
+    program.typecheck(TypecheckMode::Walk).map_err(|err| {
+        let mut files = program.files();
+        format_core_error(&mut files, err, strip_root)
+    })
+}
+
+/// Fully evaluate a Nickel file in-process using `nickel-lang-core` (`Program::eval_full`),
+/// matching `nickel eval` semantics (evaluating all fields, relative imports, and contracts).
+pub fn eval_file_full(path: &std::path::Path, strip_root: Option<&std::path::Path>) -> Result<(), String> {
+    use nickel_lang_core::eval::cache::CacheImpl;
+    use nickel_lang_core::program::{Program, ProgramBuilder};
+
+    let mut program: Program<CacheImpl> = ProgramBuilder::new()
+        .add_path(path)
+        .build()
+        .map_err(|err| format!("failed to load Nickel file: {err:?}"))?;
+    program.eval_full().map(|_| ()).map_err(|err| {
+        let mut files = program.files();
+        format_core_error(&mut files, err, strip_root)
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

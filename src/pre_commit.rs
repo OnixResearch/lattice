@@ -63,6 +63,9 @@ pub const PRE_COMMIT_HYGIENE_SCHEMA: &str = "lattice.pre-commit-hygiene.v1";
 /// Wire schema identifier for `lattice pre-commit verify-receipt --json`.
 pub const PRE_COMMIT_VERIFY_RECEIPT_SCHEMA: &str = "lattice.pre-commit-verify-receipt.v1";
 
+/// Wire schema identifier for `lattice pre-commit nickel-check --json`.
+pub const PRE_COMMIT_NICKEL_CHECK_SCHEMA: &str = "lattice.pre-commit-nickel-check.v1";
+
 const HOOK_BEGIN_MARKER: &str = "# BEGIN LATTICE-PRE-COMMIT-HOOK";
 const HOOK_END_MARKER: &str = "# END LATTICE-PRE-COMMIT-HOOK";
 const DEFAULT_PRE_COMMIT_WORKFLOW: &str = "workflows/pre-commit.ncl";
@@ -80,10 +83,12 @@ const RECEIPT_FUTURE_SKEW_SECS: u64 = 60;
 pub enum PreCommitSubcommand {
     /// Classify staged files against rule patterns and compute deterministic subtree BLAKE3 digests.
     Classify(PreCommitClassifyArgs),
-    /// Scan exact staged blobs and added diff lines for secrets, host path leaks, lockfile SSH URLs, custom regexes, and ratchets.
+    /// Scan exact staged blobs and added diff lines for secrets, vault policy violations, host path leaks, lockfile SSH URLs, custom regexes, and ratchets.
     Hygiene(PreCommitHygieneArgs),
     /// Verify a tree-attested pre-commit receipt (`HEAD^{tree}` or `--tree`) for commit-to-push handoff.
     VerifyReceipt(PreCommitVerifyReceiptArgs),
+    /// In-process Nickel typecheck and evaluation over exact staged git index snapshots (zero external `nickel` binary).
+    NickelCheck(PreCommitNickelCheckArgs),
 }
 
 /// CLI arguments for `lattice pre-commit classify`.
@@ -121,9 +126,13 @@ pub struct PreCommitHygieneArgs {
     #[arg(long)]
     pub ban_lock_ssh: bool,
 
-    /// Reject PEM private key markers and AWS AKIA access key markers in staged text blobs.
+    /// Reject PEM/PGP private key markers, AWS AKIA/ASIA access keys, Slack tokens, and Age private keys in staged text blobs.
     #[arg(long)]
     pub ban_secrets: bool,
+
+    /// Enforce offline vault/SOPS/SecretSpec/workflow `secret_env` policy on staged blobs.
+    #[arg(long)]
+    pub check_vault_policy: bool,
 
     /// Custom forbidden regex rule `LABEL=REGEX` applied to staged text blobs (repeatable).
     #[arg(long = "ban-regex", value_name = "LABEL=REGEX")]
@@ -179,10 +188,34 @@ pub struct PreCommitVerifyReceiptArgs {
     pub json: bool,
 }
 
+/// CLI arguments for `lattice pre-commit nickel-check`.
+#[derive(Args, Debug, Clone)]
+pub struct PreCommitNickelCheckArgs {
+    /// Repository directory (defaults to enclosing git worktree root or `.`).
+    #[arg(long, value_name = "DIR")]
+    pub repo: Option<PathBuf>,
+
+    /// Repo-relative Nickel file to typecheck in-process (`TypecheckMode::Walk`, repeatable).
+    #[arg(long = "typecheck", value_name = "REL_PATH")]
+    pub typecheck: Vec<String>,
+
+    /// Repo-relative Nickel file to fully evaluate in-process (repeatable).
+    #[arg(long = "eval", value_name = "REL_PATH")]
+    pub eval: Vec<String>,
+
+    /// Additional staged asset glob or path to materialize alongside `*.ncl` (repeatable, e.g. `cairn-policy/generated/*.json`).
+    #[arg(long = "include-asset", value_name = "GLOB_OR_PATH")]
+    pub include_assets: Vec<String>,
+
+    /// Emit machine-readable JSON (`lattice.pre-commit-nickel-check.v1`).
+    #[arg(long)]
+    pub json: bool,
+}
+
 /// CLI arguments for `lattice pre-commit`.
 #[derive(Args, Debug, Clone)]
 pub struct PreCommitCommandArgs {
-    /// Optional native helper subcommand (`classify`, `hygiene`, `verify-receipt`).
+    /// Optional native helper subcommand (`classify`, `hygiene`, `verify-receipt`, `nickel-check`).
     #[command(subcommand)]
     pub subcommand: Option<PreCommitSubcommand>,
 
@@ -374,6 +407,26 @@ struct PreCommitVerifyReceiptReport {
     skipped_nodes: Vec<String>,
 }
 
+#[derive(Debug, Serialize)]
+struct NickelCheckItemJson {
+    mode: &'static str,
+    path: String,
+    passed: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<String>,
+    elapsed_ms: u64,
+}
+
+#[derive(Debug, Serialize)]
+struct PreCommitNickelCheckReport {
+    schema: &'static str,
+    status: &'static str,
+    checked: usize,
+    failed: usize,
+    elapsed_ms: u64,
+    results: Vec<NickelCheckItemJson>,
+}
+
 /// Execute `lattice pre-commit`.
 #[must_use]
 pub async fn run_pre_commit(args: &PreCommitCommandArgs) -> ExitCode {
@@ -404,9 +457,14 @@ async fn run_pre_commit_inner(args: &PreCommitCommandArgs) -> Result<bool, Strin
         return match subcommand {
             PreCommitSubcommand::Classify(sub) => run_classify(sub, args.repo.as_deref()),
             PreCommitSubcommand::Hygiene(sub) => run_hygiene(sub, args.repo.as_deref(), args.json),
-            PreCommitSubcommand::VerifyReceipt(sub) => {
-                run_verify_receipt(sub, args.repo.as_deref(), args.cache_dir.as_deref(), args.json)
-            }
+            PreCommitSubcommand::VerifyReceipt(sub) => run_verify_receipt(
+                sub,
+                args.repo.as_deref(),
+                args.cache_dir.as_deref(),
+                args.workflow.as_deref(),
+                args.json,
+            ),
+            PreCommitSubcommand::NickelCheck(sub) => run_nickel_check(sub, args.repo.as_deref(), args.json),
         };
     }
 
@@ -1080,7 +1138,7 @@ fn inject_pre_commit_shell_context(
             if fix_mode {
                 env.insert(PRE_COMMIT_FIX_ENV.to_owned(), "1".to_owned());
             } else {
-                env.remove(PRE_COMMIT_FIX_ENV);
+                env.insert(PRE_COMMIT_FIX_ENV.to_owned(), "0".to_owned());
             }
             let effective_cwd = cwd.or_else(|| Some(repo_str.clone()));
             workflow.set_node_config(node_id, NodeConfig::Shell {
@@ -1104,32 +1162,65 @@ fn current_epoch_secs() -> u64 {
 
 fn scrub_secret_markers(text: &str) -> String {
     static PEM_BLOCK_RE: OnceLock<Regex> = OnceLock::new();
-    static PEM_HEADER_RE: OnceLock<Regex> = OnceLock::new();
-    static AKIA_RE: OnceLock<Regex> = OnceLock::new();
+    static PEM_UNCLOSED_RE: OnceLock<Regex> = OnceLock::new();
+    static AWS_KEY_RE: OnceLock<Regex> = OnceLock::new();
     static GH_TOKEN_RE: OnceLock<Regex> = OnceLock::new();
+    static SLACK_TOKEN_RE: OnceLock<Regex> = OnceLock::new();
+    static AGE_KEY_RE: OnceLock<Regex> = OnceLock::new();
+    static API_KEY_RE: OnceLock<Regex> = OnceLock::new();
+    static BEARER_RE: OnceLock<Regex> = OnceLock::new();
+    static URL_CREDS_RE: OnceLock<Regex> = OnceLock::new();
 
     let pem_block_re = PEM_BLOCK_RE.get_or_init(|| {
         Regex::new(concat!(
             "-----BEGIN [A-Z0-9 ]*",
-            "PRIVATE KEY-----[\\s\\S]*?-----END [A-Z0-9 ]*",
-            "PRIVATE KEY-----"
+            "PRIVATE KEY(?: BLOCK)?-----[\\s\\S]*?-----END [A-Z0-9 ]*",
+            "PRIVATE KEY(?: BLOCK)?-----"
         ))
         .expect("valid PEM block regex")
     });
-    let pem_header_re = PEM_HEADER_RE.get_or_init(|| {
-        Regex::new(concat!("-----BEGIN [A-Z0-9 ]*", "PRIVATE KEY-----")).expect("valid PEM header regex")
+    let pem_unclosed_re = PEM_UNCLOSED_RE.get_or_init(|| {
+        Regex::new(concat!(
+            "-----BEGIN [A-Z0-9 ]*",
+            "PRIVATE KEY(?: BLOCK)?-----[^\\n]*(?:\\r?\\n[ \\t]*\\S[^\\n]*)*"
+        ))
+        .expect("valid unclosed PEM regex")
     });
-    let akia_re = AKIA_RE
-        .get_or_init(|| Regex::new(concat!("AKIA", "[0-9A-Z]{16}")).expect("valid AKIA regex"));
+    let aws_key_re = AWS_KEY_RE.get_or_init(|| {
+        Regex::new(concat!("(?:AK", "IA|AS", "IA)[0-9A-Z]{16}")).expect("valid AWS key regex")
+    });
     let gh_token_re = GH_TOKEN_RE.get_or_init(|| {
-        Regex::new(concat!("(?:gh[pousr]_", "[A-Za-z0-9_]{10,}|github_pat_", "[A-Za-z0-9_]{10,})"))
-            .expect("valid GitHub token regex")
+        Regex::new(concat!(
+            "(?:gh[pousr]_",
+            "[A-Za-z0-9_]{10,}|github_pat_",
+            "[A-Za-z0-9_]{10,})"
+        ))
+        .expect("valid GitHub token regex")
     });
+    let slack_token_re = SLACK_TOKEN_RE.get_or_init(|| {
+        Regex::new(concat!("xox", "[baprs]-[A-Za-z0-9-]{10,}")).expect("valid Slack token regex")
+    });
+    let age_key_re = AGE_KEY_RE.get_or_init(|| {
+        Regex::new(concat!("AGE-SECRET-", "KEY-1[0-9A-Z]{40,}")).expect("valid Age secret key regex")
+    });
+    let api_key_re = API_KEY_RE.get_or_init(|| {
+        Regex::new(concat!("sk", "-(?:ant-|proj-)?[A-Za-z0-9_-]{20,}")).expect("valid API key regex")
+    });
+    let bearer_re = BEARER_RE.get_or_init(|| {
+        Regex::new(r"(?i)Bearer\s+[A-Za-z0-9._~+/=-]{16,}").expect("valid Bearer token regex")
+    });
+    let url_creds_re = URL_CREDS_RE
+        .get_or_init(|| Regex::new(r"://[^:/@\s]+:[^/@\s]+@").expect("valid URL credentials regex"));
 
-    let step1 = pem_block_re.replace_all(text, "[REDACTED_PRIVATE_KEY]");
-    let step2 = pem_header_re.replace_all(&step1, "[REDACTED_PRIVATE_KEY]");
-    let step3 = akia_re.replace_all(&step2, "[REDACTED_AWS_KEY]");
-    gh_token_re.replace_all(&step3, "[REDACTED_GH_TOKEN]").into_owned()
+    let s = pem_block_re.replace_all(text, "[REDACTED_PRIVATE_KEY]");
+    let s = pem_unclosed_re.replace_all(&s, "[REDACTED_PRIVATE_KEY]");
+    let s = aws_key_re.replace_all(&s, "[REDACTED_AWS_KEY]");
+    let s = gh_token_re.replace_all(&s, "[REDACTED_GH_TOKEN]");
+    let s = slack_token_re.replace_all(&s, "[REDACTED_SLACK_TOKEN]");
+    let s = age_key_re.replace_all(&s, "[REDACTED_AGE_KEY]");
+    let s = api_key_re.replace_all(&s, "[REDACTED_API_KEY]");
+    let s = bearer_re.replace_all(&s, "Bearer [REDACTED_TOKEN]");
+    url_creds_re.replace_all(&s, "://[REDACTED_CREDENTIALS]@").into_owned()
 }
 
 fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> Result<(), String> {
@@ -1384,6 +1475,7 @@ async fn execute_pre_commit_workflow(
     let mut skipped_nodes = Vec::new();
     let mut failed_nodes = Vec::new();
     let mut executed_node_dirty = false;
+    let mut executed_scope_paths: BTreeSet<String> = BTreeSet::new();
 
     for step in &outcome.results {
         let label = workflow
@@ -1395,6 +1487,13 @@ async fn execute_pre_commit_workflow(
             NodeStatus::Completed { outputs, cached, .. } => {
                 nodes_completed += 1;
                 passed_nodes.push(label);
+                if let Some(NodeConfig::Shell { env, .. }) = workflow.node_config(step.node_id)
+                    && let Some(scope) = env.get(PRE_COMMIT_CACHE_SCOPE_ENV)
+                {
+                    for path in split_scope_paths(scope) {
+                        executed_scope_paths.insert(path);
+                    }
+                }
                 let node_is_dirty = dirty_nodes.contains(&step.node_id);
                 if node_is_dirty {
                     executed_node_dirty = true;
@@ -1464,7 +1563,14 @@ async fn execute_pre_commit_workflow(
         remove_stale_receipt(&cache_dir, &staged_identity.tree_oid);
     } else if succeeded {
         let post_fix_dirty = if fix_mode {
-            check_worktree_dirty_for_paths(repo_root, staged_files, false)?.is_some()
+            let staged_dirty = check_worktree_dirty_for_paths(repo_root, staged_files, false)?.is_some();
+            let scope_dirty = if !staged_dirty && !executed_scope_paths.is_empty() {
+                let scope_vec: Vec<String> = executed_scope_paths.into_iter().collect();
+                check_worktree_dirty_for_paths(repo_root, &scope_vec, true)?.is_some()
+            } else {
+                false
+            };
+            staged_dirty || scope_dirty
         } else {
             false
         };
@@ -1753,22 +1859,418 @@ fn compile_hygiene_regex(label: &str, pattern: &str) -> Result<Regex, String> {
     Regex::new(pattern).map_err(|error| format!("invalid regex for '{label}': {error}"))
 }
 
+struct HygieneCompiledRules {
+    host_path_re: Option<Regex>,
+    secret_rules: Vec<(&'static str, Regex)>,
+    vault_age_re: Option<Regex>,
+    vault_pgp_re: Option<Regex>,
+    vault_aspen_assign_re: Option<Regex>,
+    vault_aspen_marker_re: Option<Regex>,
+    ban_lock_ssh: bool,
+    check_vault_policy: bool,
+    custom_regexes: Vec<(String, Regex)>,
+}
+
+fn byte_offset_to_line(text: &str, offset: usize) -> usize {
+    let clamped = offset.min(text.len());
+    text.as_bytes()[..clamped].iter().filter(|&&b| b == b'\n').count() + 1
+}
+
+fn is_placeholder_secret_value(raw: &str) -> bool {
+    let mut trimmed = raw.trim();
+    if let Some(first) = trimmed.chars().next()
+        && (first == '"' || first == '\'')
+    {
+        if let Some(end_idx) = trimmed[1..].find(first) {
+            trimmed = &trimmed[1..=end_idx];
+        } else {
+            trimmed = trimmed.trim_matches(first);
+        }
+    } else if let Some((before_comment, _)) = trimmed.split_once('#') {
+        trimmed = before_comment.trim();
+    }
+    let cleaned = trimmed
+        .trim_end_matches([',', ';'])
+        .trim()
+        .trim_matches(['"', '\''])
+        .trim();
+    if cleaned.is_empty() {
+        return true;
+    }
+    if cleaned.starts_with('$')
+        || (cleaned.starts_with('<') && cleaned.ends_with('>'))
+        || (cleaned.starts_with("{{") && cleaned.ends_with("}}"))
+        || cleaned.starts_with("env:")
+        || cleaned.starts_with("sops:")
+        || cleaned.starts_with("vault:")
+    {
+        return true;
+    }
+    matches!(
+        cleaned.to_ascii_lowercase().as_str(),
+        "changeme"
+            | "change-me"
+            | "change_me"
+            | "placeholder"
+            | "example"
+            | "dummy"
+            | "redacted"
+            | "replace_me"
+            | "replace-me"
+            | "your_key_here"
+            | "your-key-here"
+            | "your_master_key"
+            | "your-master-key"
+            | "todo"
+            | "none"
+            | "null"
+            | "unset"
+    )
+}
+
+fn is_plaintext_vault_keyfile_path(rel_path: &str) -> bool {
+    let lower_name = Path::new(rel_path)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if !lower_name.ends_with(".key") {
+        return false;
+    }
+    if lower_name.contains(".sops.") || lower_name.contains(".enc.") || lower_name.contains(".age.") {
+        return false;
+    }
+    lower_name.contains("aspen") || lower_name.contains("vault")
+}
+
+fn find_toml_key_line(text: &str, key: &str) -> usize {
+    for (idx, line) in text.lines().enumerate() {
+        let trimmed = line.trim_start();
+        if trimmed.starts_with('#') {
+            continue;
+        }
+        if let Some(rest) = trimmed.strip_prefix(key) {
+            let after = rest.trim_start();
+            if after.starts_with('=') {
+                return idx + 1;
+            }
+        }
+        let quoted = format!("\"{key}\"");
+        if let Some(rest) = trimmed.strip_prefix(&quoted) {
+            let after = rest.trim_start();
+            if after.starts_with('=') {
+                return idx + 1;
+            }
+        }
+    }
+    1
+}
+
+fn walk_secretspec_value(
+    rel_path: &str,
+    text: &str,
+    value: &toml::Value,
+    violations: &mut Vec<HygieneViolationJson>,
+) {
+    match value {
+        toml::Value::Table(map) => {
+            for (k, v) in map {
+                if (k == "value" || k == "secret") && !matches!(v, toml::Value::Table(_) | toml::Value::Array(_)) {
+                    violations.push(HygieneViolationJson {
+                        rule: "vault-policy".to_owned(),
+                        path: rel_path.to_owned(),
+                        line: find_toml_key_line(text, k),
+                        message: format!(
+                            "hardcoded literal '{k}' field in secretspec.toml (use provider/key references only)"
+                        ),
+                    });
+                } else {
+                    walk_secretspec_value(rel_path, text, v, violations);
+                }
+            }
+        }
+        toml::Value::Array(items) => {
+            for item in items {
+                walk_secretspec_value(rel_path, text, item, violations);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn scan_secretspec_toml(rel_path: &str, text: &str, violations: &mut Vec<HygieneViolationJson>) {
+    match toml::from_str::<toml::Value>(text) {
+        Ok(parsed) => walk_secretspec_value(rel_path, text, &parsed, violations),
+        Err(error) => {
+            let line = error
+                .span()
+                .map(|span| byte_offset_to_line(text, span.start))
+                .unwrap_or(1);
+            violations.push(HygieneViolationJson {
+                rule: "vault-policy".to_owned(),
+                path: rel_path.to_owned(),
+                line,
+                message: format!("invalid secretspec.toml syntax: {}", error.message()),
+            });
+        }
+    }
+}
+
+fn is_nickel_ident_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_' || b == b'-'
+}
+
+fn skip_nickel_ws_and_comments(bytes: &[u8], idx: &mut usize, line: &mut usize) {
+    while *idx < bytes.len() {
+        match bytes[*idx] {
+            b' ' | b'\t' | b'\r' => *idx += 1,
+            b'\n' => {
+                *line += 1;
+                *idx += 1;
+            }
+            b'#' => {
+                while *idx < bytes.len() && bytes[*idx] != b'\n' {
+                    *idx += 1;
+                }
+            }
+            _ => break,
+        }
+    }
+}
+
+fn try_skip_nickel_multiline_string(bytes: &[u8], idx: &mut usize, line: &mut usize) -> bool {
+    if *idx + 2 >= bytes.len() || bytes[*idx] != b'm' || bytes[*idx + 1] != b'%' {
+        return false;
+    }
+    let mut p = *idx + 1;
+    let mut pct_count = 0usize;
+    while p < bytes.len() && bytes[p] == b'%' {
+        pct_count += 1;
+        p += 1;
+    }
+    if p >= bytes.len() || bytes[p] != b'"' {
+        return false;
+    }
+    *idx = p + 1;
+    while *idx < bytes.len() {
+        if bytes[*idx] == b'\n' {
+            *line += 1;
+            *idx += 1;
+            continue;
+        }
+        if bytes[*idx] == b'"' && *idx + pct_count < bytes.len() {
+            let mut all_pct = true;
+            for offset in 1..=pct_count {
+                if bytes[*idx + offset] != b'%' {
+                    all_pct = false;
+                    break;
+                }
+            }
+            if all_pct {
+                *idx += 1 + pct_count;
+                return true;
+            }
+        }
+        *idx += 1;
+    }
+    true
+}
+
+fn skip_nickel_quoted_string(bytes: &[u8], idx: &mut usize, line: &mut usize) -> String {
+    debug_assert_eq!(bytes[*idx], b'"');
+    *idx += 1;
+    let start = *idx;
+    while *idx < bytes.len() {
+        match bytes[*idx] {
+            b'\\' => {
+                *idx += 1;
+                if *idx < bytes.len() {
+                    if bytes[*idx] == b'\n' {
+                        *line += 1;
+                    }
+                    *idx += 1;
+                }
+            }
+            b'"' => {
+                let content = String::from_utf8_lossy(&bytes[start..*idx]).into_owned();
+                *idx += 1;
+                return content;
+            }
+            b'\n' => {
+                *line += 1;
+                *idx += 1;
+            }
+            _ => *idx += 1,
+        }
+    }
+    String::from_utf8_lossy(&bytes[start..*idx]).into_owned()
+}
+
+fn is_field_assignment_ahead(bytes: &[u8], mut idx: usize, mut line: usize) -> bool {
+    skip_nickel_ws_and_comments(bytes, &mut idx, &mut line);
+    if idx < bytes.len() && bytes[idx] == b'|' {
+        idx += 1;
+        let mut depth = 0usize;
+        while idx < bytes.len() {
+            skip_nickel_ws_and_comments(bytes, &mut idx, &mut line);
+            if idx >= bytes.len() {
+                return false;
+            }
+            if try_skip_nickel_multiline_string(bytes, &mut idx, &mut line) {
+                continue;
+            }
+            match bytes[idx] {
+                b'"' => {
+                    let _ = skip_nickel_quoted_string(bytes, &mut idx, &mut line);
+                }
+                b'(' | b'[' | b'{' => {
+                    depth += 1;
+                    idx += 1;
+                }
+                b')' | b']' | b'}' => {
+                    if depth == 0 {
+                        return false;
+                    }
+                    depth -= 1;
+                    idx += 1;
+                }
+                b',' if depth == 0 => return false,
+                b'=' if depth == 0 => {
+                    return bytes.get(idx + 1).copied() != Some(b'=') && bytes.get(idx + 1).copied() != Some(b'>');
+                }
+                _ => idx += 1,
+            }
+        }
+        return false;
+    }
+    bytes.get(idx).copied() == Some(b'=')
+        && bytes.get(idx + 1).copied() != Some(b'=')
+        && bytes.get(idx + 1).copied() != Some(b'>')
+}
+
+fn scan_workflow_secret_env(rel_path: &str, text: &str, violations: &mut Vec<HygieneViolationJson>) {
+    let bytes = text.as_bytes();
+    let mut idx = 0usize;
+    let mut line = 1usize;
+
+    while idx < bytes.len() {
+        skip_nickel_ws_and_comments(bytes, &mut idx, &mut line);
+        if idx >= bytes.len() {
+            break;
+        }
+        if try_skip_nickel_multiline_string(bytes, &mut idx, &mut line) {
+            continue;
+        }
+        if bytes[idx] == b'"' {
+            let _ = skip_nickel_quoted_string(bytes, &mut idx, &mut line);
+            continue;
+        }
+        if bytes[idx].is_ascii_alphabetic() || bytes[idx] == b'_' {
+            let start = idx;
+            while idx < bytes.len() && is_nickel_ident_byte(bytes[idx]) {
+                idx += 1;
+            }
+            let ident = &text[start..idx];
+            if ident == "secret_env" {
+                let mut probe = idx;
+                let mut probe_line = line;
+                skip_nickel_ws_and_comments(bytes, &mut probe, &mut probe_line);
+                if probe < bytes.len() && bytes[probe] == b'=' && bytes.get(probe + 1).copied() != Some(b'=') {
+                    probe += 1;
+                    skip_nickel_ws_and_comments(bytes, &mut probe, &mut probe_line);
+                    if probe < bytes.len() && bytes[probe] == b'[' {
+                        idx = probe + 1;
+                        line = probe_line;
+                        let mut depth = 1usize;
+                        while idx < bytes.len() && depth > 0 {
+                            skip_nickel_ws_and_comments(bytes, &mut idx, &mut line);
+                            if idx >= bytes.len() {
+                                break;
+                            }
+                            if try_skip_nickel_multiline_string(bytes, &mut idx, &mut line) {
+                                continue;
+                            }
+                            match bytes[idx] {
+                                b'[' => {
+                                    depth += 1;
+                                    idx += 1;
+                                }
+                                b']' => {
+                                    depth -= 1;
+                                    idx += 1;
+                                }
+                                b'"' => {
+                                    let key_line = line;
+                                    let content = skip_nickel_quoted_string(bytes, &mut idx, &mut line);
+                                    if (content == "value" || content == "secret")
+                                        && is_field_assignment_ahead(bytes, idx, line)
+                                    {
+                                        violations.push(HygieneViolationJson {
+                                            rule: "vault-policy".to_owned(),
+                                            path: rel_path.to_owned(),
+                                            line: key_line,
+                                            message: format!(
+                                                "hardcoded plaintext '{content}' field in workflow secret_env (use {{ name, provider, key, field }} references only)"
+                                            ),
+                                        });
+                                    }
+                                }
+                                b if b.is_ascii_alphabetic() || b == b'_' => {
+                                    let key_line = line;
+                                    let key_start = idx;
+                                    while idx < bytes.len() && is_nickel_ident_byte(bytes[idx]) {
+                                        idx += 1;
+                                    }
+                                    let field_ident = &text[key_start..idx];
+                                    if (field_ident == "value" || field_ident == "secret")
+                                        && is_field_assignment_ahead(bytes, idx, line)
+                                    {
+                                        violations.push(HygieneViolationJson {
+                                            rule: "vault-policy".to_owned(),
+                                            path: rel_path.to_owned(),
+                                            line: key_line,
+                                            message: format!(
+                                                "hardcoded plaintext '{field_ident}' field in workflow secret_env (use {{ name, provider, key, field }} references only)"
+                                            ),
+                                        });
+                                    }
+                                }
+                                _ => idx += 1,
+                            }
+                        }
+                    }
+                }
+            }
+            continue;
+        }
+        idx += 1;
+    }
+}
+
 fn scan_hygiene_blob(
     rel_path: &str,
     text: &str,
-    host_path_re: Option<&Regex>,
-    pem_re: Option<&Regex>,
-    akia_re: Option<&Regex>,
-    ban_lock_ssh: bool,
-    custom_regexes: &[(String, Regex)],
+    rules: &HygieneCompiledRules,
     violations: &mut Vec<HygieneViolationJson>,
 ) {
     let is_cargo_lock = rel_path == "Cargo.lock" || rel_path.ends_with("/Cargo.lock");
-    let mut custom_matched_on_line = vec![false; custom_regexes.len()];
+    let is_secretspec = rel_path == "secretspec.toml" || rel_path.ends_with("/secretspec.toml");
+    let is_workflow_ncl =
+        (rel_path.starts_with("workflows/") || rel_path.contains("/workflows/")) && is_nickel_file(rel_path);
+    let mut custom_matched_on_line = vec![false; rules.custom_regexes.len()];
+
+    if rules.check_vault_policy {
+        if is_secretspec {
+            scan_secretspec_toml(rel_path, text, violations);
+        }
+        if is_workflow_ncl {
+            scan_workflow_secret_env(rel_path, text, violations);
+        }
+    }
 
     for (idx, line) in text.lines().enumerate() {
         let line_no = idx + 1;
-        if ban_lock_ssh && is_cargo_lock && (line.contains("ssh://") || line.contains("git@")) {
+        if rules.ban_lock_ssh && is_cargo_lock && (line.contains("ssh://") || line.contains("git@")) {
             violations.push(HygieneViolationJson {
                 rule: "ban-lock-ssh".to_owned(),
                 path: rel_path.to_owned(),
@@ -1776,27 +2278,61 @@ fn scan_hygiene_blob(
                 message: "forbidden ssh:// or git@ dependency URL in Cargo.lock".to_owned(),
             });
         }
-        if let Some(re) = pem_re
-            && re.is_match(line)
-        {
-            violations.push(HygieneViolationJson {
-                rule: "ban-secrets".to_owned(),
-                path: rel_path.to_owned(),
-                line: line_no,
-                message: "forbidden PEM private-key marker".to_owned(),
-            });
+        for (message, re) in &rules.secret_rules {
+            if re.is_match(line) {
+                violations.push(HygieneViolationJson {
+                    rule: "ban-secrets".to_owned(),
+                    path: rel_path.to_owned(),
+                    line: line_no,
+                    message: (*message).to_owned(),
+                });
+            }
         }
-        if let Some(re) = akia_re
-            && re.is_match(line)
-        {
-            violations.push(HygieneViolationJson {
-                rule: "ban-secrets".to_owned(),
-                path: rel_path.to_owned(),
-                line: line_no,
-                message: "forbidden AWS AKIA access key marker".to_owned(),
-            });
+        if rules.check_vault_policy {
+            if let Some(re) = &rules.vault_age_re
+                && re.is_match(line)
+            {
+                violations.push(HygieneViolationJson {
+                    rule: "vault-policy".to_owned(),
+                    path: rel_path.to_owned(),
+                    line: line_no,
+                    message: "unencrypted SOPS/Age private key material must not be committed".to_owned(),
+                });
+            }
+            if let Some(re) = &rules.vault_pgp_re
+                && re.is_match(line)
+            {
+                violations.push(HygieneViolationJson {
+                    rule: "vault-policy".to_owned(),
+                    path: rel_path.to_owned(),
+                    line: line_no,
+                    message: "unencrypted PGP private key block must not be committed".to_owned(),
+                });
+            }
+            if let Some(re) = &rules.vault_aspen_marker_re
+                && re.is_match(line)
+            {
+                violations.push(HygieneViolationJson {
+                    rule: "vault-policy".to_owned(),
+                    path: rel_path.to_owned(),
+                    line: line_no,
+                    message: "unencrypted Aspen Vault private key material must not be committed".to_owned(),
+                });
+            }
+            if let Some(re) = &rules.vault_aspen_assign_re
+                && let Some(caps) = re.captures(line)
+                && let Some(raw_val) = caps.get(1)
+                && !is_placeholder_secret_value(raw_val.as_str())
+            {
+                violations.push(HygieneViolationJson {
+                    rule: "vault-policy".to_owned(),
+                    path: rel_path.to_owned(),
+                    line: line_no,
+                    message: "non-placeholder ASPEN_VAULT_MASTER_KEY assignment must not be committed".to_owned(),
+                });
+            }
         }
-        if let Some(re) = host_path_re
+        if let Some(re) = &rules.host_path_re
             && re.is_match(line)
         {
             violations.push(HygieneViolationJson {
@@ -1806,7 +2342,7 @@ fn scan_hygiene_blob(
                 message: "forbidden host user-directory absolute path literal".to_owned(),
             });
         }
-        for (rule_idx, (label, re)) in custom_regexes.iter().enumerate() {
+        for (rule_idx, (label, re)) in rules.custom_regexes.iter().enumerate() {
             if re.is_match(line) {
                 custom_matched_on_line[rule_idx] = true;
                 violations.push(HygieneViolationJson {
@@ -1819,7 +2355,7 @@ fn scan_hygiene_blob(
         }
     }
 
-    for (rule_idx, (label, re)) in custom_regexes.iter().enumerate() {
+    for (rule_idx, (label, re)) in rules.custom_regexes.iter().enumerate() {
         if !custom_matched_on_line[rule_idx] && re.is_match(text) {
             violations.push(HygieneViolationJson {
                 rule: format!("ban-regex:{label}"),
@@ -1985,21 +2521,59 @@ fn run_hygiene(
     } else {
         None
     };
-    let pem_re = if args.ban_secrets {
-        Some(compile_hygiene_regex(
-            "ban-secrets:pem",
-            concat!("-----BEGIN [A-Z0-9 ]*", "PRIVATE KEY-----"),
-        )?)
+    let mut secret_rules = Vec::new();
+    if args.ban_secrets {
+        secret_rules.push((
+            "forbidden PEM/PGP private-key marker",
+            compile_hygiene_regex(
+                "ban-secrets:pem",
+                concat!("-----BEGIN [A-Z0-9 ]*", "PRIVATE KEY(?: BLOCK)?-----"),
+            )?,
+        ));
+        secret_rules.push((
+            "forbidden AWS access key marker",
+            compile_hygiene_regex(
+                "ban-secrets:aws",
+                concat!("(?:^|[^A-Za-z0-9])", "(?:AK", "IA|AS", "IA)[0-9A-Z]{16}(?:[^A-Za-z0-9]|$)"),
+            )?,
+        ));
+        secret_rules.push((
+            "forbidden Slack token marker",
+            compile_hygiene_regex(
+                "ban-secrets:slack",
+                concat!("(?:^|[^A-Za-z0-9])", "xox", "[baprs]-[A-Za-z0-9-]{10,}"),
+            )?,
+        ));
+        secret_rules.push((
+            "forbidden Age private key marker",
+            compile_hygiene_regex(
+                "ban-secrets:age",
+                concat!("AGE-SECRET-", "KEY-1[0-9A-Z]{40,}"),
+            )?,
+        ));
+    }
+
+    let (vault_age_re, vault_pgp_re, vault_aspen_assign_re, vault_aspen_marker_re) = if args.check_vault_policy {
+        (
+            Some(compile_hygiene_regex(
+                "vault-policy:age",
+                concat!("AGE-SECRET-", "KEY-1[0-9A-Z]{40,}"),
+            )?),
+            Some(compile_hygiene_regex(
+                "vault-policy:pgp",
+                concat!("-----BEGIN PGP ", "PRIVATE KEY BLOCK-----"),
+            )?),
+            Some(compile_hygiene_regex(
+                "vault-policy:aspen-assign",
+                concat!("(?i)\\bASPEN_VAULT_", "MASTER_KEY\\b\\s*[:=]\\s*([^\\r\\n]+)"),
+            )?),
+            Some(compile_hygiene_regex(
+                "vault-policy:aspen-marker",
+                concat!("(?:-----BEGIN ASPEN ", "VAULT KEY-----|ASPEN-VAULT-", "KEY-1[0-9A-Z]{20,})"),
+            )?),
+        )
     } else {
-        None
-    };
-    let akia_re = if args.ban_secrets {
-        Some(compile_hygiene_regex(
-            "ban-secrets:akia",
-            concat!("(?:^|[^A-Za-z0-9])", "AKIA", "[0-9A-Z]{16}(?:[^A-Za-z0-9]|$)"),
-        )?)
-    } else {
-        None
+        (None, None, None, None)
     };
 
     let mut custom_regexes = Vec::with_capacity(args.ban_regex.len());
@@ -2011,14 +2585,37 @@ fn run_hygiene(
         custom_regexes.push((label.to_owned(), compile_hygiene_regex(label, pattern)?));
     }
 
+    let compiled_rules = HygieneCompiledRules {
+        host_path_re,
+        secret_rules,
+        vault_age_re,
+        vault_pgp_re,
+        vault_aspen_assign_re,
+        vault_aspen_marker_re,
+        ban_lock_ssh: args.ban_lock_ssh,
+        check_vault_policy: args.check_vault_policy,
+        custom_regexes,
+    };
+
     let mut violations = Vec::new();
-    let needs_blob_scan =
-        args.ban_host_paths || args.ban_lock_ssh || args.ban_secrets || !custom_regexes.is_empty();
+    let needs_blob_scan = args.ban_host_paths
+        || args.ban_lock_ssh
+        || args.ban_secrets
+        || args.check_vault_policy
+        || !compiled_rules.custom_regexes.is_empty();
 
     if needs_blob_scan {
         for rel in &staged_files {
             if is_excluded_path(rel, &args.exclude_paths) {
                 continue;
+            }
+            if compiled_rules.check_vault_policy && is_plaintext_vault_keyfile_path(rel) {
+                violations.push(HygieneViolationJson {
+                    rule: "vault-policy".to_owned(),
+                    path: rel.clone(),
+                    line: 1,
+                    message: "unencrypted Aspen Vault keyfile must not be committed".to_owned(),
+                });
             }
             let bytes = read_staged_blob_bytes(&repo_root, rel)?;
             if bytes.contains(&0) {
@@ -2027,16 +2624,7 @@ fn run_hygiene(
             let Ok(text) = std::str::from_utf8(&bytes) else {
                 continue;
             };
-            scan_hygiene_blob(
-                rel,
-                text,
-                host_path_re.as_ref(),
-                pem_re.as_ref(),
-                akia_re.as_ref(),
-                args.ban_lock_ssh,
-                &custom_regexes,
-                &mut violations,
-            );
+            scan_hygiene_blob(rel, text, &compiled_rules, &mut violations);
         }
     }
 
@@ -2184,6 +2772,7 @@ fn run_verify_receipt(
     args: &PreCommitVerifyReceiptArgs,
     fallback_repo: Option<&Path>,
     fallback_cache_dir: Option<&Path>,
+    fallback_workflow: Option<&Path>,
     parent_json: bool,
 ) -> Result<bool, String> {
     let as_json = args.json || parent_json;
@@ -2325,7 +2914,7 @@ fn run_verify_receipt(
         );
     }
 
-    let expected_target = classify_workflow_target(&repo_root, args.workflow.as_deref());
+    let expected_target = classify_workflow_target(&repo_root, args.workflow.as_deref().or(fallback_workflow));
     let expected_workflow_path = expected_target.display_path();
     let receipt_workflow_path = receipt.workflow_path.trim().trim_start_matches("./");
     if receipt_workflow_path != expected_workflow_path {
@@ -2405,6 +2994,154 @@ fn run_verify_receipt(
     };
     emit_verify_receipt_report(as_json, &report)?;
     Ok(true)
+}
+
+fn normalize_repo_rel_path(raw: &str, flag_name: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(format!("invalid {flag_name} '{raw}': path must not be empty"));
+    }
+    let path = Path::new(trimmed);
+    if path.is_absolute() {
+        return Err(format!("invalid {flag_name} '{raw}': expected repo-relative path"));
+    }
+    let mut parts = Vec::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::Normal(seg) => {
+                let s = seg
+                    .to_str()
+                    .ok_or_else(|| format!("invalid {flag_name} '{raw}': non-UTF-8 path component"))?;
+                parts.push(s);
+            }
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err(format!(
+                    "invalid {flag_name} '{raw}': path must stay inside repository root"
+                ));
+            }
+        }
+    }
+    if parts.is_empty() {
+        return Err(format!("invalid {flag_name} '{raw}': path must not be empty"));
+    }
+    Ok(parts.join("/"))
+}
+
+fn run_nickel_check(
+    args: &PreCommitNickelCheckArgs,
+    fallback_repo: Option<&Path>,
+    parent_json: bool,
+) -> Result<bool, String> {
+    let started = Instant::now();
+    let as_json = args.json || parent_json;
+    if args.typecheck.is_empty() && args.eval.is_empty() {
+        return Err("nickel-check requires at least one --typecheck <REL_PATH> or --eval <REL_PATH>".to_owned());
+    }
+    let repo_root = resolve_repo_root(args.repo.as_deref().or(fallback_repo))?;
+
+    let mut typecheck_paths = Vec::with_capacity(args.typecheck.len());
+    for raw in &args.typecheck {
+        typecheck_paths.push(normalize_repo_rel_path(raw, "--typecheck")?);
+    }
+    let mut eval_paths = Vec::with_capacity(args.eval.len());
+    for raw in &args.eval {
+        eval_paths.push(normalize_repo_rel_path(raw, "--eval")?);
+    }
+
+    let mut patterns: BTreeSet<String> = BTreeSet::new();
+    patterns.insert("*.ncl".to_owned());
+    for rel in typecheck_paths.iter().chain(eval_paths.iter()) {
+        patterns.insert(rel.clone());
+    }
+    for raw_asset in &args.include_assets {
+        let cleaned = raw_asset.trim().trim_start_matches("./");
+        if cleaned.is_empty() {
+            continue;
+        }
+        if Path::new(cleaned).is_absolute() || cleaned.split('/').any(|seg| seg == "..") {
+            return Err(format!(
+                "invalid --include-asset '{raw_asset}': pattern must stay inside repository root"
+            ));
+        }
+        patterns.insert(cleaned.to_owned());
+    }
+    let pattern_refs: Vec<&str> = patterns.iter().map(String::as_str).collect();
+    let snapshot = materialize_patterns_with_env(&repo_root, None, &pattern_refs)?;
+
+    let mut results = Vec::with_capacity(typecheck_paths.len() + eval_paths.len());
+    let mut failed = 0usize;
+
+    for rel in &typecheck_paths {
+        let item_started = Instant::now();
+        let target = snapshot.path().join(rel);
+        let outcome = if !target.is_file() {
+            Err(format!("staged file not found in git index: {rel}"))
+        } else {
+            crate::nickel::typecheck_file(&target, Some(snapshot.path()))
+        };
+        let (passed, error) = match outcome {
+            Ok(()) => (true, None),
+            Err(err) => {
+                failed += 1;
+                eprintln!("lattice pre-commit nickel-check [FAIL] {rel} (typecheck): {err}");
+                (false, Some(err))
+            }
+        };
+        results.push(NickelCheckItemJson {
+            mode: "typecheck",
+            path: rel.clone(),
+            passed,
+            error,
+            elapsed_ms: elapsed_millis(item_started),
+        });
+    }
+
+    for rel in &eval_paths {
+        let item_started = Instant::now();
+        let target = snapshot.path().join(rel);
+        let outcome = if !target.is_file() {
+            Err(format!("staged file not found in git index: {rel}"))
+        } else {
+            crate::nickel::eval_file_full(&target, Some(snapshot.path()))
+        };
+        let (passed, error) = match outcome {
+            Ok(()) => (true, None),
+            Err(err) => {
+                failed += 1;
+                eprintln!("lattice pre-commit nickel-check [FAIL] {rel} (eval): {err}");
+                (false, Some(err))
+            }
+        };
+        results.push(NickelCheckItemJson {
+            mode: "eval",
+            path: rel.clone(),
+            passed,
+            error,
+            elapsed_ms: elapsed_millis(item_started),
+        });
+    }
+
+    let elapsed_ms = elapsed_millis(started);
+    let checked = results.len();
+    let passed = failed == 0;
+    if as_json {
+        let report = PreCommitNickelCheckReport {
+            schema: PRE_COMMIT_NICKEL_CHECK_SCHEMA,
+            status: if passed { "pass" } else { "fail" },
+            checked,
+            failed,
+            elapsed_ms,
+            results,
+        };
+        let text = serde_json::to_string_pretty(&report)
+            .map_err(|error| format!("failed to serialize nickel-check JSON: {error}"))?;
+        println!("{text}");
+    } else if passed {
+        println!("lattice pre-commit nickel-check: PASS ({checked} file(s) checked in {elapsed_ms}ms)");
+    }
+
+    Ok(passed)
 }
 
 fn emit_report(as_json: bool, report: &PreCommitReport) -> Result<(), String> {
@@ -2961,9 +3698,10 @@ impl Drop for StagedSnapshotDir {
 
 const INDEX_MATERIALIZE_PATTERNS: &[&str] = &["*.ncl", "*.md", "*.json", "*.toml", "*.yaml", "*.yml"];
 
-fn materialize_index_with_env(
+fn materialize_patterns_with_env(
     repo_root: &Path,
     git_index_file: Option<&Path>,
+    patterns: &[&str],
 ) -> Result<StagedSnapshotDir, String> {
     use std::io::Write as _;
     use std::process::Stdio;
@@ -2974,7 +3712,7 @@ fn materialize_index_with_env(
         .arg("-C")
         .arg(repo_root)
         .args(["ls-files", "-z", "--"])
-        .args(INDEX_MATERIALIZE_PATTERNS);
+        .args(patterns);
     if let Some(idx) = git_index_file {
         list_cmd.env("GIT_INDEX_FILE", idx);
     }
@@ -3026,6 +3764,13 @@ fn materialize_index_with_env(
         ));
     }
     Ok(tmp)
+}
+
+fn materialize_index_with_env(
+    repo_root: &Path,
+    git_index_file: Option<&Path>,
+) -> Result<StagedSnapshotDir, String> {
+    materialize_patterns_with_env(repo_root, git_index_file, INDEX_MATERIALIZE_PATTERNS)
 }
 
 fn materialize_staged_nickel_index(repo_root: &Path) -> Result<StagedSnapshotDir, String> {
@@ -3178,17 +3923,127 @@ fi
 
     #[test]
     fn scrub_secret_markers_redacts_pem_akia_and_gh_tokens() {
-        let pem = concat!("-----BEGIN RSA ", "PRIVATE KEY-----\nSECRET\n-----END RSA ", "PRIVATE KEY-----");
-        let akia = concat!("AKIA", "0123456789ABCDEF");
+        let pem = concat!(
+            "-----BEGIN RSA ",
+            "PRIVATE KEY-----\nSECRET\n-----END RSA ",
+            "PRIVATE KEY-----"
+        );
+        let akia = concat!("AK", "IA0123456789ABCDEF");
         let ghp = concat!("ghp_", "abcdefghijklmnopqrstuvwxyz123456");
         let raw = format!("err: {pem} and {akia} and {ghp}");
         let scrubbed = scrub_secret_markers(&raw);
         assert!(!scrubbed.contains("PRIVATE KEY"), "{scrubbed}");
-        assert!(!scrubbed.contains("AKIA"), "{scrubbed}");
+        assert!(!scrubbed.contains(concat!("AK", "IA")), "{scrubbed}");
         assert!(!scrubbed.contains("ghp_"), "{scrubbed}");
         assert!(scrubbed.contains("[REDACTED_PRIVATE_KEY]"), "{scrubbed}");
         assert!(scrubbed.contains("[REDACTED_AWS_KEY]"), "{scrubbed}");
         assert!(scrubbed.contains("[REDACTED_GH_TOKEN]"), "{scrubbed}");
+    }
+
+    #[test]
+    fn scrub_secret_markers_redacts_truncated_pem_slack_bearer_sts_api_age_and_url_creds() {
+        let trunc_pem = concat!(
+            "-----BEGIN OPENSSH ",
+            "PRIVATE KEY-----\nb3BlbnNzaC1rZXktdjEAAAAABG5vbmU=\nSECOND_BASE64_LINE\n\nsafe-after-blank"
+        );
+        let trunc_eof = concat!("-----BEGIN PGP ", "PRIVATE KEY BLOCK-----\nlQOYBF1234567890");
+        let asia = concat!("AS", "IA0123456789ABCDEF");
+        let slack = concat!("xox", "b-1234567890-abcdef123456");
+        let bearer = "bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.payload";
+        let api_ant = concat!("sk", "-ant-api03-abcdefghijklmnopqrstuvwx");
+        let api_proj = concat!("sk", "-proj-0123456789abcdefghijklmno");
+        let age = concat!(
+            "AGE-SECRET-",
+            "KEY-1QQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQ"
+        );
+        let url = "https://alice:super_secret_pw@registry.example.com/pkg";
+
+        let raw = format!(
+            "{trunc_pem}\n{asia}\n{slack}\n{bearer}\n{api_ant}\n{api_proj}\n{age}\n{url}\n{trunc_eof}"
+        );
+        let scrubbed = scrub_secret_markers(&raw);
+        assert!(!scrubbed.contains("b3BlbnNzaC1rZXktdjE"), "truncated PEM base64 leaked: {scrubbed}");
+        assert!(!scrubbed.contains("SECOND_BASE64_LINE"), "truncated PEM body leaked: {scrubbed}");
+        assert!(scrubbed.contains("safe-after-blank"), "text after blank line should survive: {scrubbed}");
+        assert!(!scrubbed.contains("lQOYBF1234567890"), "truncated PGP body leaked: {scrubbed}");
+        assert!(!scrubbed.contains(concat!("AS", "IA")), "AWS STS leaked: {scrubbed}");
+        assert!(!scrubbed.contains(concat!("xox", "b-")), "Slack token leaked: {scrubbed}");
+        assert!(!scrubbed.contains("eyJhbGci"), "Bearer token leaked: {scrubbed}");
+        assert!(!scrubbed.contains("api03-abcd"), "Anthropic API key leaked: {scrubbed}");
+        assert!(!scrubbed.contains("0123456789abcdef"), "Project API key leaked: {scrubbed}");
+        assert!(!scrubbed.contains(concat!("AGE-SECRET-", "KEY-1")), "Age key leaked: {scrubbed}");
+        assert!(!scrubbed.contains("super_secret_pw"), "URL credentials leaked: {scrubbed}");
+        assert!(scrubbed.contains("://[REDACTED_CREDENTIALS]@registry.example.com"), "{scrubbed}");
+        assert!(scrubbed.contains("Bearer [REDACTED_TOKEN]"), "{scrubbed}");
+        assert!(scrubbed.contains("[REDACTED_SLACK_TOKEN]"), "{scrubbed}");
+        assert!(scrubbed.contains("[REDACTED_AGE_KEY]"), "{scrubbed}");
+        assert!(scrubbed.contains("[REDACTED_API_KEY]"), "{scrubbed}");
+    }
+
+    #[test]
+    fn vault_policy_helpers_validate_placeholders_secretspec_and_workflow_secret_env() {
+        assert!(is_placeholder_secret_value("$ASPEN_VAULT_MASTER_KEY"));
+        assert!(is_placeholder_secret_value("\"<REDACTED>\""));
+        assert!(is_placeholder_secret_value("changeme"));
+        assert!(is_placeholder_secret_value("\"\""));
+        assert!(!is_placeholder_secret_value("aspen-live-master-9f8e7d6c5b4a"));
+
+        assert!(is_plaintext_vault_keyfile_path("keys/aspen-vault.key"));
+        assert!(!is_plaintext_vault_keyfile_path("keys/aspen-vault.sops.key"));
+        assert!(!is_plaintext_vault_keyfile_path("keys/tls.pub"));
+
+        let mut ok_spec = Vec::new();
+        scan_secretspec_toml(
+            "secretspec.toml",
+            "[project]\nname = \"demo\"\n[secrets.API_KEY]\nprovider = \"sops\"\nkey = \"prod/api\"\n",
+            &mut ok_spec,
+        );
+        assert!(ok_spec.is_empty(), "valid secretspec should pass: {ok_spec:?}");
+
+        let mut bad_spec = Vec::new();
+        scan_secretspec_toml(
+            "secretspec.toml",
+            "[secrets.API_KEY]\nvalue = \"hardcoded-plaintext\"\n",
+            &mut bad_spec,
+        );
+        assert_eq!(bad_spec.len(), 1, "{bad_spec:?}");
+        assert_eq!(bad_spec[0].rule, "vault-policy");
+
+        let mut bad_toml = Vec::new();
+        scan_secretspec_toml("secretspec.toml", "[broken\n", &mut bad_toml);
+        assert_eq!(bad_toml.len(), 1, "{bad_toml:?}");
+        assert_eq!(bad_toml[0].rule, "vault-policy");
+
+        let mut ok_wf = Vec::new();
+        scan_workflow_secret_env(
+            "workflows/demo.ncl",
+            r#"
+            {
+              env = [ { key = "FOO", value = "ok-non-secret" } ],
+              # secret_env = [ { value = "commented" } ]
+              secret_env = [
+                { name = "TOKEN", provider = "sops", key = "prod", field = ["value"] },
+              ],
+            }
+            "#,
+            &mut ok_wf,
+        );
+        assert!(ok_wf.is_empty(), "valid workflow secret_env must pass: {ok_wf:?}");
+
+        let mut bad_wf = Vec::new();
+        scan_workflow_secret_env(
+            "workflows/demo.ncl",
+            r#"
+            {
+              secret_env = [
+                { name = "TOKEN", provider = "sops", key = "prod", field = ["token"], value = "plaintext-leak" },
+              ],
+            }
+            "#,
+            &mut bad_wf,
+        );
+        assert_eq!(bad_wf.len(), 1, "{bad_wf:?}");
+        assert_eq!(bad_wf[0].rule, "vault-policy");
     }
 
     #[test]
