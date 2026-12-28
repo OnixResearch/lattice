@@ -338,6 +338,12 @@ fn is_pre_commit_worktree_path_env(key: &str) -> bool {
             | "GIT_WORK_TREE"
             | "CARGO_TARGET_DIR"
             | "PATH"
+            | "RUSTC_WRAPPER"
+            | "KILN_MANTLE_RUST_CACHE_SOCKET"
+            | "KILN_MANTLE_STORE"
+            | "KILN_MANTLE_STATE"
+            | "KILN_MANTLE_STORE_PREFIX"
+            | "MANTLE_RUST_CACHE_POLICY"
     )
 }
 
@@ -1427,6 +1433,21 @@ pub type InProcessShellHook = std::sync::Arc<
         + Sync,
 >;
 
+/// Runtime cwd/env overrides returned by an optional [`PreSpawnShellHook`].
+#[derive(Debug, Clone)]
+pub struct ShellSpawnContext {
+    pub cwd: Option<String>,
+    pub env: HashMap<String, String>,
+}
+
+/// Optional pre-spawn hook invoked ONLY on a cache miss right before spawning an external shell
+/// subprocess (never for skipped nodes, cache hits, or in-process built-in commands).
+pub type PreSpawnShellHook = std::sync::Arc<
+    dyn Fn(Option<&str>, &HashMap<String, String>) -> Result<Option<ShellSpawnContext>, String>
+        + Send
+        + Sync,
+>;
+
 /// Optional secondary node-result cache lookup consulted after the in-memory/local cache
 /// (used by `lattice pre-commit` shared cross-worktree CAS).
 pub type NodeCacheFallback = std::sync::Arc<
@@ -1453,6 +1474,7 @@ pub struct Executor {
     typed_policy: Option<crate::workflow::decision::Runtime>,
     policy_decisions: parking_lot::Mutex<Vec<crate::workflow::decision::ledger::NodeRecord>>,
     in_process_shell_hook: Option<InProcessShellHook>,
+    pre_spawn_shell_hook: Option<PreSpawnShellHook>,
     cache_fallback: Option<NodeCacheFallback>,
     failed_shell_outputs: parking_lot::Mutex<HashMap<crate::engine::workflow::NodeId, (String, String)>>,
 }
@@ -1498,6 +1520,7 @@ impl Executor {
             typed_policy: None,
             policy_decisions: parking_lot::Mutex::new(Vec::new()),
             in_process_shell_hook: None,
+            pre_spawn_shell_hook: None,
             cache_fallback: None,
             failed_shell_outputs: parking_lot::Mutex::new(HashMap::new()),
         }
@@ -1632,6 +1655,14 @@ impl Executor {
     #[must_use]
     pub fn with_in_process_shell_hook(mut self, hook: InProcessShellHook) -> Self {
         self.in_process_shell_hook = Some(hook);
+        self
+    }
+
+    /// Installs an optional pre-spawn hook invoked ONLY on a cache miss right before spawning
+    /// an external shell subprocess (used for lazy on-demand shadow worktree sync).
+    #[must_use]
+    pub fn with_pre_spawn_shell_hook(mut self, hook: PreSpawnShellHook) -> Self {
+        self.pre_spawn_shell_hook = Some(hook);
         self
     }
 
@@ -1995,6 +2026,32 @@ impl Executor {
                     }
                     in_proc
                 } else {
+                    let mut spawn_cwd_override = None;
+                    let mut spawn_env_override = None;
+                    if let Some(hook) = self.pre_spawn_shell_hook.as_ref().map(std::sync::Arc::clone) {
+                        if self.cancellation_requested() {
+                            self.cancellation_observed
+                                .store(true, std::sync::atomic::Ordering::Release);
+                            return Err("shell command cancelled".to_owned());
+                        }
+                        let cwd_arg = resolved_cwd_value.clone();
+                        let env_arg = resolved_env.clone();
+                        let hook_res =
+                            tokio::task::spawn_blocking(move || hook(cwd_arg.as_deref(), &env_arg))
+                                .await
+                                .map_err(|_| PROCESS_TASK_FAILURE_DIAGNOSTIC.to_owned())??;
+                        if let Some(ctx) = hook_res {
+                            spawn_cwd_override = Some(ctx.cwd);
+                            spawn_env_override = Some(ctx.env);
+                        }
+                    }
+                    let effective_cwd = spawn_cwd_override.as_ref().unwrap_or(&resolved_cwd_value);
+                    let effective_env = spawn_env_override.as_ref().unwrap_or(&resolved_env);
+                    let shell_input = ShellExecutionInput {
+                        cwd: effective_cwd,
+                        environment: effective_env,
+                        ..shell_input
+                    };
                     match effect {
                         EffectExecution::Exact { binding, dispatch } => {
                             let request = shell_process_recipe(
@@ -2067,7 +2124,7 @@ impl Executor {
                             .map_err(|error| error.to_string())?;
                             sensitive_fragments.extend(std::mem::take(&mut secrets.secret_values));
                             let merged_env = credentials::ResolvedSecretEnv {
-                                env: merged_shell_env(&resolved_env, &secrets.env),
+                                env: merged_shell_env(effective_env, &secrets.env),
                                 secret_values: Vec::new(),
                             };
                             execute_shell(

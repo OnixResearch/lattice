@@ -3256,3 +3256,250 @@ let cfg = import "config.json" in
     let _ = daemon.kill();
     let _ = daemon.wait();
 }
+
+#[test]
+fn pre_commit_lazy_shadow_worktree_skips_sync_when_skipped_or_cached_and_syncs_on_miss() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let repo = temp.path();
+    fs::create_dir_all(repo.join("workflows")).unwrap();
+    fs::create_dir_all(repo.join("src")).unwrap();
+    fs::create_dir_all(repo.join("docs")).unwrap();
+    git(repo, &["init", "-q"]);
+
+    let routed_shadow_wf = r#"{
+  meta = {
+    name = "lazy-shadow-test",
+    description = "Verify LATTICE_STAGED_WORKTREE=1 syncs lazily only on actual cache-miss execution",
+    created = "2026-12-28T00:00:00Z",
+    modified = "2026-12-28T00:00:00Z",
+  },
+  nodes = [
+    {
+      id = 1,
+      label = "classify",
+      x = 0,
+      y = 0,
+      input_ports = [],
+      output_ports = [
+        { id = 11, label = "stdout", type_tag = "string" },
+        { id = 12, label = "stderr", type_tag = "string" },
+        { id = 13, label = "exit", type_tag = "exitcode" },
+      ],
+    },
+    {
+      id = 2,
+      label = "route-rs",
+      x = 200,
+      y = 0,
+      input_ports = [{ id = 20, label = "input", type_tag = "string" }],
+      output_ports = [
+        { id = 21, label = "run", type_tag = "string" },
+        { id = 22, label = "skip", type_tag = "string" },
+      ],
+    },
+    {
+      id = 3,
+      label = "shadow-rs-check",
+      x = 400,
+      y = 0,
+      input_ports = [{ id = 30, label = "trigger", type_tag = "string" }],
+      output_ports = [
+        { id = 31, label = "stdout", type_tag = "string" },
+        { id = 32, label = "stderr", type_tag = "string" },
+        { id = 33, label = "exit", type_tag = "exitcode" },
+      ],
+    },
+    {
+      id = 4,
+      label = "join-all",
+      x = 600,
+      y = 0,
+      input_ports = [
+        { id = 40, label = "rs", type_tag = "string" },
+        { id = 41, label = "skip", type_tag = "string" },
+      ],
+      output_ports = [{ id = 42, label = "output", type_tag = "any" }],
+    },
+  ],
+  edges = [
+    { source = 11, target = 20 },
+    { source = 21, target = 30 },
+    { source = 31, target = 40 },
+    { source = 22, target = 41 },
+  ],
+  configs = [
+    {
+      node_id = 1,
+      kind = "shell",
+      command = "lattice pre-commit classify --rule rs=src/ --json",
+      cwd = [],
+      env = [],
+      secret_env = [],
+      http_method = "",
+      url = "",
+      headers = [],
+      body = [],
+      file_operation = "",
+      file_path = "",
+      file_content = [],
+      overwrite = false,
+      allowed_roots = [],
+      timeout_secs = 30,
+      pipe_stdin = false,
+    },
+    {
+      node_id = 2,
+      kind = "condition",
+      command = "",
+      cwd = [],
+      env = [],
+      secret_env = [],
+      http_method = "",
+      url = "",
+      headers = [],
+      body = [],
+      file_operation = "",
+      file_path = "",
+      file_content = [],
+      overwrite = false,
+      allowed_roots = [],
+      timeout_secs = 0,
+      pipe_stdin = false,
+      condition_branches = [
+        { label = "run", predicate = "json_eq:/has_rs=true" },
+        { label = "skip", predicate = "json_eq:/has_rs=false" },
+      ],
+    },
+    {
+      node_id = 3,
+      kind = "shell",
+      command = "test -n \"$LATTICE_SHADOW_WORKTREE_DIR\" && grep -q 'pub fn clean_staged' src/lib.rs && ! grep -q 'BROKEN_WIP' src/lib.rs && echo shadow-ok",
+      cwd = [],
+      env = [
+        { key = "LATTICE_STAGED_WORKTREE", value = "1" },
+        { key = "LATTICE_CACHE_SCOPE", value = "src" },
+      ],
+      secret_env = [],
+      http_method = "",
+      url = "",
+      headers = [],
+      body = [],
+      file_operation = "",
+      file_path = "",
+      file_content = [],
+      overwrite = false,
+      allowed_roots = [],
+      timeout_secs = 30,
+      pipe_stdin = false,
+    },
+    {
+      node_id = 4,
+      kind = "merge",
+      command = "",
+      cwd = [],
+      env = [],
+      secret_env = [],
+      http_method = "",
+      url = "",
+      headers = [],
+      body = [],
+      file_operation = "",
+      file_path = "",
+      file_content = [],
+      overwrite = false,
+      allowed_roots = [],
+      timeout_secs = 0,
+      pipe_stdin = false,
+      merge_policy = "settled",
+      merge_required_inputs = [],
+    },
+  ],
+}
+"#;
+
+    fs::write(repo.join("workflows/pre-commit.ncl"), routed_shadow_wf).unwrap();
+    fs::write(repo.join("src/lib.rs"), "pub fn clean_staged() -> u32 { 1 }\n").unwrap();
+    fs::write(repo.join("docs/README.md"), "hello v1\n").unwrap();
+    git(repo, &["add", "workflows/pre-commit.ncl", "src/lib.rs", "docs/README.md"]);
+    git(repo, &["commit", "-q", "-m", "initial"]);
+
+    let shadow_dir = repo.join(".git/lattice-precommit-worktree");
+    let shadow_lock = repo.join(".git/lattice-precommit-worktree.lock");
+
+    // 1. Stage ONLY a docs change -> `shadow-rs-check` is SKIPPED -> shadow worktree MUST NOT be created or synced!
+    fs::write(repo.join("docs/README.md"), "hello v2\n").unwrap();
+    git(repo, &["add", "docs/README.md"]);
+    let skipped_run = lattice_cmd()
+        .args(["pre-commit", "--repo"])
+        .arg(repo)
+        .args(["--no-shared-cas", "--json"])
+        .output()
+        .expect("skipped shadow run");
+    assert!(
+        skipped_run.status.success(),
+        "docs-only run failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&skipped_run.stdout),
+        String::from_utf8_lossy(&skipped_run.stderr),
+    );
+    let skipped_json: serde_json::Value = serde_json::from_slice(&skipped_run.stdout).unwrap();
+    assert_eq!(skipped_json["workflow_run"]["nodes_skipped"], 1);
+    assert!(
+        !shadow_dir.exists(),
+        "skipped LATTICE_STAGED_WORKTREE=1 node must NEVER create {}",
+        shadow_dir.display()
+    );
+    assert!(
+        !shadow_lock.exists(),
+        "skipped LATTICE_STAGED_WORKTREE=1 node must NEVER touch {}",
+        shadow_lock.display()
+    );
+
+    // 2. Stage a Rust change AND pollute unstaged working tree with BROKEN_WIP -> cache miss MUST lazily sync & isolate!
+    fs::write(repo.join("src/lib.rs"), "pub fn clean_staged() -> u32 { 2 }\n").unwrap();
+    git(repo, &["add", "src/lib.rs"]);
+    fs::write(repo.join("src/lib.rs"), "BROKEN_WIP [[[\n").unwrap();
+
+    let miss_run = lattice_cmd()
+        .args(["pre-commit", "--repo"])
+        .arg(repo)
+        .args(["--no-shared-cas", "--json"])
+        .output()
+        .expect("cache-miss shadow run");
+    assert!(
+        miss_run.status.success(),
+        "cache-miss shadow run must isolate from BROKEN_WIP: stdout={} stderr={}",
+        String::from_utf8_lossy(&miss_run.stdout),
+        String::from_utf8_lossy(&miss_run.stderr),
+    );
+    let miss_json: serde_json::Value = serde_json::from_slice(&miss_run.stdout).unwrap();
+    assert_eq!(miss_json["workflow_run"]["cache_hits"], 0);
+    assert!(
+        shadow_dir.is_dir(),
+        "cache-miss LATTICE_STAGED_WORKTREE=1 node must lazily materialize shadow worktree"
+    );
+
+    // 3. Delete the shadow directory and re-run on the SAME staged tree -> cache HIT must NOT recreate shadow dir!
+    fs::remove_dir_all(&shadow_dir).unwrap();
+    let _ = fs::remove_file(&shadow_lock);
+    let hit_run = lattice_cmd()
+        .args(["pre-commit", "--repo"])
+        .arg(repo)
+        .args(["--no-shared-cas", "--json"])
+        .output()
+        .expect("cache-hit shadow run");
+    assert!(
+        hit_run.status.success(),
+        "cache-hit shadow run failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&hit_run.stdout),
+        String::from_utf8_lossy(&hit_run.stderr),
+    );
+    let hit_json: serde_json::Value = serde_json::from_slice(&hit_run.stdout).unwrap();
+    assert!(
+        hit_json["workflow_run"]["cache_hits"].as_u64().unwrap_or(0) >= 1,
+        "repeat run on same staged tree must hit cache: {hit_json}"
+    );
+    assert!(
+        !shadow_dir.exists(),
+        "cache-hit LATTICE_STAGED_WORKTREE=1 node must NEVER recreate shadow worktree"
+    );
+}

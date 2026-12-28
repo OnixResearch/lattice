@@ -21,6 +21,8 @@ use std::process::Stdio;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 
+use parking_lot::Mutex;
+
 /// Per-node environment variable opting a shell node into staged-index shadow worktree execution.
 pub const PRE_COMMIT_STAGED_WORKTREE_ENV: &str = "LATTICE_STAGED_WORKTREE";
 
@@ -251,21 +253,86 @@ impl StagedShadowWorktree {
     /// Rebase a node's optional `cwd` onto this shadow worktree.
     #[must_use]
     pub fn rebase_node_cwd(&self, repo_root: &Path, configured_cwd: Option<&str>) -> String {
+        Self::rebase_node_cwd_onto(&self.shadow_dir, repo_root, configured_cwd)
+    }
+
+    /// Rebase a node's optional `cwd` onto `shadow_dir` relative to `repo_root`.
+    #[must_use]
+    pub fn rebase_node_cwd_onto(shadow_dir: &Path, repo_root: &Path, configured_cwd: Option<&str>) -> String {
         let Some(raw) = configured_cwd.map(str::trim).filter(|s| !s.is_empty()) else {
-            return self.shadow_dir.display().to_string();
+            return shadow_dir.display().to_string();
         };
         let path = Path::new(raw);
         if !path.is_absolute() {
-            return self.shadow_dir.join(path).display().to_string();
+            return shadow_dir.join(path).display().to_string();
         }
         if let Ok(rel) = path.strip_prefix(repo_root) {
             return if rel.as_os_str().is_empty() {
-                self.shadow_dir.display().to_string()
+                shadow_dir.display().to_string()
             } else {
-                self.shadow_dir.join(rel).display().to_string()
+                shadow_dir.join(rel).display().to_string()
             };
         }
         raw.to_owned()
+    }
+}
+
+/// Snapshot of resolved paths from an initialized [`StagedShadowWorktree`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShadowWorktreePaths {
+    pub shadow_dir: PathBuf,
+    pub git_dir: PathBuf,
+    pub git_index_file: PathBuf,
+}
+
+/// On-demand, lock-preserving lazy initializer for [`StagedShadowWorktree`].
+///
+/// Materializes and locks `<git-dir>/lattice-precommit-worktree` AT MOST ONCE per workflow run,
+/// strictly when a shadow-isolated shell node misses cache and is actually about to spawn.
+/// Holding this value keeps the OS advisory lock alive until the workflow finishes.
+pub struct LazyShadowWorktree {
+    repo_root: PathBuf,
+    tree_oid: String,
+    git_env: BTreeMap<String, String>,
+    state: Mutex<Option<StagedShadowWorktree>>,
+}
+
+impl LazyShadowWorktree {
+    /// Construct a lazy shadow worktree guard without touching disk or running git.
+    #[must_use]
+    pub fn new(repo_root: PathBuf, tree_oid: String, git_env: BTreeMap<String, String>) -> Self {
+        Self {
+            repo_root,
+            tree_oid,
+            git_env,
+            state: Mutex::new(None),
+        }
+    }
+
+    /// Synchronize `<git-dir>/lattice-precommit-worktree` at most once and return its paths.
+    pub fn ensure_synced(&self) -> Result<ShadowWorktreePaths, String> {
+        let mut guard = self.state.lock();
+        if let Some(existing) = guard.as_ref() {
+            return Ok(ShadowWorktreePaths {
+                shadow_dir: existing.shadow_dir().to_path_buf(),
+                git_dir: existing.git_dir().to_path_buf(),
+                git_index_file: existing.git_index_file().to_path_buf(),
+            });
+        }
+        let synced = StagedShadowWorktree::sync(&self.repo_root, &self.tree_oid, &self.git_env)?;
+        let paths = ShadowWorktreePaths {
+            shadow_dir: synced.shadow_dir().to_path_buf(),
+            git_dir: synced.git_dir().to_path_buf(),
+            git_index_file: synced.git_index_file().to_path_buf(),
+        };
+        *guard = Some(synced);
+        Ok(paths)
+    }
+
+    /// Returns `true` if `ensure_synced` materialized/locked the shadow worktree during this run.
+    #[must_use]
+    pub fn was_synced(&self) -> bool {
+        self.state.lock().is_some()
     }
 }
 
@@ -854,5 +921,32 @@ mod tests {
         assert!(StagedShadowWorktree::node_requests_shadow(&env));
         env.insert(PRE_COMMIT_STAGED_WORKTREE_ENV.to_owned(), "true".to_owned());
         assert!(StagedShadowWorktree::node_requests_shadow(&env));
+    }
+
+    #[test]
+    fn lazy_shadow_worktree_does_not_touch_disk_until_ensure_synced_and_syncs_once() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let repo = temp.path();
+        git(repo, &["init", "-q"]);
+        fs::create_dir_all(repo.join("src")).unwrap();
+        fs::write(repo.join("src/lib.rs"), "pub fn lazy() -> u32 { 7 }\n").unwrap();
+        git(repo, &["add", "src/lib.rs"]);
+        let tree_oid = git(repo, &["write-tree"]);
+
+        let lazy = LazyShadowWorktree::new(repo.to_path_buf(), tree_oid, BTreeMap::new());
+        let expected_shadow_dir = repo.join(".git").join(SHADOW_DIR_NAME);
+        assert!(!lazy.was_synced());
+        assert!(
+            !expected_shadow_dir.exists(),
+            "constructing LazyShadowWorktree must not create shadow directory"
+        );
+
+        let paths_1 = lazy.ensure_synced().expect("first sync");
+        assert!(lazy.was_synced());
+        assert!(expected_shadow_dir.is_dir());
+        assert_eq!(paths_1.shadow_dir, expected_shadow_dir);
+
+        let paths_2 = lazy.ensure_synced().expect("second sync returns cached");
+        assert_eq!(paths_1, paths_2);
     }
 }

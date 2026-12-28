@@ -473,12 +473,139 @@ fn compute_node_cache_key(
     hasher.finalize().to_hex().to_string()
 }
 
+const MANTLE_ENV_KEYS: [&str; 4] = [
+    "PATH",
+    "KILN_MANTLE_STORE",
+    "KILN_MANTLE_STATE",
+    "KILN_MANTLE_STORE_PREFIX",
+];
+
+fn extract_mantle_env(caller_env: &BTreeMap<String, String>) -> BTreeMap<String, String> {
+    let mut out = BTreeMap::new();
+    for key in MANTLE_ENV_KEYS {
+        if let Some(val) = caller_env.get(key).filter(|v| !v.is_empty()) {
+            out.insert(key.to_owned(), val.clone());
+        }
+    }
+    out
+}
+
+fn apply_mantle_env(cmd: &mut Command, caller_env: &BTreeMap<String, String>) {
+    for key in MANTLE_ENV_KEYS {
+        if let Some(val) = caller_env.get(key).filter(|v| !v.is_empty()) {
+            cmd.env(key, val);
+        }
+    }
+}
+
+/// Optionally mirror a local CAS file or bundle into the Mantle CA store via
+/// `mantle store add-path --json <path>` using explicit `caller_env`, returning the
+/// resulting Mantle store path if available (respecting `LATTICE_NO_MANTLE_CAS=1`).
+#[must_use]
+pub fn mirror_to_mantle_store_with_env(
+    path: &Path,
+    caller_env: &BTreeMap<String, String>,
+) -> Option<String> {
+    if caller_env
+        .get("LATTICE_NO_MANTLE_CAS")
+        .is_some_and(|v| is_truthy_str(v))
+    {
+        return None;
+    }
+    let mut cmd = Command::new("mantle");
+    cmd.args(["store", "add-path", "--json"]).arg(path);
+    apply_mantle_env(&mut cmd, caller_env);
+    let out = cmd.output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let parsed: serde_json::Value = serde_json::from_slice(&out.stdout).ok()?;
+    parsed
+        .get("store_path")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+}
+
+/// Process-environment convenience wrapper around [`mirror_to_mantle_store_with_env`].
+#[must_use]
+pub fn mirror_to_mantle_store(path: &Path) -> Option<String> {
+    if env_flag_enabled("LATTICE_NO_MANTLE_CAS") {
+        return None;
+    }
+    let mut env = BTreeMap::new();
+    for key in MANTLE_ENV_KEYS {
+        if let Ok(val) = std::env::var(key)
+            && !val.is_empty()
+        {
+            env.insert(key.to_owned(), val);
+        }
+    }
+    mirror_to_mantle_store_with_env(path, &env)
+}
+
+/// Cached optional probe of `mantle store sandbox-hash --json` for `caller_env`.
+///
+/// Returns `None` when `LATTICE_NO_MANTLE_CAS=1` or when `mantle` is unavailable.
+#[must_use]
+pub fn mantle_sandbox_hash(caller_env: &BTreeMap<String, String>) -> Option<String> {
+    if caller_env
+        .get("LATTICE_NO_MANTLE_CAS")
+        .is_some_and(|v| is_truthy_str(v))
+    {
+        return None;
+    }
+    static CACHE: OnceLock<Mutex<HashMap<String, Option<String>>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+
+    let path_val = caller_env.get("PATH").map(String::as_str).unwrap_or("");
+    let store_prefix = caller_env
+        .get("KILN_MANTLE_STORE_PREFIX")
+        .map(String::as_str)
+        .unwrap_or("");
+    let state_dir = caller_env
+        .get("KILN_MANTLE_STATE")
+        .map(String::as_str)
+        .unwrap_or("");
+    let cache_key = format!("{path_val}\0{store_prefix}\0{state_dir}");
+
+    if let Some(cached) = cache.lock().get(&cache_key).cloned() {
+        return cached;
+    }
+
+    let mut cmd = Command::new("mantle");
+    cmd.args(["store", "sandbox-hash", "--json"]);
+    apply_mantle_env(&mut cmd, caller_env);
+    let computed = cmd
+        .output()
+        .ok()
+        .filter(|out| out.status.success())
+        .and_then(|out| serde_json::from_slice::<serde_json::Value>(&out.stdout).ok())
+        .and_then(|json| {
+            json.get("digest")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+        });
+
+    let mut guard = cache.lock();
+    if guard.len() >= 128 && !guard.contains_key(&cache_key) {
+        guard.clear();
+    }
+    guard.insert(cache_key, computed.clone());
+    computed
+}
+
 /// Cross-worktree content-addressed proof store for pre-commit node outputs and receipts.
 #[derive(Debug, Clone)]
 pub struct SharedPreCommitCas {
     root: PathBuf,
     repo_identity: String,
     toolchain_fp: String,
+    mantle_mirror_enabled: bool,
+    mantle_env: BTreeMap<String, String>,
 }
 
 impl SharedPreCommitCas {
@@ -489,6 +616,8 @@ impl SharedPreCommitCas {
             root,
             repo_identity: String::new(),
             toolchain_fp: toolchain_fingerprint(),
+            mantle_mirror_enabled: false,
+            mantle_env: BTreeMap::new(),
         }
     }
 
@@ -499,10 +628,23 @@ impl SharedPreCommitCas {
         repo_identity: String,
         caller_env: &BTreeMap<String, String>,
     ) -> Self {
+        let mantle_mirror_enabled = caller_env
+            .get("LATTICE_MANTLE_CAS")
+            .is_some_and(|v| is_truthy_str(v))
+            && !caller_env
+                .get("LATTICE_NO_MANTLE_CAS")
+                .is_some_and(|v| is_truthy_str(v));
+        let mantle_env = if mantle_mirror_enabled {
+            extract_mantle_env(caller_env)
+        } else {
+            BTreeMap::new()
+        };
         Self {
             root,
             repo_identity,
             toolchain_fp: toolchain_fingerprint_for_env(caller_env),
+            mantle_mirror_enabled,
+            mantle_env,
         }
     }
 
@@ -513,6 +655,8 @@ impl SharedPreCommitCas {
             root,
             repo_identity: String::new(),
             toolchain_fp,
+            mantle_mirror_enabled: false,
+            mantle_env: BTreeMap::new(),
         }
     }
 
@@ -606,6 +750,9 @@ impl SharedPreCommitCas {
             timestamp_epoch_secs: current_epoch_secs(),
         };
         write_json_atomic_0600(&self.root, &path, &entry)?;
+        if self.mantle_mirror_enabled {
+            let _ = mirror_to_mantle_store_with_env(&path, &self.mantle_env);
+        }
         Ok(path)
     }
 
@@ -669,6 +816,9 @@ impl SharedPreCommitCas {
     ) -> Result<PathBuf, String> {
         let path = self.keyed_receipt_path(tree_oid, workflow_path, workflow_revision)?;
         write_json_atomic_0600(&self.root, &path, receipt)?;
+        if self.mantle_mirror_enabled {
+            let _ = mirror_to_mantle_store_with_env(&path, &self.mantle_env);
+        }
         Ok(path)
     }
 
@@ -1383,5 +1533,50 @@ mod tests {
         let raw = fs::read_to_string(&bundle_path).unwrap();
         fs::write(&tampered_path, raw.replace("passed\\n", "forged\\n")).unwrap();
         assert!(import_shared_cas_bundle(&temp.path().join("cas-tampered"), &tampered_path).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn mantle_mirror_and_sandbox_hash_parse_json_and_respect_opt_out() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let fake_bin = temp.path().join("bin");
+        fs::create_dir_all(&fake_bin).unwrap();
+        let fake_mantle = fake_bin.join("mantle");
+        fs::write(
+            &fake_mantle,
+            "#!/bin/sh\n\
+             if [ \"$1\" = \"store\" ] && [ \"$2\" = \"add-path\" ]; then\n\
+               echo '{\"store_path\":\"/mantle/store/abc123-cas.json\",\"blake3\":\"deadbeef\"}'\n\
+               exit 0\n\
+             fi\n\
+             if [ \"$1\" = \"store\" ] && [ \"$2\" = \"sandbox-hash\" ]; then\n\
+               echo '{\"domain\":\"mantle.sandbox-profile.v1\",\"digest\":\"blake3:0123456789abcdef\"}'\n\
+               exit 0\n\
+             fi\n\
+             exit 1\n",
+        )
+        .unwrap();
+        fs::set_permissions(&fake_mantle, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let sample = temp.path().join("entry.json");
+        fs::write(&sample, "{}").unwrap();
+
+        let mut env = BTreeMap::new();
+        env.insert("PATH".to_owned(), fake_bin.display().to_string());
+
+        assert_eq!(
+            mirror_to_mantle_store_with_env(&sample, &env).as_deref(),
+            Some("/mantle/store/abc123-cas.json")
+        );
+        assert_eq!(
+            mantle_sandbox_hash(&env).as_deref(),
+            Some("blake3:0123456789abcdef")
+        );
+
+        env.insert("LATTICE_NO_MANTLE_CAS".to_owned(), "1".to_owned());
+        assert_eq!(mirror_to_mantle_store_with_env(&sample, &env), None);
+        assert_eq!(mantle_sandbox_hash(&env), None);
     }
 }

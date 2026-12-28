@@ -34,6 +34,7 @@ use serde::Serialize;
 use crate::engine::effect::execution::RunContextProvider as _;
 use crate::engine::executor::Executor;
 use crate::engine::executor::NodeStatus;
+use crate::engine::executor::ShellSpawnContext;
 use crate::engine::value::Value;
 use crate::engine::workflow::NodeConfig;
 use crate::engine::workflow::NodeId;
@@ -82,6 +83,7 @@ use crate::pre_commit_semantic::run_claim_fence;
 use crate::pre_commit_semantic::run_commit_msg_trailer;
 use crate::pre_commit_semantic::run_impact_tests;
 use crate::pre_commit_semantic::run_schema_diff;
+use crate::pre_commit_shadow::LazyShadowWorktree;
 use crate::pre_commit_shadow::PRE_COMMIT_REAL_REPO_ROOT_ENV;
 use crate::pre_commit_shadow::PRE_COMMIT_SHADOW_DIR_ENV;
 use crate::pre_commit_shadow::StagedShadowWorktree;
@@ -643,6 +645,12 @@ const CALLER_PASSTHROUGH_ENV_KEYS: &[&str] = &[
     "RUSTUP_HOME",
     "CARGO_HOME",
     "CARGO_INCREMENTAL",
+    "RUSTC_WRAPPER",
+    "KILN_MANTLE_RUST_CACHE_SOCKET",
+    "KILN_MANTLE_STORE",
+    "KILN_MANTLE_STATE",
+    "KILN_MANTLE_STORE_PREFIX",
+    "MANTLE_RUST_CACHE_POLICY",
     "MNEME_VAULT",
     "LATTICE_NO_SHARED_CAS",
     PRE_COMMIT_CAS_ENV,
@@ -676,6 +684,17 @@ fn collect_caller_env(repo_root: &Path) -> BTreeMap<String, String> {
         "RUSTUP_HOME",
         "CARGO_HOME",
         "CARGO_INCREMENTAL",
+        "RUSTC_WRAPPER",
+        "KILN_MANTLE_RUST_CACHE_SOCKET",
+        "KILN_MANTLE_STORE",
+        "KILN_MANTLE_STATE",
+        "KILN_MANTLE_STORE_PREFIX",
+        "MANTLE_RUST_CACHE_POLICY",
+        "LATTICE_NO_RUST_CACHE",
+        "LATTICE_NO_MANTLE_CAS",
+        "LATTICE_MANTLE_CAS",
+        "LATTICE_ASPEN_SIGN",
+        "LATTICE_SIGN_RECEIPTS",
         "MNEME_VAULT",
         "LATTICE_NO_SHARED_CAS",
         PRE_COMMIT_CAS_ENV,
@@ -1657,9 +1676,62 @@ struct ShellContextInput<'a> {
     staged_files: &'a [String],
     fix_mode: bool,
     staged_sandbox: bool,
-    shadow: Option<&'a StagedShadowWorktree>,
     caller_env: &'a BTreeMap<String, String>,
     git_env: &'a BTreeMap<String, String>,
+}
+
+fn env_str_truthy(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    trimmed == "1" || trimmed.eq_ignore_ascii_case("true")
+}
+
+fn is_executable_file(path: &Path) -> bool {
+    let Ok(meta) = fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+fn detect_mantle_rustc_wrapper_in(path_env: Option<&str>, home_dir: Option<&Path>) -> Option<PathBuf> {
+    if let Some(raw_path) = path_env {
+        for dir in std::env::split_paths(raw_path) {
+            if dir.as_os_str().is_empty() {
+                continue;
+            }
+            let candidate = dir.join("mantle-rustc-wrapper");
+            if is_executable_file(&candidate) {
+                return Some(candidate);
+            }
+        }
+    }
+    if let Some(home) = home_dir {
+        let fallback = home.join(".local").join("bin").join("mantle-rustc-wrapper");
+        if is_executable_file(&fallback) {
+            return Some(fallback);
+        }
+    }
+    None
+}
+
+fn command_targets_cargo(command: &str) -> bool {
+    if parse_builtin_pre_commit_command(command).is_some() {
+        return false;
+    }
+    command.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '-' || c == '/' || c == '.')).any(|tok| {
+        let base = tok.rsplit('/').next().unwrap_or(tok);
+        base == "cargo" || base == "rustc" || base.starts_with("cargo-")
+    })
 }
 
 fn workflow_needs_shadow_worktree(workflow: &Workflow, staged_sandbox: bool, fix_mode: bool) -> bool {
@@ -1708,6 +1780,12 @@ fn inject_pre_commit_shell_context(
         .ok()
         .and_then(|exe| exe.parent().map(Path::to_path_buf));
     let caller_path = input.caller_env.get("PATH").map(String::as_str);
+    let caller_no_rust_cache = input
+        .caller_env
+        .get("LATTICE_NO_RUST_CACHE")
+        .is_some_and(|v| env_str_truthy(v));
+    let home_dir = home::home_dir();
+    let mut detected_mantle_wrapper: Option<Option<String>> = None;
     let node_ids: Vec<_> = workflow.graph.nodes().map(|n| n.id).collect();
     let mut subtree_cache: HashMap<String, String> = HashMap::new();
     let mut scope_dirty_cache: HashMap<String, Option<String>> = HashMap::new();
@@ -1725,7 +1803,6 @@ fn inject_pre_commit_shell_context(
         }) = workflow.node_config(node_id).cloned()
         {
             let use_shadow = !fix_mode
-                && input.shadow.is_some()
                 && (input.staged_sandbox || StagedShadowWorktree::node_requests_shadow(&env));
             let is_clean_index_only = use_shadow || node_is_index_only(&command, &env);
 
@@ -1820,6 +1897,29 @@ fn inject_pre_commit_shell_context(
                 }
             }
 
+            // Auto-inject `mantle-rustc-wrapper` (`crunch-rust-cache`) for shadow or cargo nodes
+            // unless disabled via `LATTICE_NO_RUST_CACHE=1` or caller/node already set `RUSTC_WRAPPER`.
+            let node_no_rust_cache = caller_no_rust_cache
+                || env
+                    .get("LATTICE_NO_RUST_CACHE")
+                    .is_some_and(|v| env_str_truthy(v));
+            let has_explicit_wrapper = env
+                .get("RUSTC_WRAPPER")
+                .is_some_and(|v| !v.trim().is_empty());
+            if !node_no_rust_cache
+                && !has_explicit_wrapper
+                && (use_shadow || command_targets_cargo(&command))
+                && parse_builtin_pre_commit_command(&command).is_none()
+            {
+                let wrapper_path = detected_mantle_wrapper.get_or_insert_with(|| {
+                    detect_mantle_rustc_wrapper_in(caller_path, home_dir.as_deref())
+                        .map(|p| p.display().to_string())
+                });
+                if let Some(wrapper) = wrapper_path {
+                    env.insert("RUSTC_WRAPPER".to_owned(), wrapper.clone());
+                }
+            }
+
             if let Some(exe_dir) = &current_exe_dir {
                 let base_path = env.get("PATH").map(String::as_str).or(caller_path);
                 let updated_path = prepend_dir_to_path(exe_dir, base_path);
@@ -1839,36 +1939,35 @@ fn inject_pre_commit_shell_context(
                 env.insert(PRE_COMMIT_FIX_ENV.to_owned(), "0".to_owned());
             }
 
-            let effective_cwd = if use_shadow
-                && let Some(shadow) = input.shadow
-            {
+            for (k, v) in input.git_env {
+                if !env.contains_key(k) {
+                    env.insert(k.clone(), v.clone());
+                }
+            }
+
+            // For shadow-isolated nodes, keep the cache-key CWD rooted at `repo_root` so
+            // `Executor::normalized_pre_commit_cwd` produces `<repo>` without touching disk.
+            // Actual shadow sync & CWD/GIT_WORK_TREE rebasing happen lazily on cache miss!
+            let effective_cwd = if use_shadow {
                 env.insert(PRE_COMMIT_REAL_REPO_ROOT_ENV.to_owned(), repo_str.clone());
-                env.insert(
-                    PRE_COMMIT_SHADOW_DIR_ENV.to_owned(),
-                    shadow.shadow_dir().display().to_string(),
-                );
-                env.insert("GIT_DIR".to_owned(), shadow.git_dir().display().to_string());
-                env.insert(
-                    "GIT_INDEX_FILE".to_owned(),
-                    shadow.git_index_file().display().to_string(),
-                );
-                env.insert(
-                    "GIT_WORK_TREE".to_owned(),
-                    shadow.shadow_dir().display().to_string(),
-                );
                 if !env.contains_key("CARGO_TARGET_DIR") {
                     env.insert(
                         "CARGO_TARGET_DIR".to_owned(),
                         repo_root.join("target").display().to_string(),
                     );
                 }
-                Some(shadow.rebase_node_cwd(repo_root, cwd.as_deref()))
-            } else {
-                for (k, v) in input.git_env {
-                    if !env.contains_key(k) {
-                        env.insert(k.clone(), v.clone());
+                match cwd.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    None => Some(repo_str.clone()),
+                    Some(raw) => {
+                        let p = Path::new(raw);
+                        if p.is_absolute() {
+                            Some(raw.to_owned())
+                        } else {
+                            Some(repo_root.join(p).display().to_string())
+                        }
                     }
                 }
+            } else {
                 cwd.or_else(|| Some(repo_str.clone()))
             };
 
@@ -2315,13 +2414,15 @@ async fn execute_pre_commit_workflow(
     // deterministically compare against the committed workflow blob in `<tree_oid>`.
     let raw_workflow_revision = check.workflow_revision.unwrap_or_default();
 
-    // Lazily materialize & lock the staged-index shadow worktree only if needed (never in `--fix` mode).
-    let shadow_guard = if workflow_needs_shadow_worktree(&workflow, args.staged_sandbox, fix_mode) {
-        Some(StagedShadowWorktree::sync(
-            repo_root,
-            &staged_identity.tree_oid,
-            git_env,
-        )?)
+    // Prepare a LAZY on-demand staged-index shadow worktree guard (never in `--fix` mode).
+    // ZERO disk I/O or git commands happen unless a shadow-isolated shell node actually misses
+    // cache and is about to spawn!
+    let lazy_shadow = if workflow_needs_shadow_worktree(&workflow, args.staged_sandbox, fix_mode) {
+        Some(Arc::new(LazyShadowWorktree::new(
+            repo_root.to_path_buf(),
+            staged_identity.tree_oid.clone(),
+            git_env.clone(),
+        )))
     } else {
         None
     };
@@ -2334,7 +2435,6 @@ async fn execute_pre_commit_workflow(
             staged_files,
             fix_mode,
             staged_sandbox: args.staged_sandbox,
-            shadow: shadow_guard.as_ref(),
             caller_env,
             git_env,
         },
@@ -2350,9 +2450,6 @@ async fn execute_pre_commit_workflow(
 
     let mut local_roots = BTreeMap::new();
     local_roots.insert("repo".to_owned(), repo_root.to_path_buf());
-    if let Some(shadow) = &shadow_guard {
-        local_roots.insert("shadow".to_owned(), shadow.shadow_dir().to_path_buf());
-    }
     let authority_provider =
         LocalExactWorkflowAuthorityProvider::for_workflow_with_roots(&workflow, run_id, local_roots.clone())?;
     let authority = authority_provider
@@ -2381,6 +2478,37 @@ async fn execute_pre_commit_workflow(
             execute_builtin_pre_commit_in_process(cmd, cwd, env)
         }));
 
+    if let Some(lazy) = lazy_shadow.clone() {
+        let shadow_repo_root = repo_root.to_path_buf();
+        let staged_sandbox = args.staged_sandbox;
+        executor = executor.with_pre_spawn_shell_hook(Arc::new(move |cwd, env| {
+            if !(staged_sandbox || StagedShadowWorktree::node_requests_shadow(env)) {
+                return Ok(None);
+            }
+            let paths = lazy.ensure_synced()?;
+            let rebased_cwd =
+                StagedShadowWorktree::rebase_node_cwd_onto(&paths.shadow_dir, &shadow_repo_root, cwd);
+            let mut updated_env = env.clone();
+            updated_env.insert(
+                PRE_COMMIT_SHADOW_DIR_ENV.to_owned(),
+                paths.shadow_dir.display().to_string(),
+            );
+            updated_env.insert("GIT_DIR".to_owned(), paths.git_dir.display().to_string());
+            updated_env.insert(
+                "GIT_INDEX_FILE".to_owned(),
+                paths.git_index_file.display().to_string(),
+            );
+            updated_env.insert(
+                "GIT_WORK_TREE".to_owned(),
+                paths.shadow_dir.display().to_string(),
+            );
+            Ok(Some(ShellSpawnContext {
+                cwd: Some(rebased_cwd),
+                env: updated_env,
+            }))
+        }));
+    }
+
     // Side-effecting `--fix` passes must NEVER read from or write to the content-addressed cache.
     let disable_cache = args.no_cache || fix_mode;
     let cache = if disable_cache {
@@ -2397,7 +2525,8 @@ async fn execute_pre_commit_workflow(
 
     let outcome = executor.run_authorized_until_approval(&workflow, &cache, &authority).await;
     let failed_shell_outputs = executor.take_failed_shell_outputs();
-    drop(shadow_guard);
+    drop(executor);
+    drop(lazy_shadow);
 
     let mut nodes_completed = 0usize;
     let mut nodes_skipped = 0usize;
@@ -5645,5 +5774,181 @@ fi
         assert_eq!(h1, h2);
         assert!(h1.starts_with("blake3:"));
         assert_eq!(h1.len(), "blake3:".len() + 64);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rustc_wrapper_auto_injection_respects_opt_out_and_explicit_override_and_preserves_cache_key() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        use crate::engine::executor::node_execution_cache_key;
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let repo = temp.path().join("repo");
+        let bin_dir = temp.path().join("bin");
+        fs::create_dir_all(&repo).unwrap();
+        fs::create_dir_all(&bin_dir).unwrap();
+        let wrapper = bin_dir.join("mantle-rustc-wrapper");
+        fs::write(&wrapper, "#!/bin/sh\nexec \"$@\"\n").unwrap();
+        fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let status = Command::new("git")
+            .arg("-C")
+            .arg(&repo)
+            .args(["init", "-q"])
+            .status()
+            .expect("git init");
+        assert!(status.success());
+
+        let make_wf = |cmd: &str, extra_env: &[(&str, &str)]| {
+            let mut wf = Workflow::new("rustc-wrapper-test", crate::engine::workflow::WorkflowTimestamp::epoch());
+            let id = wf.add_shell_node("gate", cmd);
+            wf.set_node_config(
+                id,
+                NodeConfig::Shell {
+                    command: cmd.to_owned(),
+                    cwd: None,
+                    env: extra_env
+                        .iter()
+                        .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+                        .collect(),
+                    timeout_secs: 30,
+                    pipe_stdin: false,
+                },
+            );
+            (wf, id)
+        };
+
+        let mut base_caller_env = BTreeMap::new();
+        base_caller_env.insert("PATH".to_owned(), bin_dir.display().to_string());
+        let empty_git_env = BTreeMap::new();
+
+        // 1. Cargo node gets auto-injected RUSTC_WRAPPER from PATH.
+        let (mut wf_cargo, id_cargo) = make_wf("./scripts/cargo-serial.sh clippy --locked", &[]);
+        inject_pre_commit_shell_context(
+            &mut wf_cargo,
+            &ShellContextInput {
+                repo_root: &repo,
+                staged_key: "head:tree",
+                staged_files: &[],
+                fix_mode: false,
+                staged_sandbox: false,
+                caller_env: &base_caller_env,
+                git_env: &empty_git_env,
+            },
+        )
+        .expect("inject cargo");
+        let cfg_auto = wf_cargo.node_config(id_cargo).expect("cfg").clone();
+        let NodeConfig::Shell { env: env_auto, .. } = &cfg_auto else {
+            panic!("expected shell");
+        };
+        assert_eq!(
+            env_auto.get("RUSTC_WRAPPER").map(String::as_str),
+            Some(wrapper.to_str().unwrap()),
+            "cargo node should auto-inject mantle-rustc-wrapper"
+        );
+
+        // 2. LATTICE_NO_RUST_CACHE=1 disables auto-injection AND produces the exact same cache key!
+        let mut opt_out_env = base_caller_env.clone();
+        opt_out_env.insert("LATTICE_NO_RUST_CACHE".to_owned(), "1".to_owned());
+        let (mut wf_opt_out, id_opt_out) = make_wf("./scripts/cargo-serial.sh clippy --locked", &[]);
+        inject_pre_commit_shell_context(
+            &mut wf_opt_out,
+            &ShellContextInput {
+                repo_root: &repo,
+                staged_key: "head:tree",
+                staged_files: &[],
+                fix_mode: false,
+                staged_sandbox: false,
+                caller_env: &opt_out_env,
+                git_env: &empty_git_env,
+            },
+        )
+        .expect("inject opt-out");
+        let cfg_opt_out = wf_opt_out.node_config(id_opt_out).expect("cfg").clone();
+        let NodeConfig::Shell { env: env_opt_out, .. } = &cfg_opt_out else {
+            panic!("expected shell");
+        };
+        assert!(
+            !env_opt_out.contains_key("RUSTC_WRAPPER"),
+            "LATTICE_NO_RUST_CACHE=1 must suppress auto-injection"
+        );
+        assert_eq!(
+            node_execution_cache_key(id_cargo, &cfg_auto, &HashMap::new()),
+            node_execution_cache_key(id_opt_out, &cfg_opt_out, &HashMap::new()),
+            "RUSTC_WRAPPER must not churn pre-commit cache keys"
+        );
+
+        // 3. Explicit caller RUSTC_WRAPPER is NEVER overridden!
+        let mut explicit_env = base_caller_env.clone();
+        explicit_env.insert("RUSTC_WRAPPER".to_owned(), "/custom/sccache".to_owned());
+        let (mut wf_explicit, id_explicit) = make_wf("cargo test --locked", &[]);
+        inject_pre_commit_shell_context(
+            &mut wf_explicit,
+            &ShellContextInput {
+                repo_root: &repo,
+                staged_key: "head:tree",
+                staged_files: &[],
+                fix_mode: false,
+                staged_sandbox: false,
+                caller_env: &explicit_env,
+                git_env: &empty_git_env,
+            },
+        )
+        .expect("inject explicit");
+        let NodeConfig::Shell { env: env_explicit, .. } = wf_explicit.node_config(id_explicit).unwrap() else {
+            panic!("expected shell");
+        };
+        assert_eq!(
+            env_explicit.get("RUSTC_WRAPPER").map(String::as_str),
+            Some("/custom/sccache"),
+            "explicit caller RUSTC_WRAPPER must never be overridden"
+        );
+
+        // 4. Shadow node (even without `cargo` in command text) gets auto-injected RUSTC_WRAPPER.
+        let (mut wf_shadow, id_shadow) =
+            make_wf("./scripts/verify.sh", &[("LATTICE_STAGED_WORKTREE", "1")]);
+        inject_pre_commit_shell_context(
+            &mut wf_shadow,
+            &ShellContextInput {
+                repo_root: &repo,
+                staged_key: "head:tree",
+                staged_files: &[],
+                fix_mode: false,
+                staged_sandbox: false,
+                caller_env: &base_caller_env,
+                git_env: &empty_git_env,
+            },
+        )
+        .expect("inject shadow");
+        let NodeConfig::Shell { env: env_shadow, .. } = wf_shadow.node_config(id_shadow).unwrap() else {
+            panic!("expected shell");
+        };
+        assert_eq!(
+            env_shadow.get("RUSTC_WRAPPER").map(String::as_str),
+            Some(wrapper.to_str().unwrap()),
+            "shadow node should auto-inject mantle-rustc-wrapper"
+        );
+
+        // 5. Built-in index-only command does NOT get RUSTC_WRAPPER.
+        let (mut wf_builtin, id_builtin) =
+            make_wf("lattice pre-commit hygiene --ban-secrets --json", &[]);
+        inject_pre_commit_shell_context(
+            &mut wf_builtin,
+            &ShellContextInput {
+                repo_root: &repo,
+                staged_key: "head:tree",
+                staged_files: &[],
+                fix_mode: false,
+                staged_sandbox: false,
+                caller_env: &base_caller_env,
+                git_env: &empty_git_env,
+            },
+        )
+        .expect("inject builtin");
+        let NodeConfig::Shell { env: env_builtin, .. } = wf_builtin.node_config(id_builtin).unwrap() else {
+            panic!("expected shell");
+        };
+        assert!(!env_builtin.contains_key("RUSTC_WRAPPER"));
     }
 }
