@@ -6,15 +6,14 @@
 pub mod choregraph;
 pub mod matrix;
 
-pub use matrix::PortableMatrixFanout;
-pub use matrix::PortableMatrixItem;
-pub use matrix::expand_matrix_fanouts;
-
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::path::Path;
 use std::path::PathBuf;
 
+pub use matrix::PortableMatrixFanout;
+pub use matrix::PortableMatrixItem;
+pub use matrix::expand_matrix_fanouts;
 use serde::Deserialize;
 use serde::Serialize;
 
@@ -224,6 +223,8 @@ pub struct PortableNodeConfig {
     pub approval: Vec<crate::workflow::gate::ApprovalNodeConfig>,
     #[serde(default = "empty_operation_plans", skip_serializing_if = "Vec::is_empty")]
     pub operation_plan: Vec<crate::operation::InvocationPlan>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mantle_operation: Option<crate::operation::runtime::mantle::PortableMantleOperation>,
     #[serde(default = "default_timeout_secs")]
     pub timeout_secs: u64,
     #[serde(default = "default_pipe_stdin")]
@@ -685,6 +686,7 @@ fn empty_portable_node_config(
         subworkflow_output_mappings: Vec::new(),
         approval: Vec::new(),
         operation_plan: Vec::new(),
+        mantle_operation: None,
         timeout_secs: 0,
         pipe_stdin: false,
         retry: None,
@@ -764,6 +766,7 @@ fn node_config_to_portable(
                 subworkflow_output_mappings: Vec::new(),
                 approval: Vec::new(),
                 operation_plan: Vec::new(),
+                mantle_operation: None,
                 timeout_secs: *timeout_secs,
                 pipe_stdin: *pipe_stdin,
                 retry: None,
@@ -831,6 +834,7 @@ fn node_config_to_portable(
                 subworkflow_output_mappings: Vec::new(),
                 approval: Vec::new(),
                 operation_plan: Vec::new(),
+                mantle_operation: None,
                 timeout_secs: *timeout_secs,
                 pipe_stdin: false,
                 retry: None,
@@ -888,6 +892,7 @@ fn node_config_to_portable(
             subworkflow_output_mappings: Vec::new(),
             approval: Vec::new(),
             operation_plan: Vec::new(),
+            mantle_operation: None,
             timeout_secs: 0,
             pipe_stdin: false,
             retry: None,
@@ -942,6 +947,7 @@ fn node_config_to_portable(
             subworkflow_output_mappings: Vec::new(),
             approval: Vec::new(),
             operation_plan: Vec::new(),
+            mantle_operation: None,
             timeout_secs: 0,
             pipe_stdin: false,
             retry: None,
@@ -992,6 +998,7 @@ fn node_config_to_portable(
             subworkflow_output_mappings: Vec::new(),
             approval: Vec::new(),
             operation_plan: Vec::new(),
+            mantle_operation: None,
             timeout_secs: 0,
             pipe_stdin: false,
             retry: None,
@@ -1052,6 +1059,7 @@ fn node_config_to_portable(
             subworkflow_output_mappings: Vec::new(),
             approval: Vec::new(),
             operation_plan: Vec::new(),
+            mantle_operation: None,
             timeout_secs: 0,
             pipe_stdin: false,
             retry: None,
@@ -1102,6 +1110,7 @@ fn node_config_to_portable(
             subworkflow_output_mappings: Vec::new(),
             approval: Vec::new(),
             operation_plan: Vec::new(),
+            mantle_operation: None,
             timeout_secs: 0,
             pipe_stdin: false,
             retry: None,
@@ -1160,6 +1169,7 @@ fn node_config_to_portable(
                 .collect(),
             approval: Vec::new(),
             operation_plan: Vec::new(),
+            mantle_operation: None,
             timeout_secs: 0,
             pipe_stdin: false,
             retry: None,
@@ -1503,9 +1513,43 @@ pub fn portable_to_workflow_from_file(
     portable: PortableWorkflow,
 ) -> Result<Workflow, WorkflowFormatError> {
     let portable = matrix::expand_matrix_fanouts(portable)?;
+    let portable = admit_portable_mantle_operations(portable)?;
     validate_portable_identity(&portable)?;
     let resolved_agent_prompts = load_markdown_agent_prompts(workflow_path, &portable)?;
     portable_to_runtime_with_agent_prompts(portable, &resolved_agent_prompts)
+}
+
+fn admit_portable_mantle_operations(mut portable: PortableWorkflow) -> Result<PortableWorkflow, WorkflowFormatError> {
+    for config in &mut portable.configs {
+        let Some(spec) = config.mantle_operation.take() else {
+            continue;
+        };
+        if config.kind != "operation" {
+            return Err(WorkflowFormatError::InvalidOperationConfig {
+                node_id: config.node_id,
+                message: "mantle_operation is only valid on operation nodes".to_string(),
+            });
+        }
+        if !config.operation_plan.is_empty() {
+            return Err(WorkflowFormatError::InvalidOperationConfig {
+                node_id: config.node_id,
+                message: "operation node cannot specify both operation_plan and mantle_operation".to_string(),
+            });
+        }
+        let plan = crate::operation::runtime::mantle::admit_portable_spec(&spec).map_err(|error| {
+            WorkflowFormatError::InvalidOperationConfig {
+                node_id: config.node_id,
+                message: error.to_string(),
+            }
+        })?;
+        config.runtime_kind = crate::operation::runtime::mantle::MANTLE_RUNTIME_KIND.to_string();
+        config.runtime_key = crate::operation::runtime::mantle::MANTLE_RUNTIME_KEY.to_string();
+        if config.effect_policy.is_empty() {
+            config.effect_policy = "process".to_string();
+        }
+        config.operation_plan.push(plan);
+    }
+    Ok(portable)
 }
 
 pub(crate) fn prepare_portable_workflow_from_value(
@@ -1514,6 +1558,7 @@ pub(crate) fn prepare_portable_workflow_from_value(
     let portable: PortableWorkflow =
         serde_json::from_value(value).map_err(|error| WorkflowFormatError::Json(error.to_string()))?;
     let portable = matrix::expand_matrix_fanouts(portable)?;
+    let portable = admit_portable_mantle_operations(portable)?;
     validate_portable_identity(&portable)?;
     Ok(portable)
 }
@@ -1533,6 +1578,7 @@ fn portable_to_runtime_with_agent_prompts(
     resolved_agent_prompts: &HashMap<u64, String>,
 ) -> Result<Workflow, WorkflowFormatError> {
     let portable = matrix::expand_matrix_fanouts(portable)?;
+    let portable = admit_portable_mantle_operations(portable)?;
     validate_portable_identity(&portable)?;
     debug_assert!(resolved_agent_prompts.len() <= portable.configs.len());
     debug_assert!(
@@ -1793,15 +1839,12 @@ fn reject_unwired_temporal_policies(portable: &PortableWorkflow) -> Result<(), W
 
 fn validate_portable_temporal_config(portable: &PortableWorkflow) -> Result<(), WorkflowFormatError> {
     for hook in &portable.hooks {
-        hook.validate()
-            .map_err(|err| WorkflowFormatError::InvalidTemporalConfig(err.to_string()))?;
+        hook.validate().map_err(|err| WorkflowFormatError::InvalidTemporalConfig(err.to_string()))?;
     }
     let mut seen_signals = std::collections::BTreeSet::new();
     for signal in &portable.signals {
         if signal.name.trim().is_empty() {
-            return Err(WorkflowFormatError::InvalidTemporalConfig(
-                "signal name must not be empty".to_string(),
-            ));
+            return Err(WorkflowFormatError::InvalidTemporalConfig("signal name must not be empty".to_string()));
         }
         if signal.max_payload_bytes == 0
             || signal.max_payload_bytes > crate::temporal_control::signals::MAX_SIGNAL_PAYLOAD_BYTES
@@ -1820,9 +1863,7 @@ fn validate_portable_temporal_config(portable: &PortableWorkflow) -> Result<(), 
         }
     }
     if let Some(policy) = &portable.continue_as_new {
-        policy
-            .validate()
-            .map_err(|err| WorkflowFormatError::InvalidTemporalConfig(err.to_string()))?;
+        policy.validate().map_err(|err| WorkflowFormatError::InvalidTemporalConfig(err.to_string()))?;
     }
     for config in &portable.configs {
         if let Some(retry) = &config.retry {
@@ -1882,6 +1923,12 @@ fn portable_config_to_node_config(
         return Err(WorkflowFormatError::InvalidOperationConfig {
             node_id: config.node_id,
             message: "operation plan is present on another node kind".to_string(),
+        });
+    }
+    if config.mantle_operation.is_some() {
+        return Err(WorkflowFormatError::InvalidOperationConfig {
+            node_id: config.node_id,
+            message: "unadmitted mantle_operation requires file-context admission before decoding".to_string(),
         });
     }
     debug_assert_eq!(provider.portable_kind(), config.kind);
@@ -2410,10 +2457,7 @@ fn render_portable_workflow(output: &mut String, portable: &PortableWorkflow) {
                 output.push_str(&quoted(key));
             }
             output.push_str("],\n");
-            output.push_str(&format!(
-                "      max_payload_bytes = {},\n",
-                signal.max_payload_bytes
-            ));
+            output.push_str(&format!("      max_payload_bytes = {},\n", signal.max_payload_bytes));
             output.push_str("    },\n");
         }
         output.push_str("  ],\n");
@@ -2421,10 +2465,7 @@ fn render_portable_workflow(output: &mut String, portable: &PortableWorkflow) {
     if let Some(policy) = &portable.continue_as_new {
         output.push_str("  continue_as_new = {\n");
         output.push_str(&format!("    max_generations = {},\n", policy.max_generations));
-        output.push_str(&format!(
-            "    require_operator_approval = {},\n",
-            policy.require_operator_approval
-        ));
+        output.push_str(&format!("    require_operator_approval = {},\n", policy.require_operator_approval));
         output.push_str("  },\n");
     }
     output.push_str("}\n");
@@ -2794,6 +2835,7 @@ pub fn load_workflow_nickel_file(path: &Path) -> Result<Workflow, WorkflowFormat
         .map_err(|message| WorkflowFormatError::Nickel(message.into()))?;
     let portable = serde_json::from_value(json).map_err(|error| WorkflowFormatError::Json(error.to_string()))?;
     let portable = matrix::expand_matrix_fanouts(portable)?;
+    let portable = admit_portable_mantle_operations(portable)?;
     validate_portable_identity(&portable)?;
     let resolved_agent_prompts = load_markdown_agent_prompts(path, &portable)?;
     let captured = captured.and_then(|program| capture_prompt_assets(program, &portable, &resolved_agent_prompts));
@@ -2855,6 +2897,7 @@ pub fn from_nickel_value(
     let portable: PortableWorkflow =
         serde_json::from_value(value).map_err(|error| WorkflowFormatError::Json(error.to_string()))?;
     let portable = matrix::expand_matrix_fanouts(portable)?;
+    let portable = admit_portable_mantle_operations(portable)?;
     validate_portable_identity(&portable)?;
     let resolved_agent_prompts = captured_markdown_agent_prompts(&portable, assets)?;
     let mut workflow = portable_to_runtime_with_agent_prompts(portable, &resolved_agent_prompts)?;

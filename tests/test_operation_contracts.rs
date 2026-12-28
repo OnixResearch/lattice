@@ -884,12 +884,18 @@ fn authored_nickel_catalog_and_instances_load_and_negative_fixtures_fail_closed(
     let instances = operation::format::load_instances(&instance_path, &catalog).expect("authored instances");
     let executor_path =
         std::fs::canonicalize(root.join("builtins/operations/cairn-read-only-fixture")).expect("fixture executor path");
+    let mantle_executor_path = std::fs::canonicalize(root.join("builtins/operations/mantle-workspace-fixture"))
+        .expect("mantle fixture executor path");
 
-    assert_eq!(catalog.types.len(), 1);
+    assert_eq!(catalog.types.len(), 2);
     assert_eq!(instances.len(), 1);
     assert_eq!(
         operation::identity::executor_file(&executor_path).expect("fixture executor identity"),
         catalog.types["cairn.repository"].definition.runtime.executor_identity
+    );
+    assert_eq!(
+        operation::identity::executor_file(&mantle_executor_path).expect("mantle fixture executor identity"),
+        catalog.types["mantle.workspace"].definition.runtime.executor_identity
     );
     assert!(
         operation::format::load_catalog(&root.join("tests/fixtures/operations/catalog-unknown-field.ncl")).is_err()

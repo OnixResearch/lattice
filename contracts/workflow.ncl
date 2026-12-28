@@ -209,6 +209,16 @@
     required_non_claims | Array String,
   },
 
+  MantleOperationSpec = {
+    method | String,
+    repository_root | String,
+    arguments | { _ | Dyn } | default = {},
+    store_dir | optional | String,
+    state_dir | optional | String,
+    executable | optional | String,
+    allow_mutation | Bool | default = false,
+  },
+
   RetryPolicy = {
     max_attempts | Number,
     initial_interval_ms | Number,
@@ -304,6 +314,7 @@
     subworkflow_output_mappings | Array SubworkflowOutputMapping | default = [],
     approval | Array ApprovalNodeConfig | default = [],
     operation_plan | Array OperationPlan | default = [],
+    mantle_operation | optional | MantleOperationSpec,
     timeout_secs | Number | default = 60,
     pipe_stdin | Bool | default = true,
     retry | optional | RetryPolicy,
@@ -416,5 +427,130 @@
       subworkflow_name = wf_name,
       subworkflow_input_mappings = in_mappings,
       subworkflow_output_mappings = out_mappings,
+    },
+
+  # Typed, authority-audited Mantle operation node constructors (`mantle.workspace`).
+  # Each helper builds a declarative `mantle_operation` admitted into an
+  # identity-bound `InvocationPlan` on import. `mantle_build_config` declares
+  # local-mutation intent; execution still requires explicit mutation authority
+  # (never granted by `LocalReadOnlyAuthorityProvider`).
+  mantle_eval_config = fun id repo_root file_path =>
+    {
+      node_id = id,
+      kind = "operation",
+      runtime_kind = "process",
+      runtime_key = "mantle-workspace-v1",
+      effect_policy = "process",
+      cache_policy = "disabled",
+      retry_policy = "none",
+      artifact_policy = "metadata-only",
+      mantle_operation = {
+        method = "eval",
+        repository_root = repo_root,
+        arguments = { path = file_path },
+        allow_mutation = false,
+      },
+      timeout_secs = 300,
+      pipe_stdin = false,
+    },
+
+  mantle_search_config = fun id repo_root query_text max_hits =>
+    {
+      node_id = id,
+      kind = "operation",
+      runtime_kind = "process",
+      runtime_key = "mantle-workspace-v1",
+      effect_policy = "process",
+      cache_policy = "disabled",
+      retry_policy = "none",
+      artifact_policy = "metadata-only",
+      mantle_operation = {
+        method = "search",
+        repository_root = repo_root,
+        arguments = { limit = max_hits, query = query_text },
+        allow_mutation = false,
+      },
+      timeout_secs = 300,
+      pipe_stdin = false,
+    },
+
+  mantle_doctor_config = fun id repo_root =>
+    {
+      node_id = id,
+      kind = "operation",
+      runtime_kind = "process",
+      runtime_key = "mantle-workspace-v1",
+      effect_policy = "process",
+      cache_policy = "disabled",
+      retry_policy = "none",
+      artifact_policy = "metadata-only",
+      mantle_operation = {
+        method = "doctor",
+        repository_root = repo_root,
+        arguments = {},
+        allow_mutation = false,
+      },
+      timeout_secs = 300,
+      pipe_stdin = false,
+    },
+
+  mantle_sbom_config = fun id repo_root lock_path sbom_format =>
+    {
+      node_id = id,
+      kind = "operation",
+      runtime_kind = "process",
+      runtime_key = "mantle-workspace-v1",
+      effect_policy = "process",
+      cache_policy = "disabled",
+      retry_policy = "none",
+      artifact_policy = "metadata-only",
+      mantle_operation = {
+        method = "sbom",
+        repository_root = repo_root,
+        arguments = { format = sbom_format, lockfile = lock_path },
+        allow_mutation = false,
+      },
+      timeout_secs = 300,
+      pipe_stdin = false,
+    },
+
+  mantle_verify_config = fun id repo_root kind_tag path_target =>
+    {
+      node_id = id,
+      kind = "operation",
+      runtime_kind = "process",
+      runtime_key = "mantle-workspace-v1",
+      effect_policy = "process",
+      cache_policy = "disabled",
+      retry_policy = "none",
+      artifact_policy = "metadata-only",
+      mantle_operation = {
+        method = "verify",
+        repository_root = repo_root,
+        arguments = { target_kind = kind_tag, target_path = path_target },
+        allow_mutation = false,
+      },
+      timeout_secs = 300,
+      pipe_stdin = false,
+    },
+
+  mantle_build_config = fun id repo_root build_target =>
+    {
+      node_id = id,
+      kind = "operation",
+      runtime_kind = "process",
+      runtime_key = "mantle-workspace-v1",
+      effect_policy = "process",
+      cache_policy = "disabled",
+      retry_policy = "none",
+      artifact_policy = "metadata-only",
+      mantle_operation = {
+        method = "build",
+        repository_root = repo_root,
+        arguments = { target = build_target },
+        allow_mutation = true,
+      },
+      timeout_secs = 300,
+      pipe_stdin = false,
     },
 }

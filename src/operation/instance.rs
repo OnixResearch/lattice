@@ -147,6 +147,14 @@ fn validate_definition(
                     "render target requires exact immutable binding identity and absolute admitted paths",
                 ));
             }
+        } else if super::runtime::mantle::is_runtime(&operation_type.definition.runtime) {
+            if !super::runtime::mantle::target_is_supported(&instance.target) {
+                diagnostics.push(super::diagnostic(
+                    super::model::DiagnosticCode::InvalidValue,
+                    format!("{path}.target"),
+                    "mantle target requires an absolute repository_root and optional absolute store_dir/state_dir",
+                ));
+            }
         } else {
             validate_cairn_target(instance, path, diagnostics);
         }

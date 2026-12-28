@@ -221,6 +221,10 @@ fn node_required_authorities(workflow: &Workflow, node_id: NodeId) -> Vec<String
                     authorities.insert("filesystem".to_string());
                 }
             }
+            if crate::operation::runtime::mantle::is_mutating_plan(plan) {
+                authorities.insert("local_mutation".to_string());
+                authorities.insert("filesystem_write".to_string());
+            }
         }
         NodeConfig::Subworkflow(_) => {
             authorities.insert("subworkflow_invoke".to_string());

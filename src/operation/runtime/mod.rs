@@ -12,11 +12,13 @@ use serde::Deserialize;
 use serde::Serialize;
 
 pub mod component;
+pub mod mantle;
 pub mod mneme;
 mod request;
 
 pub const CAIRN_RUNTIME_KIND: &str = "process";
 pub const CAIRN_RUNTIME_KEY: &str = "cairn-read-only-v1";
+pub const MANTLE_RUNTIME_KEY: &str = mantle::MANTLE_RUNTIME_KEY;
 pub const MNEME_RUNTIME_KEY: &str = mneme::MNEME_RUNTIME_KEY;
 pub const CAIRN_CHANGE_LIST_METHOD: &str = "change_list";
 pub const CAIRN_VALIDATE_METHOD: &str = "validate";
@@ -97,6 +99,9 @@ pub fn process_request_plan(
     if mneme::uses_runtime(plan) {
         return mneme::process_request(plan);
     }
+    if mantle::uses_runtime(plan) {
+        return mantle::process_request(plan);
+    }
     if plan.runtime.kind != CAIRN_RUNTIME_KIND || plan.runtime.key != CAIRN_RUNTIME_KEY {
         return Err(deterministic("operation runtime binding is unsupported"));
     }
@@ -161,6 +166,9 @@ pub fn classify_process_output(
     }
     if crate::chaoscontrol::route::uses_runtime(plan) {
         return Ok(crate::chaoscontrol::worker::observe(plan, &output));
+    }
+    if mantle::uses_runtime(plan) {
+        return Ok(mantle::observe(plan, &output));
     }
     if output.status_code != Some(SUCCESS_EXIT_CODE) {
         return Ok(deterministic_with_sizes("operation process returned a nonzero status", output_bytes, stderr_bytes));

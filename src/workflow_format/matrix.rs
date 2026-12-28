@@ -170,11 +170,11 @@ fn expand_one_fanout(
     let mut join_required_inputs = Vec::with_capacity(items.len());
 
     for (item_index, item) in items.iter().enumerate() {
-        let item_node_id = derive_content_id(
-            MATRIX_ITEM_NODE_DOMAIN,
-            ITEM_ID_BAND,
-            &[fanout.name.as_str(), item.key.as_str(), item.value.as_str()],
-        );
+        let item_node_id = derive_content_id(MATRIX_ITEM_NODE_DOMAIN, ITEM_ID_BAND, &[
+            fanout.name.as_str(),
+            item.key.as_str(),
+            item.value.as_str(),
+        ]);
         let stdin_port_id = item_node_id + STDIN_PORT_OFFSET;
         let stdout_port_id = item_node_id + STDOUT_PORT_OFFSET;
         let stderr_port_id = item_node_id + STDERR_PORT_OFFSET;
@@ -185,11 +185,11 @@ fn expand_one_fanout(
             reserve_port_id(used_port_ids, port_id, &fanout.name)?;
         }
 
-        let join_input_port_id = derive_content_id(
-            MATRIX_JOIN_PORT_DOMAIN,
-            JOIN_PORT_ID_BAND,
-            &[fanout.name.as_str(), item.key.as_str(), item.value.as_str()],
-        );
+        let join_input_port_id = derive_content_id(MATRIX_JOIN_PORT_DOMAIN, JOIN_PORT_ID_BAND, &[
+            fanout.name.as_str(),
+            item.key.as_str(),
+            item.value.as_str(),
+        ]);
         reserve_port_id(used_port_ids, join_input_port_id, &fanout.name)?;
 
         let y = i32::try_from(item_index).unwrap_or(0).saturating_mul(LAYOUT_STEP_Y);
@@ -265,6 +265,7 @@ fn expand_one_fanout(
             subworkflow_output_mappings: Vec::new(),
             approval: Vec::new(),
             operation_plan: Vec::new(),
+            mantle_operation: None,
             timeout_secs: fanout.timeout_secs,
             pipe_stdin: fanout.pipe_stdin,
             retry: None,
@@ -354,6 +355,7 @@ fn expand_one_fanout(
         subworkflow_output_mappings: Vec::new(),
         approval: Vec::new(),
         operation_plan: Vec::new(),
+        mantle_operation: None,
         timeout_secs: super::default_timeout_secs(),
         pipe_stdin: false,
         retry: None,
@@ -373,10 +375,7 @@ fn expand_one_fanout(
     Ok(())
 }
 
-fn validate_fanout(
-    fanout: &PortableMatrixFanout,
-    existing_ports: &BTreeSet<u64>,
-) -> Result<(), WorkflowFormatError> {
+fn validate_fanout(fanout: &PortableMatrixFanout, existing_ports: &BTreeSet<u64>) -> Result<(), WorkflowFormatError> {
     if fanout.items.is_empty() {
         return Err(WorkflowFormatError::InvalidMatrixFanout {
             name: fanout.name.clone(),
@@ -462,10 +461,7 @@ fn build_item_env(fanout: &PortableMatrixFanout, item: &PortableMatrixItem) -> V
     }
     merged.insert(fanout.item_env_var.clone(), item.value.clone());
     merged.insert(fanout.item_key_env_var.clone(), item.key.clone());
-    merged
-        .into_iter()
-        .map(|(key, value)| PortableEnvVar { key, value })
-        .collect()
+    merged.into_iter().map(|(key, value)| PortableEnvVar { key, value }).collect()
 }
 
 fn reserve_node_id(used: &mut BTreeSet<u64>, node_id: u64, fanout_name: &str) -> Result<(), WorkflowFormatError> {
