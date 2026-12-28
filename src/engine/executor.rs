@@ -252,6 +252,9 @@ pub(super) fn node_execution_cache_key_with_expression_values(
             env,
             ..
         } if env.contains_key("LATTICE_CACHE_SCOPE")
+            && env
+                .get("LATTICE_STAGED_KEY")
+                .is_some_and(|value| value.starts_with("subtree:"))
     );
     if !ignore_unpiped_trigger_inputs {
         update_inputs_hash(&mut hasher, inputs);

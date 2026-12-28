@@ -10,11 +10,14 @@
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::collections::HashMap;
+use std::collections::HashSet;
 use std::fs;
+use std::path::Component;
 use std::path::Path;
 use std::path::PathBuf;
 use std::process::Command;
 use std::process::ExitCode;
+use std::sync::OnceLock;
 use std::time::Instant;
 use std::time::SystemTime;
 use std::time::UNIX_EPOCH;
@@ -29,6 +32,7 @@ use crate::engine::effect::execution::RunContextProvider as _;
 use crate::engine::executor::Executor;
 use crate::engine::executor::NodeStatus;
 use crate::engine::workflow::NodeConfig;
+use crate::engine::workflow::NodeId;
 use crate::engine::workflow::Workflow;
 use crate::headless::local_authority::LocalExactWorkflowAuthorityProvider;
 use crate::orchestration::workflow_revision;
@@ -165,7 +169,8 @@ pub struct PreCommitVerifyReceiptArgs {
     #[arg(long, value_name = "DIR")]
     pub cache_dir: Option<PathBuf>,
 
-    /// Explicit on-disk pre-commit workflow path to verify `workflow_revision` against (defaults to receipt's `workflow_path`).
+    /// Expected pre-commit workflow path to verify `workflow_path` and `workflow_revision` against
+    /// (defaults to `workflows/pre-commit.ncl`; repo-relative workflows are loaded from `<tree_oid>`).
     #[arg(long, value_name = "PATH")]
     pub workflow: Option<PathBuf>,
 
@@ -273,6 +278,12 @@ pub struct PreCommitReceipt {
     pub workflow_path: String,
     pub workflow_revision: String,
     pub succeeded: bool,
+    #[serde(default)]
+    pub strict: bool,
+    #[serde(default)]
+    pub run_sim: bool,
+    #[serde(default)]
+    pub worktree_clean: bool,
     pub passed_nodes: Vec<String>,
     pub skipped_nodes: Vec<String>,
     pub timestamp_epoch_secs: u64,
@@ -381,6 +392,13 @@ pub async fn run_pre_commit(args: &PreCommitCommandArgs) -> ExitCode {
     }
 }
 
+struct PreCommitPassOutcome {
+    file_reports: Vec<PreCommitFileReport>,
+    workflow_run: Option<PreCommitWorkflowRunReport>,
+    static_failed_count: usize,
+    restaged_during_fix: bool,
+}
+
 async fn run_pre_commit_inner(args: &PreCommitCommandArgs) -> Result<bool, String> {
     if let Some(subcommand) = &args.subcommand {
         return match subcommand {
@@ -403,7 +421,42 @@ async fn run_pre_commit_inner(args: &PreCommitCommandArgs) -> Result<bool, Strin
     let workflow_dirs = normalized_workflow_dirs(&args.workflow_dirs);
     let strict = !args.no_strict;
     let run_sim = !args.no_sim;
-    let staged_files = list_staged_files(&repo_root)?;
+
+    let mut pass = run_pre_commit_pass(&repo_root, &workflow_dirs, args, strict, run_sim, args.fix).await?;
+    if args.fix && pass.restaged_during_fix {
+        // Fixer mutated the staged index (T_old -> T_new). Re-run Step 1 + Step 2 cleanly
+        // with fix=false against the new staged index so only verified T_new receives a receipt.
+        pass = run_pre_commit_pass(&repo_root, &workflow_dirs, args, strict, run_sim, false).await?;
+    }
+
+    let workflow_failed = pass.workflow_run.as_ref().is_some_and(|run| !run.succeeded);
+    let failed_count = pass.static_failed_count + usize::from(workflow_failed);
+    let elapsed_ms = elapsed_millis(started);
+    let report = PreCommitReport {
+        schema: PRE_COMMIT_SCHEMA,
+        mode: "pre-commit",
+        repo: repo_root.display().to_string(),
+        status: if failed_count == 0 { "pass" } else { "fail" },
+        strict,
+        files_checked: pass.file_reports.len(),
+        failed_count,
+        elapsed_ms,
+        files: pass.file_reports,
+        workflow_run: pass.workflow_run,
+    };
+    emit_report(args.json, &report)?;
+    Ok(failed_count == 0)
+}
+
+async fn run_pre_commit_pass(
+    repo_root: &Path,
+    workflow_dirs: &[String],
+    args: &PreCommitCommandArgs,
+    strict: bool,
+    run_sim: bool,
+    fix_mode: bool,
+) -> Result<PreCommitPassOutcome, String> {
+    let staged_files = list_staged_blob_files(repo_root)?;
 
     let mut target_workflows: BTreeSet<String> = BTreeSet::new();
     let mut staged_helpers: BTreeSet<String> = BTreeSet::new();
@@ -413,7 +466,7 @@ async fn run_pre_commit_inner(args: &PreCommitCommandArgs) -> Result<bool, Strin
         if !is_nickel_file(rel) || is_invalid_fixture_path(rel) {
             continue;
         }
-        if let Some(matched_dir) = matching_workflow_dir(rel, &workflow_dirs) {
+        if let Some(matched_dir) = matching_workflow_dir(rel, workflow_dirs) {
             if is_helper_module_path(rel) {
                 staged_helpers.insert(rel.clone());
                 fanout_dirs.insert(matched_dir.to_owned());
@@ -426,11 +479,11 @@ async fn run_pre_commit_inner(args: &PreCommitCommandArgs) -> Result<bool, Strin
     }
 
     if !fanout_dirs.is_empty() {
-        for tracked in list_indexed_ncl_files(&repo_root)? {
+        for tracked in list_indexed_ncl_files(repo_root)? {
             if is_invalid_fixture_path(&tracked) || is_helper_module_path(&tracked) {
                 continue;
             }
-            if let Some(dir) = matching_workflow_dir(&tracked, &workflow_dirs)
+            if let Some(dir) = matching_workflow_dir(&tracked, workflow_dirs)
                 && fanout_dirs.contains(dir)
             {
                 target_workflows.insert(tracked);
@@ -444,7 +497,7 @@ async fn run_pre_commit_inner(args: &PreCommitCommandArgs) -> Result<bool, Strin
         let mut staged_sources: Vec<(String, String)> = Vec::with_capacity(target_workflows.len());
         let mut needs_index_snapshot = !staged_helpers.is_empty();
         for rel in &target_workflows {
-            let Some(src) = read_staged_blob(&repo_root, rel)? else {
+            let Some(src) = read_staged_blob(repo_root, rel)? else {
                 return Err(format!("staged workflow {rel} is not valid UTF-8"));
             };
             if source_needs_filesystem_context(&src) {
@@ -453,10 +506,10 @@ async fn run_pre_commit_inner(args: &PreCommitCommandArgs) -> Result<bool, Strin
             staged_sources.push((rel.clone(), src));
         }
 
-        // Materialize ONLY index-tracked `.ncl` / `.md` blobs into a temp directory when relative
-        // Nickel `import`s or Markdown agent prompt files are referenced.
+        // Materialize ONLY index-tracked `.ncl`/`.md`/`.json`/`.toml`/`.yaml` blobs into a temp
+        // directory when relative Nickel `import`s or Markdown agent prompt files are referenced.
         let snapshot_dir = if needs_index_snapshot {
-            Some(materialize_staged_nickel_index(&repo_root)?)
+            Some(materialize_staged_nickel_index(repo_root)?)
         } else {
             None
         };
@@ -467,7 +520,7 @@ async fn run_pre_commit_inner(args: &PreCommitCommandArgs) -> Result<bool, Strin
                 Some(dir) => crate::nickel::evaluate_file(&dir.path().join(helper_rel))
                     .map(|_| ())
                     .map_err(|err| err.to_string()),
-                None => match read_staged_blob(&repo_root, helper_rel)? {
+                None => match read_staged_blob(repo_root, helper_rel)? {
                     Some(src) => crate::nickel::evaluate_source(&src)
                         .map(|_| ())
                         .map_err(|err| err.to_string()),
@@ -519,55 +572,188 @@ async fn run_pre_commit_inner(args: &PreCommitCommandArgs) -> Result<bool, Strin
     }
 
     let static_failed_count = file_reports.iter().filter(|r| !r.passed).count();
+    if static_failed_count > 0 {
+        if let Ok(cache_dir) = resolve_pre_commit_cache_dir(repo_root, args.cache_dir.as_deref()) {
+            let staged_identity = compute_staged_index_identity(repo_root).ok();
+            let (tree_oid, staged_key) = match staged_identity {
+                Some(id) => {
+                    remove_stale_receipt(&cache_dir, &id.tree_oid);
+                    (id.tree_oid, id.staged_key)
+                }
+                None => ("unknown".to_owned(), "unknown".to_owned()),
+            };
+            let mut failed_nodes = Vec::new();
+            let mut primary_path = DEFAULT_PRE_COMMIT_WORKFLOW.to_owned();
+            for (idx, file) in file_reports.iter().filter(|r| !r.passed).enumerate() {
+                if idx == 0 {
+                    primary_path = file.rel_path.clone();
+                }
+                let mut parts = Vec::new();
+                if let Some(err) = &file.error {
+                    parts.push(err.clone());
+                }
+                for diag in &file.diagnostics {
+                    if diag.severity == "fatal" {
+                        parts.push(format!("[{}] {}", diag.code, diag.message));
+                    }
+                }
+                let detail = if parts.is_empty() {
+                    "static workflow validation failed".to_owned()
+                } else {
+                    parts.join("; ")
+                };
+                failed_nodes.push(PreCommitFailedNodeJson {
+                    node_id: 0,
+                    label: format!("step1:{}", file.rel_path),
+                    error: detail,
+                });
+            }
+            let _ = write_failure_incident(
+                &cache_dir,
+                FailureIncidentInput {
+                    tree_oid,
+                    staged_key,
+                    workflow_path: primary_path,
+                    workflow_name: "step1-static-validation".to_owned(),
+                    workflow_revision: String::new(),
+                    run_id: 0,
+                    failed_nodes,
+                    replay_hint: "lattice pre-commit --no-run-workflow --json".to_owned(),
+                },
+            );
+        }
+        return Ok(PreCommitPassOutcome {
+            file_reports,
+            workflow_run: None,
+            static_failed_count,
+            restaged_during_fix: false,
+        });
+    }
+
     let recursion_active = std::env::var_os(PRE_COMMIT_ACTIVE_ENV).is_some_and(|v| !v.is_empty());
 
     // Step 2: Execute the repository's declarative pre-commit workflow DAG (explicit `--workflow`
     // or auto-discovered `workflows/pre-commit.ncl`) if static checks passed and recursion guard
     // is not active.
-    let workflow_run = if static_failed_count == 0
-        && !args.no_run_workflow
+    let (workflow_run, restaged_during_fix) = if !args.no_run_workflow
         && !recursion_active
-        && let Some(wf_path) = resolve_pre_commit_workflow_path(&repo_root, args.workflow.as_deref())?
+        && let Some(wf_target) = resolve_pre_commit_workflow_target(repo_root, args.workflow.as_deref())?
     {
-        Some(execute_pre_commit_workflow(&repo_root, &wf_path, &staged_files, args, strict, run_sim).await?)
+        let (run, restaged) =
+            execute_pre_commit_workflow(repo_root, &wf_target, &staged_files, args, strict, run_sim, fix_mode)
+                .await?;
+        (Some(run), restaged)
     } else {
-        None
+        (None, false)
     };
 
-    let workflow_failed = workflow_run.as_ref().is_some_and(|run| !run.succeeded);
-    let failed_count = static_failed_count + usize::from(workflow_failed);
-    let elapsed_ms = elapsed_millis(started);
-    let report = PreCommitReport {
-        schema: PRE_COMMIT_SCHEMA,
-        mode: "pre-commit",
-        repo: repo_root.display().to_string(),
-        status: if failed_count == 0 { "pass" } else { "fail" },
-        strict,
-        files_checked: file_reports.len(),
-        failed_count,
-        elapsed_ms,
-        files: file_reports,
+    Ok(PreCommitPassOutcome {
+        file_reports,
         workflow_run,
-    };
-    emit_report(args.json, &report)?;
-    Ok(failed_count == 0)
+        static_failed_count: 0,
+        restaged_during_fix,
+    })
 }
 
-fn resolve_pre_commit_workflow_path(repo_root: &Path, explicit: Option<&Path>) -> Result<Option<PathBuf>, String> {
-    if let Some(path) = explicit {
-        let resolved = if path.is_absolute() {
-            path.to_path_buf()
-        } else {
-            repo_root.join(path)
-        };
-        if !resolved.is_file() {
-            return Err(format!("pre-commit workflow not found: {}", resolved.display()));
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum WorkflowTarget {
+    RepoRelative(String),
+    External(PathBuf),
+}
+
+impl WorkflowTarget {
+    fn display_path(&self) -> String {
+        match self {
+            Self::RepoRelative(rel) => rel.clone(),
+            Self::External(abs) => abs.display().to_string(),
         }
-        return Ok(Some(resolved));
     }
-    let candidate = repo_root.join(DEFAULT_PRE_COMMIT_WORKFLOW);
-    if candidate.is_file() {
-        Ok(Some(candidate))
+}
+
+fn normalize_lexical_path(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !out.pop() && !out.is_absolute() {
+                    out.push(Component::ParentDir);
+                }
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+fn path_to_posix_string(path: &Path) -> String {
+    path.components()
+        .filter_map(|c| match c {
+            Component::Normal(os) => Some(os.to_string_lossy().into_owned()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+fn classify_workflow_target(repo_root: &Path, explicit: Option<&Path>) -> WorkflowTarget {
+    let Some(raw) = explicit else {
+        return WorkflowTarget::RepoRelative(DEFAULT_PRE_COMMIT_WORKFLOW.to_owned());
+    };
+    let joined = if raw.is_absolute() {
+        raw.to_path_buf()
+    } else {
+        repo_root.join(raw)
+    };
+    let abs = normalize_lexical_path(&joined);
+    let norm_root = normalize_lexical_path(repo_root);
+    if let Ok(rel) = abs.strip_prefix(&norm_root) {
+        let rel_str = path_to_posix_string(rel);
+        if !rel_str.is_empty() {
+            return WorkflowTarget::RepoRelative(rel_str);
+        }
+    }
+    if let (Ok(canon_root), Ok(canon_abs)) = (fs::canonicalize(repo_root), fs::canonicalize(&abs))
+        && let Ok(rel) = canon_abs.strip_prefix(&canon_root)
+    {
+        let rel_str = path_to_posix_string(rel);
+        if !rel_str.is_empty() {
+            return WorkflowTarget::RepoRelative(rel_str);
+        }
+    }
+    WorkflowTarget::External(abs)
+}
+
+fn is_tracked_in_index(repo_root: &Path, rel_path: &str) -> Result<bool, String> {
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(repo_root)
+        .args(["ls-files", "--error-unmatch", "--", rel_path])
+        .output()
+        .map_err(|error| format!("failed to check git index tracking for {rel_path}: {error}"))?;
+    Ok(output.status.success())
+}
+
+fn resolve_pre_commit_workflow_target(
+    repo_root: &Path,
+    explicit: Option<&Path>,
+) -> Result<Option<WorkflowTarget>, String> {
+    if let Some(path) = explicit {
+        let target = classify_workflow_target(repo_root, Some(path));
+        let exists = match &target {
+            WorkflowTarget::RepoRelative(rel) => {
+                repo_root.join(rel).is_file() || is_tracked_in_index(repo_root, rel)?
+            }
+            WorkflowTarget::External(abs) => abs.is_file(),
+        };
+        if !exists {
+            return Err(format!("pre-commit workflow not found: {}", target.display_path()));
+        }
+        return Ok(Some(target));
+    }
+    let default_rel = DEFAULT_PRE_COMMIT_WORKFLOW;
+    if repo_root.join(default_rel).is_file() || is_tracked_in_index(repo_root, default_rel)? {
+        Ok(Some(WorkflowTarget::RepoRelative(default_rel.to_owned())))
     } else {
         Ok(None)
     }
@@ -669,15 +855,159 @@ fn compute_subtree_digest(repo_root: &Path, paths: &[String]) -> Result<String, 
     Ok(hasher.finalize().to_hex().to_string())
 }
 
+fn check_worktree_dirty_for_paths(
+    repo_root: &Path,
+    paths: &[String],
+    check_untracked: bool,
+) -> Result<Option<String>, String> {
+    if paths.is_empty() {
+        return Ok(None);
+    }
+    let mut tracked_dirty = false;
+    for chunk in paths.chunks(200) {
+        let mut cmd = Command::new("git");
+        cmd.arg("-C").arg(repo_root).args(["diff", "--quiet", "--"]);
+        for path in chunk {
+            cmd.arg(path);
+        }
+        let status = cmd
+            .status()
+            .map_err(|error| format!("failed to check worktree diff: {error}"))?;
+        match status.code() {
+            Some(0) => {}
+            Some(1) => {
+                tracked_dirty = true;
+                break;
+            }
+            code => {
+                return Err(format!("git diff --quiet failed with exit status {code:?}"));
+            }
+        }
+    }
+
+    let mut untracked_paths: BTreeSet<String> = BTreeSet::new();
+    if check_untracked {
+        for chunk in paths.chunks(200) {
+            let mut cmd = Command::new("git");
+            cmd.arg("-C")
+                .arg(repo_root)
+                .args(["ls-files", "--others", "--exclude-standard", "-z", "--"]);
+            for path in chunk {
+                cmd.arg(path);
+            }
+            let out = cmd
+                .output()
+                .map_err(|error| format!("failed to check untracked files in scope: {error}"))?;
+            if !out.status.success() {
+                return Err(format!(
+                    "git ls-files --others failed: {}",
+                    String::from_utf8_lossy(&out.stderr).trim()
+                ));
+            }
+            if !out.stdout.is_empty() {
+                for rel in parse_nul_paths(&out.stdout)? {
+                    untracked_paths.insert(rel);
+                }
+            }
+        }
+    }
+
+    if !tracked_dirty && untracked_paths.is_empty() {
+        return Ok(None);
+    }
+
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"lattice.pre-commit.dirty-worktree.v1\0");
+    if tracked_dirty {
+        for chunk in paths.chunks(200) {
+            let mut cmd = Command::new("git");
+            cmd.arg("-C")
+                .arg(repo_root)
+                .args(["diff", "--no-ext-diff", "--no-color", "--binary", "--"]);
+            for path in chunk {
+                cmd.arg(path);
+            }
+            let out = cmd
+                .output()
+                .map_err(|error| format!("failed to hash worktree diff: {error}"))?;
+            if !out.status.success() {
+                return Err(format!(
+                    "git diff --binary failed: {}",
+                    String::from_utf8_lossy(&out.stderr).trim()
+                ));
+            }
+            hasher.update(&out.stdout);
+            hasher.update(b"\x1e");
+        }
+    }
+    for rel in &untracked_paths {
+        hasher.update(b"untracked:");
+        hasher.update(rel.as_bytes());
+        hasher.update(b"\0");
+        let full = repo_root.join(rel);
+        match fs::symlink_metadata(&full) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                if let Ok(target) = fs::read_link(&full) {
+                    hasher.update(target.as_os_str().as_encoded_bytes());
+                }
+            }
+            Ok(_) => match fs::read(&full) {
+                Ok(bytes) => {
+                    hasher.update(&bytes);
+                }
+                Err(error) => {
+                    hasher.update(error.to_string().as_bytes());
+                }
+            },
+            Err(error) => {
+                hasher.update(error.to_string().as_bytes());
+            }
+        }
+        hasher.update(b"\x1f");
+    }
+    Ok(Some(hasher.finalize().to_hex().to_string()))
+}
+
+fn prepend_dir_to_path(dir: &Path, existing: Option<&str>) -> String {
+    let base_os = existing
+        .map(std::ffi::OsString::from)
+        .or_else(|| std::env::var_os("PATH"))
+        .unwrap_or_default();
+    let mut entries: Vec<PathBuf> = std::env::split_paths(&base_os).collect();
+    if entries.first().is_some_and(|first| first == dir) {
+        return base_os.to_string_lossy().into_owned();
+    }
+    entries.insert(0, dir.to_path_buf());
+    std::env::join_paths(&entries)
+        .map(|joined| joined.to_string_lossy().into_owned())
+        .unwrap_or_else(|_| {
+            let base_str = base_os.to_string_lossy();
+            if base_str.is_empty() {
+                dir.display().to_string()
+            } else {
+                format!("{}:{base_str}", dir.display())
+            }
+        })
+}
+
 fn inject_pre_commit_shell_context(
     workflow: &mut Workflow,
     repo_root: &Path,
     staged_key: &str,
+    staged_files: &[String],
     fix_mode: bool,
-) -> Result<(), String> {
+) -> Result<HashSet<NodeId>, String> {
     let repo_str = repo_root.display().to_string();
+    let current_exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(Path::to_path_buf));
     let node_ids: Vec<_> = workflow.graph.nodes().map(|n| n.id).collect();
     let mut subtree_cache: HashMap<String, String> = HashMap::new();
+    let mut scope_dirty_cache: HashMap<String, Option<String>> = HashMap::new();
+    let mut staged_files_dirty_checked = false;
+    let mut staged_files_dirty: Option<String> = None;
+    let mut dirty_nodes: HashSet<NodeId> = HashSet::new();
+
     for node_id in node_ids {
         if let Some(NodeConfig::Shell {
             command,
@@ -691,27 +1021,66 @@ fn inject_pre_commit_shell_context(
                 Some(scope) if !scope.trim().is_empty() => {
                     let scope_paths = split_scope_paths(&scope);
                     if scope_paths.is_empty() {
-                        staged_key.to_owned()
+                        if !staged_files_dirty_checked {
+                            staged_files_dirty = check_worktree_dirty_for_paths(repo_root, staged_files, false)?;
+                            staged_files_dirty_checked = true;
+                        }
+                        if let Some(dirty_hash) = &staged_files_dirty {
+                            dirty_nodes.insert(node_id);
+                            format!("{staged_key}:dirty:{dirty_hash}")
+                        } else {
+                            staged_key.to_owned()
+                        }
                     } else {
                         let canonical_scope = scope_paths.join(",");
                         let digest = match subtree_cache.get(&canonical_scope) {
                             Some(cached) => cached.clone(),
                             None => {
                                 let computed = compute_subtree_digest(repo_root, &scope_paths)?;
-                                subtree_cache.insert(canonical_scope, computed.clone());
+                                subtree_cache.insert(canonical_scope.clone(), computed.clone());
                                 computed
                             }
                         };
-                        format!("subtree:{digest}")
+                        let dirty_opt = match scope_dirty_cache.get(&canonical_scope) {
+                            Some(cached) => cached.clone(),
+                            None => {
+                                let computed = check_worktree_dirty_for_paths(repo_root, &scope_paths, true)?;
+                                scope_dirty_cache.insert(canonical_scope, computed.clone());
+                                computed
+                            }
+                        };
+                        if let Some(dirty_hash) = dirty_opt {
+                            dirty_nodes.insert(node_id);
+                            format!("subtree:{digest}:dirty:{dirty_hash}")
+                        } else {
+                            format!("subtree:{digest}")
+                        }
                     }
                 }
-                _ => staged_key.to_owned(),
+                _ => {
+                    if !staged_files_dirty_checked {
+                        staged_files_dirty = check_worktree_dirty_for_paths(repo_root, staged_files, false)?;
+                        staged_files_dirty_checked = true;
+                    }
+                    if let Some(dirty_hash) = &staged_files_dirty {
+                        dirty_nodes.insert(node_id);
+                        format!("{staged_key}:dirty:{dirty_hash}")
+                    } else {
+                        staged_key.to_owned()
+                    }
+                }
             };
+            if let Some(exe_dir) = &current_exe_dir {
+                let updated_path = prepend_dir_to_path(exe_dir, env.get("PATH").map(String::as_str));
+                env.insert("PATH".to_owned(), updated_path);
+            }
             env.insert(PRE_COMMIT_ACTIVE_ENV.to_owned(), "1".to_owned());
             env.insert(PRE_COMMIT_REPO_ENV.to_owned(), repo_str.clone());
             env.insert(PRE_COMMIT_STAGED_KEY_ENV.to_owned(), node_staged_key);
             if fix_mode {
                 env.insert(PRE_COMMIT_FIX_ENV.to_owned(), "1".to_owned());
+            } else {
+                env.remove(PRE_COMMIT_FIX_ENV);
             }
             let effective_cwd = cwd.or_else(|| Some(repo_str.clone()));
             workflow.set_node_config(node_id, NodeConfig::Shell {
@@ -723,7 +1092,7 @@ fn inject_pre_commit_shell_context(
             });
         }
     }
-    Ok(())
+    Ok(dirty_nodes)
 }
 
 fn current_epoch_secs() -> u64 {
@@ -733,7 +1102,43 @@ fn current_epoch_secs() -> u64 {
         .unwrap_or(0)
 }
 
+fn scrub_secret_markers(text: &str) -> String {
+    static PEM_BLOCK_RE: OnceLock<Regex> = OnceLock::new();
+    static PEM_HEADER_RE: OnceLock<Regex> = OnceLock::new();
+    static AKIA_RE: OnceLock<Regex> = OnceLock::new();
+    static GH_TOKEN_RE: OnceLock<Regex> = OnceLock::new();
+
+    let pem_block_re = PEM_BLOCK_RE.get_or_init(|| {
+        Regex::new(concat!(
+            "-----BEGIN [A-Z0-9 ]*",
+            "PRIVATE KEY-----[\\s\\S]*?-----END [A-Z0-9 ]*",
+            "PRIVATE KEY-----"
+        ))
+        .expect("valid PEM block regex")
+    });
+    let pem_header_re = PEM_HEADER_RE.get_or_init(|| {
+        Regex::new(concat!("-----BEGIN [A-Z0-9 ]*", "PRIVATE KEY-----")).expect("valid PEM header regex")
+    });
+    let akia_re = AKIA_RE
+        .get_or_init(|| Regex::new(concat!("AKIA", "[0-9A-Z]{16}")).expect("valid AKIA regex"));
+    let gh_token_re = GH_TOKEN_RE.get_or_init(|| {
+        Regex::new(concat!("(?:gh[pousr]_", "[A-Za-z0-9_]{10,}|github_pat_", "[A-Za-z0-9_]{10,})"))
+            .expect("valid GitHub token regex")
+    });
+
+    let step1 = pem_block_re.replace_all(text, "[REDACTED_PRIVATE_KEY]");
+    let step2 = pem_header_re.replace_all(&step1, "[REDACTED_PRIVATE_KEY]");
+    let step3 = akia_re.replace_all(&step2, "[REDACTED_AWS_KEY]");
+    gh_token_re.replace_all(&step3, "[REDACTED_GH_TOKEN]").into_owned()
+}
+
 fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> Result<(), String> {
+    write_json_atomic_with_mode(path, value, None)
+}
+
+fn write_json_atomic_with_mode<T: Serialize>(path: &Path, value: &T, unix_mode: Option<u32>) -> Result<(), String> {
+    use std::io::Write as _;
+
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)
             .map_err(|error| format!("failed to create directory {}: {error}", parent.display()))?;
@@ -749,41 +1154,139 @@ fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> Result<(), String>
         seq
     );
     let tmp_path = path.with_file_name(tmp_name);
-    fs::write(&tmp_path, &bytes)
+    let mut open_opts = fs::OpenOptions::new();
+    open_opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    if let Some(mode) = unix_mode {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        open_opts.mode(mode);
+    }
+    let mut file = open_opts
+        .open(&tmp_path)
+        .map_err(|error| format!("failed to create {}: {error}", tmp_path.display()))?;
+    file.write_all(&bytes)
         .map_err(|error| format!("failed to write {}: {error}", tmp_path.display()))?;
+    drop(file);
+    #[cfg(unix)]
+    if let Some(mode) = unix_mode {
+        use std::os::unix::fs::PermissionsExt as _;
+        fs::set_permissions(&tmp_path, fs::Permissions::from_mode(mode))
+            .map_err(|error| format!("failed to chmod {:o} {}: {error}", mode, tmp_path.display()))?;
+    }
+    #[cfg(not(unix))]
+    let _ = unix_mode;
     fs::rename(&tmp_path, path)
         .map_err(|error| format!("failed to rename {} to {}: {error}", tmp_path.display(), path.display()))?;
     Ok(())
 }
 
+fn remove_stale_receipt(cache_dir: &Path, tree_oid: &str) {
+    let receipt_path = cache_dir.join("receipts").join(format!("{tree_oid}.json"));
+    let _ = fs::remove_file(receipt_path);
+}
+
+struct FailureIncidentInput {
+    tree_oid: String,
+    staged_key: String,
+    workflow_path: String,
+    workflow_name: String,
+    workflow_revision: String,
+    run_id: u64,
+    failed_nodes: Vec<PreCommitFailedNodeJson>,
+    replay_hint: String,
+}
+
+fn write_failure_incident(cache_dir: &Path, input: FailureIncidentInput) -> Result<PathBuf, String> {
+    let scrubbed_nodes = input
+        .failed_nodes
+        .into_iter()
+        .map(|node| PreCommitFailedNodeJson {
+            node_id: node.node_id,
+            label: scrub_secret_markers(&node.label),
+            error: scrub_secret_markers(&node.error),
+        })
+        .collect();
+    let incident_path = cache_dir.join("incidents").join("last-failure.json");
+    let incident = PreCommitIncidentReport {
+        schema: PRE_COMMIT_INCIDENT_SCHEMA,
+        tree_oid: input.tree_oid,
+        staged_key: input.staged_key,
+        workflow_path: input.workflow_path,
+        workflow_name: input.workflow_name,
+        workflow_revision: input.workflow_revision,
+        run_id: input.run_id,
+        timestamp_epoch_secs: current_epoch_secs(),
+        failed_nodes: scrubbed_nodes,
+        replay_hint: input.replay_hint,
+    };
+    write_json_atomic_with_mode(&incident_path, &incident, Some(0o600))?;
+    Ok(incident_path)
+}
+
+fn load_step2_workflow(repo_root: &Path, wf_target: &WorkflowTarget) -> Result<Workflow, String> {
+    match wf_target {
+        WorkflowTarget::RepoRelative(rel) => {
+            // Whenever the workflow is tracked in the git index, ALWAYS load from the staged
+            // index so unstaged working-tree edits never silently leak into Step 2 execution.
+            if is_tracked_in_index(repo_root, rel)? {
+                let Some(staged_src) = read_staged_blob(repo_root, rel)? else {
+                    return Err(format!("staged pre-commit workflow {rel} is not valid UTF-8"));
+                };
+                if source_needs_filesystem_context(&staged_src) {
+                    let snap = materialize_staged_nickel_index(repo_root)?;
+                    load_workflow_from_nickel_file(&snap.path().join(rel))
+                } else {
+                    load_workflow_from_nickel_source(&staged_src)
+                }
+            } else {
+                load_workflow_from_nickel_file(&repo_root.join(rel))
+            }
+        }
+        WorkflowTarget::External(abs) => load_workflow_from_nickel_file(abs),
+    }
+}
+
 async fn execute_pre_commit_workflow(
     repo_root: &Path,
-    workflow_path: &Path,
+    wf_target: &WorkflowTarget,
     staged_files: &[String],
     args: &PreCommitCommandArgs,
     strict: bool,
     run_sim: bool,
-) -> Result<PreCommitWorkflowRunReport, String> {
+    fix_mode: bool,
+) -> Result<(PreCommitWorkflowRunReport, bool), String> {
     let started = Instant::now();
-    let rel_display = workflow_path
-        .strip_prefix(repo_root)
-        .map(|p| p.display().to_string())
-        .unwrap_or_else(|_| workflow_path.display().to_string());
+    let rel_display = wf_target.display_path();
+    let staged_identity = compute_staged_index_identity(repo_root)?;
+    let cache_dir = resolve_pre_commit_cache_dir(repo_root, args.cache_dir.as_deref())?;
+    let replay_hint = format!(
+        "lattice pre-commit --no-cache --workflow {}",
+        posix_shell_quote(&rel_display)
+    );
 
-    // Staged-blob consistency: if the pre-commit workflow itself is staged, load from the
-    // staged index rather than an unstaged working-tree edit.
-    let mut workflow = if staged_files.iter().any(|p| p == &rel_display) {
-        let Some(staged_src) = read_staged_blob(repo_root, &rel_display)? else {
-            return Err(format!("staged pre-commit workflow {rel_display} is not valid UTF-8"));
-        };
-        if source_needs_filesystem_context(&staged_src) {
-            let snap = materialize_staged_nickel_index(repo_root)?;
-            load_workflow_from_nickel_file(&snap.path().join(&rel_display))?
-        } else {
-            load_workflow_from_nickel_source(&staged_src)?
+    let mut workflow = match load_step2_workflow(repo_root, wf_target) {
+        Ok(wf) => wf,
+        Err(error) => {
+            remove_stale_receipt(&cache_dir, &staged_identity.tree_oid);
+            let _ = write_failure_incident(
+                &cache_dir,
+                FailureIncidentInput {
+                    tree_oid: staged_identity.tree_oid,
+                    staged_key: staged_identity.staged_key,
+                    workflow_path: rel_display.clone(),
+                    workflow_name: "step2-static-load".to_owned(),
+                    workflow_revision: String::new(),
+                    run_id: 0,
+                    failed_nodes: vec![PreCommitFailedNodeJson {
+                        node_id: 0,
+                        label: format!("step2-load:{rel_display}"),
+                        error: error.clone(),
+                    }],
+                    replay_hint,
+                },
+            );
+            return Err(error);
         }
-    } else {
-        load_workflow_from_nickel_file(workflow_path)?
     };
 
     let check = evaluate_loaded_workflow(&rel_display, &workflow, strict, run_sim);
@@ -794,17 +1297,40 @@ async fn execute_pre_commit_workflow(
             .map(|d| format!("[{}] {}", d.code, d.message))
             .collect::<Vec<_>>()
             .join("; ");
-        return Err(format!("pre-commit workflow {rel_display} failed static validation: {detail}"));
+        let msg = format!("pre-commit workflow {rel_display} failed static validation: {detail}");
+        remove_stale_receipt(&cache_dir, &staged_identity.tree_oid);
+        let _ = write_failure_incident(
+            &cache_dir,
+            FailureIncidentInput {
+                tree_oid: staged_identity.tree_oid,
+                staged_key: staged_identity.staged_key,
+                workflow_path: rel_display.clone(),
+                workflow_name: check.workflow_name.unwrap_or_else(|| workflow.meta.name.clone()),
+                workflow_revision: check.workflow_revision.unwrap_or_default(),
+                run_id: 0,
+                failed_nodes: vec![PreCommitFailedNodeJson {
+                    node_id: 0,
+                    label: format!("step2-static:{rel_display}"),
+                    error: msg.clone(),
+                }],
+                replay_hint,
+            },
+        );
+        return Err(msg);
     }
 
     // Compute workflow revision BEFORE injecting dynamic shell env so `verify-receipt` can
-    // deterministically compare against the unmodified on-disk workflow file.
+    // deterministically compare against the committed workflow blob in `<tree_oid>`.
     let raw_workflow_revision = check.workflow_revision.unwrap_or_default();
 
-    let staged_identity = compute_staged_index_identity(repo_root)?;
-    inject_pre_commit_shell_context(&mut workflow, repo_root, &staged_identity.staged_key, args.fix)?;
+    let dirty_nodes = inject_pre_commit_shell_context(
+        &mut workflow,
+        repo_root,
+        &staged_identity.staged_key,
+        staged_files,
+        fix_mode,
+    )?;
 
-    let cache_dir = resolve_pre_commit_cache_dir(repo_root, args.cache_dir.as_deref())?;
     fs::create_dir_all(&cache_dir)
         .map_err(|error| format!("failed to create pre-commit cache dir {}: {error}", cache_dir.display()))?;
     let store_path = crate::config::store_path(&cache_dir);
@@ -840,7 +1366,9 @@ async fn execute_pre_commit_workflow(
         .with_required_shell_success()
         .with_subworkflow_runner_shell(Box::new(subworkflow_shell));
 
-    let cache = if args.no_cache {
+    // Side-effecting `--fix` passes must NEVER read from or write to the content-addressed cache.
+    let disable_cache = args.no_cache || fix_mode;
+    let cache = if disable_cache {
         HashMap::new()
     } else {
         store.load_all_cache(MAX_PRE_COMMIT_CACHE_ENTRIES).unwrap_or_default()
@@ -855,6 +1383,7 @@ async fn execute_pre_commit_workflow(
     let mut passed_nodes = Vec::new();
     let mut skipped_nodes = Vec::new();
     let mut failed_nodes = Vec::new();
+    let mut executed_node_dirty = false;
 
     for step in &outcome.results {
         let label = workflow
@@ -866,9 +1395,13 @@ async fn execute_pre_commit_workflow(
             NodeStatus::Completed { outputs, cached, .. } => {
                 nodes_completed += 1;
                 passed_nodes.push(label);
+                let node_is_dirty = dirty_nodes.contains(&step.node_id);
+                if node_is_dirty {
+                    executed_node_dirty = true;
+                }
                 if *cached {
                     cache_hits += 1;
-                } else if !args.no_cache {
+                } else if !disable_cache && !node_is_dirty {
                     let _ = store.put_cache(&step.input_hash, outputs);
                 }
             }
@@ -895,12 +1428,47 @@ async fn execute_pre_commit_workflow(
         }
     }
 
-    let succeeded = nodes_failed == 0 && outcome.suspension.is_none();
+    let expected_nodes = workflow.graph.node_count();
+    let all_nodes_accounted =
+        expected_nodes == 0 || (outcome.results.len() == expected_nodes && nodes_completed > 0);
+    if !all_nodes_accounted && failed_nodes.is_empty() {
+        nodes_failed += 1;
+        failed_nodes.push(PreCommitFailedNodeJson {
+            node_id: 0,
+            label: workflow.meta.name.clone(),
+            error: format!(
+                "workflow execution did not evaluate all graph nodes (evaluated {} of {}, completed {})",
+                outcome.results.len(),
+                expected_nodes,
+                nodes_completed
+            ),
+        });
+    }
+
+    let succeeded = nodes_failed == 0 && outcome.suspension.is_none() && all_nodes_accounted;
+
+    // In `--fix` mode, detect whether any fixer re-staged files (changing the index tree OID).
+    // Never write a passing receipt for stale `T_old`; let the caller re-run cleanly on `T_new`.
+    let restaged_during_fix = if fix_mode {
+        let post_identity = compute_staged_index_identity(repo_root)?;
+        post_identity.tree_oid != staged_identity.tree_oid
+    } else {
+        false
+    };
+
     let now_secs = current_epoch_secs();
     let mut receipt_path_str = None;
     let mut incident_path_str = None;
 
-    if succeeded {
+    if restaged_during_fix {
+        remove_stale_receipt(&cache_dir, &staged_identity.tree_oid);
+    } else if succeeded {
+        let post_fix_dirty = if fix_mode {
+            check_worktree_dirty_for_paths(repo_root, staged_files, false)?.is_some()
+        } else {
+            false
+        };
+        let worktree_clean = !executed_node_dirty && !post_fix_dirty;
         let receipt_path = cache_dir
             .join("receipts")
             .join(format!("{}.json", staged_identity.tree_oid));
@@ -910,6 +1478,9 @@ async fn execute_pre_commit_workflow(
             workflow_path: rel_display.clone(),
             workflow_revision: raw_workflow_revision,
             succeeded: true,
+            strict,
+            run_sim,
+            worktree_clean,
             passed_nodes,
             skipped_nodes,
             timestamp_epoch_secs: now_secs,
@@ -917,37 +1488,40 @@ async fn execute_pre_commit_workflow(
         write_json_atomic(&receipt_path, &receipt)?;
         receipt_path_str = Some(receipt_path.display().to_string());
     } else {
-        let incident_path = cache_dir.join("incidents").join("last-failure.json");
-        let incident = PreCommitIncidentReport {
-            schema: PRE_COMMIT_INCIDENT_SCHEMA,
-            tree_oid: staged_identity.tree_oid,
-            staged_key: staged_identity.staged_key,
-            workflow_path: rel_display.clone(),
-            workflow_name: workflow.meta.name.clone(),
-            workflow_revision: raw_workflow_revision,
-            run_id: run_id.0,
-            timestamp_epoch_secs: now_secs,
-            failed_nodes: failed_nodes.clone(),
-            replay_hint: format!("lattice pre-commit --no-cache --workflow {rel_display}"),
-        };
-        write_json_atomic(&incident_path, &incident)?;
+        remove_stale_receipt(&cache_dir, &staged_identity.tree_oid);
+        let incident_path = write_failure_incident(
+            &cache_dir,
+            FailureIncidentInput {
+                tree_oid: staged_identity.tree_oid,
+                staged_key: staged_identity.staged_key,
+                workflow_path: rel_display.clone(),
+                workflow_name: workflow.meta.name.clone(),
+                workflow_revision: raw_workflow_revision,
+                run_id: run_id.0,
+                failed_nodes: failed_nodes.clone(),
+                replay_hint,
+            },
+        )?;
         incident_path_str = Some(incident_path.display().to_string());
     }
 
-    Ok(PreCommitWorkflowRunReport {
-        path: rel_display,
-        workflow_name: workflow.meta.name.clone(),
-        run_id: run_id.0,
-        succeeded,
-        nodes_completed,
-        nodes_skipped,
-        nodes_failed,
-        cache_hits,
-        elapsed_ms: elapsed_millis(started),
-        failed_nodes,
-        receipt_path: receipt_path_str,
-        incident_path: incident_path_str,
-    })
+    Ok((
+        PreCommitWorkflowRunReport {
+            path: rel_display,
+            workflow_name: workflow.meta.name.clone(),
+            run_id: run_id.0,
+            succeeded,
+            nodes_completed,
+            nodes_skipped,
+            nodes_failed,
+            cache_hits,
+            elapsed_ms: elapsed_millis(started),
+            failed_nodes,
+            receipt_path: receipt_path_str,
+            incident_path: incident_path_str,
+        },
+        restaged_during_fix,
+    ))
 }
 
 fn evaluate_loaded_workflow(
@@ -1068,13 +1642,25 @@ fn parse_key_value_arg<'a>(raw: &'a str, flag_name: &str) -> Result<(&'a str, &'
 }
 
 fn path_matches_classify_clause(path: &str, clause: &str) -> bool {
-    let clause = clause.trim();
+    let path = path.trim_start_matches("./");
+    let clause = clause.trim().trim_start_matches("./");
     if clause.is_empty() {
         return false;
     }
-    if let Some((prefix, raw_suffix)) = clause.split_once(':') {
-        let suffix = raw_suffix.strip_prefix('*').unwrap_or(raw_suffix);
-        let prefix_ok = prefix.is_empty() || path.starts_with(prefix);
+    if let Some((raw_prefix, raw_suffix)) = clause.split_once(':') {
+        let prefix = raw_prefix.trim().trim_start_matches("./");
+        let suffix = raw_suffix.trim().strip_prefix('*').unwrap_or(raw_suffix.trim());
+        let prefix_ok = if prefix.is_empty() {
+            true
+        } else if prefix.ends_with('/') {
+            path.starts_with(prefix)
+        } else {
+            path == prefix
+                || path.starts_with(&format!("{prefix}/"))
+                || (!suffix.is_empty()
+                    && suffix.starts_with('.')
+                    && path == format!("{prefix}{suffix}"))
+        };
         let suffix_ok = suffix.is_empty() || path.ends_with(suffix);
         return prefix_ok && suffix_ok;
     }
@@ -1093,7 +1679,7 @@ fn path_matches_classify_spec(path: &str, spec: &str) -> bool {
 
 fn run_classify(args: &PreCommitClassifyArgs, fallback_repo: Option<&Path>) -> Result<bool, String> {
     let repo_root = resolve_repo_root(args.repo.as_deref().or(fallback_repo))?;
-    let staged_files = list_staged_files(&repo_root)?;
+    let staged_files = list_staged_classify_files(&repo_root)?;
 
     let mut output = serde_json::Map::new();
     output.insert(
@@ -1130,18 +1716,6 @@ fn run_classify(args: &PreCommitClassifyArgs, fallback_repo: Option<&Path>) -> R
         .map_err(|error| format!("failed to serialize classify JSON: {error}"))?;
     println!("{text}");
     Ok(true)
-}
-
-fn is_binary_extension(rel_path: &str) -> bool {
-    const BINARY_EXTS: &[&str] = &[
-        "png", "jpg", "jpeg", "webp", "gif", "ico", "pdf", "wasm", "gz", "zst", "zip", "xlsx",
-        "tar", "xz", "bz2", "7z", "woff", "woff2", "ttf", "otf", "mp4", "mov", "exe", "dll", "so",
-        "dylib", "a", "o", "rlib",
-    ];
-    Path::new(rel_path)
-        .extension()
-        .and_then(|ext| ext.to_str())
-        .is_some_and(|ext| BINARY_EXTS.iter().any(|b| ext.eq_ignore_ascii_case(b)))
 }
 
 fn is_excluded_path(rel_path: &str, exclude_paths: &[String]) -> bool {
@@ -1257,13 +1831,31 @@ fn scan_hygiene_blob(
     }
 }
 
-fn parse_hunk_new_start(header: &str) -> Option<usize> {
-    let plus_pos = header.find('+')?;
-    let after_plus = &header[plus_pos + 1..];
-    let num_end = after_plus
-        .find(|ch: char| !ch.is_ascii_digit())
-        .unwrap_or(after_plus.len());
-    after_plus[..num_end].parse::<usize>().ok()
+fn parse_hunk_range(token: &str) -> Option<(usize, usize)> {
+    let (start_str, count_str) = match token.split_once(',') {
+        Some((s, c)) => (s, Some(c)),
+        None => (token, None),
+    };
+    let start = start_str.parse::<usize>().ok()?;
+    let count = match count_str {
+        Some(c) => c.parse::<usize>().ok()?,
+        None => 1,
+    };
+    Some((start, count))
+}
+
+/// Parse a unified diff hunk header `@@ -old_start[,old_count] +new_start[,new_count] @@ ...`
+/// into `(old_count, new_start, new_count)`.
+fn parse_hunk_header(header: &str) -> Option<(usize, usize, usize)> {
+    let rest = header.strip_prefix("@@ ")?;
+    let end = rest.find(" @@")?;
+    let ranges = &rest[..end];
+    let mut parts = ranges.split_whitespace();
+    let old_part = parts.next()?.strip_prefix('-')?;
+    let new_part = parts.next()?.strip_prefix('+')?;
+    let (_, old_count) = parse_hunk_range(old_part)?;
+    let (new_start, new_count) = parse_hunk_range(new_part)?;
+    Some((old_count, new_start, new_count))
 }
 
 fn scan_diff_ratchet(
@@ -1277,9 +1869,20 @@ fn scan_diff_ratchet(
     violations: &mut Vec<HygieneViolationJson>,
 ) -> Result<(), String> {
     let out = Command::new("git")
+        .args(["-c", "core.quotePath=false"])
         .arg("-C")
         .arg(repo_root)
-        .args(["diff", "--cached", "-U0", "--", prefix])
+        .args([
+            "diff",
+            "--cached",
+            "--no-ext-diff",
+            "--no-color",
+            "--src-prefix=a/",
+            "--dst-prefix=b/",
+            "-U0",
+            "--",
+            prefix,
+        ])
         .output()
         .map_err(|error| format!("failed to run git diff --cached for ratchet '{prefix}': {error}"))?;
     if !out.status.success() {
@@ -1291,45 +1894,75 @@ fn scan_diff_ratchet(
     let diff = String::from_utf8_lossy(&out.stdout);
     let mut current_file = String::new();
     let mut current_line = 0usize;
+    let mut remaining_old = 0usize;
+    let mut remaining_new = 0usize;
 
     for raw_line in diff.lines() {
+        let in_hunk = remaining_old > 0 || remaining_new > 0;
+        if in_hunk {
+            if raw_line.starts_with('\\') {
+                continue;
+            }
+            if let Some(added) = raw_line.strip_prefix('+') {
+                remaining_new = remaining_new.saturating_sub(1);
+                let line_no = current_line.max(1);
+                current_line = current_line.saturating_add(1);
+                if current_file.is_empty() || is_excluded_path(&current_file, exclude_paths) {
+                    continue;
+                }
+                let trimmed = added.trim_start();
+                if trimmed.starts_with("//") {
+                    continue;
+                }
+                if check_clippy && clippy_re.is_match(added) {
+                    violations.push(HygieneViolationJson {
+                        rule: "ratchet-allow-clippy".to_owned(),
+                        path: current_file.clone(),
+                        line: line_no,
+                        message: format!("new clippy allow/expect suppression: {trimmed}"),
+                    });
+                }
+                if check_unsafe && unsafe_re.is_match(added) {
+                    violations.push(HygieneViolationJson {
+                        rule: "ratchet-unsafe".to_owned(),
+                        path: current_file.clone(),
+                        line: line_no,
+                        message: format!("new unsafe block/item: {trimmed}"),
+                    });
+                }
+                continue;
+            }
+            if raw_line.starts_with('-') {
+                remaining_old = remaining_old.saturating_sub(1);
+                continue;
+            }
+            if raw_line.starts_with(' ') {
+                remaining_old = remaining_old.saturating_sub(1);
+                remaining_new = remaining_new.saturating_sub(1);
+                current_line = current_line.saturating_add(1);
+                continue;
+            }
+            // Defensive fallback if diff stream terminated a hunk early.
+            remaining_old = 0;
+            remaining_new = 0;
+        }
+
+        if raw_line.starts_with("diff --git ") || raw_line == "+++ /dev/null" {
+            current_file.clear();
+            current_line = 0;
+            continue;
+        }
         if let Some(path) = raw_line.strip_prefix("+++ b/") {
             current_file = path.to_owned();
             current_line = 0;
             continue;
         }
-        if raw_line.starts_with("@@ ") {
-            current_line = parse_hunk_new_start(raw_line).unwrap_or(1);
-            continue;
-        }
-        if let Some(added) = raw_line.strip_prefix('+')
-            && !raw_line.starts_with("+++")
+        if raw_line.starts_with("@@ ")
+            && let Some((old_count, new_start, new_count)) = parse_hunk_header(raw_line)
         {
-            let line_no = current_line.max(1);
-            current_line = current_line.saturating_add(1);
-            if current_file.is_empty() || is_excluded_path(&current_file, exclude_paths) {
-                continue;
-            }
-            let trimmed = added.trim_start();
-            if trimmed.starts_with("//") {
-                continue;
-            }
-            if check_clippy && clippy_re.is_match(added) {
-                violations.push(HygieneViolationJson {
-                    rule: "ratchet-allow-clippy".to_owned(),
-                    path: current_file.clone(),
-                    line: line_no,
-                    message: format!("new clippy allow suppression: {trimmed}"),
-                });
-            }
-            if check_unsafe && unsafe_re.is_match(added) {
-                violations.push(HygieneViolationJson {
-                    rule: "ratchet-unsafe".to_owned(),
-                    path: current_file.clone(),
-                    line: line_no,
-                    message: format!("new unsafe block/item: {trimmed}"),
-                });
-            }
+            current_line = new_start;
+            remaining_old = old_count;
+            remaining_new = new_count;
         }
     }
     Ok(())
@@ -1342,7 +1975,7 @@ fn run_hygiene(
 ) -> Result<bool, String> {
     let as_json = args.json || parent_json;
     let repo_root = resolve_repo_root(args.repo.as_deref().or(fallback_repo))?;
-    let staged_files = list_staged_files(&repo_root)?;
+    let staged_files = list_staged_blob_files(&repo_root)?;
 
     let host_path_re = if args.ban_host_paths {
         Some(compile_hygiene_regex(
@@ -1384,17 +2017,19 @@ fn run_hygiene(
 
     if needs_blob_scan {
         for rel in &staged_files {
-            if is_excluded_path(rel, &args.exclude_paths) || is_binary_extension(rel) {
+            if is_excluded_path(rel, &args.exclude_paths) {
                 continue;
             }
             let bytes = read_staged_blob_bytes(&repo_root, rel)?;
             if bytes.contains(&0) {
                 continue;
             }
-            let text = String::from_utf8_lossy(&bytes);
+            let Ok(text) = std::str::from_utf8(&bytes) else {
+                continue;
+            };
             scan_hygiene_blob(
                 rel,
-                &text,
+                text,
                 host_path_re.as_ref(),
                 pem_re.as_ref(),
                 akia_re.as_ref(),
@@ -1420,8 +2055,14 @@ fn run_hygiene(
     }
 
     if !ratchet_prefixes.is_empty() {
-        let clippy_re = compile_hygiene_regex("ratchet-allow-clippy", r"#!?\[allow\s*\(\s*clippy::")?;
-        let unsafe_re = compile_hygiene_regex("ratchet-unsafe", r"\bunsafe\s*(\{|fn\b|impl\b)")?;
+        let clippy_re = compile_hygiene_regex(
+            "ratchet-allow-clippy",
+            r"#!?\[(?:cfg_attr\((?:[^()]|\([^()]*\))*,\s*)?(?:allow|expect)\s*\([^\]]*(?:clippy::|warnings\b)",
+        )?;
+        let unsafe_re = compile_hygiene_regex(
+            "ratchet-unsafe",
+            r"\bunsafe\s*(?:\{|fn\b|async\s+fn\b|extern\b|impl\b|trait\b)",
+        )?;
         for (prefix, (check_clippy, check_unsafe)) in &ratchet_prefixes {
             scan_diff_ratchet(
                 &repo_root,
@@ -1625,6 +2266,39 @@ fn run_verify_receipt(
             "receipt indicates pre-commit workflow did not succeed".to_owned(),
         );
     }
+    if !receipt.strict {
+        return verify_receipt_failure(
+            as_json,
+            tree_oid,
+            &receipt_path,
+            None,
+            receipt.passed_nodes,
+            receipt.skipped_nodes,
+            "receipt was generated without strict validation (--no-strict)".to_owned(),
+        );
+    }
+    if !receipt.run_sim {
+        return verify_receipt_failure(
+            as_json,
+            tree_oid,
+            &receipt_path,
+            None,
+            receipt.passed_nodes,
+            receipt.skipped_nodes,
+            "receipt was generated without branch simulation (--no-sim)".to_owned(),
+        );
+    }
+    if !receipt.worktree_clean {
+        return verify_receipt_failure(
+            as_json,
+            tree_oid,
+            &receipt_path,
+            None,
+            receipt.passed_nodes,
+            receipt.skipped_nodes,
+            "receipt was generated against a dirty working tree in a checked scope".to_owned(),
+        );
+    }
 
     let now_secs = current_epoch_secs();
     if receipt.timestamp_epoch_secs > now_secs.saturating_add(RECEIPT_FUTURE_SKEW_SECS) {
@@ -1651,13 +2325,29 @@ fn run_verify_receipt(
         );
     }
 
-    let wf_path = match &args.workflow {
-        Some(explicit) if explicit.is_absolute() => explicit.clone(),
-        Some(explicit) => repo_root.join(explicit),
-        None if !receipt.workflow_path.trim().is_empty() => repo_root.join(&receipt.workflow_path),
-        None => repo_root.join(DEFAULT_PRE_COMMIT_WORKFLOW),
+    let expected_target = classify_workflow_target(&repo_root, args.workflow.as_deref());
+    let expected_workflow_path = expected_target.display_path();
+    let receipt_workflow_path = receipt.workflow_path.trim().trim_start_matches("./");
+    if receipt_workflow_path != expected_workflow_path {
+        return verify_receipt_failure(
+            as_json,
+            tree_oid,
+            &receipt_path,
+            Some(age_secs),
+            receipt.passed_nodes,
+            receipt.skipped_nodes,
+            format!(
+                "receipt workflow_path '{}' does not match expected '{}'",
+                receipt.workflow_path, expected_workflow_path
+            ),
+        );
+    }
+
+    let target_wf = match &expected_target {
+        WorkflowTarget::RepoRelative(rel) => load_workflow_from_tree(&repo_root, &tree_oid, rel),
+        WorkflowTarget::External(abs) => load_workflow_from_nickel_file(abs),
     };
-    let on_disk_wf = match load_workflow_from_nickel_file(&wf_path) {
+    let target_wf = match target_wf {
         Ok(wf) => wf,
         Err(error) => {
             return verify_receipt_failure(
@@ -1667,11 +2357,11 @@ fn run_verify_receipt(
                 Some(age_secs),
                 receipt.passed_nodes,
                 receipt.skipped_nodes,
-                format!("failed to load on-disk workflow {}: {error}", wf_path.display()),
+                format!("failed to load target workflow '{}': {error}", expected_workflow_path),
             );
         }
     };
-    let current_rev = workflow_revision(&on_disk_wf)
+    let current_rev = workflow_revision(&target_wf)
         .map(|rev| rev.content_hash.as_str().to_owned())
         .unwrap_or_default();
     if current_rev.is_empty() || current_rev != receipt.workflow_revision {
@@ -1683,7 +2373,7 @@ fn run_verify_receipt(
             receipt.passed_nodes,
             receipt.skipped_nodes,
             format!(
-                "workflow_revision drift: receipt '{}' != on-disk '{}'",
+                "workflow_revision drift: receipt '{}' != target tree '{}'",
                 receipt.workflow_revision, current_rev
             ),
         );
@@ -1819,7 +2509,9 @@ fn matching_workflow_dir<'a>(rel_path: &str, dirs: &'a [String]) -> Option<&'a s
 }
 
 fn source_needs_filesystem_context(source: &str) -> bool {
-    source.contains("import \"") || source.contains("import\"") || source.contains("agent_prompt_file")
+    static IMPORT_RE: OnceLock<Regex> = OnceLock::new();
+    let import_re = IMPORT_RE.get_or_init(|| Regex::new(r#"\bimport\s*""#).expect("valid import regex"));
+    import_re.is_match(source) || source.contains("agent_prompt_file")
 }
 
 fn elapsed_millis(started: Instant) -> u64 {
@@ -1886,6 +2578,17 @@ fn resolve_hook_path(repo_root: &Path) -> Result<PathBuf, String> {
     Ok(if path.is_absolute() { path } else { repo_root.join(path) })
 }
 
+fn posix_shell_quote(value: &str) -> String {
+    if !value.is_empty()
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b'/' | b':' | b'@'))
+    {
+        return value.to_owned();
+    }
+    format!("'{}'", value.replace('\'', "'\\''"))
+}
+
 fn hook_block(args: &PreCommitCommandArgs) -> String {
     let mut parts = vec!["lattice".to_owned(), "pre-commit".to_owned()];
     if args.no_strict {
@@ -1895,7 +2598,7 @@ fn hook_block(args: &PreCommitCommandArgs) -> String {
         let cleaned = dir.trim().trim_matches('/');
         if !cleaned.is_empty() {
             parts.push("--workflow-dir".to_owned());
-            parts.push(cleaned.to_owned());
+            parts.push(posix_shell_quote(cleaned));
         }
     }
     let cmd = parts.join(" ");
@@ -2055,11 +2758,74 @@ fn install_hook(repo_root: &Path, args: &PreCommitCommandArgs) -> Result<(), Str
     Ok(())
 }
 
-fn list_staged_files(repo_root: &Path) -> Result<Vec<String>, String> {
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct StagedDiffEntry {
+    new_mode: String,
+    path: String,
+}
+
+fn parse_raw_diff_z(bytes: &[u8]) -> Result<Vec<StagedDiffEntry>, String> {
+    if bytes.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut tokens = bytes.split(|&b| b == 0).peekable();
+    let mut entries = Vec::new();
+    while let Some(meta_bytes) = tokens.next() {
+        if meta_bytes.is_empty() {
+            continue;
+        }
+        let meta = std::str::from_utf8(meta_bytes)
+            .map_err(|_| "git diff --raw metadata header is not valid UTF-8".to_owned())?;
+        let trimmed_meta = meta.strip_prefix(':').unwrap_or(meta);
+        let mut fields = trimmed_meta.split_whitespace();
+        let _old_mode = fields
+            .next()
+            .ok_or_else(|| format!("malformed git diff --raw metadata: '{meta}'"))?;
+        let new_mode = fields
+            .next()
+            .ok_or_else(|| format!("malformed git diff --raw metadata: '{meta}'"))?
+            .to_owned();
+        let _old_oid = fields.next();
+        let _new_oid = fields.next();
+        let status = fields.next().unwrap_or("");
+        let path_bytes = tokens
+            .next()
+            .ok_or_else(|| format!("missing path after git diff --raw metadata: '{meta}'"))?;
+        let path = std::str::from_utf8(path_bytes)
+            .map_err(|_| format!("staged path is not valid UTF-8: {:?}", String::from_utf8_lossy(path_bytes)))?
+            .to_owned();
+        entries.push(StagedDiffEntry {
+            new_mode: new_mode.clone(),
+            path,
+        });
+        if (status.starts_with('R') || status.starts_with('C'))
+            && let Some(dst_bytes) = tokens.next()
+            && !dst_bytes.is_empty()
+        {
+            let dst_path = std::str::from_utf8(dst_bytes)
+                .map_err(|_| {
+                    format!(
+                        "staged destination path is not valid UTF-8: {:?}",
+                        String::from_utf8_lossy(dst_bytes)
+                    )
+                })?
+                .to_owned();
+            entries.push(StagedDiffEntry {
+                new_mode,
+                path: dst_path,
+            });
+        }
+    }
+    Ok(entries)
+}
+
+fn list_staged_entries(repo_root: &Path, diff_filter: &str) -> Result<Vec<StagedDiffEntry>, String> {
+    let filter_arg = format!("--diff-filter={diff_filter}");
     let output = Command::new("git")
+        .args(["-c", "diff.renames=false"])
         .arg("-C")
         .arg(repo_root)
-        .args(["diff", "--cached", "--name-only", "--diff-filter=ACM", "-z"])
+        .args(["diff", "--cached", "--raw", "-z", "--no-renames", &filter_arg])
         .output()
         .map_err(|error| format!("failed to list staged files: {error}"))?;
     if !output.status.success() {
@@ -2068,7 +2834,26 @@ fn list_staged_files(repo_root: &Path) -> Result<Vec<String>, String> {
             String::from_utf8_lossy(&output.stderr).trim()
         ));
     }
-    Ok(parse_nul_paths(&output.stdout))
+    parse_raw_diff_z(&output.stdout)
+}
+
+/// List staged files whose blobs exist in the index (Added, Copied, Modified, Type-changed;
+/// renames appear as Deleted + Added because `--no-renames` is set), skipping gitlink submodules
+/// (mode `160000`) which cannot be read via `git show :<path>`.
+fn list_staged_blob_files(repo_root: &Path) -> Result<Vec<String>, String> {
+    let entries = list_staged_entries(repo_root, "ACMT")?;
+    Ok(entries
+        .into_iter()
+        .filter(|entry| entry.new_mode != "160000")
+        .map(|entry| entry.path)
+        .collect())
+}
+
+/// List all staged file paths for rule classification, including Deleted (`D`), Type-changed (`T`),
+/// and both source and destination of renames (`--no-renames`).
+fn list_staged_classify_files(repo_root: &Path) -> Result<Vec<String>, String> {
+    let entries = list_staged_entries(repo_root, "ACMTD")?;
+    Ok(entries.into_iter().map(|entry| entry.path).collect())
 }
 
 fn list_indexed_ncl_files(repo_root: &Path) -> Result<Vec<String>, String> {
@@ -2084,15 +2869,20 @@ fn list_indexed_ncl_files(repo_root: &Path) -> Result<Vec<String>, String> {
             String::from_utf8_lossy(&output.stderr).trim()
         ));
     }
-    Ok(parse_nul_paths(&output.stdout))
+    parse_nul_paths(&output.stdout)
 }
 
-fn parse_nul_paths(bytes: &[u8]) -> Vec<String> {
-    bytes
-        .split(|&b| b == 0)
-        .filter(|slice| !slice.is_empty())
-        .filter_map(|slice| std::str::from_utf8(slice).ok().map(str::to_owned))
-        .collect()
+fn parse_nul_paths(bytes: &[u8]) -> Result<Vec<String>, String> {
+    let mut out = Vec::new();
+    for slice in bytes.split(|&b| b == 0) {
+        if slice.is_empty() {
+            continue;
+        }
+        let path = std::str::from_utf8(slice)
+            .map_err(|_| format!("git path is not valid UTF-8: {:?}", String::from_utf8_lossy(slice)))?;
+        out.push(path.to_owned());
+    }
+    Ok(out)
 }
 
 fn read_staged_blob(repo_root: &Path, rel_path: &str) -> Result<Option<String>, String> {
@@ -2110,6 +2900,34 @@ fn read_staged_blob(repo_root: &Path, rel_path: &str) -> Result<Option<String>, 
         ));
     }
     Ok(String::from_utf8(output.stdout).ok())
+}
+
+fn read_tree_blob(repo_root: &Path, tree_oid: &str, rel_path: &str) -> Result<Option<String>, String> {
+    let spec = format!("{tree_oid}:{rel_path}");
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(repo_root)
+        .args(["show", &spec])
+        .output()
+        .map_err(|error| format!("failed to read tree blob {spec}: {error}"))?;
+    if !output.status.success() {
+        return Ok(None);
+    }
+    String::from_utf8(output.stdout)
+        .map(Some)
+        .map_err(|_| format!("workflow {spec} is not valid UTF-8"))
+}
+
+fn load_workflow_from_tree(repo_root: &Path, tree_oid: &str, rel_path: &str) -> Result<Workflow, String> {
+    let Some(src) = read_tree_blob(repo_root, tree_oid, rel_path)? else {
+        return Err(format!("workflow '{rel_path}' not found in tree {tree_oid}"));
+    };
+    if source_needs_filesystem_context(&src) {
+        let snap = materialize_tree_nickel_files(repo_root, tree_oid)?;
+        load_workflow_from_nickel_file(&snap.path().join(rel_path))
+    } else {
+        load_workflow_from_nickel_source(&src)
+    }
 }
 
 struct StagedSnapshotDir {
@@ -2141,17 +2959,28 @@ impl Drop for StagedSnapshotDir {
     }
 }
 
-fn materialize_staged_nickel_index(repo_root: &Path) -> Result<StagedSnapshotDir, String> {
+const INDEX_MATERIALIZE_PATTERNS: &[&str] = &["*.ncl", "*.md", "*.json", "*.toml", "*.yaml", "*.yml"];
+
+fn materialize_index_with_env(
+    repo_root: &Path,
+    git_index_file: Option<&Path>,
+) -> Result<StagedSnapshotDir, String> {
     use std::io::Write as _;
     use std::process::Stdio;
 
     let tmp = StagedSnapshotDir::new()?;
-    let list_out = Command::new("git")
+    let mut list_cmd = Command::new("git");
+    list_cmd
         .arg("-C")
         .arg(repo_root)
-        .args(["ls-files", "-z", "--", "*.ncl", "*.md"])
+        .args(["ls-files", "-z", "--"])
+        .args(INDEX_MATERIALIZE_PATTERNS);
+    if let Some(idx) = git_index_file {
+        list_cmd.env("GIT_INDEX_FILE", idx);
+    }
+    let list_out = list_cmd
         .output()
-        .map_err(|error| format!("failed to enumerate indexed .ncl/.md files: {error}"))?;
+        .map_err(|error| format!("failed to enumerate indexed workflow/context files: {error}"))?;
     if !list_out.status.success() {
         return Err(format!(
             "git ls-files failed: {}",
@@ -2163,7 +2992,8 @@ fn materialize_staged_nickel_index(repo_root: &Path) -> Result<StagedSnapshotDir
     }
     let mut prefix = tmp.path().as_os_str().to_os_string();
     prefix.push("/");
-    let mut child = Command::new("git")
+    let mut checkout_cmd = Command::new("git");
+    checkout_cmd
         .arg("-C")
         .arg(repo_root)
         .arg("checkout-index")
@@ -2174,7 +3004,11 @@ fn materialize_staged_nickel_index(repo_root: &Path) -> Result<StagedSnapshotDir
         .arg("-z")
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
-        .stderr(Stdio::piped())
+        .stderr(Stdio::piped());
+    if let Some(idx) = git_index_file {
+        checkout_cmd.env("GIT_INDEX_FILE", idx);
+    }
+    let mut child = checkout_cmd
         .spawn()
         .map_err(|error| format!("failed to spawn git checkout-index --stdin -z: {error}"))?;
     if let Some(mut stdin) = child.stdin.take() {
@@ -2192,6 +3026,29 @@ fn materialize_staged_nickel_index(repo_root: &Path) -> Result<StagedSnapshotDir
         ));
     }
     Ok(tmp)
+}
+
+fn materialize_staged_nickel_index(repo_root: &Path) -> Result<StagedSnapshotDir, String> {
+    materialize_index_with_env(repo_root, None)
+}
+
+fn materialize_tree_nickel_files(repo_root: &Path, tree_oid: &str) -> Result<StagedSnapshotDir, String> {
+    let idx_dir = StagedSnapshotDir::new()?;
+    let idx_file = idx_dir.path().join("index");
+    let read_out = Command::new("git")
+        .arg("-C")
+        .arg(repo_root)
+        .env("GIT_INDEX_FILE", &idx_file)
+        .args(["read-tree", tree_oid])
+        .output()
+        .map_err(|error| format!("failed to run git read-tree {tree_oid}: {error}"))?;
+    if !read_out.status.success() {
+        return Err(format!(
+            "git read-tree {tree_oid} failed: {}",
+            String::from_utf8_lossy(&read_out.stderr).trim()
+        ));
+    }
+    materialize_index_with_env(repo_root, Some(&idx_file))
 }
 
 #[cfg(test)]
@@ -2272,9 +3129,149 @@ fi
     }
 
     #[test]
-    fn parse_hunk_new_start_handles_single_and_multi_line_hunks() {
-        assert_eq!(parse_hunk_new_start("@@ -10,0 +42,3 @@ fn foo()"), Some(42));
-        assert_eq!(parse_hunk_new_start("@@ -0,0 +1 @@"), Some(1));
-        assert_eq!(parse_hunk_new_start("invalid"), None);
+    fn parse_hunk_header_handles_single_and_multi_line_hunks() {
+        assert_eq!(parse_hunk_header("@@ -10,0 +42,3 @@ fn foo()"), Some((0, 42, 3)));
+        assert_eq!(parse_hunk_header("@@ -0,0 +1 @@"), Some((0, 1, 1)));
+        assert_eq!(parse_hunk_header("@@ -5 +5,0 @@"), Some((1, 5, 0)));
+        assert_eq!(parse_hunk_header("@@ -1,2 +10,4 @@"), Some((2, 10, 4)));
+        assert_eq!(parse_hunk_header("invalid"), None);
+    }
+
+    #[test]
+    fn classify_clause_enforces_prefix_boundary_and_strips_dot_slash() {
+        assert!(path_matches_classify_clause("crates/core/a.rs", "crates/core:.rs"));
+        assert!(!path_matches_classify_clause("crates/core_v2/a.rs", "crates/core:.rs"));
+        assert!(!path_matches_classify_clause("crates/core_v2.rs", "crates/core:.rs"));
+        assert!(path_matches_classify_clause("./crates/core/a.rs", "./crates/core:.rs"));
+        assert!(path_matches_classify_clause("workflows/pre-commit.ncl", "./workflows/:.ncl"));
+        assert!(path_matches_classify_clause("crates/core/src/sec.rs", "crates/core/src/sec:.rs"));
+        assert!(!path_matches_classify_clause("crates/core/src/sec_v2/a.rs", "crates/core/src/sec:.rs"));
+    }
+
+    #[test]
+    fn source_needs_filesystem_context_detects_whitespace_imports() {
+        assert!(source_needs_filesystem_context("let s = import \"./shared.ncl\" in s"));
+        assert!(source_needs_filesystem_context("let s = import\"./shared.ncl\" in s"));
+        assert!(source_needs_filesystem_context("let s = import\n  \"./shared.ncl\" in s"));
+        assert!(source_needs_filesystem_context("let s = import\t\"./shared.ncl\" in s"));
+        assert!(source_needs_filesystem_context("agent_prompt_file = \"prompt.md\""));
+        assert!(!source_needs_filesystem_context("let reimport = \"x\" in reimport"));
+        assert!(!source_needs_filesystem_context("{ meta = { name = \"simple\" } }"));
+    }
+
+    #[test]
+    fn parse_raw_diff_z_and_nul_paths_fail_closed_on_non_utf8() {
+        let valid = b":000000 100644 0000000 1111111 A\0src/lib.rs\0:000000 160000 0000000 2222222 A\0submod\0";
+        let entries = parse_raw_diff_z(valid).expect("valid raw diff");
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].path, "src/lib.rs");
+        assert_eq!(entries[0].new_mode, "100644");
+        assert_eq!(entries[1].path, "submod");
+        assert_eq!(entries[1].new_mode, "160000");
+
+        let invalid_raw = b":000000 100644 0000000 1111111 A\0src/\xffbad.rs\0";
+        assert!(parse_raw_diff_z(invalid_raw).is_err(), "non-UTF-8 raw diff path must fail closed");
+
+        let invalid_nul = b"ok.ncl\0bad/\xff.ncl\0";
+        assert!(parse_nul_paths(invalid_nul).is_err(), "non-UTF-8 nul path must fail closed");
+    }
+
+    #[test]
+    fn scrub_secret_markers_redacts_pem_akia_and_gh_tokens() {
+        let pem = concat!("-----BEGIN RSA ", "PRIVATE KEY-----\nSECRET\n-----END RSA ", "PRIVATE KEY-----");
+        let akia = concat!("AKIA", "0123456789ABCDEF");
+        let ghp = concat!("ghp_", "abcdefghijklmnopqrstuvwxyz123456");
+        let raw = format!("err: {pem} and {akia} and {ghp}");
+        let scrubbed = scrub_secret_markers(&raw);
+        assert!(!scrubbed.contains("PRIVATE KEY"), "{scrubbed}");
+        assert!(!scrubbed.contains("AKIA"), "{scrubbed}");
+        assert!(!scrubbed.contains("ghp_"), "{scrubbed}");
+        assert!(scrubbed.contains("[REDACTED_PRIVATE_KEY]"), "{scrubbed}");
+        assert!(scrubbed.contains("[REDACTED_AWS_KEY]"), "{scrubbed}");
+        assert!(scrubbed.contains("[REDACTED_GH_TOKEN]"), "{scrubbed}");
+    }
+
+    #[test]
+    fn hook_block_shell_quotes_workflow_dir_values() {
+        assert_eq!(posix_shell_quote("workflows"), "workflows");
+        assert_eq!(posix_shell_quote("my workflows;rm -rf /"), "'my workflows;rm -rf /'");
+        assert_eq!(posix_shell_quote("dir's/wf"), "'dir'\\''s/wf'");
+    }
+
+    #[test]
+    fn classify_workflow_target_distinguishes_repo_relative_and_external() {
+        let root = Path::new("/repo");
+        assert_eq!(
+            classify_workflow_target(root, None),
+            WorkflowTarget::RepoRelative("workflows/pre-commit.ncl".to_owned())
+        );
+        assert_eq!(
+            classify_workflow_target(root, Some(Path::new("./workflows/pre-commit.ncl"))),
+            WorkflowTarget::RepoRelative("workflows/pre-commit.ncl".to_owned())
+        );
+        assert_eq!(
+            classify_workflow_target(root, Some(Path::new("/repo/workflows/custom.ncl"))),
+            WorkflowTarget::RepoRelative("workflows/custom.ncl".to_owned())
+        );
+        assert_eq!(
+            classify_workflow_target(root, Some(Path::new("../outside.ncl"))),
+            WorkflowTarget::External(PathBuf::from("/outside.ncl"))
+        );
+        assert_eq!(
+            classify_workflow_target(root, Some(Path::new("/tmp/noop.ncl"))),
+            WorkflowTarget::External(PathBuf::from("/tmp/noop.ncl"))
+        );
+    }
+
+    #[test]
+    fn executor_cache_key_ignores_unpiped_inputs_only_with_scope_and_subtree_staged_key() {
+        use crate::engine::executor::node_execution_cache_key;
+        use crate::engine::value::Value;
+        use crate::engine::workflow::PortId;
+
+        let make_cfg = |env_pairs: &[(&str, &str)]| NodeConfig::Shell {
+            command: "echo ok".to_owned(),
+            cwd: None,
+            env: env_pairs
+                .iter()
+                .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+                .collect(),
+            timeout_secs: 30,
+            pipe_stdin: false,
+        };
+        let mut inputs_a = HashMap::new();
+        inputs_a.insert(PortId(1), Value::from_string("trigger-a".to_owned()));
+        let mut inputs_b = HashMap::new();
+        inputs_b.insert(PortId(1), Value::from_string("trigger-b".to_owned()));
+
+        // Without LATTICE_STAGED_KEY=subtree:..., LATTICE_CACHE_SCOPE alone MUST NOT ignore inputs.
+        let non_precommit_cfg = make_cfg(&[("LATTICE_CACHE_SCOPE", "crates/core")]);
+        assert_ne!(
+            node_execution_cache_key(NodeId(3), &non_precommit_cfg, &inputs_a),
+            node_execution_cache_key(NodeId(3), &non_precommit_cfg, &inputs_b),
+            "non-pre-commit workflow with LATTICE_CACHE_SCOPE alone must still hash inputs"
+        );
+
+        // With BOTH LATTICE_CACHE_SCOPE and LATTICE_STAGED_KEY=subtree:..., unpiped trigger inputs are ignored.
+        let scoped_cfg = make_cfg(&[
+            ("LATTICE_CACHE_SCOPE", "crates/core"),
+            ("LATTICE_STAGED_KEY", "subtree:deadbeef"),
+        ]);
+        assert_eq!(
+            node_execution_cache_key(NodeId(3), &scoped_cfg, &inputs_a),
+            node_execution_cache_key(NodeId(3), &scoped_cfg, &inputs_b),
+            "pre-commit subtree-scoped node should ignore unpiped trigger input drift"
+        );
+
+        // Dirty subtree marker produces a distinct cache key from the clean subtree key.
+        let dirty_scoped_cfg = make_cfg(&[
+            ("LATTICE_CACHE_SCOPE", "crates/core"),
+            ("LATTICE_STAGED_KEY", "subtree:deadbeef:dirty:cafebabe"),
+        ]);
+        assert_ne!(
+            node_execution_cache_key(NodeId(3), &scoped_cfg, &inputs_a),
+            node_execution_cache_key(NodeId(3), &dirty_scoped_cfg, &inputs_a),
+            "dirty subtree key must never collide with clean subtree cache key"
+        );
     }
 }

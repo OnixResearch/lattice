@@ -224,31 +224,32 @@ let merge_settled = 20 in
       shell_config classify 30 m%"
         set -eu
         lattice pre-commit classify \
-          --rule core=crates/lattice-core/ \
-          --rule pre_commit=src/pre_commit.rs,tests/test_pre_commit_hook.rs \
-          --rule resume=src/headless/resume.rs,tests/test_headless_resume.rs \
+          --rule core=crates/lattice-core/,Cargo.toml,Cargo.lock \
+          --rule pre_commit=src/pre_commit.rs,src/engine/,src/shift_left/,src/workflow_validation/,src/headless/,src/orchestration/,src/store/,src/nickel/,crates/lattice-core/,tests/test_pre_commit_hook.rs,Cargo.toml,Cargo.lock \
+          --rule resume=src/headless/,src/engine/,src/shift_left/,src/workflow_validation/,src/store/,crates/lattice-core/,tests/test_headless_resume.rs,Cargo.toml,Cargo.lock \
           --json
       "%,
       shell_config hygiene 30 m%"
         set -eu
         lattice pre-commit hygiene \
-          --ban-host-paths \
           --ban-lock-ssh \
-          --ban-secrets \
+          --ban-secrets
+        lattice pre-commit hygiene \
+          --ban-host-paths \
           --exclude-path tests/
       "%,
       route_config route_core "run_core" "json_eq:/has_core=true",
       route_config route_pre_commit "run_pre_commit" "json_eq:/has_pre_commit=true",
       route_config route_resume "run_resume" "json_eq:/has_resume=true",
-      shell_config_scoped check_core 180 "crates/lattice-core" m%"
+      shell_config_scoped check_core 180 "crates/lattice-core,Cargo.toml,Cargo.lock" m%"
         set -eu
         CARGO_INCREMENTAL=0 cargo test --locked -j 4 -p lattice-core
       "%,
-      shell_config_scoped check_pre_commit 240 "src/pre_commit.rs,tests/test_pre_commit_hook.rs" m%"
+      shell_config_scoped check_pre_commit 240 "src/pre_commit.rs,src/engine,src/shift_left,src/workflow_validation,src/headless,src/orchestration,src/store,src/nickel,crates/lattice-core,tests/test_pre_commit_hook.rs,Cargo.toml,Cargo.lock" m%"
         set -eu
         env -u LATTICE_PRE_COMMIT_ACTIVE CARGO_INCREMENTAL=0 cargo test --locked -j 4 --test test_pre_commit_hook
       "%,
-      shell_config_scoped check_resume 240 "src/headless/resume.rs,tests/test_headless_resume.rs" m%"
+      shell_config_scoped check_resume 240 "src/headless,src/engine,src/shift_left,src/workflow_validation,src/store,crates/lattice-core,tests/test_headless_resume.rs,Cargo.toml,Cargo.lock" m%"
         set -eu
         CARGO_INCREMENTAL=0 cargo test --locked -j 4 --test test_headless_resume
       "%,
