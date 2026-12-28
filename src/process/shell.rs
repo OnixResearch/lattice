@@ -35,6 +35,50 @@ pub fn run_bounded_clear_environment_with_cancellation(
     run_bounded_with_environment(request, config, cancellation, bounded_exec::EnvironmentMode::Clear)
 }
 
+/// Execute a bounded process inheriting ambient environment variables EXCEPT keys listed in
+/// `remove_keys`, overlaid with `request.env` (which always takes precedence, including empty values).
+pub fn run_bounded_except_environment(
+    request: &crate::agent_node::ProcessRequest,
+    remove_keys: &[String],
+    config: &super::core::RuntimeConfig,
+    cancellation: Option<&std::sync::atomic::AtomicBool>,
+) -> Result<crate::agent_node::ProcessOutput, crate::agent_node::ProcessError> {
+    if remove_keys.is_empty() {
+        return run_bounded(request, config, cancellation);
+    }
+    let remove_set: std::collections::BTreeSet<&str> = remove_keys.iter().map(String::as_str).collect();
+    let mut filtered_env = std::collections::BTreeMap::new();
+    for (key, value) in std::env::vars() {
+        if key.is_empty()
+            || key.contains('=')
+            || key.contains(NUL_CHARACTER)
+            || value.contains(NUL_CHARACTER)
+            || remove_set.contains(key.as_str())
+        {
+            continue;
+        }
+        filtered_env.insert(key, value);
+    }
+    for (key, value) in &request.env {
+        filtered_env.insert(key.clone(), value.clone());
+    }
+    let filtered_request = crate::agent_node::ProcessRequest {
+        program: request.program.clone(),
+        args: request.args.clone(),
+        cwd: request.cwd.clone(),
+        env: filtered_env,
+        stdin: request.stdin.clone(),
+        timeout_secs: request.timeout_secs,
+        output_limit_bytes: request.output_limit_bytes,
+    };
+    run_bounded_with_environment(
+        &filtered_request,
+        config,
+        cancellation,
+        bounded_exec::EnvironmentMode::Clear,
+    )
+}
+
 /// Bounded bytes survive observed timeout/cancellation/output-limit stops.
 /// Infrastructure RunError still cannot expose bytes the producer discarded.
 #[derive(Debug)]

@@ -344,6 +344,21 @@ fn is_pre_commit_worktree_path_env(key: &str) -> bool {
             | "KILN_MANTLE_STATE"
             | "KILN_MANTLE_STORE_PREFIX"
             | "MANTLE_RUST_CACHE_POLICY"
+            | "MANTLE_RUSTC_MANIFEST"
+            | "MANTLE_RUSTC_MANIFEST_DIR"
+            | "MANTLE_RUST_CACHE_SOCKET"
+            | "LATTICE_RUST_CACHE"
+            | "LATTICE_NO_RUST_CACHE"
+            | "XDG_STATE_HOME"
+            | "HOME"
+            | "LATTICE_TRUSTED_PUBKEYS"
+            | "LATTICE_MANTLE_FAILURE_INGEST"
+            | "LATTICE_ASPEN_SIGN"
+            | "LATTICE_ASPEN_KEY"
+            | "LATTICE_ASPEN_KEY_LEDGER"
+            | "LATTICE_ASPEN_TRUST_ROOT"
+            | "LATTICE_ASPEN_SIGNER"
+            | "LATTICE_ALLOW_LOCAL_DEV_ASPEN_KEY"
     )
 }
 
@@ -1448,6 +1463,11 @@ pub type PreSpawnShellHook = std::sync::Arc<
         + Sync,
 >;
 
+/// Optional predicate identifying shell nodes whose pre-spawn hook and execution must be
+/// serialized under a per-executor mutex (used to prevent concurrent shadow worktree races).
+pub type ExclusiveShellPredicate =
+    std::sync::Arc<dyn Fn(&HashMap<String, String>) -> bool + Send + Sync>;
+
 /// Optional secondary node-result cache lookup consulted after the in-memory/local cache
 /// (used by `lattice pre-commit` shared cross-worktree CAS).
 pub type NodeCacheFallback = std::sync::Arc<
@@ -1475,6 +1495,9 @@ pub struct Executor {
     policy_decisions: parking_lot::Mutex<Vec<crate::workflow::decision::ledger::NodeRecord>>,
     in_process_shell_hook: Option<InProcessShellHook>,
     pre_spawn_shell_hook: Option<PreSpawnShellHook>,
+    exclusive_shell_predicate: Option<ExclusiveShellPredicate>,
+    exclusive_shell_lock: std::sync::Arc<tokio::sync::Mutex<()>>,
+    shell_env_remove: Vec<String>,
     cache_fallback: Option<NodeCacheFallback>,
     failed_shell_outputs: parking_lot::Mutex<HashMap<crate::engine::workflow::NodeId, (String, String)>>,
 }
@@ -1521,6 +1544,9 @@ impl Executor {
             policy_decisions: parking_lot::Mutex::new(Vec::new()),
             in_process_shell_hook: None,
             pre_spawn_shell_hook: None,
+            exclusive_shell_predicate: None,
+            exclusive_shell_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
+            shell_env_remove: Vec::new(),
             cache_fallback: None,
             failed_shell_outputs: parking_lot::Mutex::new(HashMap::new()),
         }
@@ -1663,6 +1689,22 @@ impl Executor {
     #[must_use]
     pub fn with_pre_spawn_shell_hook(mut self, hook: PreSpawnShellHook) -> Self {
         self.pre_spawn_shell_hook = Some(hook);
+        self
+    }
+
+    /// Installs an optional predicate identifying shell nodes whose pre-spawn hook and execution
+    /// must be serialized (non-matching nodes continue running in full parallel).
+    #[must_use]
+    pub fn with_exclusive_shell_predicate(mut self, predicate: ExclusiveShellPredicate) -> Self {
+        self.exclusive_shell_predicate = Some(predicate);
+        self
+    }
+
+    /// Configures ambient environment variable names to scrub from spawned shell subprocesses
+    /// unless explicitly present in the node's environment map (used for daemon isolation).
+    #[must_use]
+    pub fn with_shell_env_remove(mut self, keys: Vec<String>) -> Self {
+        self.shell_env_remove = keys;
         self
     }
 
@@ -1964,6 +2006,7 @@ impl Executor {
                     command: &resolved_command.value,
                     cwd: &resolved_cwd_value,
                     environment: &resolved_env,
+                    env_remove: &self.shell_env_remove,
                     timeout_secs: *timeout_secs,
                     should_pipe_stdin: *pipe_stdin,
                     stdin_value,
@@ -2026,6 +2069,20 @@ impl Executor {
                     }
                     in_proc
                 } else {
+                    let _exclusive_shell_guard = if self
+                        .exclusive_shell_predicate
+                        .as_ref()
+                        .is_some_and(|predicate| predicate(&resolved_env))
+                    {
+                        Some(std::sync::Arc::clone(&self.exclusive_shell_lock).lock_owned().await)
+                    } else {
+                        None
+                    };
+                    if self.cancellation_requested() {
+                        self.cancellation_observed
+                            .store(true, std::sync::atomic::Ordering::Release);
+                        return Err("shell command cancelled".to_owned());
+                    }
                     let mut spawn_cwd_override = None;
                     let mut spawn_env_override = None;
                     if let Some(hook) = self.pre_spawn_shell_hook.as_ref().map(std::sync::Arc::clone) {
@@ -2829,6 +2886,7 @@ struct ShellExecutionInput<'a> {
     command: &'a str,
     cwd: &'a Option<String>,
     environment: &'a HashMap<String, String>,
+    env_remove: &'a [String],
     timeout_secs: u64,
     should_pipe_stdin: bool,
     stdin_value: Option<&'a crate::engine::value::Value>,
@@ -2851,6 +2909,13 @@ fn shell_process_recipe(
             .ok_or("construction tool PATH is not selected as a Nix-store bin directory")?;
         request.env.insert("PATH".to_owned(), path.to_owned());
         crate::engine::effect::runtime::credential::ProcessRecipe::new_clear_environment(request, references, provider)
+    } else if !input.env_remove.is_empty() {
+        crate::engine::effect::runtime::credential::ProcessRecipe::new_with_env_remove(
+            request,
+            input.env_remove.to_vec(),
+            references,
+            provider,
+        )
     } else {
         crate::engine::effect::runtime::credential::ProcessRecipe::new(request, references, provider)
     }
@@ -2904,13 +2969,26 @@ async fn execute_shell(
 ) -> Result<crate::agent_node::ProcessOutput, crate::agent_node::ProcessError> {
     let request =
         crate::agent_node::runtime::host::ExecutionProcessRequest(shell_process_request(&input, config, None));
-    let runner = crate::agent_node::ProductionProcessRunner::new(config.clone());
-    let output = tokio::task::spawn_blocking(move || runner.run_with_cancellation(&request.0, &cancellation))
-        .await
-        .map_err(|_| crate::agent_node::ProcessError::Execution {
-            phase: crate::agent_node::ProcessFailurePhase::Execution,
-            termination: crate::agent_node::ProcessTermination::Unknown,
-        })??;
+    let env_remove = input.env_remove.to_vec();
+    let runtime_config = config.clone();
+    let output = tokio::task::spawn_blocking(move || {
+        if env_remove.is_empty() {
+            let runner = crate::agent_node::ProductionProcessRunner::new(runtime_config);
+            runner.run_with_cancellation(&request.0, &cancellation)
+        } else {
+            crate::process::shell::run_bounded_except_environment(
+                &request.0,
+                &env_remove,
+                &runtime_config,
+                Some(&cancellation),
+            )
+        }
+    })
+    .await
+    .map_err(|_| crate::agent_node::ProcessError::Execution {
+        phase: crate::agent_node::ProcessFailurePhase::Execution,
+        termination: crate::agent_node::ProcessTermination::Unknown,
+    })??;
 
     Ok(output)
 }

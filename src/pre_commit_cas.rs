@@ -494,6 +494,8 @@ fn apply_mantle_env(cmd: &mut Command, caller_env: &BTreeMap<String, String>) {
     for key in MANTLE_ENV_KEYS {
         if let Some(val) = caller_env.get(key).filter(|v| !v.is_empty()) {
             cmd.env(key, val);
+        } else if key != "PATH" {
+            cmd.env_remove(key);
         }
     }
 }
@@ -556,10 +558,14 @@ pub fn mantle_sandbox_hash(caller_env: &BTreeMap<String, String>) -> Option<Stri
     {
         return None;
     }
-    static CACHE: OnceLock<Mutex<HashMap<String, Option<String>>>> = OnceLock::new();
+    static CACHE: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
     let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
 
     let path_val = caller_env.get("PATH").map(String::as_str).unwrap_or("");
+    let store_dir = caller_env
+        .get("KILN_MANTLE_STORE")
+        .map(String::as_str)
+        .unwrap_or("");
     let store_prefix = caller_env
         .get("KILN_MANTLE_STORE_PREFIX")
         .map(String::as_str)
@@ -568,10 +574,10 @@ pub fn mantle_sandbox_hash(caller_env: &BTreeMap<String, String>) -> Option<Stri
         .get("KILN_MANTLE_STATE")
         .map(String::as_str)
         .unwrap_or("");
-    let cache_key = format!("{path_val}\0{store_prefix}\0{state_dir}");
+    let cache_key = format!("{path_val}\0{store_dir}\0{store_prefix}\0{state_dir}");
 
     if let Some(cached) = cache.lock().get(&cache_key).cloned() {
-        return cached;
+        return Some(cached);
     }
 
     let mut cmd = Command::new("mantle");
@@ -590,11 +596,13 @@ pub fn mantle_sandbox_hash(caller_env: &BTreeMap<String, String>) -> Option<Stri
                 .map(ToOwned::to_owned)
         });
 
-    let mut guard = cache.lock();
-    if guard.len() >= 128 && !guard.contains_key(&cache_key) {
-        guard.clear();
+    if let Some(ref digest) = computed {
+        let mut guard = cache.lock();
+        if guard.len() >= 128 && !guard.contains_key(&cache_key) {
+            guard.clear();
+        }
+        guard.insert(cache_key, digest.clone());
     }
-    guard.insert(cache_key, computed.clone());
     computed
 }
 
@@ -1101,7 +1109,19 @@ pub fn export_shared_cas_bundle(cas_dir: &Path, out_path: &Path) -> Result<CasEx
 pub fn import_shared_cas_bundle(cas_dir: &Path, bundle_path: &Path) -> Result<CasImportReport, String> {
     let raw = fs::read_to_string(bundle_path)
         .map_err(|error| format!("failed to read CAS bundle {}: {error}", bundle_path.display()))?;
-    let bundle: CasExportBundle = serde_json::from_str(&raw)
+    let value: serde_json::Value = serde_json::from_str(&raw)
+        .map_err(|error| format!("invalid CAS bundle JSON {}: {error}", bundle_path.display()))?;
+    import_shared_cas_bundle_value(cas_dir, bundle_path, value)
+}
+
+/// Validate every BLAKE3 digest in a parsed `CasExportBundle` JSON value and atomically import
+/// missing clean node entries and receipts into `cas_dir` (`0600` files inside `0700` dirs).
+pub fn import_shared_cas_bundle_value(
+    cas_dir: &Path,
+    bundle_path: &Path,
+    value: serde_json::Value,
+) -> Result<CasImportReport, String> {
+    let bundle: CasExportBundle = serde_json::from_value(value)
         .map_err(|error| format!("invalid CAS bundle JSON {}: {error}", bundle_path.display()))?;
 
     if bundle.schema != PRE_COMMIT_CAS_BUNDLE_SCHEMA {
@@ -1234,8 +1254,21 @@ fn current_epoch_secs() -> u64 {
 }
 
 fn ensure_dir_0700(dir: &Path) -> Result<(), String> {
+    if let Ok(meta) = fs::symlink_metadata(dir) {
+        if meta.file_type().is_symlink() {
+            return Err(format!("refusing to use symlinked shared CAS dir {}", dir.display()));
+        }
+        if !meta.is_dir() {
+            return Err(format!("shared CAS path {} is not a directory", dir.display()));
+        }
+    }
     fs::create_dir_all(dir)
         .map_err(|error| format!("failed to create shared CAS dir {}: {error}", dir.display()))?;
+    let meta = fs::symlink_metadata(dir)
+        .map_err(|error| format!("failed to stat shared CAS dir {}: {error}", dir.display()))?;
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Err(format!("refusing non-directory or symlinked shared CAS dir {}", dir.display()));
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt as _;
@@ -1272,26 +1305,33 @@ fn write_file_json_atomic_0600<T: Serialize>(path: &Path, value: &T) -> Result<(
     );
     let tmp_path = path.with_file_name(tmp_name);
     let mut open_opts = fs::OpenOptions::new();
-    open_opts.write(true).create(true).truncate(true);
+    open_opts.write(true).create_new(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt as _;
-        open_opts.mode(0o600);
+        open_opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
     }
     let mut file = open_opts
         .open(&tmp_path)
         .map_err(|error| format!("failed to create {}: {error}", tmp_path.display()))?;
-    file.write_all(&bytes)
-        .map_err(|error| format!("failed to write {}: {error}", tmp_path.display()))?;
+    if let Err(error) = file.write_all(&bytes) {
+        drop(file);
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!("failed to write {}: {error}", tmp_path.display()));
+    }
     drop(file);
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt as _;
-        fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600))
-            .map_err(|error| format!("failed to chmod 0600 {}: {error}", tmp_path.display()))?;
+        if let Err(error) = fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600)) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(format!("failed to chmod 0600 {}: {error}", tmp_path.display()));
+        }
     }
-    fs::rename(&tmp_path, path)
-        .map_err(|error| format!("failed to rename {} to {}: {error}", tmp_path.display(), path.display()))?;
+    if let Err(error) = fs::rename(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!("failed to rename {} to {}: {error}", tmp_path.display(), path.display()));
+    }
     Ok(())
 }
 

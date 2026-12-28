@@ -3742,3 +3742,347 @@ fn pre_commit_v5_signed_receipts_proof_attest_cas_share_pull_and_failure_bao_evi
         );
     }
 }
+
+#[test]
+fn pre_commit_v5_hardening_c1_c2_c3_h6_h8_regressions() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let repo = temp.path().join("repo");
+    let victim_state = temp.path().join("victim-xdg-state");
+    let empty_state = temp.path().join("empty-xdg-state");
+    let attacker_state = temp.path().join("attacker-xdg-state");
+    let cas_a = temp.path().join("cas-a");
+    let cas_b = temp.path().join("cas-b");
+    fs::create_dir_all(repo.join("workflows")).unwrap();
+    fs::create_dir_all(repo.join("src")).unwrap();
+    git(&repo, &["init", "-q"]);
+
+    // Workflow that can emit >20 KiB failure log to verify H6 preview_slice_range == 0:16384.
+    let wf = VALID_WORKFLOW.replace(
+        "      command = \"echo ok\",",
+        "      command = \"if [ -f .git/fail-big ]; then head -c 20000 /dev/zero | tr '\\\\0' 'Z' >&2; exit 1; fi; echo v5-harden-ok\",",
+    );
+    fs::write(repo.join("workflows/pre-commit.ncl"), wf).unwrap();
+    fs::write(repo.join("src/lib.rs"), "pub fn harden() -> u32 { 1 }\n").unwrap();
+    git(&repo, &["add", "workflows/pre-commit.ncl", "src/lib.rs"]);
+    git(&repo, &["commit", "-q", "-m", "v5 harden init"]);
+
+    // C2: Non-strict (--no-strict) and --no-sim runs MUST NOT sign receipts!
+    let no_strict = lattice_cmd()
+        .env("XDG_STATE_HOME", &victim_state)
+        .args(["pre-commit", "--repo"])
+        .arg(&repo)
+        .args(["--no-strict", "--no-cache", "--no-shared-cas", "--json"])
+        .output()
+        .expect("no-strict run");
+    assert!(no_strict.status.success());
+    let no_strict_json: serde_json::Value = serde_json::from_slice(&no_strict.stdout).unwrap();
+    let receipt_path = std::path::PathBuf::from(
+        no_strict_json["workflow_run"]["receipt_path"]
+            .as_str()
+            .expect("receipt_path"),
+    );
+    let no_strict_receipt: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&receipt_path).unwrap()).unwrap();
+    assert!(
+        no_strict_receipt.get("ed25519_signature_hex").is_none(),
+        "non-strict receipt MUST NOT be signed: {no_strict_receipt}"
+    );
+
+    // Clean strict run with victim key creates a valid signed receipt in both local store and cas_a.
+    let pass_out = lattice_cmd()
+        .env("XDG_STATE_HOME", &victim_state)
+        .args(["pre-commit", "--repo"])
+        .arg(&repo)
+        .args(["--no-cache", "--shared-cas"])
+        .arg(&cas_a)
+        .arg("--json")
+        .output()
+        .expect("clean strict run");
+    assert!(pass_out.status.success());
+    let valid_receipt_raw = fs::read_to_string(&receipt_path).unwrap();
+    let valid_receipt: serde_json::Value = serde_json::from_str(&valid_receipt_raw).unwrap();
+    let victim_pubkey = valid_receipt["signer_pubkey_hex"]
+        .as_str()
+        .expect("victim pubkey")
+        .to_owned();
+    assert_eq!(
+        valid_receipt["timestamp_epoch_secs"], valid_receipt["signed_at_epoch_secs"],
+        "C2: timestamp_epoch_secs must equal signed_at_epoch_secs"
+    );
+
+    // C1a: verify-receipt --require-signed with NO --trusted-pubkey and NO local key (empty XDG_STATE_HOME)
+    // MUST FAIL CLOSED and MUST NOT auto-create a key!
+    let verify_no_trust = lattice_cmd()
+        .env("XDG_STATE_HOME", &empty_state)
+        .env_remove("LATTICE_TRUSTED_PUBKEYS")
+        .args(["pre-commit", "verify-receipt", "--repo"])
+        .arg(&repo)
+        .args(["--no-shared-cas", "--require-signed", "--json"])
+        .output()
+        .expect("verify no trust");
+    assert!(
+        !verify_no_trust.status.success(),
+        "C1: --require-signed with empty trust allowlist must fail closed: {}",
+        String::from_utf8_lossy(&verify_no_trust.stdout)
+    );
+    assert!(
+        !empty_state.join("lattice/precommit-signing-key.ed25519").exists(),
+        "C1: verify-receipt must NEVER auto-create a signing key"
+    );
+
+    // C1b: Key-substitution forgery! Attacker signs a valid receipt with attacker's key;
+    // victim runs `verify-receipt --require-signed` (no --trusted-pubkey) -> defaults to victim's
+    // local host key and REJECTS attacker's key!
+    let attacker_run = lattice_cmd()
+        .env("XDG_STATE_HOME", &attacker_state)
+        .args(["pre-commit", "--repo"])
+        .arg(&repo)
+        .args(["--no-cache", "--no-shared-cas", "--json"])
+        .output()
+        .expect("attacker signed run");
+    assert!(attacker_run.status.success());
+    let verify_rejects_attacker = lattice_cmd()
+        .env("XDG_STATE_HOME", &victim_state)
+        .env_remove("LATTICE_TRUSTED_PUBKEYS")
+        .args(["pre-commit", "verify-receipt", "--repo"])
+        .arg(&repo)
+        .args(["--no-shared-cas", "--require-signed", "--json"])
+        .output()
+        .expect("victim rejects attacker");
+    assert!(
+        !verify_rejects_attacker.status.success(),
+        "C1: attacker-signed receipt MUST fail closed under victim's --require-signed!"
+    );
+
+    // Restore victim's valid signed receipt and verify tampering ANY C2 field fails closed!
+    fs::write(&receipt_path, &valid_receipt_raw).unwrap();
+    for (field, tampered_val) in [
+        (
+            "timestamp_epoch_secs",
+            serde_json::json!(valid_receipt["timestamp_epoch_secs"].as_u64().unwrap() + 1),
+        ),
+        ("skipped_nodes", serde_json::json!(["tampered-skip"])),
+    ] {
+        let mut tampered = valid_receipt.clone();
+        tampered[field] = tampered_val;
+        fs::write(&receipt_path, serde_json::to_string_pretty(&tampered).unwrap()).unwrap();
+        let res = lattice_cmd()
+            .env("XDG_STATE_HOME", &victim_state)
+            .args(["pre-commit", "verify-receipt", "--repo"])
+            .arg(&repo)
+            .args(["--no-shared-cas", "--require-signed", "--json"])
+            .output()
+            .expect("verify tampered field");
+        assert!(
+            !res.status.success(),
+            "C2: tampering '{field}' on signed receipt MUST fail closed: {}",
+            String::from_utf8_lossy(&res.stdout)
+        );
+    }
+
+    // H8: Stale unsigned local receipt under --require-signed MUST fall back to valid signed CAS receipt!
+    let mut unsigned_local = valid_receipt.clone();
+    let obj = unsigned_local.as_object_mut().unwrap();
+    obj.remove("signature_alg");
+    obj.remove("signer_pubkey_hex");
+    obj.remove("ed25519_signature_hex");
+    obj.remove("bao_root_blake3");
+    obj.remove("signed_at_epoch_secs");
+    obj.remove("aspen_signed_path");
+    fs::write(&receipt_path, serde_json::to_string_pretty(&unsigned_local).unwrap()).unwrap();
+
+    let fallback_ok = lattice_cmd()
+        .env("XDG_STATE_HOME", &victim_state)
+        .args(["pre-commit", "verify-receipt", "--repo"])
+        .arg(&repo)
+        .args(["--shared-cas"])
+        .arg(&cas_a)
+        .args(["--require-signed", "--trusted-pubkey", &victim_pubkey, "--json"])
+        .output()
+        .expect("local->cas fallback");
+    assert!(
+        fallback_ok.status.success(),
+        "H8: stale unsigned local receipt must fall back to valid signed CAS receipt: stdout={} stderr={}",
+        String::from_utf8_lossy(&fallback_ok.stdout),
+        String::from_utf8_lossy(&fallback_ok.stderr)
+    );
+
+    // C3 LIVE TEST: cas-share --sign --no-serve --out a.json -> copy ONLY a.json to b.json (NO sidecar!)
+    // -> cas-pull b.json --require-signed --trusted-pubkey <pk> PASSES and imports cleanly into cas_b!
+    let bundle_a = temp.path().join("a.json");
+    let bundle_b = temp.path().join("b.json");
+    let share_out = lattice_cmd()
+        .env("XDG_STATE_HOME", &victim_state)
+        .args(["pre-commit", "cas-share", "--cas-dir"])
+        .arg(&cas_a)
+        .args(["--sign", "--no-serve", "--out"])
+        .arg(&bundle_a)
+        .arg("--json")
+        .output()
+        .expect("cas-share a.json");
+    assert!(
+        share_out.status.success(),
+        "cas-share failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&share_out.stdout),
+        String::from_utf8_lossy(&share_out.stderr)
+    );
+    fs::copy(&bundle_a, &bundle_b).expect("copy only a.json -> b.json with zero sidecars");
+    assert!(!bundle_b.with_extension("json.sig.json").exists());
+
+    let pull_b = lattice_cmd()
+        .env("XDG_STATE_HOME", &empty_state)
+        .args(["pre-commit", "cas-pull"])
+        .arg(&bundle_b)
+        .args(["--cas-dir"])
+        .arg(&cas_b)
+        .args(["--require-signed", "--trusted-pubkey", &victim_pubkey, "--json"])
+        .output()
+        .expect("cas-pull b.json");
+    assert!(
+        pull_b.status.success(),
+        "C3: self-contained signed bundle b.json (no sidecar) must pass cas-pull --require-signed: stdout={} stderr={}",
+        String::from_utf8_lossy(&pull_b.stdout),
+        String::from_utf8_lossy(&pull_b.stderr)
+    );
+    let pull_b_json: serde_json::Value = serde_json::from_slice(&pull_b.stdout).unwrap();
+    assert_eq!(pull_b_json["verification"]["signed"], true);
+    assert_eq!(pull_b_json["verification"]["signature_verified"], true);
+    assert!(
+        pull_b_json["import"]["imported_receipts"].as_u64().unwrap_or(0) >= 1,
+        "C3: self-contained signed bundle must unwrap and import receipts: {pull_b_json}"
+    );
+
+    // H6: Large (>16 KiB) failure log emits preview_slice_range == "0:16384" that passes verify_bao_slice!
+    fs::write(repo.join(".git/fail-big"), "1").unwrap();
+    let fail_big = lattice_cmd()
+        .env("XDG_STATE_HOME", &victim_state)
+        .args(["pre-commit", "--repo"])
+        .arg(&repo)
+        .args(["--no-cache", "--no-shared-cas", "--json"])
+        .output()
+        .expect("fail big log");
+    assert!(!fail_big.status.success());
+    let fail_big_json: serde_json::Value = serde_json::from_slice(&fail_big.stdout).unwrap();
+    let incident_path = fail_big_json["workflow_run"]["incident_path"]
+        .as_str()
+        .expect("incident_path");
+    let incident: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(incident_path).unwrap()).unwrap();
+    let bao = &incident["bao_evidence"];
+    assert_eq!(bao["preview_slice_range"], "0:16384");
+    let log_bytes = fs::read(bao["artifact_path"].as_str().unwrap()).unwrap();
+    let manifest: lattice::pre_commit_mesh::BaoChunkManifest =
+        serde_json::from_str(&fs::read_to_string(bao["manifest_path"].as_str().unwrap()).unwrap())
+            .unwrap();
+    lattice::pre_commit_mesh::verify_bao_slice(&manifest, 0, &log_bytes[..16_384])
+        .expect("H6: preview_slice_range 0:16384 must pass verify_bao_slice");
+}
+
+#[test]
+fn pre_commit_v5_h3_concurrent_shadow_nodes_isolated_and_cleaned() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let repo = temp.path().join("repo");
+    let state_home = temp.path().join("xdg-state");
+    fs::create_dir_all(repo.join("workflows")).unwrap();
+    fs::create_dir_all(repo.join("src")).unwrap();
+    git(&repo, &["init", "-q"]);
+
+    let wf = r#"{
+  meta = {
+    name = "shadow-concurrency-test",
+    description = "H3 concurrent shadow isolation",
+    created = "2026-12-28T00:00:00Z",
+    modified = "2026-12-28T00:00:00Z",
+  },
+  nodes = [
+    {
+      id = 1,
+      label = "shadow_a",
+      x = 0,
+      y = 0,
+      input_ports = [],
+      output_ports = [
+        { id = 11, label = "stdout", type_tag = "string" },
+        { id = 12, label = "stderr", type_tag = "string" },
+        { id = 13, label = "exit", type_tag = "exitcode" },
+      ],
+    },
+    {
+      id = 2,
+      label = "shadow_b",
+      x = 200,
+      y = 0,
+      input_ports = [],
+      output_ports = [
+        { id = 21, label = "stdout", type_tag = "string" },
+        { id = 22, label = "stderr", type_tag = "string" },
+        { id = 23, label = "exit", type_tag = "exitcode" },
+      ],
+    },
+  ],
+  edges = [],
+  configs = [
+    {
+      node_id = 1,
+      kind = "shell",
+      command = "test ! -e .polluted_by_b && grep -q 'CLEAN_STAGED_VALUE' src/lib.rs && echo dirty > .polluted_by_a && echo MUTATED > src/lib.rs && sleep 0.15",
+      cwd = [],
+      env = [
+        { key = "LATTICE_STAGED_WORKTREE", value = "1" },
+      ],
+      secret_env = [],
+      http_method = "",
+      url = "",
+      headers = [],
+      body = [],
+      file_operation = "",
+      file_path = "",
+      file_content = [],
+      overwrite = false,
+      allowed_roots = [],
+      timeout_secs = 30,
+      pipe_stdin = false,
+    },
+    {
+      node_id = 2,
+      kind = "shell",
+      command = "test ! -e .polluted_by_a && grep -q 'CLEAN_STAGED_VALUE' src/lib.rs && echo dirty > .polluted_by_b && echo MUTATED > src/lib.rs && sleep 0.15",
+      cwd = [],
+      env = [
+        { key = "LATTICE_STAGED_WORKTREE", value = "1" },
+      ],
+      secret_env = [],
+      http_method = "",
+      url = "",
+      headers = [],
+      body = [],
+      file_operation = "",
+      file_path = "",
+      file_content = [],
+      overwrite = false,
+      allowed_roots = [],
+      timeout_secs = 30,
+      pipe_stdin = false,
+    },
+  ],
+}
+"#;
+    fs::write(repo.join("workflows/pre-commit.ncl"), wf).unwrap();
+    fs::write(repo.join("src/lib.rs"), "pub const MARKER: &str = \"CLEAN_STAGED_VALUE\";\n").unwrap();
+    git(&repo, &["add", "workflows/pre-commit.ncl", "src/lib.rs"]);
+    git(&repo, &["commit", "-q", "-m", "h3 init"]);
+
+    let out = lattice_cmd()
+        .env("XDG_STATE_HOME", &state_home)
+        .args(["pre-commit", "--repo"])
+        .arg(&repo)
+        .args(["--jobs", "4", "--no-cache", "--no-shared-cas", "--no-daemon", "--json"])
+        .output()
+        .expect("h3 concurrent shadow run");
+    assert!(
+        out.status.success(),
+        "H3: concurrent shadow nodes must be serialized & cleaned between runs: stdout={} stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+}

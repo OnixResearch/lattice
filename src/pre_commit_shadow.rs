@@ -329,6 +329,48 @@ impl LazyShadowWorktree {
         Ok(paths)
     }
 
+    /// Synchronize `<git-dir>/lattice-precommit-worktree` on first use, and on every subsequent
+    /// invocation scrub untracked files (preserving `target/`) and repair any tracked files
+    /// mutated by an earlier shadow node so every node starts from an unpolluted staged snapshot.
+    pub fn ensure_synced_and_clean(&self) -> Result<ShadowWorktreePaths, String> {
+        let mut guard = self.state.lock();
+        if let Some(existing) = guard.as_ref() {
+            let shadow_dir = existing.shadow_dir().to_path_buf();
+            let git_dir = existing.git_dir().to_path_buf();
+            let git_index_file = existing.git_index_file().to_path_buf();
+            clean_shadow_untracked(&shadow_dir, &git_dir, &git_index_file, &self.git_env)?;
+            let mutated = list_mutated_tracked_paths(&shadow_dir, &git_dir, &git_index_file, &self.git_env)?;
+            if !mutated.is_empty() {
+                let oid_marker_path = resolve_git_path(&self.repo_root, &self.git_env, SHADOW_TREE_OID_NAME)?;
+                let _ = fs::remove_file(&oid_marker_path);
+                let mut repair_paths: Vec<&str> = Vec::with_capacity(mutated.len());
+                for rel in &mutated {
+                    if is_safe_shadow_rel_path(rel) {
+                        remove_existing_path_if_present(&shadow_dir.join(rel))?;
+                        repair_paths.push(rel.as_str());
+                    }
+                }
+                if !repair_paths.is_empty() {
+                    checkout_index_paths(&self.repo_root, &self.git_env, &shadow_dir, &repair_paths)?;
+                }
+                write_text_atomic(&oid_marker_path, &format!("{}\n", self.tree_oid))?;
+            }
+            return Ok(ShadowWorktreePaths {
+                shadow_dir,
+                git_dir,
+                git_index_file,
+            });
+        }
+        let synced = StagedShadowWorktree::sync(&self.repo_root, &self.tree_oid, &self.git_env)?;
+        let paths = ShadowWorktreePaths {
+            shadow_dir: synced.shadow_dir().to_path_buf(),
+            git_dir: synced.git_dir().to_path_buf(),
+            git_index_file: synced.git_index_file().to_path_buf(),
+        };
+        *guard = Some(synced);
+        Ok(paths)
+    }
+
     /// Returns `true` if `ensure_synced` materialized/locked the shadow worktree during this run.
     #[must_use]
     pub fn was_synced(&self) -> bool {

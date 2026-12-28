@@ -20,9 +20,10 @@ const PROCESS_DOMAIN: &[u8] = b"lattice.effect.credential-process-plan.v1";
 const NETWORK_DOMAIN: &[u8] = b"lattice.effect.credential-network-plan.v1";
 const CLEAR_ENVIRONMENT_PROCESS_DOMAIN: &[u8] = b"lattice.effect.process-plan.clear-environment.v1";
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 enum ProcessEnvironmentMode {
     Inherit,
+    InheritExcept(Vec<String>),
     Clear,
 }
 
@@ -63,6 +64,20 @@ impl ProcessRecipe {
         provider: Arc<dyn CredentialProvider>,
     ) -> Result<Self, String> {
         Self::with_environment_mode(request, references, provider, ProcessEnvironmentMode::Inherit)
+    }
+
+    pub(crate) fn new_with_env_remove(
+        request: crate::agent_node::ProcessRequest,
+        remove_keys: Vec<String>,
+        references: Option<&NodeCredentialRefs>,
+        provider: Arc<dyn CredentialProvider>,
+    ) -> Result<Self, String> {
+        let mode = if remove_keys.is_empty() {
+            ProcessEnvironmentMode::Inherit
+        } else {
+            ProcessEnvironmentMode::InheritExcept(remove_keys)
+        };
+        Self::with_environment_mode(request, references, provider, mode)
     }
 
     pub(crate) fn new_clear_environment(
@@ -139,8 +154,11 @@ impl ProcessRecipe {
                 zeroize::Zeroize::zeroize(&mut replaced);
             }
         }
-        let execution = match self.environment_mode {
+        let execution = match &self.environment_mode {
             ProcessEnvironmentMode::Inherit => crate::process::shell::run_bounded(&request.0, process, cancellation),
+            ProcessEnvironmentMode::InheritExcept(remove_keys) => {
+                crate::process::shell::run_bounded_except_environment(&request.0, remove_keys, process, cancellation)
+            }
             ProcessEnvironmentMode::Clear => crate::process::shell::run_bounded_clear_environment_with_cancellation(
                 &request.0,
                 process,

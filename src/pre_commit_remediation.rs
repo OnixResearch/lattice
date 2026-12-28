@@ -84,21 +84,24 @@ pub fn scrub_secret_markers(text: &str) -> String {
     static SLACK_TOKEN_RE: OnceLock<Regex> = OnceLock::new();
     static AGE_KEY_RE: OnceLock<Regex> = OnceLock::new();
     static API_KEY_RE: OnceLock<Regex> = OnceLock::new();
+    static AUTH_SCHEME_RE: OnceLock<Regex> = OnceLock::new();
     static BEARER_RE: OnceLock<Regex> = OnceLock::new();
+    static JWT_RE: OnceLock<Regex> = OnceLock::new();
+    static SECRET_ENV_ASSIGN_RE: OnceLock<Regex> = OnceLock::new();
     static URL_CREDS_RE: OnceLock<Regex> = OnceLock::new();
 
     let pem_block_re = PEM_BLOCK_RE.get_or_init(|| {
         Regex::new(concat!(
-            "-----BEGIN [A-Z0-9 ]*",
-            "PRIVATE KEY(?: BLOCK)?-----[\\s\\S]*?-----END [A-Z0-9 ]*",
-            "PRIVATE KEY(?: BLOCK)?-----"
+            "-----BEGIN[ \\t]+[A-Z0-9 \\t]*",
+            "PRIVATE[ \\t]+KEY(?:[ \\t]+BLOCK)?-----[\\s\\S]*?-----END[ \\t]+[A-Z0-9 \\t]*",
+            "PRIVATE[ \\t]+KEY(?:[ \\t]+BLOCK)?-----"
         ))
         .expect("valid PEM block regex")
     });
     let pem_unclosed_re = PEM_UNCLOSED_RE.get_or_init(|| {
         Regex::new(concat!(
-            "-----BEGIN [A-Z0-9 ]*",
-            "PRIVATE KEY(?: BLOCK)?-----[^\\n]*(?:\\r?\\n[ \\t]*\\S[^\\n]*)*"
+            "-----BEGIN[ \\t]+[A-Z0-9 \\t]*",
+            "PRIVATE[ \\t]+KEY(?:[ \\t]+BLOCK)?-----[^\\n]*(?:\\r?\\n[ \\t]*\\S[^\\n]*)*"
         ))
         .expect("valid unclosed PEM regex")
     });
@@ -122,8 +125,22 @@ pub fn scrub_secret_markers(text: &str) -> String {
     let api_key_re = API_KEY_RE.get_or_init(|| {
         Regex::new(concat!("sk", "-(?:ant-|proj-)?[A-Za-z0-9_-]{20,}")).expect("valid API key regex")
     });
+    let auth_scheme_re = AUTH_SCHEME_RE.get_or_init(|| {
+        Regex::new(r"(?i)(Authorization\s*:\s*(?:Basic|Token)\s+)[A-Za-z0-9._~+/=-]{8,}")
+            .expect("valid Authorization Basic/Token regex")
+    });
     let bearer_re = BEARER_RE.get_or_init(|| {
         Regex::new(r"(?i)Bearer\s+[A-Za-z0-9._~+/=-]{16,}").expect("valid Bearer token regex")
+    });
+    let jwt_re = JWT_RE.get_or_init(|| {
+        Regex::new(r"eyJ[A-Za-z0-9_-]+\.eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+").expect("valid JWT regex")
+    });
+    let secret_env_assign_re = SECRET_ENV_ASSIGN_RE.get_or_init(|| {
+        Regex::new(concat!(
+            r#"(?i)\b([A-Z0-9_]*(?:_SECRET|_TOKEN|_PASSWORD)|AWS_SECRET_"#,
+            r#"ACCESS_KEY)(\s*=\s*)(?:"[^"\r\n]{4,}"|'[^'\r\n]{4,}'|[^\s"'`<>]{4,})"#
+        ))
+        .expect("valid secret env assignment regex")
     });
     let url_creds_re = URL_CREDS_RE
         .get_or_init(|| Regex::new(r"://[^:/@\s]+:[^/@\s]+@").expect("valid URL credentials regex"));
@@ -135,7 +152,17 @@ pub fn scrub_secret_markers(text: &str) -> String {
     let s = slack_token_re.replace_all(&s, "[REDACTED_SLACK_TOKEN]");
     let s = age_key_re.replace_all(&s, "[REDACTED_AGE_KEY]");
     let s = api_key_re.replace_all(&s, "[REDACTED_API_KEY]");
+    let s = auth_scheme_re.replace_all(&s, "${1}[REDACTED_TOKEN]");
     let s = bearer_re.replace_all(&s, "Bearer [REDACTED_TOKEN]");
+    let s = jwt_re.replace_all(&s, "[REDACTED_JWT]");
+    let s = secret_env_assign_re.replace_all(&s, |caps: &regex::Captures<'_>| {
+        let full = caps.get(0).map(|m| m.as_str()).unwrap_or_default();
+        if full.contains("[REDACTED_") {
+            full.to_owned()
+        } else {
+            format!("{}{}[REDACTED_SECRET]", &caps[1], &caps[2])
+        }
+    });
     url_creds_re
         .replace_all(&s, "://[REDACTED_CREDENTIALS]@")
         .into_owned()

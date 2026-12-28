@@ -48,24 +48,39 @@ use crate::pre_commit_cas::PreCommitCasExportArgs;
 use crate::pre_commit_cas::PreCommitCasImportArgs;
 use crate::pre_commit_cas::SharedPreCommitCas;
 use crate::pre_commit_cas::export_shared_cas_bundle;
-use crate::pre_commit_cas::import_shared_cas_bundle;
+use crate::pre_commit_cas::import_shared_cas_bundle_value;
 use crate::pre_commit_cas::resolve_repo_identity;
 use crate::pre_commit_cas::resolve_shared_cas_dir;
 use crate::pre_commit_cas::resolve_shared_cas_dir_with_env;
 use crate::pre_commit_cas::run_cas_export;
 use crate::pre_commit_cas::run_cas_import;
+use crate::pre_commit_mesh::AspenOptions;
+use crate::pre_commit_mesh::BAO_CHUNK_BYTES;
 use crate::pre_commit_mesh::CasPullVerification;
 use crate::pre_commit_mesh::FailureBaoEvidence;
+use crate::pre_commit_mesh::LATTICE_ALLOW_LOCAL_DEV_ASPEN_KEY_ENV;
+use crate::pre_commit_mesh::LATTICE_ASPEN_KEY_ENV;
+use crate::pre_commit_mesh::LATTICE_ASPEN_KEY_LEDGER_ENV;
+use crate::pre_commit_mesh::LATTICE_ASPEN_SIGNER_ENV;
+use crate::pre_commit_mesh::LATTICE_ASPEN_TRUST_ROOT_ENV;
+use crate::pre_commit_mesh::LATTICE_MANTLE_FAILURE_INGEST_ENV;
+use crate::pre_commit_mesh::LATTICE_TRUSTED_PUBKEYS_ENV;
 use crate::pre_commit_mesh::PRE_COMMIT_CAS_PULL_SCHEMA;
-use crate::pre_commit_mesh::PRE_COMMIT_SIGNED_PROOF_SCHEMA;
 use crate::pre_commit_mesh::PreCommitCasPullArgs;
 use crate::pre_commit_mesh::PreCommitCasShareArgs;
 use crate::pre_commit_mesh::SignedProofEnvelope;
+use crate::pre_commit_mesh::SignedReceiptInput;
+use crate::pre_commit_mesh::ensure_dir_0700 as mesh_ensure_dir_0700;
+use crate::pre_commit_mesh::is_key_security_error;
 use crate::pre_commit_mesh::pull_cas_bundle;
+use crate::pre_commit_mesh::resolve_effective_trusted_pubkeys;
 use crate::pre_commit_mesh::run_cas_share_with_bundle;
-use crate::pre_commit_mesh::sign_proof_payload;
-use crate::pre_commit_mesh::verify_signed_proof_envelope;
-use crate::pre_commit_mesh::write_bao_evidence_for_file;
+use crate::pre_commit_mesh::sign_payload_with_aspen;
+use crate::pre_commit_mesh::sign_proof_payload_with_options;
+use crate::pre_commit_mesh::sign_receipt_ed25519;
+use crate::pre_commit_mesh::unwrap_signed_cas_bundle_value;
+use crate::pre_commit_mesh::verify_signed_receipt_payload;
+use crate::pre_commit_mesh::write_bao_evidence_for_file_with_env;
 use crate::pre_commit_daemon::CachedEvaluatedWorkflow;
 use crate::pre_commit_daemon::DaemonCache;
 use crate::pre_commit_daemon::DaemonPreCommitRequest;
@@ -308,6 +323,22 @@ pub struct PreCommitVerifyReceiptArgs {
     #[arg(long)]
     pub verify_aspen: bool,
 
+    /// Explicit Aspen verification key (overrides `LATTICE_ASPEN_KEY`).
+    #[arg(long, value_name = "KEY")]
+    pub aspen_key: Option<String>,
+
+    /// Explicit Aspen key ledger path for verification (overrides `LATTICE_ASPEN_KEY_LEDGER`).
+    #[arg(long, value_name = "PATH")]
+    pub aspen_key_ledger: Option<PathBuf>,
+
+    /// Explicit Aspen trust root for verification (overrides `LATTICE_ASPEN_TRUST_ROOT`).
+    #[arg(long, value_name = "TRUST_ROOT")]
+    pub aspen_trust_root: Option<String>,
+
+    /// Explicit Aspen signer identity for verification (overrides `LATTICE_ASPEN_SIGNER`).
+    #[arg(long, value_name = "SIGNER")]
+    pub aspen_signer: Option<String>,
+
     /// Emit machine-readable JSON (`lattice.pre-commit-verify-receipt.v1`).
     #[arg(long)]
     pub json: bool,
@@ -396,6 +427,22 @@ pub struct PreCommitProofAttestArgs {
     /// Also verify the underlying receipt's Aspen signed envelope.
     #[arg(long)]
     pub verify_aspen: bool,
+
+    /// Explicit Aspen signing/verification key (overrides `LATTICE_ASPEN_KEY`).
+    #[arg(long, value_name = "KEY")]
+    pub aspen_key: Option<String>,
+
+    /// Explicit Aspen key ledger path for verification (overrides `LATTICE_ASPEN_KEY_LEDGER`).
+    #[arg(long, value_name = "PATH")]
+    pub aspen_key_ledger: Option<PathBuf>,
+
+    /// Explicit Aspen trust root for signing/verification (overrides `LATTICE_ASPEN_TRUST_ROOT`).
+    #[arg(long, value_name = "TRUST_ROOT")]
+    pub aspen_trust_root: Option<String>,
+
+    /// Explicit Aspen signer identity for signing/verification (overrides `LATTICE_ASPEN_SIGNER`).
+    #[arg(long, value_name = "SIGNER")]
+    pub aspen_signer: Option<String>,
 
     /// Emit machine-readable JSON (`lattice.pre-commit-proof-attest.v1`).
     #[arg(long)]
@@ -724,6 +771,9 @@ struct PreCommitPassOutcome {
 }
 
 const CALLER_PASSTHROUGH_ENV_KEYS: &[&str] = &[
+    "HOME",
+    "XDG_STATE_HOME",
+    "XDG_CACHE_HOME",
     "PKG_CONFIG_PATH",
     "LIBRARY_PATH",
     "LD_LIBRARY_PATH",
@@ -737,15 +787,44 @@ const CALLER_PASSTHROUGH_ENV_KEYS: &[&str] = &[
     "KILN_MANTLE_STATE",
     "KILN_MANTLE_STORE_PREFIX",
     "MANTLE_RUST_CACHE_POLICY",
+    "MANTLE_RUSTC_MANIFEST",
+    "MANTLE_RUSTC_MANIFEST_DIR",
+    "MANTLE_RUST_CACHE_SOCKET",
+    "LATTICE_RUST_CACHE",
+    "LATTICE_NO_RUST_CACHE",
+    "LATTICE_NO_MANTLE_CAS",
+    "LATTICE_MANTLE_CAS",
+    LATTICE_MANTLE_FAILURE_INGEST_ENV,
+    LATTICE_TRUSTED_PUBKEYS_ENV,
+    "LATTICE_ASPEN_SIGN",
+    LATTICE_ASPEN_KEY_ENV,
+    LATTICE_ASPEN_KEY_LEDGER_ENV,
+    LATTICE_ASPEN_TRUST_ROOT_ENV,
+    LATTICE_ASPEN_SIGNER_ENV,
+    LATTICE_ALLOW_LOCAL_DEV_ASPEN_KEY_ENV,
+    "LATTICE_SIGN_RECEIPTS",
     "MNEME_VAULT",
     "LATTICE_NO_SHARED_CAS",
     PRE_COMMIT_CAS_ENV,
     "LATTICE_MNEME_INGEST",
-    "XDG_CACHE_HOME",
     "KILN_CLAIM_SCOPES",
     "KILN_SESSION_ID",
     "CARGO_TARGET_DIR",
 ];
+
+const CALLER_PRESERVE_EMPTY_ENV_KEYS: &[&str] = &["RUSTC_WRAPPER"];
+
+fn daemon_scrub_env_keys() -> Vec<String> {
+    let mut keys: Vec<String> = CALLER_PASSTHROUGH_ENV_KEYS
+        .iter()
+        .filter(|&&k| k != "HOME")
+        .map(|&k| k.to_owned())
+        .collect();
+    for git_key in GIT_ENV_KEYS {
+        keys.push(git_key.to_owned());
+    }
+    keys
+}
 
 fn absolutize_colon_paths(raw: &str, base_dir: &Path) -> String {
     raw.split(':')
@@ -763,6 +842,9 @@ fn collect_caller_env(repo_root: &Path) -> BTreeMap<String, String> {
     let mut env = BTreeMap::new();
     for key in [
         "PATH",
+        "HOME",
+        "XDG_STATE_HOME",
+        "XDG_CACHE_HOME",
         "PKG_CONFIG_PATH",
         "LIBRARY_PATH",
         "LD_LIBRARY_PATH",
@@ -770,22 +852,31 @@ fn collect_caller_env(repo_root: &Path) -> BTreeMap<String, String> {
         "RUSTUP_HOME",
         "CARGO_HOME",
         "CARGO_INCREMENTAL",
-        "RUSTC_WRAPPER",
         "KILN_MANTLE_RUST_CACHE_SOCKET",
         "KILN_MANTLE_STORE",
         "KILN_MANTLE_STATE",
         "KILN_MANTLE_STORE_PREFIX",
         "MANTLE_RUST_CACHE_POLICY",
+        "MANTLE_RUSTC_MANIFEST",
+        "MANTLE_RUSTC_MANIFEST_DIR",
+        "MANTLE_RUST_CACHE_SOCKET",
+        "LATTICE_RUST_CACHE",
         "LATTICE_NO_RUST_CACHE",
         "LATTICE_NO_MANTLE_CAS",
         "LATTICE_MANTLE_CAS",
+        LATTICE_MANTLE_FAILURE_INGEST_ENV,
+        LATTICE_TRUSTED_PUBKEYS_ENV,
         "LATTICE_ASPEN_SIGN",
+        LATTICE_ASPEN_KEY_ENV,
+        LATTICE_ASPEN_KEY_LEDGER_ENV,
+        LATTICE_ASPEN_TRUST_ROOT_ENV,
+        LATTICE_ASPEN_SIGNER_ENV,
+        LATTICE_ALLOW_LOCAL_DEV_ASPEN_KEY_ENV,
         "LATTICE_SIGN_RECEIPTS",
         "MNEME_VAULT",
         "LATTICE_NO_SHARED_CAS",
         PRE_COMMIT_CAS_ENV,
         "LATTICE_MNEME_INGEST",
-        "XDG_CACHE_HOME",
         "KILN_CLAIM_SCOPES",
         "KILN_SESSION_ID",
         PRE_COMMIT_ACTIVE_ENV,
@@ -794,6 +885,11 @@ fn collect_caller_env(repo_root: &Path) -> BTreeMap<String, String> {
             && !val.is_empty()
         {
             env.insert(key.to_owned(), val);
+        }
+    }
+    for key in CALLER_PRESERVE_EMPTY_ENV_KEYS {
+        if let Ok(val) = std::env::var(key) {
+            env.insert((*key).to_owned(), val);
         }
     }
     if let Ok(val) = std::env::var("CARGO_TARGET_DIR")
@@ -1342,6 +1438,7 @@ async fn run_pre_commit_pass(ctx: &PreCommitExecContext<'_>) -> Result<PreCommit
             }
             let _ = write_failure_incident(
                 &cache_dir,
+                caller_env,
                 FailureIncidentInput {
                     tree_oid,
                     staged_key,
@@ -1821,10 +1918,15 @@ fn command_targets_cargo(command: &str) -> bool {
     if parse_builtin_pre_commit_command(command).is_some() {
         return false;
     }
-    command.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '-' || c == '/' || c == '.')).any(|tok| {
-        let base = tok.rsplit('/').next().unwrap_or(tok);
-        base == "cargo" || base == "rustc" || base.starts_with("cargo-")
-    })
+    command
+        .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '-' || c == '/' || c == '.'))
+        .any(|tok| {
+            let base = tok.rsplit('/').next().unwrap_or(tok);
+            matches!(
+                base,
+                "cargo" | "rustc" | "cargo-serial.sh" | "cargo-clippy" | "cargo-nextest" | "cargo-miri" | "cargo-hack"
+            )
+        })
 }
 
 fn workflow_needs_shadow_worktree(workflow: &Workflow, staged_sandbox: bool, fix_mode: bool) -> bool {
@@ -1877,7 +1979,23 @@ fn inject_pre_commit_shell_context(
         .caller_env
         .get("LATTICE_NO_RUST_CACHE")
         .is_some_and(|v| env_str_truthy(v));
-    let home_dir = home::home_dir();
+    let caller_rust_cache_enabled = input
+        .caller_env
+        .get("LATTICE_RUST_CACHE")
+        .is_some_and(|v| env_str_truthy(v))
+        || input
+            .caller_env
+            .get("MANTLE_RUSTC_MANIFEST")
+            .is_some_and(|v| !v.trim().is_empty())
+        || input
+            .caller_env
+            .get("MANTLE_RUSTC_MANIFEST_DIR")
+            .is_some_and(|v| !v.trim().is_empty());
+    let home_dir = input
+        .caller_env
+        .get("HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
     let mut detected_mantle_wrapper: Option<Option<String>> = None;
     let node_ids: Vec<_> = workflow.graph.nodes().map(|n| n.id).collect();
     let mut subtree_cache: HashMap<String, String> = HashMap::new();
@@ -1990,18 +2108,28 @@ fn inject_pre_commit_shell_context(
                 }
             }
 
-            // Auto-inject `mantle-rustc-wrapper` (`crunch-rust-cache`) for shadow or cargo nodes
-            // unless disabled via `LATTICE_NO_RUST_CACHE=1` or caller/node already set `RUSTC_WRAPPER`.
+            // Auto-inject `mantle-rustc-wrapper` (`crunch-rust-cache`) ONLY for actual cargo/rustc
+            // build nodes when explicitly opted in via `LATTICE_RUST_CACHE=1` or active
+            // `MANTLE_RUSTC_MANIFEST` / `MANTLE_RUSTC_MANIFEST_DIR`, unless disabled via
+            // `LATTICE_NO_RUST_CACHE=1` or caller/node already defined `RUSTC_WRAPPER` (including `""`).
             let node_no_rust_cache = caller_no_rust_cache
                 || env
                     .get("LATTICE_NO_RUST_CACHE")
                     .is_some_and(|v| env_str_truthy(v));
-            let has_explicit_wrapper = env
-                .get("RUSTC_WRAPPER")
-                .is_some_and(|v| !v.trim().is_empty());
-            if !node_no_rust_cache
-                && !has_explicit_wrapper
-                && (use_shadow || command_targets_cargo(&command))
+            let node_rust_cache_enabled = caller_rust_cache_enabled
+                || env
+                    .get("LATTICE_RUST_CACHE")
+                    .is_some_and(|v| env_str_truthy(v))
+                || env
+                    .get("MANTLE_RUSTC_MANIFEST")
+                    .is_some_and(|v| !v.trim().is_empty())
+                || env
+                    .get("MANTLE_RUSTC_MANIFEST_DIR")
+                    .is_some_and(|v| !v.trim().is_empty());
+            if node_rust_cache_enabled
+                && !node_no_rust_cache
+                && !env.contains_key("RUSTC_WRAPPER")
+                && command_targets_cargo(&command)
                 && parse_builtin_pre_commit_command(&command).is_none()
             {
                 let wrapper_path = detected_mantle_wrapper.get_or_insert_with(|| {
@@ -2084,66 +2212,7 @@ fn current_epoch_secs() -> u64 {
 }
 
 fn scrub_secret_markers(text: &str) -> String {
-    static PEM_BLOCK_RE: OnceLock<Regex> = OnceLock::new();
-    static PEM_UNCLOSED_RE: OnceLock<Regex> = OnceLock::new();
-    static AWS_KEY_RE: OnceLock<Regex> = OnceLock::new();
-    static GH_TOKEN_RE: OnceLock<Regex> = OnceLock::new();
-    static SLACK_TOKEN_RE: OnceLock<Regex> = OnceLock::new();
-    static AGE_KEY_RE: OnceLock<Regex> = OnceLock::new();
-    static API_KEY_RE: OnceLock<Regex> = OnceLock::new();
-    static BEARER_RE: OnceLock<Regex> = OnceLock::new();
-    static URL_CREDS_RE: OnceLock<Regex> = OnceLock::new();
-
-    let pem_block_re = PEM_BLOCK_RE.get_or_init(|| {
-        Regex::new(concat!(
-            "-----BEGIN [A-Z0-9 ]*",
-            "PRIVATE KEY(?: BLOCK)?-----[\\s\\S]*?-----END [A-Z0-9 ]*",
-            "PRIVATE KEY(?: BLOCK)?-----"
-        ))
-        .expect("valid PEM block regex")
-    });
-    let pem_unclosed_re = PEM_UNCLOSED_RE.get_or_init(|| {
-        Regex::new(concat!(
-            "-----BEGIN [A-Z0-9 ]*",
-            "PRIVATE KEY(?: BLOCK)?-----[^\\n]*(?:\\r?\\n[ \\t]*\\S[^\\n]*)*"
-        ))
-        .expect("valid unclosed PEM regex")
-    });
-    let aws_key_re = AWS_KEY_RE.get_or_init(|| {
-        Regex::new(concat!("(?:AK", "IA|AS", "IA)[0-9A-Z]{16}")).expect("valid AWS key regex")
-    });
-    let gh_token_re = GH_TOKEN_RE.get_or_init(|| {
-        Regex::new(concat!(
-            "(?:gh[pousr]_",
-            "[A-Za-z0-9_]{10,}|github_pat_",
-            "[A-Za-z0-9_]{10,})"
-        ))
-        .expect("valid GitHub token regex")
-    });
-    let slack_token_re = SLACK_TOKEN_RE.get_or_init(|| {
-        Regex::new(concat!("xox", "[baprs]-[A-Za-z0-9-]{10,}")).expect("valid Slack token regex")
-    });
-    let age_key_re = AGE_KEY_RE.get_or_init(|| {
-        Regex::new(concat!("AGE-SECRET-", "KEY-1[0-9A-Z]{40,}")).expect("valid Age secret key regex")
-    });
-    let api_key_re = API_KEY_RE.get_or_init(|| {
-        Regex::new(concat!("sk", "-(?:ant-|proj-)?[A-Za-z0-9_-]{20,}")).expect("valid API key regex")
-    });
-    let bearer_re = BEARER_RE.get_or_init(|| {
-        Regex::new(r"(?i)Bearer\s+[A-Za-z0-9._~+/=-]{16,}").expect("valid Bearer token regex")
-    });
-    let url_creds_re = URL_CREDS_RE
-        .get_or_init(|| Regex::new(r"://[^:/@\s]+:[^/@\s]+@").expect("valid URL credentials regex"));
-
-    let s = pem_block_re.replace_all(text, "[REDACTED_PRIVATE_KEY]");
-    let s = pem_unclosed_re.replace_all(&s, "[REDACTED_PRIVATE_KEY]");
-    let s = aws_key_re.replace_all(&s, "[REDACTED_AWS_KEY]");
-    let s = gh_token_re.replace_all(&s, "[REDACTED_GH_TOKEN]");
-    let s = slack_token_re.replace_all(&s, "[REDACTED_SLACK_TOKEN]");
-    let s = age_key_re.replace_all(&s, "[REDACTED_AGE_KEY]");
-    let s = api_key_re.replace_all(&s, "[REDACTED_API_KEY]");
-    let s = bearer_re.replace_all(&s, "Bearer [REDACTED_TOKEN]");
-    url_creds_re.replace_all(&s, "://[REDACTED_CREDENTIALS]@").into_owned()
+    crate::pre_commit_remediation::scrub_secret_markers(text)
 }
 
 fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> Result<(), String> {
@@ -2167,28 +2236,38 @@ fn write_bytes_atomic_with_mode(path: &Path, bytes: &[u8], unix_mode: Option<u32
     );
     let tmp_path = path.with_file_name(tmp_name);
     let mut open_opts = fs::OpenOptions::new();
-    open_opts.write(true).create(true).truncate(true);
+    open_opts.write(true).create_new(true);
     #[cfg(unix)]
-    if let Some(mode) = unix_mode {
+    {
         use std::os::unix::fs::OpenOptionsExt as _;
-        open_opts.mode(mode);
+        if let Some(mode) = unix_mode {
+            open_opts.mode(mode);
+        }
+        open_opts.custom_flags(libc::O_NOFOLLOW);
     }
     let mut file = open_opts
         .open(&tmp_path)
         .map_err(|error| format!("failed to create {}: {error}", tmp_path.display()))?;
-    file.write_all(bytes)
-        .map_err(|error| format!("failed to write {}: {error}", tmp_path.display()))?;
+    if let Err(error) = file.write_all(bytes) {
+        drop(file);
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!("failed to write {}: {error}", tmp_path.display()));
+    }
     drop(file);
     #[cfg(unix)]
     if let Some(mode) = unix_mode {
         use std::os::unix::fs::PermissionsExt as _;
-        fs::set_permissions(&tmp_path, fs::Permissions::from_mode(mode))
-            .map_err(|error| format!("failed to chmod {:o} {}: {error}", mode, tmp_path.display()))?;
+        if let Err(error) = fs::set_permissions(&tmp_path, fs::Permissions::from_mode(mode)) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(format!("failed to chmod {:o} {}: {error}", mode, tmp_path.display()));
+        }
     }
     #[cfg(not(unix))]
     let _ = unix_mode;
-    fs::rename(&tmp_path, path)
-        .map_err(|error| format!("failed to rename {} to {}: {error}", tmp_path.display(), path.display()))?;
+    if let Err(error) = fs::rename(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!("failed to rename {} to {}: {error}", tmp_path.display(), path.display()));
+    }
     Ok(())
 }
 
@@ -2227,6 +2306,7 @@ struct FailureIncidentInput {
 
 fn write_failure_incident(
     cache_dir: &Path,
+    caller_env: &BTreeMap<String, String>,
     input: FailureIncidentInput,
 ) -> Result<(PathBuf, Option<String>), String> {
     let scrubbed_nodes: Vec<PreCommitFailedNodeJson> = input
@@ -2247,10 +2327,12 @@ fn write_failure_incident(
         input.violations
     };
     let incidents_dir = cache_dir.join("incidents");
+    mesh_ensure_dir_0700(&incidents_dir)
+        .map_err(|error| format!("failed to prepare 0700 incidents dir {}: {error}", incidents_dir.display()))?;
     let incident_path = incidents_dir.join("last-failure.json");
 
     // Materialize a scrubbed 0600 failure log artifact and attach 16 KiB Bao-tree evidence
-    // so agents/peers can verify and range-stream failure output via `mantle pull --range`.
+    // (using BAO_CHUNK_BYTES=16384 so `preview_slice_range` ALWAYS passes `verify_bao_slice`).
     let log_body = match input.raw_logs.filter(|s| !s.trim().is_empty()) {
         Some(raw) => scrub_secret_markers(&raw),
         None => {
@@ -2265,7 +2347,7 @@ fn write_failure_incident(
     let bao_evidence = if !log_body.is_empty() {
         let log_path = incidents_dir.join("last-failure.log");
         if write_bytes_atomic_with_mode(&log_path, log_body.as_bytes(), Some(0o600)).is_ok() {
-            write_bao_evidence_for_file(cache_dir, &log_path, 4_096).ok()
+            write_bao_evidence_for_file_with_env(cache_dir, &log_path, BAO_CHUNK_BYTES, Some(caller_env)).ok()
         } else {
             None
         }
@@ -2464,6 +2546,7 @@ async fn execute_pre_commit_workflow(
                 );
                 let _ = write_failure_incident(
                     &cache_dir,
+                    caller_env,
                     FailureIncidentInput {
                         tree_oid: staged_identity.tree_oid,
                         staged_key: staged_identity.staged_key,
@@ -2517,6 +2600,7 @@ async fn execute_pre_commit_workflow(
         );
         let _ = write_failure_incident(
             &cache_dir,
+            caller_env,
             FailureIncidentInput {
                 tree_oid: staged_identity.tree_oid,
                 staged_key: staged_identity.staged_key,
@@ -2605,35 +2689,45 @@ async fn execute_pre_commit_workflow(
             execute_builtin_pre_commit_in_process(cmd, cwd, env)
         }));
 
+    // When executing inside `lattice-guardd`, scrub caller-passthrough and git/Mantle/Lattice
+    // env keys from the daemon's ambient environment whenever absent from the node's own env map.
+    if daemon_cache.is_some() {
+        executor = executor.with_shell_env_remove(daemon_scrub_env_keys());
+    }
+
     if let Some(lazy) = lazy_shadow.clone() {
         let shadow_repo_root = repo_root.to_path_buf();
         let staged_sandbox = args.staged_sandbox;
-        executor = executor.with_pre_spawn_shell_hook(Arc::new(move |cwd, env| {
-            if !(staged_sandbox || StagedShadowWorktree::node_requests_shadow(env)) {
-                return Ok(None);
-            }
-            let paths = lazy.ensure_synced()?;
-            let rebased_cwd =
-                StagedShadowWorktree::rebase_node_cwd_onto(&paths.shadow_dir, &shadow_repo_root, cwd);
-            let mut updated_env = env.clone();
-            updated_env.insert(
-                PRE_COMMIT_SHADOW_DIR_ENV.to_owned(),
-                paths.shadow_dir.display().to_string(),
-            );
-            updated_env.insert("GIT_DIR".to_owned(), paths.git_dir.display().to_string());
-            updated_env.insert(
-                "GIT_INDEX_FILE".to_owned(),
-                paths.git_index_file.display().to_string(),
-            );
-            updated_env.insert(
-                "GIT_WORK_TREE".to_owned(),
-                paths.shadow_dir.display().to_string(),
-            );
-            Ok(Some(ShellSpawnContext {
-                cwd: Some(rebased_cwd),
-                env: updated_env,
+        executor = executor
+            .with_exclusive_shell_predicate(Arc::new(move |env| {
+                staged_sandbox || StagedShadowWorktree::node_requests_shadow(env)
             }))
-        }));
+            .with_pre_spawn_shell_hook(Arc::new(move |cwd, env| {
+                if !(staged_sandbox || StagedShadowWorktree::node_requests_shadow(env)) {
+                    return Ok(None);
+                }
+                let paths = lazy.ensure_synced_and_clean()?;
+                let rebased_cwd =
+                    StagedShadowWorktree::rebase_node_cwd_onto(&paths.shadow_dir, &shadow_repo_root, cwd);
+                let mut updated_env = env.clone();
+                updated_env.insert(
+                    PRE_COMMIT_SHADOW_DIR_ENV.to_owned(),
+                    paths.shadow_dir.display().to_string(),
+                );
+                updated_env.insert("GIT_DIR".to_owned(), paths.git_dir.display().to_string());
+                updated_env.insert(
+                    "GIT_INDEX_FILE".to_owned(),
+                    paths.git_index_file.display().to_string(),
+                );
+                updated_env.insert(
+                    "GIT_WORK_TREE".to_owned(),
+                    paths.shadow_dir.display().to_string(),
+                );
+                Ok(Some(ShellSpawnContext {
+                    cwd: Some(rebased_cwd),
+                    env: updated_env,
+                }))
+            }));
     }
 
     // Side-effecting `--fix` passes must NEVER read from or write to the content-addressed cache.
@@ -2780,22 +2874,18 @@ async fn execute_pre_commit_workflow(
             .join("receipts")
             .join(format!("{}.json", staged_identity.tree_oid));
         let tree_oid = staged_identity.tree_oid;
+        let require_receipt_signing = caller_env
+            .get("LATTICE_SIGN_RECEIPTS")
+            .is_some_and(|v| env_str_truthy(v));
         let want_aspen_sign = caller_env
             .get("LATTICE_ASPEN_SIGN")
             .is_some_and(|v| env_str_truthy(v));
         let proof_blake3 =
             compute_proof_attest_blake3(&tree_oid, &rel_display, &raw_workflow_revision, &passed_nodes);
-        let signed_env = sign_proof_payload(
-            &tree_oid,
-            &rel_display,
-            &raw_workflow_revision,
-            &passed_nodes,
-            &proof_blake3,
-            None,
-            want_aspen_sign,
-            Some(&cache_dir.join("aspen-receipts")),
-        )
-        .ok();
+
+        // ONLY sign receipts when ALL strictness & cleanliness invariants hold (`succeeded && strict
+        // && run_sim && worktree_clean`), binding `timestamp_epoch_secs == signed_at_epoch_secs` and
+        // separating native Ed25519 signing from optional Aspen co-signing.
         let (
             signature_alg,
             signer_pubkey_hex,
@@ -2803,16 +2893,55 @@ async fn execute_pre_commit_workflow(
             bao_root_blake3,
             signed_at_epoch_secs,
             aspen_signed_path,
-        ) = match signed_env {
-            Some(env) => (
-                Some(env.signature_alg),
-                Some(env.signer_pubkey_hex),
-                Some(env.ed25519_signature_hex),
-                Some(env.bao_root_blake3),
-                Some(env.signed_at_epoch_secs),
-                env.aspen_signed_path,
-            ),
-            None => (None, None, None, None, None, None),
+        ) = if strict && run_sim && worktree_clean {
+            let receipt_sig_input = SignedReceiptInput {
+                tree_oid: &tree_oid,
+                workflow_path: &rel_display,
+                workflow_revision: &raw_workflow_revision,
+                succeeded: true,
+                strict,
+                run_sim,
+                worktree_clean,
+                passed_nodes: &passed_nodes,
+                skipped_nodes: &skipped_nodes,
+                timestamp_epoch_secs: now_secs,
+                proof_blake3: &proof_blake3,
+                signed_at_epoch_secs: now_secs,
+            };
+            match sign_receipt_ed25519(&receipt_sig_input, None, Some(caller_env)) {
+                Ok((sig, payload_bytes)) => {
+                    let aspen_path = if want_aspen_sign {
+                        let aspen_opts = AspenOptions::from_cli_and_env(None, None, None, None, Some(caller_env));
+                        sign_payload_with_aspen(
+                            &payload_bytes,
+                            &sig.bao_root_blake3,
+                            &cache_dir.join("aspen-receipts"),
+                            &aspen_opts,
+                            Some(caller_env),
+                        )
+                        .map_err(|error| format!("failed to Aspen co-sign pre-commit receipt: {error}"))?
+                    } else {
+                        None
+                    };
+                    (
+                        Some(sig.signature_alg),
+                        Some(sig.signer_pubkey_hex),
+                        Some(sig.ed25519_signature_hex),
+                        Some(sig.bao_root_blake3),
+                        Some(sig.signed_at_epoch_secs),
+                        aspen_path,
+                    )
+                }
+                Err(error) => {
+                    if require_receipt_signing || want_aspen_sign || is_key_security_error(&error) {
+                        return Err(format!("failed to Ed25519-sign pre-commit receipt: {error}"));
+                    }
+                    eprintln!("lattice pre-commit: warning: skipping best-effort receipt signing: {error}");
+                    (None, None, None, None, None, None)
+                }
+            }
+        } else {
+            (None, None, None, None, None, None)
         };
         let receipt = PreCommitReceipt {
             schema: PRE_COMMIT_RECEIPT_SCHEMA.to_owned(),
@@ -2875,6 +3004,7 @@ async fn execute_pre_commit_workflow(
         }
         let (incident_path, bundle_path) = write_failure_incident(
             &cache_dir,
+            caller_env,
             FailureIncidentInput {
                 tree_oid: staged_identity.tree_oid,
                 staged_key: staged_identity.staged_key,
@@ -4313,6 +4443,7 @@ struct VerifyReceiptInput<'a> {
     require_signed: bool,
     trusted_pubkeys: &'a [String],
     verify_aspen: bool,
+    aspen_opts: &'a AspenOptions,
 }
 
 struct VerifiedReceiptOutcome {
@@ -4357,68 +4488,50 @@ pub fn compute_proof_attest_blake3(
     format!("blake3:{}", hasher.finalize().to_hex())
 }
 
-fn verify_receipt_core(input: &VerifyReceiptInput<'_>) -> Result<VerifiedReceiptOutcome, String> {
-    let repo_root = resolve_repo_root(input.repo)?;
-    let tree_oid = resolve_head_tree_oid(&repo_root, input.tree)?;
-    let cache_dir = resolve_pre_commit_cache_dir(&repo_root, input.cache_dir)?;
+fn read_regular_nofollow_string(path: &Path) -> std::io::Result<String> {
+    use std::io::Read as _;
+    let mut opts = fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    let mut file = opts.open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("{} is not a regular file", path.display()),
+        ));
+    }
+    let mut content = String::new();
+    file.read_to_string(&mut content)?;
+    Ok(content)
+}
 
-    let expected_target = classify_workflow_target(&repo_root, input.workflow);
-    let expected_workflow_path = expected_target.display_path();
-    let target_wf_res = match &expected_target {
-        WorkflowTarget::RepoRelative(rel) => load_workflow_from_tree(&repo_root, &tree_oid, rel),
-        WorkflowTarget::External(abs) => load_workflow_from_nickel_file(abs),
-    };
-    let expected_rev = target_wf_res
-        .as_ref()
-        .ok()
-        .and_then(|wf| workflow_revision(wf).ok())
-        .map(|rev| rev.content_hash.as_str().to_owned())
-        .unwrap_or_default();
-
-    let local_receipt_path = cache_dir.join("receipts").join(format!("{tree_oid}.json"));
-    let local_matches_workflow = local_receipt_path.is_file()
-        && fs::read_to_string(&local_receipt_path)
-            .ok()
-            .and_then(|raw| serde_json::from_str::<PreCommitReceipt>(&raw).ok())
-            .is_some_and(|r| r.workflow_path.trim().trim_start_matches("./") == expected_workflow_path);
-
-    let cas_candidate = if !local_matches_workflow {
-        resolve_shared_cas_dir(input.shared_cas, input.no_shared_cas, None)
-            .map(SharedPreCommitCas::new)
-            .and_then(|cas| {
-                if !expected_rev.is_empty() {
-                    cas.get_keyed_receipt_path_if_exists(
-                        &tree_oid,
-                        &expected_workflow_path,
-                        &expected_rev,
-                    )
-                } else {
-                    cas.get_receipt_path_if_exists(&tree_oid)
-                }
-            })
-    } else {
-        None
-    };
-
-    let receipt_path = if local_matches_workflow {
-        local_receipt_path
-    } else if let Some(cas_path) = cas_candidate {
-        cas_path
-    } else {
-        local_receipt_path
-    };
-
+#[allow(clippy::too_many_arguments)]
+fn verify_single_receipt_path(
+    receipt_path: &Path,
+    tree_oid: &str,
+    expected_workflow_path: &str,
+    target_wf_err: Option<&str>,
+    expected_rev: &str,
+    input: &VerifyReceiptInput<'_>,
+    effective_trusted_pubkeys: &[String],
+    must_be_signed: bool,
+) -> VerifiedReceiptOutcome {
     let fail_with = |age_secs: Option<u64>,
                      passed_nodes: Vec<String>,
                      skipped_nodes: Vec<String>,
                      wf_rev: String,
                      reason: String| {
-        Ok(VerifiedReceiptOutcome {
+        VerifiedReceiptOutcome {
             verified: false,
-            tree_oid: tree_oid.clone(),
-            workflow_path: expected_workflow_path.clone(),
+            tree_oid: tree_oid.to_owned(),
+            workflow_path: expected_workflow_path.to_owned(),
             workflow_revision: wf_rev,
-            receipt_path: receipt_path.clone(),
+            receipt_path: receipt_path.to_path_buf(),
             age_secs,
             reason: Some(reason),
             passed_nodes,
@@ -4427,7 +4540,7 @@ fn verify_receipt_core(input: &VerifyReceiptInput<'_>) -> Result<VerifiedReceipt
             signature_verified: false,
             signer_pubkey_hex: None,
             bao_root_blake3: None,
-        })
+        }
     };
 
     if !receipt_path.is_file() {
@@ -4435,19 +4548,19 @@ fn verify_receipt_core(input: &VerifyReceiptInput<'_>) -> Result<VerifiedReceipt
             None,
             Vec::new(),
             Vec::new(),
-            expected_rev,
+            expected_rev.to_owned(),
             format!("receipt not found at {}", receipt_path.display()),
         );
     }
 
-    let raw = match fs::read_to_string(&receipt_path) {
+    let raw = match read_regular_nofollow_string(receipt_path) {
         Ok(text) => text,
         Err(error) => {
             return fail_with(
                 None,
                 Vec::new(),
                 Vec::new(),
-                expected_rev,
+                expected_rev.to_owned(),
                 format!("failed to read receipt: {error}"),
             );
         }
@@ -4459,7 +4572,7 @@ fn verify_receipt_core(input: &VerifyReceiptInput<'_>) -> Result<VerifiedReceipt
                 None,
                 Vec::new(),
                 Vec::new(),
-                expected_rev,
+                expected_rev.to_owned(),
                 format!("invalid receipt JSON: {error}"),
             );
         }
@@ -4555,13 +4668,13 @@ fn verify_receipt_core(input: &VerifyReceiptInput<'_>) -> Result<VerifiedReceipt
         );
     }
 
-    if let Err(error) = target_wf_res {
+    if let Some(error) = target_wf_err {
         return fail_with(
             Some(age_secs),
             receipt.passed_nodes,
             receipt.skipped_nodes,
             receipt.workflow_revision,
-            format!("failed to load target workflow '{}': {error}", expected_workflow_path),
+            format!("failed to load target workflow '{expected_workflow_path}': {error}"),
         );
     }
     if expected_rev.is_empty() || expected_rev != receipt.workflow_revision {
@@ -4571,8 +4684,8 @@ fn verify_receipt_core(input: &VerifyReceiptInput<'_>) -> Result<VerifiedReceipt
             receipt.skipped_nodes,
             receipt.workflow_revision.clone(),
             format!(
-                "workflow_revision drift: receipt '{}' != target tree '{}'",
-                receipt.workflow_revision, expected_rev
+                "workflow_revision drift: receipt '{}' != target tree '{expected_rev}'",
+                receipt.workflow_revision
             ),
         );
     }
@@ -4596,16 +4709,16 @@ fn verify_receipt_core(input: &VerifyReceiptInput<'_>) -> Result<VerifiedReceipt
         || receipt.signer_pubkey_hex.is_some()
         || receipt.ed25519_signature_hex.is_some()
         || receipt.bao_root_blake3.is_some()
+        || receipt.signed_at_epoch_secs.is_some()
         || receipt.aspen_signed_path.is_some();
-    let must_be_signed =
-        input.require_signed || !input.trusted_pubkeys.is_empty() || input.verify_aspen;
 
     let (signed, signature_verified, signer_pubkey_hex, bao_root_blake3) = if has_any_sig {
-        let (Some(sig_alg), Some(pubkey_hex), Some(sig_hex), Some(bao_root)) = (
+        let (Some(sig_alg), Some(pubkey_hex), Some(sig_hex), Some(bao_root), Some(signed_at)) = (
             receipt.signature_alg.clone(),
             receipt.signer_pubkey_hex.clone(),
             receipt.ed25519_signature_hex.clone(),
             receipt.bao_root_blake3.clone(),
+            receipt.signed_at_epoch_secs,
         ) else {
             return fail_with(
                 Some(age_secs),
@@ -4615,37 +4728,66 @@ fn verify_receipt_core(input: &VerifyReceiptInput<'_>) -> Result<VerifiedReceipt
                 "receipt contains incomplete cryptographic signature metadata".to_owned(),
             );
         };
+        if receipt.timestamp_epoch_secs != signed_at {
+            return VerifiedReceiptOutcome {
+                verified: false,
+                tree_oid: tree_oid.to_owned(),
+                workflow_path: expected_workflow_path.to_owned(),
+                workflow_revision: receipt.workflow_revision,
+                receipt_path: receipt_path.to_path_buf(),
+                age_secs: Some(age_secs),
+                reason: Some(
+                    "receipt timestamp_epoch_secs does not match signed_at_epoch_secs (tampered timestamp)"
+                        .to_owned(),
+                ),
+                passed_nodes: receipt.passed_nodes,
+                skipped_nodes: receipt.skipped_nodes,
+                signed: true,
+                signature_verified: false,
+                signer_pubkey_hex: Some(pubkey_hex),
+                bao_root_blake3: Some(bao_root),
+            };
+        }
         let proof_blake3 = compute_proof_attest_blake3(
             &receipt.tree_oid,
             &receipt.workflow_path,
             &receipt.workflow_revision,
             &receipt.passed_nodes,
         );
-        let envelope = SignedProofEnvelope {
-            schema: PRE_COMMIT_SIGNED_PROOF_SCHEMA.to_owned(),
-            tree_oid: receipt.tree_oid.clone(),
-            workflow_path: receipt.workflow_path.clone(),
-            workflow_revision: receipt.workflow_revision.clone(),
-            passed_nodes: receipt.passed_nodes.clone(),
-            proof_blake3,
-            bao_root_blake3: bao_root.clone(),
-            signature_alg: sig_alg,
-            signer_pubkey_hex: pubkey_hex.clone(),
-            ed25519_signature_hex: sig_hex,
-            aspen_signed_path: receipt.aspen_signed_path.clone(),
-            signed_at_epoch_secs: receipt
-                .signed_at_epoch_secs
-                .unwrap_or(receipt.timestamp_epoch_secs),
+        let sig_input = SignedReceiptInput {
+            tree_oid: &receipt.tree_oid,
+            workflow_path: &receipt.workflow_path,
+            workflow_revision: &receipt.workflow_revision,
+            succeeded: receipt.succeeded,
+            strict: receipt.strict,
+            run_sim: receipt.run_sim,
+            worktree_clean: receipt.worktree_clean,
+            passed_nodes: &receipt.passed_nodes,
+            skipped_nodes: &receipt.skipped_nodes,
+            timestamp_epoch_secs: receipt.timestamp_epoch_secs,
+            proof_blake3: &proof_blake3,
+            signed_at_epoch_secs: signed_at,
         };
-        match verify_signed_proof_envelope(&envelope, input.trusted_pubkeys, input.verify_aspen) {
+        match verify_signed_receipt_payload(
+            &sig_input,
+            &sig_alg,
+            &pubkey_hex,
+            &sig_hex,
+            &bao_root,
+            receipt.aspen_signed_path.as_deref(),
+            effective_trusted_pubkeys,
+            input.verify_aspen,
+            input.aspen_opts,
+            None,
+        ) {
             Ok(true) => (true, true, Some(pubkey_hex), Some(bao_root)),
             Ok(false) => {
-                return Ok(VerifiedReceiptOutcome {
+                return VerifiedReceiptOutcome {
                     verified: false,
-                    tree_oid,
-                    workflow_path: expected_workflow_path,
+                    tree_oid: tree_oid.to_owned(),
+                    workflow_path: expected_workflow_path.to_owned(),
                     workflow_revision: receipt.workflow_revision,
-                    receipt_path,
+                    receipt_path: receipt_path.to_path_buf(),
                     age_secs: Some(age_secs),
                     reason: Some(
                         "receipt Ed25519/Aspen cryptographic signature verification failed"
@@ -4657,15 +4799,15 @@ fn verify_receipt_core(input: &VerifyReceiptInput<'_>) -> Result<VerifiedReceipt
                     signature_verified: false,
                     signer_pubkey_hex: Some(pubkey_hex),
                     bao_root_blake3: Some(bao_root),
-                });
+                };
             }
             Err(error) => {
-                return Ok(VerifiedReceiptOutcome {
+                return VerifiedReceiptOutcome {
                     verified: false,
-                    tree_oid,
-                    workflow_path: expected_workflow_path,
+                    tree_oid: tree_oid.to_owned(),
+                    workflow_path: expected_workflow_path.to_owned(),
                     workflow_revision: receipt.workflow_revision,
-                    receipt_path,
+                    receipt_path: receipt_path.to_path_buf(),
                     age_secs: Some(age_secs),
                     reason: Some(format!("receipt cryptographic verification error: {error}")),
                     passed_nodes: receipt.passed_nodes,
@@ -4674,7 +4816,7 @@ fn verify_receipt_core(input: &VerifyReceiptInput<'_>) -> Result<VerifiedReceipt
                     signature_verified: false,
                     signer_pubkey_hex: Some(pubkey_hex),
                     bao_root_blake3: Some(bao_root),
-                });
+                };
             }
         }
     } else if must_be_signed {
@@ -4689,12 +4831,12 @@ fn verify_receipt_core(input: &VerifyReceiptInput<'_>) -> Result<VerifiedReceipt
         (false, false, None, None)
     };
 
-    Ok(VerifiedReceiptOutcome {
+    VerifiedReceiptOutcome {
         verified: true,
-        tree_oid,
-        workflow_path: expected_workflow_path,
+        tree_oid: tree_oid.to_owned(),
+        workflow_path: expected_workflow_path.to_owned(),
         workflow_revision: receipt.workflow_revision,
-        receipt_path,
+        receipt_path: receipt_path.to_path_buf(),
         age_secs: Some(age_secs),
         reason: None,
         passed_nodes: receipt.passed_nodes,
@@ -4703,7 +4845,140 @@ fn verify_receipt_core(input: &VerifyReceiptInput<'_>) -> Result<VerifiedReceipt
         signature_verified,
         signer_pubkey_hex,
         bao_root_blake3,
-    })
+    }
+}
+
+fn verify_receipt_core(input: &VerifyReceiptInput<'_>) -> Result<VerifiedReceiptOutcome, String> {
+    let repo_root = resolve_repo_root(input.repo)?;
+    let tree_oid = resolve_head_tree_oid(&repo_root, input.tree)?;
+    let cache_dir = resolve_pre_commit_cache_dir(&repo_root, input.cache_dir)?;
+
+    let expected_target = classify_workflow_target(&repo_root, input.workflow);
+    let expected_workflow_path = expected_target.display_path();
+    let target_wf_res = match &expected_target {
+        WorkflowTarget::RepoRelative(rel) => load_workflow_from_tree(&repo_root, &tree_oid, rel),
+        WorkflowTarget::External(abs) => load_workflow_from_nickel_file(abs),
+    };
+    let expected_rev = target_wf_res
+        .as_ref()
+        .ok()
+        .and_then(|wf| workflow_revision(wf).ok())
+        .map(|rev| rev.content_hash.as_str().to_owned())
+        .unwrap_or_default();
+    let target_wf_err = target_wf_res.as_ref().err().map(String::as_str);
+
+    let local_receipt_path = cache_dir.join("receipts").join(format!("{tree_oid}.json"));
+    let local_matches_workflow = local_receipt_path.is_file()
+        && read_regular_nofollow_string(&local_receipt_path)
+            .ok()
+            .and_then(|raw| serde_json::from_str::<PreCommitReceipt>(&raw).ok())
+            .is_some_and(|r| r.workflow_path.trim().trim_start_matches("./") == expected_workflow_path);
+
+    let cas_candidate = resolve_shared_cas_dir(input.shared_cas, input.no_shared_cas, None)
+        .map(SharedPreCommitCas::new)
+        .and_then(|cas| {
+            if !expected_rev.is_empty() {
+                cas.get_keyed_receipt_path_if_exists(
+                    &tree_oid,
+                    &expected_workflow_path,
+                    &expected_rev,
+                )
+            } else {
+                cas.get_receipt_path_if_exists(&tree_oid)
+            }
+        });
+
+    let must_be_signed =
+        input.require_signed || !input.trusted_pubkeys.is_empty() || input.verify_aspen;
+    let effective_trusted_pubkeys = if must_be_signed {
+        let resolved = resolve_effective_trusted_pubkeys(input.trusted_pubkeys, None, None)
+            .map_err(|error| error.to_string())?;
+        if resolved.is_empty() {
+            let primary_path = if local_matches_workflow {
+                local_receipt_path
+            } else {
+                cas_candidate.unwrap_or(local_receipt_path)
+            };
+            return Ok(VerifiedReceiptOutcome {
+                verified: false,
+                tree_oid,
+                workflow_path: expected_workflow_path,
+                workflow_revision: expected_rev,
+                receipt_path: primary_path,
+                age_secs: None,
+                reason: Some(format!(
+                    "cryptographic signature verification required (--require-signed / --verify-aspen) but no trusted Ed25519 keys are configured (pass --trusted-pubkey, set {LATTICE_TRUSTED_PUBKEYS_ENV}, or initialize a local host signing key)"
+                )),
+                passed_nodes: Vec::new(),
+                skipped_nodes: Vec::new(),
+                signed: false,
+                signature_verified: false,
+                signer_pubkey_hex: None,
+                bao_root_blake3: None,
+            });
+        }
+        resolved
+    } else {
+        Vec::new()
+    };
+
+    if local_matches_workflow {
+        let local_outcome = verify_single_receipt_path(
+            &local_receipt_path,
+            &tree_oid,
+            &expected_workflow_path,
+            target_wf_err,
+            &expected_rev,
+            input,
+            &effective_trusted_pubkeys,
+            must_be_signed,
+        );
+        if local_outcome.verified {
+            return Ok(local_outcome);
+        }
+        if let Some(cas_path) = cas_candidate.as_deref()
+            && cas_path != local_receipt_path
+        {
+            let cas_outcome = verify_single_receipt_path(
+                cas_path,
+                &tree_oid,
+                &expected_workflow_path,
+                target_wf_err,
+                &expected_rev,
+                input,
+                &effective_trusted_pubkeys,
+                must_be_signed,
+            );
+            if cas_outcome.verified {
+                return Ok(cas_outcome);
+            }
+        }
+        return Ok(local_outcome);
+    }
+
+    if let Some(cas_path) = cas_candidate.as_deref() {
+        return Ok(verify_single_receipt_path(
+            cas_path,
+            &tree_oid,
+            &expected_workflow_path,
+            target_wf_err,
+            &expected_rev,
+            input,
+            &effective_trusted_pubkeys,
+            must_be_signed,
+        ));
+    }
+
+    Ok(verify_single_receipt_path(
+        &local_receipt_path,
+        &tree_oid,
+        &expected_workflow_path,
+        target_wf_err,
+        &expected_rev,
+        input,
+        &effective_trusted_pubkeys,
+        must_be_signed,
+    ))
 }
 
 fn run_verify_receipt(
@@ -4716,6 +4991,13 @@ fn run_verify_receipt(
     parent_json: bool,
 ) -> Result<bool, String> {
     let as_json = args.json || parent_json;
+    let aspen_opts = AspenOptions::from_cli_and_env(
+        args.aspen_key.as_deref(),
+        args.aspen_key_ledger.as_deref(),
+        args.aspen_trust_root.as_deref(),
+        args.aspen_signer.as_deref(),
+        None,
+    );
     let outcome = verify_receipt_core(&VerifyReceiptInput {
         repo: args.repo.as_deref().or(fallback_repo),
         tree: args.tree.as_deref(),
@@ -4728,6 +5010,7 @@ fn run_verify_receipt(
         require_signed: args.require_signed,
         trusted_pubkeys: &args.trusted_pubkeys,
         verify_aspen: args.verify_aspen,
+        aspen_opts: &aspen_opts,
     })?;
 
     if !outcome.verified {
@@ -4775,6 +5058,13 @@ fn run_proof_attest(
     parent_json: bool,
 ) -> Result<bool, String> {
     let as_json = args.json || parent_json;
+    let aspen_opts = AspenOptions::from_cli_and_env(
+        args.aspen_key.as_deref(),
+        args.aspen_key_ledger.as_deref(),
+        args.aspen_trust_root.as_deref(),
+        args.aspen_signer.as_deref(),
+        None,
+    );
     let outcome = verify_receipt_core(&VerifyReceiptInput {
         repo: args.repo.as_deref().or(fallback_repo),
         tree: args.tree.as_deref(),
@@ -4787,6 +5077,7 @@ fn run_proof_attest(
         require_signed: args.require_signed,
         trusted_pubkeys: &args.trusted_pubkeys,
         verify_aspen: args.verify_aspen,
+        aspen_opts: &aspen_opts,
     })?;
 
     let proof_blake3 = outcome.verified.then(|| {
@@ -4813,7 +5104,7 @@ fn run_proof_attest(
             .parent()
             .and_then(Path::parent)
             .map(|store_dir| store_dir.join("aspen-receipts"));
-        let env = sign_proof_payload(
+        let env = sign_proof_payload_with_options(
             &outcome.tree_oid,
             &outcome.workflow_path,
             &outcome.workflow_revision,
@@ -4822,6 +5113,8 @@ fn run_proof_attest(
             args.key.as_deref(),
             want_aspen_sign,
             aspen_out_dir.as_deref(),
+            &aspen_opts,
+            None,
         )
         .map_err(|error| format!("failed to sign proof attestation: {error}"))?;
         Some(env)
@@ -4934,7 +5227,9 @@ fn run_cas_pull_command(
         pull_cas_bundle(&forwarded).map_err(|error| error.to_string())?;
 
     let import = if args.range.is_none() {
-        Some(import_shared_cas_bundle(&cas_dir, &bundle_path)?)
+        let inner_bundle = unwrap_signed_cas_bundle_value(&bundle_path)
+            .map_err(|error| error.to_string())?;
+        Some(import_shared_cas_bundle_value(&cas_dir, &bundle_path, inner_bundle)?)
     } else {
         None
     };
@@ -6273,7 +6568,33 @@ fi
         base_caller_env.insert("PATH".to_owned(), bin_dir.display().to_string());
         let empty_git_env = BTreeMap::new();
 
-        // 1. Cargo node gets auto-injected RUSTC_WRAPPER from PATH.
+        // 0. By default (WITHOUT LATTICE_RUST_CACHE=1 or MANTLE_RUSTC_MANIFEST*), cargo nodes do NOT
+        //    get auto-injected RUSTC_WRAPPER.
+        let (mut wf_default, id_default) = make_wf("./scripts/cargo-serial.sh clippy --locked", &[]);
+        inject_pre_commit_shell_context(
+            &mut wf_default,
+            &ShellContextInput {
+                repo_root: &repo,
+                staged_key: "head:tree",
+                staged_files: &[],
+                fix_mode: false,
+                staged_sandbox: false,
+                caller_env: &base_caller_env,
+                git_env: &empty_git_env,
+            },
+        )
+        .expect("inject default");
+        let NodeConfig::Shell { env: env_default, .. } = wf_default.node_config(id_default).unwrap() else {
+            panic!("expected shell");
+        };
+        assert!(
+            !env_default.contains_key("RUSTC_WRAPPER"),
+            "cargo node must NOT auto-inject mantle-rustc-wrapper without explicit opt-in or manifest"
+        );
+
+        // 1. With LATTICE_RUST_CACHE=1 (or active MANTLE_RUSTC_MANIFEST), cargo node gets auto-injected RUSTC_WRAPPER.
+        let mut opt_in_env = base_caller_env.clone();
+        opt_in_env.insert("LATTICE_RUST_CACHE".to_owned(), "1".to_owned());
         let (mut wf_cargo, id_cargo) = make_wf("./scripts/cargo-serial.sh clippy --locked", &[]);
         inject_pre_commit_shell_context(
             &mut wf_cargo,
@@ -6283,7 +6604,7 @@ fi
                 staged_files: &[],
                 fix_mode: false,
                 staged_sandbox: false,
-                caller_env: &base_caller_env,
+                caller_env: &opt_in_env,
                 git_env: &empty_git_env,
             },
         )
@@ -6295,11 +6616,37 @@ fi
         assert_eq!(
             env_auto.get("RUSTC_WRAPPER").map(String::as_str),
             Some(wrapper.to_str().unwrap()),
-            "cargo node should auto-inject mantle-rustc-wrapper"
+            "cargo node should auto-inject mantle-rustc-wrapper when LATTICE_RUST_CACHE=1"
+        );
+
+        // 1b. Active MANTLE_RUSTC_MANIFEST also enables auto-injection.
+        let mut manifest_env = base_caller_env.clone();
+        manifest_env.insert("MANTLE_RUSTC_MANIFEST".to_owned(), "/tmp/rustc-manifest.json".to_owned());
+        let (mut wf_manifest, id_manifest) = make_wf("cargo test --locked", &[]);
+        inject_pre_commit_shell_context(
+            &mut wf_manifest,
+            &ShellContextInput {
+                repo_root: &repo,
+                staged_key: "head:tree",
+                staged_files: &[],
+                fix_mode: false,
+                staged_sandbox: false,
+                caller_env: &manifest_env,
+                git_env: &empty_git_env,
+            },
+        )
+        .expect("inject manifest");
+        let NodeConfig::Shell { env: env_manifest, .. } = wf_manifest.node_config(id_manifest).unwrap() else {
+            panic!("expected shell");
+        };
+        assert_eq!(
+            env_manifest.get("RUSTC_WRAPPER").map(String::as_str),
+            Some(wrapper.to_str().unwrap()),
+            "MANTLE_RUSTC_MANIFEST should enable mantle-rustc-wrapper auto-injection"
         );
 
         // 2. LATTICE_NO_RUST_CACHE=1 disables auto-injection AND produces the exact same cache key!
-        let mut opt_out_env = base_caller_env.clone();
+        let mut opt_out_env = opt_in_env.clone();
         opt_out_env.insert("LATTICE_NO_RUST_CACHE".to_owned(), "1".to_owned());
         let (mut wf_opt_out, id_opt_out) = make_wf("./scripts/cargo-serial.sh clippy --locked", &[]);
         inject_pre_commit_shell_context(
@@ -6329,8 +6676,8 @@ fi
             "RUSTC_WRAPPER must not churn pre-commit cache keys"
         );
 
-        // 3. Explicit caller RUSTC_WRAPPER is NEVER overridden!
-        let mut explicit_env = base_caller_env.clone();
+        // 3. Explicit caller RUSTC_WRAPPER (including empty "") is NEVER overridden!
+        let mut explicit_env = opt_in_env.clone();
         explicit_env.insert("RUSTC_WRAPPER".to_owned(), "/custom/sccache".to_owned());
         let (mut wf_explicit, id_explicit) = make_wf("cargo test --locked", &[]);
         inject_pre_commit_shell_context(
@@ -6355,7 +6702,33 @@ fi
             "explicit caller RUSTC_WRAPPER must never be overridden"
         );
 
-        // 4. Shadow node (even without `cargo` in command text) gets auto-injected RUSTC_WRAPPER.
+        let mut empty_wrapper_env = opt_in_env.clone();
+        empty_wrapper_env.insert("RUSTC_WRAPPER".to_owned(), String::new());
+        let (mut wf_empty_wrapper, id_empty_wrapper) = make_wf("cargo test --locked", &[]);
+        inject_pre_commit_shell_context(
+            &mut wf_empty_wrapper,
+            &ShellContextInput {
+                repo_root: &repo,
+                staged_key: "head:tree",
+                staged_files: &[],
+                fix_mode: false,
+                staged_sandbox: false,
+                caller_env: &empty_wrapper_env,
+                git_env: &empty_git_env,
+            },
+        )
+        .expect("inject empty wrapper");
+        let NodeConfig::Shell { env: env_empty_wrapper, .. } = wf_empty_wrapper.node_config(id_empty_wrapper).unwrap()
+        else {
+            panic!("expected shell");
+        };
+        assert_eq!(
+            env_empty_wrapper.get("RUSTC_WRAPPER").map(String::as_str),
+            Some(""),
+            "explicit empty RUSTC_WRAPPER=\"\" must be preserved and suppress auto-injection"
+        );
+
+        // 4. Non-cargo shadow node AND cargo-octet do NOT get auto-injected RUSTC_WRAPPER even with LATTICE_RUST_CACHE=1.
         let (mut wf_shadow, id_shadow) =
             make_wf("./scripts/verify.sh", &[("LATTICE_STAGED_WORKTREE", "1")]);
         inject_pre_commit_shell_context(
@@ -6366,7 +6739,7 @@ fi
                 staged_files: &[],
                 fix_mode: false,
                 staged_sandbox: false,
-                caller_env: &base_caller_env,
+                caller_env: &opt_in_env,
                 git_env: &empty_git_env,
             },
         )
@@ -6374,10 +6747,31 @@ fi
         let NodeConfig::Shell { env: env_shadow, .. } = wf_shadow.node_config(id_shadow).unwrap() else {
             panic!("expected shell");
         };
-        assert_eq!(
-            env_shadow.get("RUSTC_WRAPPER").map(String::as_str),
-            Some(wrapper.to_str().unwrap()),
-            "shadow node should auto-inject mantle-rustc-wrapper"
+        assert!(
+            !env_shadow.contains_key("RUSTC_WRAPPER"),
+            "non-cargo shadow node must NOT auto-inject mantle-rustc-wrapper"
+        );
+
+        let (mut wf_octet, id_octet) = make_wf("cargo-octet guard --check src/lib.rs", &[]);
+        inject_pre_commit_shell_context(
+            &mut wf_octet,
+            &ShellContextInput {
+                repo_root: &repo,
+                staged_key: "head:tree",
+                staged_files: &[],
+                fix_mode: false,
+                staged_sandbox: false,
+                caller_env: &opt_in_env,
+                git_env: &empty_git_env,
+            },
+        )
+        .expect("inject cargo-octet");
+        let NodeConfig::Shell { env: env_octet, .. } = wf_octet.node_config(id_octet).unwrap() else {
+            panic!("expected shell");
+        };
+        assert!(
+            !env_octet.contains_key("RUSTC_WRAPPER"),
+            "cargo-octet must NOT match command_targets_cargo"
         );
 
         // 5. Built-in index-only command does NOT get RUSTC_WRAPPER.
@@ -6391,7 +6785,7 @@ fi
                 staged_files: &[],
                 fix_mode: false,
                 staged_sandbox: false,
-                caller_env: &base_caller_env,
+                caller_env: &opt_in_env,
                 git_env: &empty_git_env,
             },
         )
@@ -6400,5 +6794,33 @@ fi
             panic!("expected shell");
         };
         assert!(!env_builtin.contains_key("RUSTC_WRAPPER"));
+    }
+
+    #[test]
+    fn scrub_secret_markers_redacts_auth_basic_token_jwt_env_secrets_and_tab_pem() {
+        let jwt = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c";
+        let raw = format!(
+            concat!(
+                "Authorization: Basic dXNlcjpwYXNzd29yZA==\n",
+                "Authorization: Token ghp_exampletoken123456\n",
+                "jwt={jwt}\n",
+                "API_SECRET=my_super_secret_value_123\n",
+                "DB_PASSWORD=\"hunter2_password\"\n",
+                "AWS_SECRET_", "ACCESS_KEY=wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY\n",
+                "-----BEGIN\tRSA\tPRIVATE KEY-----\nMIIEpAIBAAKCAQEA\n-----END\tRSA\tPRIVATE KEY-----\n"
+            ),
+            jwt = jwt
+        );
+        let scrubbed = scrub_secret_markers(&raw);
+        assert!(!scrubbed.contains("dXNlcjpwYXNzd29yZA=="), "{scrubbed}");
+        assert!(!scrubbed.contains("ghp_exampletoken"), "{scrubbed}");
+        assert!(!scrubbed.contains("SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c"), "{scrubbed}");
+        assert!(!scrubbed.contains("my_super_secret_value_123"), "{scrubbed}");
+        assert!(!scrubbed.contains("hunter2_password"), "{scrubbed}");
+        assert!(!scrubbed.contains("wJalrXUtnFEMI"), "{scrubbed}");
+        assert!(!scrubbed.contains("MIIEpAIBAAKCAQEA"), "{scrubbed}");
+        assert!(scrubbed.contains("[REDACTED_JWT]"), "{scrubbed}");
+        assert!(scrubbed.contains("[REDACTED_SECRET]"), "{scrubbed}");
+        assert!(scrubbed.contains("[REDACTED_PRIVATE_KEY]"), "{scrubbed}");
     }
 }
