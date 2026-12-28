@@ -161,6 +161,7 @@ pub mod pre_commit;
 pub mod pre_commit_cas;
 pub mod pre_commit_daemon;
 pub mod pre_commit_fleet;
+pub mod pre_commit_mesh;
 pub mod pre_commit_remediation;
 pub mod pre_commit_semantic;
 pub mod pre_commit_shadow;
