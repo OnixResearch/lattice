@@ -167,7 +167,7 @@ fn unknown_freshness_and_health_are_never_reported_healthy() {
 // r[verify lattice.execution_binding.deferred.scenario.live]
 #[test]
 fn fixtures_are_synthetic_and_pin_the_producer_revision_and_consumer_schema() {
-    assert_eq!(PRODUCER_REVISION, "830486cbb46db9f74644b91ff1a4746790e963a2");
+    assert_eq!(PRODUCER_REVISION, "b36c83e3fb32d94bb2494bf6db6e50f9519a17e5");
     assert_eq!(OBSERVATION_SCHEMA, "lattice.compute-allocation-observation.v1");
     for name in POSITIVE {
         let observation = observation(name);

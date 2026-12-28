@@ -1,7 +1,7 @@
 //! `lattice.compute-allocation-observation.v1`: the Lattice-owned consumer DTO.
 //!
 //! Field names are snake_case and follow the producer field order of Aspen
-//! `830486cbb46db9f74644b91ff1a4746790e963a2`. Enum values keep the producer's
+//! `b36c83e3fb32d94bb2494bf6db6e50f9519a17e5`. Enum values keep the producer's
 //! kebab-case spellings exactly. Nothing is defaulted or inferred.
 
 // r[impl lattice.execution_binding.allocation_observation]
@@ -10,7 +10,7 @@
 pub const OBSERVATION_SCHEMA: &str = "lattice.compute-allocation-observation.v1";
 // r[impl lattice.execution_binding.deferred.scenario.live]
 /// Aspen revision whose published records this DTO mirrors.
-pub const PRODUCER_REVISION: &str = "830486cbb46db9f74644b91ff1a4746790e963a2";
+pub const PRODUCER_REVISION: &str = "b36c83e3fb32d94bb2494bf6db6e50f9519a17e5";
 pub const ALLOCATION_LABEL: &str = "compute-capacity-allocation-v2";
 pub const READBACK_LABEL: &str = "compute-capacity-readback-v1";
 pub const OFFER_LABEL: &str = "compute-capacity-offer-v2";

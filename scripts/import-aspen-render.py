@@ -12,9 +12,9 @@ import sys
 import tarfile
 import urllib.request
 
-REVISION = "830486cbb46db9f74644b91ff1a4746790e963a2"
+REVISION = "b36c83e3fb32d94bb2494bf6db6e50f9519a17e5"
 URL = f"https://codeload.github.com/brittonr/aspen/tar.gz/{REVISION}"
-ARCHIVE_BLAKE3 = "6338e85a0b5b6304a9d732dd5aa1cd61acf81f0c1abe8ec4987c63df2c9240fd"
+ARCHIVE_BLAKE3 = "07bb01a391c6d93fe6b21244a66f9ef516670455c7882c5f8355f1d09084ef71"
 PREFIX = f"aspen-{REVISION}/"
 DEST = Path("vendor-cargo-deps/aspen-render")
 CRATES = ("core", "batch-core", "codec", "render")

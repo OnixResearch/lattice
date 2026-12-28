@@ -1,8 +1,8 @@
 {
   "repository": "https://github.com/brittonr/aspen",
-  "revision": "830486cbb46db9f74644b91ff1a4746790e963a2",
-  "archive_url": "https://codeload.github.com/brittonr/aspen/tar.gz/830486cbb46db9f74644b91ff1a4746790e963a2",
-  "archive_blake3": "6338e85a0b5b6304a9d732dd5aa1cd61acf81f0c1abe8ec4987c63df2c9240fd",
+  "revision": "b36c83e3fb32d94bb2494bf6db6e50f9519a17e5",
+  "archive_url": "https://codeload.github.com/brittonr/aspen/tar.gz/b36c83e3fb32d94bb2494bf6db6e50f9519a17e5",
+  "archive_blake3": "07bb01a391c6d93fe6b21244a66f9ef516670455c7882c5f8355f1d09084ef71",
   "selection": [
     "pilots/orchestration/core",
     "pilots/orchestration/batch-core",

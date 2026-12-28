@@ -21,9 +21,10 @@ interfaces.
   Tree revision `4d5e4edd56d33427f3530a65e55c4fa62a73c354` so consumers on
   `cap-std` 4.0.3 unify cleanly).
 - Refreshed the vendored Aspen render snapshot to
-  `830486cbb46db9f74644b91ff1a4746790e963a2`, updating producer job/execution
+  `b36c83e3fb32d94bb2494bf6db6e50f9519a17e5`, updating producer job/execution
   contracts to v2, the worker compute binding to the latest Aspen/Molten
-  surface, and the live-reliability harness child entry path.
+  surface, the live-reliability harness child entry path, and the pre-commit
+  cargo-octet hook to use the flake-pinned toolchain.
 - Updated the Vein pre-commit remediation parser for the latest Vein schema
   fields (`rel_path`, `mneme_severity`, `mneme_rule_id`, `action`, and
   non-blocking advisory findings).
