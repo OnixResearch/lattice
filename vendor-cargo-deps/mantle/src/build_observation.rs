@@ -19,20 +19,20 @@ pub(crate) fn plan(effect: RealizationEffect) -> Result<EffectPlan, RunError> {
 }
 
 /// Classify an actual adapter fact, not the handler's return value.
-pub(crate) fn classify(plan: &EffectPlan, id: &str, kind: EffectKind, succeeded: bool) -> Result<(), RunError> {
+pub(crate) fn classify(plan: &EffectPlan, id: &str, kind: EffectKind, has_succeeded: bool) -> Result<(), RunError> {
     let observed = Observation {
         effect_id: EffectId(id.to_string()),
         kind,
-        status: if succeeded {
+        status: if has_succeeded {
             ObservationStatus::Succeeded
         } else {
             ObservationStatus::Failed
         },
         output: EffectOutput::None,
         usage: EffectMeasure::Calls(1),
-        diagnostics_code: (!succeeded).then(|| "realization-capability-failed".to_string()),
+        diagnostics_code: (!has_succeeded).then(|| "realization-capability-failed".to_string()),
     };
-    match (mantle_application_contract::classify_observations(plan, &[observed]), succeeded) {
+    match (mantle_application_contract::classify_observations(plan, &[observed]), has_succeeded) {
         (ApplicationOutcome::Completed, true) | (ApplicationOutcome::Failed { .. }, false) => Ok(()),
         (outcome, _) => Err(RunError::Internal(format!("realization observations contradict plan: {outcome:?}"))),
     }
@@ -67,8 +67,8 @@ pub(crate) fn pipeline(
         }
         Ok(())
     });
-    let succeeded = matches!(&verified, Some(Ok(()))) && matches!(&result, Ok(result) if result.failed.is_empty());
-    classify(plan, "realization-build", EffectKind::StoreAccess, succeeded)?;
+    let has_succeeded = matches!(&verified, Some(Ok(()))) && matches!(&result, Ok(result) if result.failed.is_empty());
+    classify(plan, "realization-build", EffectKind::StoreAccess, has_succeeded)?;
     if let Some(verification) = verified {
         verification?;
     }
@@ -91,6 +91,7 @@ mod tests {
             substitutions: Default::default(),
             cached: false,
             log: None,
+            sandbox_timing: None,
         };
         assert!(verify_outputs(&[outcome], dir.path()).is_err());
     }
@@ -118,6 +119,7 @@ mod tests {
             substitutions: Default::default(),
             cached: true,
             log: None,
+            sandbox_timing: None,
         };
         assert!(verify_outputs(std::slice::from_ref(&outcome), directory.path()).is_err());
         #[cfg(unix)]

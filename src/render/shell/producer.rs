@@ -53,6 +53,8 @@ impl super::Batch for super::Producer<'_> {
         let kind = match kind {
             molten_batch_core::ContentKind::Component => "component",
             molten_batch_core::ContentKind::Data => "data",
+            molten_batch_core::ContentKind::PureNetManifest => "pure-net-manifest",
+            molten_batch_core::ContentKind::PureNetProgram => "pure-net-program",
         };
         response_id(&self.call("put", vec!["--kind".into(), kind.into(), "--file".into(), path_text(file)?])?, "id")
     }

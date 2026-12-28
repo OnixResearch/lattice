@@ -1,16 +1,3 @@
-// HARDENING-BACKLOG 2026-09-09: pre-existing tigerstyle findings in this file are
-// recorded in the store-capability-migration change evidence and scheduled for the
-// standalone hardening pass. Scoped to the lint categories present at recording time.
-#![allow(
-    tigerstyle::assertion_density,
-    tigerstyle::bool_naming,
-    tigerstyle::function_length,
-    tigerstyle::no_unwrap,
-    tigerstyle::numeric_units,
-    tigerstyle::raw_arithmetic_overflow,
-    tigerstyle::too_many_parameters
-)]
-
 //! Translate `nix_compat::Derivation` → `snix_build::BuildRequest`.
 //!
 //! Adapted from snix-glue's `derivation_into_build_request`. Mantle supports
@@ -68,6 +55,10 @@ const PASS_AS_FILE_PATH_SUFFIX: &str = "Path";
 const PASS_AS_FILE_DIRECTORY: &str = "build";
 const PASS_AS_FILE_NAME_PREFIX: &str = ".attr-";
 const NIX_BUILD_DIRECTORY: &str = "/build";
+const NIX_BUILD_CORES_VARIABLE: &str = "NIX_BUILD_CORES";
+/// The core count every build gets unless an operator requests more; sandbox profiles
+/// already export it, and Nix-protocol profiles leave `NIX_BUILD_CORES` unset at this value.
+pub const DEFAULT_BUILD_CORES: u32 = 1;
 const NIX_LOG_FILE_DESCRIPTOR: &str = "2";
 const NIX_STRUCTURED_ATTRS_ENV: &str = "__json";
 const NIX_ATTRS_SH_ENV: &str = "NIX_ATTRS_SH_FILE";
@@ -79,7 +70,6 @@ const KIBIBYTE_BYTES: usize = 1_024;
 const MAX_STRUCTURED_ATTRS_KIBIBYTES: usize = 1_024;
 const MAX_STRUCTURED_ATTRS_BYTES: usize = MAX_STRUCTURED_ATTRS_KIBIBYTES * KIBIBYTE_BYTES;
 const STRUCTURED_ATTRS_FILE_COUNT: usize = 2;
-const SHELL_QUOTE_COUNT: usize = 2;
 const NIX_PROTOCOL_ENV_VARS: [(&str, &str); 3] = [
     ("NIX_BUILD_TOP", NIX_BUILD_DIRECTORY),
     ("NIX_LOG_FD", NIX_LOG_FILE_DESCRIPTOR),
@@ -118,7 +108,7 @@ const SANDBOX_ENV_VARS: [(&str, &str); 19] = [
     ("NIX_BUILD_CORES", "1"),
     ("NIX_BUILD_TOP", "/build"),
     ("NIX_LOG_FD", "2"),
-    ("NIX_STORE", "/nix/store"),
+    ("NIX_STORE", crunch_store::store_prefix::NIX_STORE_ROOT),
     ("PATH", SANDBOX_PATH_NOT_SET),
     ("PWD", "/build"),
     ("SHELL", "/bin/sh"),
@@ -153,13 +143,7 @@ pub struct NormalizedBuildEnvironment {
 }
 
 #[derive(Debug)]
-struct PassAsFileExpansion {
-    environment_vars: BTreeMap<String, Vec<u8>>,
-    additional_files: Vec<AdditionalFile>,
-}
-
-#[derive(Debug)]
-struct StructuredAttrsExpansion {
+struct EnvFileExpansion {
     environment_vars: BTreeMap<String, Vec<u8>>,
     additional_files: Vec<AdditionalFile>,
 }
@@ -204,13 +188,16 @@ pub fn derivation_to_build_request(
     store_dir: &str,
     execution_profile: &ExecutionProfile,
     hermeticity_mode: HermeticityMode,
+    build_cores: u32,
 ) -> Result<BuildRequestEnvelope, crate::Error> {
     debug_assert!(!derivation.builder.is_empty(), "builder must not be empty");
     debug_assert!(!store_dir.is_empty(), "store_dir must not be empty");
     debug_assert!(store_dir.starts_with('/'), "store_dir must be absolute path");
+    assert!(build_cores > 0, "build cores must be at least one");
     validate_execution_profile(execution_profile).map_err(execution_profile_error)?;
     verify_execution_profile_binding(derivation, execution_profile).map_err(execution_profile_error)?;
-    let normalized = normalized_environment_for_profile(derivation, store_dir, execution_profile, hermeticity_mode)?;
+    let normalized =
+        normalized_environment_for_profile(derivation, store_dir, execution_profile, hermeticity_mode, build_cores)?;
     let compatibility_network_policy = match execution_profile.network_mode {
         ExecutionNetworkMode::Deny => CompatibilityNetworkPolicy::DenyAll,
         ExecutionNetworkMode::AllowDeclared => CompatibilityNetworkPolicy::AllowDeclared,
@@ -226,6 +213,7 @@ pub fn derivation_to_build_request(
         network_policy.allow_network,
     )?;
     build_request.workspace = workspace;
+    build_request.dns_config = network_policy.dns_config;
     Ok(BuildRequestEnvelope {
         build_request,
         audit_events: normalized.audit_events,
@@ -239,9 +227,10 @@ fn normalized_environment_for_profile(
     store_dir: &str,
     execution_profile: &ExecutionProfile,
     hermeticity_mode: HermeticityMode,
+    build_cores: u32,
 ) -> Result<NormalizedBuildEnvironment, crate::Error> {
     if execution_profile.environment_mode == ExecutionEnvironmentMode::MantleCompatibility {
-        return normalize_build_environment(derivation, store_dir, hermeticity_mode);
+        return normalize_build_environment(derivation, store_dir, hermeticity_mode, build_cores);
     }
     let declared_environment =
         declared_profile_environment(derivation, execution_profile).map_err(execution_profile_error)?;
@@ -252,6 +241,15 @@ fn normalized_environment_for_profile(
     };
     environment_vars.remove(PLAN_OUTPUT_BINDINGS_ENV_KEY);
     environment_vars.remove(finish_gates::POLICY_ENV);
+    // A declared-only profile has no sandbox defaults. Leave `NIX_BUILD_CORES` unset at the
+    // default so existing Nix-protocol builds see exactly the environment they saw before;
+    // set it only when an operator requests more cores. A derivation- or profile-declared
+    // value still wins, as on the sandbox path.
+    if build_cores != DEFAULT_BUILD_CORES {
+        environment_vars
+            .entry(NIX_BUILD_CORES_VARIABLE.to_string())
+            .or_insert_with(|| build_cores.to_string().into_bytes());
+    }
     let action_name = environment_policy::action_name_from_environment(&derivation.environment);
     let report = environment_policy::success_report(action_name, &environment_vars);
     Ok(NormalizedBuildEnvironment {
@@ -399,13 +397,15 @@ pub fn normalize_build_environment(
     derivation: &Derivation,
     store_dir: &str,
     hermeticity_mode: HermeticityMode,
+    build_cores: u32,
 ) -> Result<NormalizedBuildEnvironment, crate::Error> {
     debug_assert!(!derivation.builder.is_empty(), "builder must not be empty");
     debug_assert!(!derivation.outputs.is_empty(), "must have at least one output");
     debug_assert!(!store_dir.is_empty(), "store_dir must not be empty");
     debug_assert!(store_dir.starts_with('/'), "store_dir must be absolute path");
+    assert!(build_cores > 0, "build cores must be at least one");
 
-    let mut environment_vars = default_sandbox_environment(store_dir);
+    let mut environment_vars = default_sandbox_environment(store_dir, build_cores);
     let audit_events = overlay_derivation_environment(derivation, store_dir, hermeticity_mode, &mut environment_vars)?;
     debug_assert!(!environment_vars.is_empty(), "environment must include sandbox vars");
 
@@ -515,6 +515,7 @@ pub(crate) fn build_request_from_environment(
         additional_files,
         refscan_needles,
         workspace: None,
+        dns_config: None,
     })
 }
 
@@ -573,9 +574,9 @@ fn materialize_structured_attrs(
     mut environment_vars: BTreeMap<String, Vec<u8>>,
     outputs: &BTreeMap<String, Output>,
     store_dir: &str,
-) -> Result<StructuredAttrsExpansion, crate::Error> {
+) -> Result<EnvFileExpansion, crate::Error> {
     let Some(raw_attrs) = environment_vars.remove(NIX_STRUCTURED_ATTRS_ENV) else {
-        return Ok(StructuredAttrsExpansion {
+        return Ok(EnvFileExpansion {
             environment_vars,
             additional_files: Vec::new(),
         });
@@ -632,7 +633,7 @@ fn materialize_structured_attrs(
         },
     ];
     debug_assert_eq!(additional_files.len(), STRUCTURED_ATTRS_FILE_COUNT);
-    Ok(StructuredAttrsExpansion {
+    Ok(EnvFileExpansion {
         environment_vars,
         additional_files,
     })
@@ -693,21 +694,86 @@ fn structured_output_paths(
     Ok(paths)
 }
 
-#[allow(tigerstyle::no_recursion)] // recursion walks the JSON tree; depth is bounded by the input document
 fn canonicalize_json_value(value: serde_json::Value) -> serde_json::Value {
-    match value {
-        serde_json::Value::Array(values) => {
-            serde_json::Value::Array(values.into_iter().map(canonicalize_json_value).collect())
-        }
-        serde_json::Value::Object(values) => {
-            let ordered = values.into_iter().collect::<BTreeMap<_, _>>();
-            let mut canonical = serde_json::Map::new();
-            for (key, value) in ordered {
-                canonical.insert(key, canonicalize_json_value(value));
+    enum Frame {
+        Array {
+            pending: std::vec::IntoIter<serde_json::Value>,
+            done: Vec<serde_json::Value>,
+        },
+        Object {
+            pending: std::vec::IntoIter<(String, serde_json::Value)>,
+            done: serde_json::Map<String, serde_json::Value>,
+            current_key: String,
+        },
+    }
+
+    let mut stack: Vec<Frame> = Vec::new();
+    let mut current = value;
+
+    loop {
+        match current {
+            serde_json::Value::Array(values) => {
+                let mut pending = values.into_iter();
+                let done = Vec::with_capacity(pending.len());
+                if let Some(first) = pending.next() {
+                    stack.push(Frame::Array { pending, done });
+                    current = first;
+                    continue;
+                }
+                current = serde_json::Value::Array(done);
             }
-            serde_json::Value::Object(canonical)
+            serde_json::Value::Object(values) => {
+                let ordered: Vec<(String, serde_json::Value)> =
+                    values.into_iter().collect::<BTreeMap<_, _>>().into_iter().collect();
+                let mut pending = ordered.into_iter();
+                let done = serde_json::Map::with_capacity(pending.len());
+                if let Some((first_key, first_val)) = pending.next() {
+                    stack.push(Frame::Object {
+                        pending,
+                        done,
+                        current_key: first_key,
+                    });
+                    current = first_val;
+                    continue;
+                }
+                current = serde_json::Value::Object(done);
+            }
+            scalar => {
+                current = scalar;
+            }
         }
-        scalar => scalar,
+
+        loop {
+            match stack.pop() {
+                None => return current,
+                Some(Frame::Array { mut pending, mut done }) => {
+                    done.push(current);
+                    if let Some(next) = pending.next() {
+                        stack.push(Frame::Array { pending, done });
+                        current = next;
+                        break;
+                    }
+                    current = serde_json::Value::Array(done);
+                }
+                Some(Frame::Object {
+                    mut pending,
+                    mut done,
+                    current_key,
+                }) => {
+                    done.insert(current_key, current);
+                    if let Some((next_key, next_val)) = pending.next() {
+                        stack.push(Frame::Object {
+                            pending,
+                            done,
+                            current_key: next_key,
+                        });
+                        current = next_val;
+                        break;
+                    }
+                    current = serde_json::Value::Object(done);
+                }
+            }
+        }
     }
 }
 
@@ -718,7 +784,10 @@ fn render_structured_attrs_shell(attrs: &serde_json::Value) -> Result<Vec<u8>, c
     let ordered = object.iter().collect::<BTreeMap<_, _>>();
     let mut rendered = String::new();
     for (name, value) in ordered {
-        if !is_shell_identifier(name) {
+        if name.is_empty()
+            || name.as_bytes()[0].is_ascii_digit()
+            || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        {
             continue;
         }
         if let Some(scalar) = shell_scalar(value) {
@@ -762,17 +831,6 @@ fn render_structured_attrs_shell(attrs: &serde_json::Value) -> Result<Vec<u8>, c
     Ok(rendered.into_bytes())
 }
 
-fn is_shell_identifier(value: &str) -> bool {
-    let mut bytes = value.bytes();
-    let Some(first) = bytes.next() else {
-        return false;
-    };
-    if !(first.is_ascii_alphabetic() || first == b'_') {
-        return false;
-    }
-    bytes.all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
-}
-
 fn shell_scalar(value: &serde_json::Value) -> Option<String> {
     match value {
         serde_json::Value::Null => Some("''".to_string()),
@@ -785,17 +843,7 @@ fn shell_scalar(value: &serde_json::Value) -> Option<String> {
 }
 
 fn shell_quote(value: &str) -> String {
-    let mut quoted = String::with_capacity(value.len().saturating_add(SHELL_QUOTE_COUNT));
-    quoted.push('\'');
-    for character in value.chars() {
-        if character == '\'' {
-            quoted.push_str("'\\''");
-        } else {
-            quoted.push(character);
-        }
-    }
-    quoted.push('\'');
-    quoted
+    format!("'{}'", value.replace('\'', "'\\''"))
 }
 
 fn merge_additional_files(
@@ -818,19 +866,25 @@ fn merge_additional_files(
 ///
 /// The file name uses Nix's SHA-256 and nixbase32 protocol. This SHA-256 use is
 /// required for Nix interoperability; Mantle identities continue to use BLAKE3.
-fn expand_pass_as_file(mut environment_vars: BTreeMap<String, Vec<u8>>) -> Result<PassAsFileExpansion, crate::Error> {
+fn expand_pass_as_file(mut environment_vars: BTreeMap<String, Vec<u8>>) -> Result<EnvFileExpansion, crate::Error> {
     let Some(raw_names) = environment_vars.get(PASS_AS_FILE_ENV) else {
-        return Ok(PassAsFileExpansion {
+        return Ok(EnvFileExpansion {
             environment_vars,
             additional_files: Vec::new(),
         });
     };
     let names = std::str::from_utf8(raw_names)
         .map_err(|_| crate::Error::Store("passAsFile contains non-UTF-8 bytes".to_string()))?
-        .to_string();
+        .split_whitespace()
+        .map(str::to_owned)
+        .collect::<BTreeSet<_>>();
     let mut additional_files = BTreeMap::new();
 
-    for name in names.split(' ') {
+    // Nix treats the declaration as a whitespace-separated set: an empty or
+    // whitespace-only list selects no files, and a repeated name yields one
+    // payload and one path variable. Payload bytes, hashed paths and removal of
+    // each selected variable from the environment are unchanged.
+    for name in &names {
         let contents = environment_vars.remove(name).ok_or_else(|| {
             crate::Error::Store(format!("passAsFile refers to missing environment variable '{name}'"))
         })?;
@@ -843,9 +897,9 @@ fn expand_pass_as_file(mut environment_vars: BTreeMap<String, Vec<u8>>) -> Resul
 
     let additional_files: Vec<AdditionalFile> =
         additional_files.into_iter().map(|(path, contents)| AdditionalFile { path, contents }).collect();
-    debug_assert_eq!(additional_files.len(), names.split(' ').count());
+    debug_assert_eq!(additional_files.len(), names.len());
     debug_assert!(environment_vars.contains_key(PASS_AS_FILE_ENV));
-    Ok(PassAsFileExpansion {
+    Ok(EnvFileExpansion {
         environment_vars,
         additional_files,
     })
@@ -872,14 +926,17 @@ fn build_command_args(derivation: &Derivation, store_dir: &str) -> Vec<String> {
     command_args
 }
 
-fn default_sandbox_environment(store_dir: &str) -> BTreeMap<String, Vec<u8>> {
+fn default_sandbox_environment(store_dir: &str, build_cores: u32) -> BTreeMap<String, Vec<u8>> {
     const MAX_SANDBOX_VARS: usize = 32;
     assert!(SANDBOX_ENV_VARS.len() <= MAX_SANDBOX_VARS, "SANDBOX_ENV_VARS exceeds bound");
+    assert!(build_cores > 0, "build cores must be at least one");
     SANDBOX_ENV_VARS
         .iter()
         .map(|(key, value)| {
             let val = if *key == "NIX_STORE" {
                 store_dir.as_bytes().to_vec()
+            } else if *key == NIX_BUILD_CORES_VARIABLE {
+                build_cores.to_string().into_bytes()
             } else {
                 value.as_bytes().to_vec()
             };
@@ -1376,6 +1433,7 @@ mod tests {
             store_dir,
             &ExecutionProfile::native_compatibility(),
             hermeticity_mode,
+            1,
         )
     }
 
@@ -1464,7 +1522,7 @@ mod tests {
         for (key, value) in overrides {
             drv.environment.insert((*key).to_string(), (*value).into());
         }
-        normalize_build_environment(&drv, "/nix/store", hermeticity_mode)
+        normalize_build_environment(&drv, "/nix/store", hermeticity_mode, 1)
     }
 
     #[test]
@@ -1574,6 +1632,7 @@ mod tests {
             MANTLE_STORE_DIR,
             &profile,
             HermeticityMode::Strict,
+            1,
         )
         .unwrap()
         .build_request;
@@ -1632,6 +1691,66 @@ mod tests {
         let error = expand_pass_as_file(environment_vars).unwrap_err();
 
         assert!(error.to_string().contains("passAsFile contains non-UTF-8 bytes"));
+    }
+
+    #[test]
+    fn pass_as_file_expansion_accepts_empty_and_whitespace_lists() {
+        for declaration in ["", " ", " \t\n "] {
+            let environment_vars = BTreeMap::from([
+                (PASS_AS_FILE_ENV.to_string(), declaration.as_bytes().to_vec()),
+                ("untouched".to_string(), b"kept".to_vec()),
+            ]);
+
+            let expansion = expand_pass_as_file(environment_vars).unwrap();
+
+            assert!(expansion.additional_files.is_empty(), "declaration {declaration:?} selects no files");
+            assert_eq!(expansion.environment_vars.get("untouched"), Some(&b"kept".to_vec()));
+            assert_eq!(expansion.environment_vars[PASS_AS_FILE_ENV], declaration.as_bytes());
+            assert!(
+                !expansion.environment_vars.keys().any(|key| key.ends_with(PASS_AS_FILE_PATH_SUFFIX)),
+                "declaration {declaration:?} declares no path variables"
+            );
+        }
+    }
+
+    #[test]
+    fn pass_as_file_expansion_normalizes_whitespace_and_deduplicates_names() {
+        let declared = |value: &str| {
+            BTreeMap::from([
+                ("bar".to_string(), b"baz".to_vec()),
+                ("baz".to_string(), b"bar".to_vec()),
+                (PASS_AS_FILE_ENV.to_string(), value.as_bytes().to_vec()),
+            ])
+        };
+        let normalized = expand_pass_as_file(declared("bar baz")).unwrap();
+        let messy = expand_pass_as_file(declared("  bar\tbaz\nbar  baz ")).unwrap();
+        let project = |expansion: &EnvFileExpansion| {
+            expansion
+                .additional_files
+                .iter()
+                .map(|file| (file.path.clone(), file.contents.to_vec()))
+                .collect::<Vec<_>>()
+        };
+
+        assert_eq!(project(&messy), project(&normalized));
+        assert_eq!(messy.additional_files.len(), 2, "repeated names materialize one payload");
+        assert_eq!(messy.environment_vars["barPath"], BAR_PASS_AS_FILE_PATH.as_bytes());
+        assert_eq!(messy.environment_vars["bazPath"], BAZ_PASS_AS_FILE_PATH.as_bytes());
+        assert_eq!(messy.environment_vars.get("bar"), None);
+        assert_eq!(messy.environment_vars.get("baz"), None);
+    }
+
+    #[test]
+    fn build_request_accepts_empty_serialized_pass_as_file_list() {
+        let mut drv = test_derivation();
+        drv.environment.insert(PASS_AS_FILE_ENV.to_string(), "".into());
+
+        let request = derivation_to_build_request(&drv, &BTreeMap::new(), NIX_STORE_DIR, HermeticityMode::Practical)
+            .unwrap()
+            .build_request;
+
+        assert!(request.additional_files.is_empty(), "an empty serialized list declares no payload files");
+        assert!(!request.environment_vars.iter().any(|entry| entry.key.ends_with(PASS_AS_FILE_PATH_SUFFIX)));
     }
 
     #[test]
@@ -1708,6 +1827,7 @@ mod tests {
             "/mantle/store",
             &profile,
             HermeticityMode::Strict,
+            1,
         )
         .unwrap()
         .build_request;
@@ -1738,6 +1858,7 @@ mod tests {
             ACTIVE_STORE_DIR,
             &profile,
             HermeticityMode::Strict,
+            1,
         )
         .unwrap()
         .build_request;
@@ -1770,6 +1891,7 @@ mod tests {
             ACTIVE_STORE_DIR,
             &profile,
             HermeticityMode::Strict,
+            1,
         )
         .unwrap()
         .build_request;
@@ -1799,6 +1921,7 @@ mod tests {
             "/mantle/store",
             &profile,
             HermeticityMode::Strict,
+            1,
         )
         .unwrap_err();
 
@@ -1815,9 +1938,15 @@ mod tests {
         drv.environment.insert("builder".to_string(), drv.builder.clone().into());
         crate::bind_execution_profile(&mut drv, &guix).unwrap();
 
-        let error =
-            super::derivation_to_build_request(&drv, &BTreeMap::new(), "/mantle/store", &nix, HermeticityMode::Strict)
-                .unwrap_err();
+        let error = super::derivation_to_build_request(
+            &drv,
+            &BTreeMap::new(),
+            "/mantle/store",
+            &nix,
+            HermeticityMode::Strict,
+            1,
+        )
+        .unwrap_err();
 
         assert!(error.to_string().contains("binding digest does not match"));
     }
@@ -1869,6 +1998,83 @@ mod tests {
 
         assert_eq!(nix_build_cores.as_slice(), OVERRIDE_CORE_COUNT.as_bytes());
         assert!(normalized.audit_events.is_empty());
+    }
+
+    #[test]
+    fn build_request_defaults_to_one_core_without_an_override() {
+        let drv = test_derivation();
+        let request = derivation_to_build_request(&drv, &BTreeMap::new(), "/nix/store", HermeticityMode::Practical)
+            .unwrap()
+            .build_request;
+        let cores = request
+            .environment_vars
+            .iter()
+            .find(|entry| entry.key == NIX_BUILD_CORES_VARIABLE)
+            .expect("sandbox cores variable");
+
+        assert_eq!(cores.value.as_ref(), b"1");
+    }
+
+    #[test]
+    fn build_request_applies_the_requested_core_count_to_native_and_foreign_profiles() {
+        let drv = test_derivation();
+        let native = super::derivation_to_build_request(
+            &drv,
+            &BTreeMap::new(),
+            "/nix/store",
+            &ExecutionProfile::native_compatibility(),
+            HermeticityMode::Practical,
+            7,
+        )
+        .unwrap()
+        .build_request;
+        let native_cores = native
+            .environment_vars
+            .iter()
+            .find(|entry| entry.key == NIX_BUILD_CORES_VARIABLE)
+            .expect("native sandbox cores variable");
+        assert_eq!(native_cores.value.as_ref(), b"7");
+
+        // The foreign Nix profile declares no NIX_BUILD_CORES: at the default it stays unset, exactly
+        // as before the option existed, and a requested count above the default supplies it.
+        let profile = ExecutionProfile::foreign_nix();
+        let mut foreign_drv = test_derivation();
+        foreign_drv.builder = format!("{MANTLE_STORE_DIR}/00000000000000000000000000000000-builder");
+        foreign_drv.arguments = vec!["--build".to_string()];
+        foreign_drv.environment.insert("builder".to_string(), foreign_drv.builder.clone().into());
+        crate::bind_execution_profile(&mut foreign_drv, &profile).unwrap();
+
+        let one_core = super::derivation_to_build_request(
+            &foreign_drv,
+            &BTreeMap::new(),
+            MANTLE_STORE_DIR,
+            &profile,
+            HermeticityMode::Strict,
+            1,
+        )
+        .unwrap()
+        .build_request;
+        assert!(
+            one_core.environment_vars.iter().all(|entry| entry.key != NIX_BUILD_CORES_VARIABLE),
+            "the default must leave the Nix-protocol environment without NIX_BUILD_CORES"
+        );
+
+        let foreign = super::derivation_to_build_request(
+            &foreign_drv,
+            &BTreeMap::new(),
+            MANTLE_STORE_DIR,
+            &profile,
+            HermeticityMode::Strict,
+            4,
+        )
+        .unwrap()
+        .build_request;
+        let foreign_cores = foreign
+            .environment_vars
+            .iter()
+            .find(|entry| entry.key == NIX_BUILD_CORES_VARIABLE)
+            .expect("foreign sandbox cores variable");
+        assert_eq!(foreign_cores.value.as_ref(), b"4");
     }
 
     #[test]
@@ -2584,5 +2790,76 @@ mod tests {
             derivation_to_build_request(&drv, &BTreeMap::new(), "/nix/store", HermeticityMode::Practical).unwrap_err();
         assert!(error.to_string().contains("invalid stateful workspace policy"));
         assert!(!error.to_string().contains("runtime_host_path"));
+    }
+
+    #[test]
+    fn admitted_network_derivation_plumbs_explicit_private_dns_config_to_sandbox() {
+        let mut profile = ExecutionProfile::native_compatibility();
+        profile.network_mode = ExecutionNetworkMode::AllowDeclared;
+
+        let mut drv = test_derivation();
+        drv.environment
+            .insert(crate::ENV_NETWORK_CAPABILITY.to_string(), crate::NETWORK_CAPABILITY_BUILD_TIME.into());
+        drv.environment.insert(crate::ENV_NETWORK_POLICY_BASIS.to_string(), "operator-private-dns".into());
+        drv.environment.insert(crate::ENV_NETWORK_AUDIT_CLASS.to_string(), "private-dns-network".into());
+        drv.environment
+            .insert(crate::ENV_NETWORK_DNS_POLICY.to_string(), crate::NETWORK_DNS_POLICY_EXPLICIT.into());
+        drv.environment
+            .insert(crate::ENV_NETWORK_DNS_NAMESERVERS.to_string(), "10.53.0.2, 2001:db8::53".into());
+        drv.environment.insert(crate::ENV_NETWORK_DNS_SEARCH.to_string(), "corp.internal".into());
+
+        let envelope = super::derivation_to_build_request(
+            &drv,
+            &BTreeMap::new(),
+            "/nix/store",
+            &profile,
+            HermeticityMode::Strict,
+            1,
+        )
+        .unwrap();
+
+        assert!(envelope.build_request.constraints.contains(&BuildConstraints::NetworkAccess));
+        assert_eq!(envelope.network_policy_report.dns_policy.as_deref(), Some(crate::NETWORK_DNS_POLICY_EXPLICIT));
+        assert_eq!(
+            envelope.network_policy_report.dns_nameservers.as_deref(),
+            Some(&["10.53.0.2".to_string(), "2001:db8::53".to_string()][..])
+        );
+        let dns = envelope.build_request.dns_config.clone().expect("explicit DNS config must be bound");
+        assert_eq!(
+            dns.render_resolv_conf().unwrap(),
+            "nameserver 10.53.0.2\nnameserver 2001:db8::53\nsearch corp.internal\n"
+        );
+
+        #[cfg(target_os = "linux")]
+        {
+            let tempdir = tempfile::tempdir().unwrap();
+            let spec = snix_build::sandbox::SandboxSpec::builder()
+                .host_workdir(tempdir.path())
+                .command(["/bin/sh", "-c", "true"])
+                .sandbox_workdir("build")
+                .scratches(["build"])
+                .allow_network(envelope.build_request.constraints.contains(&BuildConstraints::NetworkAccess))
+                .dns_config(envelope.build_request.dns_config)
+                .build();
+            let _bwrap = snix_build::bwrap::Bwrap::initialize(spec).unwrap();
+            let rendered = std::fs::read_to_string(tempdir.path().join("etc/resolv.conf")).unwrap();
+            assert_eq!(rendered, "nameserver 10.53.0.2\nnameserver 2001:db8::53\nsearch corp.internal\n");
+            assert!(!rendered.contains("8.8.8.8"));
+        }
+
+        // Builtin fixed-output fetchers keep their separate transport policy with dns_config = None.
+        let mut fetcher = test_derivation();
+        fetcher.builder = "builtin:fetchurl".to_string();
+        fetcher.system = "builtin".to_string();
+        fetcher.arguments.clear();
+        fetcher.environment.insert("url".to_string(), "https://example.com/src.tar.gz".into());
+        fetcher.outputs.insert("out".to_string(), nix_compat::derivation::Output {
+            path: None,
+            ca_hash: Some(nix_compat::nixhash::CAHash::Flat(nix_compat::nixhash::NixHash::Sha256([0xAB; 32]))),
+        });
+        let fetcher_envelope =
+            derivation_to_build_request(&fetcher, &BTreeMap::new(), "/nix/store", HermeticityMode::Strict).unwrap();
+        assert!(fetcher_envelope.build_request.constraints.contains(&BuildConstraints::NetworkAccess));
+        assert!(fetcher_envelope.build_request.dns_config.is_none());
     }
 }

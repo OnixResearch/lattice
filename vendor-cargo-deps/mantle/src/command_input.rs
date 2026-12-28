@@ -105,13 +105,31 @@ pub(crate) fn admit_store_action(action: &StoreAction) -> StoreCommandAdmission 
         | StoreAction::RepairFinalNar { .. }
         | StoreAction::Push { .. }
         | StoreAction::Pull { .. }
+        | StoreAction::ServeNixCache { .. }
+        | StoreAction::ServeGrpc { .. }
+        | StoreAction::ServeNixDaemon { .. }
+        | StoreAction::LazyHydrate { .. }
+        | StoreAction::LazyMount { .. }
+        | StoreAction::OmnibinMount { .. }
+        | StoreAction::SandboxHash { .. }
+        | StoreAction::ElfShrinkwrap { .. }
+        | StoreAction::ElfStampProvenance { .. }
+        | StoreAction::ElfReadProvenance { .. }
+        | StoreAction::AddPath { .. }
+        | StoreAction::Adopt { .. }
+        | StoreAction::Relocate { .. }
+        | StoreAction::GraduateClosure { .. }
+        | StoreAction::VerifyTcb { .. }
+        | StoreAction::VerifyGuestImage { .. }
+        | StoreAction::PublishUserStore { .. }
         | StoreAction::Archive { .. }
-        | StoreAction::Composition { .. } => StoreCommandAdmission::NotAdministered,
+        | StoreAction::Composition { .. }
+        | StoreAction::Delta { .. } => StoreCommandAdmission::NotAdministered,
     }
 }
 
 /// Build one typed store command with exact selectors.
-fn store_command(operation: StoreOperation, selectors: Vec<String>, dry_run: bool) -> StoreAdministrationCommand {
+fn store_command(operation: StoreOperation, selectors: Vec<String>, is_dry_run: bool) -> StoreAdministrationCommand {
     debug_assert!(
         operation == StoreOperation::Gc || operation == StoreOperation::Verify || operation == StoreOperation::Sign
     );
@@ -119,7 +137,7 @@ fn store_command(operation: StoreOperation, selectors: Vec<String>, dry_run: boo
         root: String::from(STORE_COMMAND_ROOT),
         operation,
         selectors,
-        dry_run,
+        dry_run: is_dry_run,
     }
 }
 
@@ -262,7 +280,9 @@ mod tests {
             StoreAction::Usage,
             StoreAction::Roots { migrate: false },
             StoreAction::Info {
-                path: String::from("/mantle/store/aaaaaaaa"),
+                batch: false,
+                closure_members_only: false,
+                paths: vec![String::from("/mantle/store/aaaaaaaa")],
             },
             StoreAction::Pin {
                 path: String::from("/mantle/store/aaaaaaaa"),
@@ -273,16 +293,45 @@ mod tests {
             assert_eq!(admit_store_action(&action), StoreCommandAdmission::NotAdministered);
         }
         let pull = StoreAction::Pull {
-            from: String::from("/tmp/cache"),
+            from: vec![String::from("/tmp/cache")],
             all: false,
             closure: false,
             trust_unsigned: false,
             trusted_public_keys: Vec::new(),
+            netrc: None,
+            bearer_token: Vec::new(),
             foreign_realization_receipt: None,
             paths: vec![String::from("/mantle/store/aaaaaaaa")],
         };
         assert_eq!(admit_store_action(&pull), StoreCommandAdmission::NotAdministered);
-        let _ = PathBuf::new();
+        for action in [
+            StoreAction::AddPath {
+                name: Some(String::from("onixos-rescue")),
+                export: true,
+                assert_static_elf64: true,
+                verify_elf_arch: Some(crunch_store::Elf64TargetArch::X86_64),
+                stamp_provenance: false,
+                path: PathBuf::from("/tmp/rescue"),
+            },
+            StoreAction::VerifyTcb {
+                ca_dir: PathBuf::from("/tmp/tcb"),
+                expected_manifest_blake3: None,
+                emit_rising_tide_receipt: Some(PathBuf::from("/tmp/tcb-receipt.json")),
+                provenance_class: Some(String::from("fresh_physical_host")),
+                host: Some(String::from("leviathan")),
+                repo_rev: Some(String::from("a5acc317f")),
+            },
+            StoreAction::VerifyGuestImage {
+                manifest: PathBuf::from("/tmp/guest.json"),
+                store_root: None,
+                emit_rising_tide_receipt: Some(PathBuf::from("/tmp/guest-receipt.json")),
+                provenance_class: None,
+                host: None,
+                repo_rev: None,
+            },
+        ] {
+            assert_eq!(admit_store_action(&action), StoreCommandAdmission::NotAdministered);
+        }
     }
 }
 
@@ -301,13 +350,14 @@ pub(crate) enum ReleaseCommandAdmission {
 /// for the witness rebuild, which consumes its exported request directory.
 pub(crate) fn admit_release_action(action: &ReleaseAction) -> ReleaseCommandAdmission {
     match action {
-        ReleaseAction::Create { bundle_dir, .. } => ReleaseCommandAdmission::Modeled(release_command(
+        ReleaseAction::Create(args) => ReleaseCommandAdmission::Modeled(release_command(
             ReleaseOperation::Create,
-            path_text(bundle_dir.as_deref()),
+            path_text(args.bundle_dir.as_deref()),
         )),
-        ReleaseAction::Verify { bundle_dir, .. } => {
-            ReleaseCommandAdmission::Modeled(release_command(ReleaseOperation::Verify, path_text(Some(bundle_dir))))
-        }
+        ReleaseAction::Verify(args) => ReleaseCommandAdmission::Modeled(release_command(
+            ReleaseOperation::Verify,
+            path_text(Some(&args.bundle_dir)),
+        )),
         ReleaseAction::Attest { bundle_dir, .. } => {
             ReleaseCommandAdmission::Modeled(release_command(ReleaseOperation::Attest, path_text(Some(bundle_dir))))
         }
@@ -315,17 +365,17 @@ pub(crate) fn admit_release_action(action: &ReleaseAction) -> ReleaseCommandAdmi
             ReleaseOperation::WitnessExport,
             path_text(Some(bundle_dir)),
         )),
-        ReleaseAction::WitnessRebuild { request_dir, .. } => ReleaseCommandAdmission::Modeled(release_command(
+        ReleaseAction::WitnessRebuild(args) => ReleaseCommandAdmission::Modeled(release_command(
             ReleaseOperation::WitnessRebuild,
-            path_text(Some(request_dir)),
+            path_text(Some(&args.request_dir)),
         )),
         ReleaseAction::Transport { .. }
         | ReleaseAction::FunctionAddressBind { .. }
-        | ReleaseAction::Reproduce { .. }
+        | ReleaseAction::Reproduce(_)
         | ReleaseAction::GlobalReproducibility { .. }
         | ReleaseAction::GlobalReproducibilityEvidence { .. }
         | ReleaseAction::Gauntlet { .. }
-        | ReleaseAction::NixWitness { .. } => ReleaseCommandAdmission::NotModeled,
+        | ReleaseAction::NixWitness(_) => ReleaseCommandAdmission::NotModeled,
     }
 }
 
@@ -446,10 +496,10 @@ mod release_tests {
     #[test]
     fn a_modeled_action_without_its_directory_fails_closed() {
         let mut verify = release_action(&["verify", "/tmp/release-evidence/v1"]);
-        let crate::ReleaseAction::Verify { bundle_dir, .. } = &mut verify else {
+        let crate::ReleaseAction::Verify(args) = &mut verify else {
             panic!("expected a verify action");
         };
-        *bundle_dir = std::path::PathBuf::new();
+        args.bundle_dir = std::path::PathBuf::new();
         let error = admit_release_action_or_block(&verify).expect_err("a missing bundle must fail closed");
         assert!(error.to_string().contains("verify"), "{error}");
         assert!(error.to_string().contains("MissingBundle"), "{error}");
@@ -500,9 +550,9 @@ pub(crate) fn project_lifecycle_command(
 
 /// Whether one project operation rewrites the lockfile.
 fn writes_project_lock(operation: ProjectOperation) -> bool {
-    let writes_lock = matches!(operation, ProjectOperation::Refresh | ProjectOperation::Upgrade);
-    debug_assert!(!writes_lock || ProjectOperation::all().contains(&operation));
-    writes_lock
+    let is_lock_writer = matches!(operation, ProjectOperation::Refresh | ProjectOperation::Upgrade);
+    debug_assert!(!is_lock_writer || ProjectOperation::all().contains(&operation));
+    is_lock_writer
 }
 
 /// Reject one project-lifecycle command the contract refuses.
@@ -720,8 +770,9 @@ pub(crate) fn admit_source_action(action: &SourceAction) -> SourceCommandAdmissi
                 None,
             )),
             SourceBundleAction::Plan { .. }
-            | SourceBundleAction::BootstrapProfile { .. }
+            | SourceBundleAction::BootstrapProfile(_)
             | SourceBundleAction::RefreshMantleSource { .. }
+            | SourceBundleAction::RefreshVendorInputs { .. }
             | SourceBundleAction::List { .. }
             | SourceBundleAction::Import { .. }
             | SourceBundleAction::ImportStorePath { .. }
@@ -774,7 +825,7 @@ mod source_tests {
         super::test_support::parse_action_from(
             &["mantle", "source", "bundle", "export", "--to", "/tmp/out-bundle"],
             |command| match command {
-                crate::Command::Source { action } => Some(action),
+                crate::Command::Source { action } => Some(*action),
                 _ => None,
             },
         )
@@ -809,7 +860,7 @@ mod source_tests {
                 "/tmp/checkout",
             ],
             |command| match command {
-                crate::Command::Source { action } => Some(action),
+                crate::Command::Source { action } => Some(*action),
                 _ => None,
             },
         );
@@ -821,7 +872,7 @@ mod source_tests {
     fn a_bundle_plan_is_not_administered() {
         let action =
             super::test_support::parse_action_from(&["mantle", "source", "bundle", "plan"], |command| match command {
-                crate::Command::Source { action } => Some(action),
+                crate::Command::Source { action } => Some(*action),
                 _ => None,
             });
         assert_eq!(admit_source_action(&action), SourceCommandAdmission::NotAdministered);
@@ -977,14 +1028,14 @@ pub(crate) fn admit_filegen_action(action: &FilegenCommandAction) -> Result<Real
 }
 
 /// Build one realization command for a filegen action.
-fn realize_command(manifest: &Path, dry_run: bool) -> RealizeCommand {
+fn realize_command(manifest: &Path, is_dry_run: bool) -> RealizeCommand {
     debug_assert!(!FILEGEN_COMMAND_ROOT.is_empty());
     RealizeCommand {
         root: String::from(FILEGEN_COMMAND_ROOT),
         roots: vec![manifest.display().to_string()],
         profile: None,
         requested_jobs: None,
-        dry_run,
+        dry_run: is_dry_run,
     }
 }
 
@@ -1168,6 +1219,7 @@ pub(crate) fn admit_remote_action(action: &RemoteAction) -> RemoteCommandAdmissi
         | RemoteAction::Status { .. }
         | RemoteAction::Debug { .. }
         | RemoteAction::Live { .. }
+        | RemoteAction::Pool { .. }
         | RemoteAction::UsageExecutor
         | RemoteAction::Serve { .. } => RemoteCommandAdmission::NotAdministered,
     }

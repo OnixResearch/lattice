@@ -6,6 +6,8 @@ use mantle_application_contract::CapabilityError;
 use mantle_application_contract::EffectKind;
 use mantle_application_contract::EffectMeasure;
 use mantle_application_contract::EffectOutput;
+use mantle_application_contract::EffectPlan;
+use mantle_application_contract::Observation;
 use mantle_application_contract::ObservationStatus;
 use serde::Deserialize;
 use serde::Serialize;
@@ -55,7 +57,6 @@ const MAX_PACKAGES: usize = 64;
 const MAX_BINARIES_PER_PACKAGE: usize = 16;
 const MAX_DEPENDENCIES_PER_PACKAGE: usize = 128;
 const BLAKE3_HEX_BYTES: usize = 64;
-const CARGO_SHA256_HEX_BYTES: usize = 64;
 const MAX_NAME_BYTES: usize = 128;
 const MIN_TARGET_SEGMENTS: usize = 3;
 const MAX_VENDOR_PACKAGES: usize = 512;
@@ -88,13 +89,16 @@ impl Default for CargoImportOptions {
             project_file: DEFAULT_PROJECT_FILE.to_string(),
             inputs_file: DEFAULT_INPUTS_FILE.to_string(),
             target_triple: DEFAULT_TARGET_TRIPLE.to_string(),
-            profile: select_command_profile("install", false, None).expect("built-in install command profile resolves"),
+            profile: match select_command_profile("install", false, None) {
+                Ok(profile) => profile,
+                Err(_) => "release".to_string(),
+            },
         }
     }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CargoWorkspaceFacts {
+pub(crate) struct CargoWorkspaceFacts {
     pub workspace_root: String,
     pub lockfile_digest_blake3: Option<String>,
     pub lock_packages: Vec<CargoLockPackageFact>,
@@ -119,13 +123,7 @@ pub struct CargoDependencyFact {
     pub source: CargoDependencySource,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CargoLockPackageFact {
-    pub name: String,
-    pub version: String,
-    pub source: Option<String>,
-    pub checksum: Option<String>,
-}
+pub(crate) type CargoLockPackageFact = crate::rust_plan::LockPackageIdentity;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CargoVendorSourceFact {
@@ -155,11 +153,7 @@ pub enum CargoDependencySource {
     Unknown,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ExistingProjectFile {
-    pub path: String,
-    pub content: String,
-}
+pub type ExistingProjectFile = crunch_project_core::ExternalExistingFile;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CargoImportPlan {
@@ -187,13 +181,7 @@ pub struct CargoImportVendorSource {
     pub packages: Vec<CargoVendorPackageFact>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CargoImportFileOperation {
-    pub path: String,
-    pub action: String,
-    pub digest_blake3: String,
-    pub content: String,
-}
+pub type CargoImportFileOperation = crunch_project_core::PinImportFileOperation;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CargoImportSourceInput {
@@ -259,27 +247,79 @@ struct RelativeOutputPathValidation<'a> {
     blocker_class: &'a str,
 }
 
-struct NameValidation<'a> {
-    label: &'a str,
-    value: &'a str,
-    blocker_class: &'a str,
+pub(crate) struct NameValidation<'a> {
+    pub(crate) label: &'a str,
+    pub(crate) value: &'a str,
+    pub(crate) blocker_class: &'a str,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CargoImportRenderMode {
+    Plan,
+    Applied,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CargoImportOutputFormat {
+    Text,
+    Json,
+}
+
+#[derive(Clone, Copy)]
 struct CargoImportEmissionOptions {
-    is_applied: bool,
-    is_json: bool,
+    mode: CargoImportRenderMode,
+    format: CargoImportOutputFormat,
+}
+
+struct ApplyCargoImportContext<'a> {
+    effects: &'a EffectPlan,
+    read: Observation,
+    output: &'a ImportOutputPort,
+    targets: &'a [&'a str],
+    emission: CargoImportEmissionOptions,
+}
+
+fn apply_and_emit_cargo_import(plan: &CargoImportPlan, ctx: ApplyCargoImportContext<'_>) -> Result<(), RunError> {
+    if !plan.blockers.is_empty() {
+        classify_blocked_import_effects(ctx.effects, &ctx.read)?;
+        emit_cargo_import_plan(plan, CargoImportEmissionOptions {
+            mode: CargoImportRenderMode::Plan,
+            format: ctx.emission.format,
+        })?;
+        return Err(RunError::Reported(CARGO_IMPORT_BLOCKED_EXIT_CODE));
+    }
+    let applied = match apply_cargo_import_plan(ctx.output, plan, ctx.targets) {
+        Ok(facts) => facts,
+        Err(failure) => return Err(classify_import_failure(ctx.effects, ctx.read, failure)),
+    };
+    let observations = [
+        ctx.read,
+        import_observation(
+            CARGO_IMPORT_WRITE_EFFECT,
+            EffectKind::WriteFiles,
+            ObservationStatus::Succeeded,
+            EffectMeasure::Items(applied.facts.writes),
+            EffectOutput::None,
+        ),
+        import_observation(
+            CARGO_IMPORT_READBACK_EFFECT,
+            EffectKind::ReadFiles,
+            ObservationStatus::Succeeded,
+            EffectMeasure::Items(applied.facts.verified),
+            EffectOutput::Identity(applied.target_identity),
+        ),
+    ];
+    classify_import_effects(ctx.effects, &observations)?;
+    emit_cargo_import_plan(plan, ctx.emission)
 }
 
 pub fn run_cargo_import(options: CargoImportShellOptions<'_>) -> Result<(), RunError> {
     let targets = [options.project_file, options.inputs_file];
     let target_identity = import_targets_identity(&targets);
     let effects = import_effect_plan(
-        CARGO_IMPORT_READ_EFFECT,
-        CARGO_IMPORT_WRITE_EFFECT,
-        CARGO_IMPORT_READBACK_EFFECT,
+        (CARGO_IMPORT_READ_EFFECT, CARGO_IMPORT_WRITE_EFFECT, CARGO_IMPORT_READBACK_EFFECT),
         &target_identity,
-        2,
-        GENERATED_FILE_OPERATION_COUNT as u32,
+        (2, GENERATED_FILE_OPERATION_COUNT as u32),
         options.apply,
     )?;
     let output = ImportOutputPort::open(options.root)?;
@@ -318,57 +358,40 @@ pub fn run_cargo_import(options: CargoImportShellOptions<'_>) -> Result<(), RunE
         EffectOutput::None,
     );
     let emission = CargoImportEmissionOptions {
-        is_applied: options.apply,
-        is_json: options.json,
+        mode: if options.apply {
+            CargoImportRenderMode::Applied
+        } else {
+            CargoImportRenderMode::Plan
+        },
+        format: if options.json {
+            CargoImportOutputFormat::Json
+        } else {
+            CargoImportOutputFormat::Text
+        },
     };
 
     if options.apply {
-        if !plan.blockers.is_empty() {
-            classify_blocked_import_effects(&effects, &read)?;
-            emit_cargo_import_plan(&plan, &CargoImportEmissionOptions {
-                is_applied: false,
-                is_json: options.json,
-            })?;
-            return Err(RunError::Reported(CARGO_IMPORT_BLOCKED_EXIT_CODE));
-        }
-        let applied = match apply_cargo_import_plan(&output, &plan, &targets) {
-            Ok(facts) => facts,
-            Err(failure) => return Err(classify_import_failure(&effects, read, failure)),
-        };
-        let observations = [
+        return apply_and_emit_cargo_import(&plan, ApplyCargoImportContext {
+            effects: &effects,
             read,
-            import_observation(
-                CARGO_IMPORT_WRITE_EFFECT,
-                EffectKind::WriteFiles,
-                ObservationStatus::Succeeded,
-                EffectMeasure::Items(applied.facts.writes),
-                EffectOutput::None,
-            ),
-            import_observation(
-                CARGO_IMPORT_READBACK_EFFECT,
-                EffectKind::ReadFiles,
-                ObservationStatus::Succeeded,
-                EffectMeasure::Items(applied.facts.verified),
-                EffectOutput::Identity(applied.target_identity),
-            ),
-        ];
-        classify_import_effects(&effects, &observations)?;
-        emit_cargo_import_plan(&plan, &emission)?;
-        return Ok(());
+            output: &output,
+            targets: &targets,
+            emission,
+        });
     }
     if plan.blockers.is_empty() {
         classify_import_effects(&effects, std::slice::from_ref(&read))?;
     } else {
         classify_blocked_import_effects(&effects, &read)?;
     }
-    emit_cargo_import_plan(&plan, &emission)?;
+    emit_cargo_import_plan(&plan, emission)?;
     if plan.blockers.is_empty() {
         return Ok(());
     }
     Err(RunError::Reported(CARGO_IMPORT_BLOCKED_EXIT_CODE))
 }
 
-pub fn build_cargo_import_plan(facts: CargoWorkspaceFacts, options: CargoImportOptions) -> CargoImportPlan {
+pub(crate) fn build_cargo_import_plan(facts: CargoWorkspaceFacts, options: CargoImportOptions) -> CargoImportPlan {
     let mut blockers = Vec::new();
     validate_workspace_shape(&facts, &mut blockers);
     validate_import_options(&options, &mut blockers);
@@ -619,7 +642,7 @@ fn validate_vendored_dependency(
         return;
     }
     if matches!(&dependency.source, CargoDependencySource::Registry)
-        && !lock_package.checksum.as_deref().is_some_and(is_sha256_hex)
+        && !lock_package.checksum.as_deref().is_some_and(crate::is_lower_hex_64)
     {
         blockers.push(blocker(
             "missing-lock-checksum",
@@ -1135,7 +1158,7 @@ fn read_acquired_vendor_facts(
     if read_lock_digest(root).as_deref() != Some(vendor.lock_blake3()) {
         return Err(RunError::Internal("acquired vendor Cargo.lock changed after acquisition".into()));
     }
-    let mut blockers = Vec::new();
+    let mut blockers = Vec::with_capacity(lock_packages.len().saturating_add(MAX_VENDOR_PACKAGES));
     let packages = read_vendor_packages(root, vendor.physical_root(), lock_packages, &mut blockers)?;
     for locked in lock_packages.iter().filter(|package| package.source.is_some()) {
         let matches = packages
@@ -1349,7 +1372,7 @@ fn validate_vendor_checksum(
         return "malformed".to_string();
     }
     for (relative, expected) in &parsed.files {
-        if !is_safe_vendor_relative_path(relative) || !is_sha256_hex(expected) {
+        if !is_safe_vendor_relative_path(relative) || !crate::is_lower_hex_64(expected) {
             blockers.push(blocker("malformed-vendor-checksum", "vendored package checksum entry is unsafe or invalid"));
             return "malformed".to_string();
         }
@@ -1418,11 +1441,6 @@ fn is_safe_vendor_relative_path(path: &str) -> bool {
         && !path.starts_with('/')
         && !path.contains(['\\', ':'])
         && !path.split('/').any(|part| part.is_empty() || part == "." || part == "..")
-}
-
-fn is_sha256_hex(value: &str) -> bool {
-    value.len() == CARGO_SHA256_HEX_BYTES
-        && value.bytes().all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
 }
 
 fn sha256_file_hex(path: &Path) -> Result<String, std::io::Error> {
@@ -1668,10 +1686,10 @@ fn apply_cargo_import_plan(
     }
     for operation in &plan.file_operations {
         if operation.action == "write" {
-            let did_write = output
+            let is_written = output
                 .ensure_contents(&operation.path, operation.content.as_bytes())
                 .map_err(|error| import_apply_error(ImportApplyPhase::Write, facts, import_capability_error(error)))?;
-            if did_write {
+            if is_written {
                 facts.writes = facts.writes.checked_add(1).ok_or_else(|| {
                     import_apply_error(
                         ImportApplyPhase::Write,
@@ -1693,10 +1711,10 @@ fn apply_cargo_import_plan(
     })
 }
 
-fn emit_cargo_import_plan(plan: &CargoImportPlan, options: &CargoImportEmissionOptions) -> Result<(), RunError> {
+fn emit_cargo_import_plan(plan: &CargoImportPlan, options: CargoImportEmissionOptions) -> Result<(), RunError> {
     debug_assert_eq!(plan.schema, CARGO_IMPORT_PLAN_SCHEMA);
     debug_assert!(plan.file_operations.len() <= GENERATED_FILE_OPERATION_COUNT);
-    if options.is_json {
+    if options.format == CargoImportOutputFormat::Json {
         println!(
             "{}",
             serde_json::to_string_pretty(plan)
@@ -1704,7 +1722,7 @@ fn emit_cargo_import_plan(plan: &CargoImportPlan, options: &CargoImportEmissionO
         );
         return Ok(());
     }
-    if options.is_applied {
+    if options.mode == CargoImportRenderMode::Applied {
         println!("Applied Cargo import scaffold for {:?}", plan.selected_package);
     } else {
         println!("Cargo import plan for {:?}", plan.selected_package);

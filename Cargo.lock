@@ -565,6 +565,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "bounded-tree-cap"
+version = "0.1.0"
+source = "git+https://seed.radicle.garden/zqhtZvsteJhxCJE96dMAZSZ9y1PX.git?rev=4d5e4edd56d33427f3530a65e55c4fa62a73c354#4d5e4edd56d33427f3530a65e55c4fa62a73c354"
+dependencies = [
+ "blake3",
+ "bounded-tree-core",
+ "cap-fs-ext",
+ "cap-std",
+]
+
+[[package]]
+name = "bounded-tree-core"
+version = "0.1.0"
+source = "git+https://seed.radicle.garden/zqhtZvsteJhxCJE96dMAZSZ9y1PX.git?rev=4d5e4edd56d33427f3530a65e55c4fa62a73c354#4d5e4edd56d33427f3530a65e55c4fa62a73c354"
+
+[[package]]
 name = "bs58"
 version = "0.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -615,9 +631,9 @@ dependencies = [
 
 [[package]]
 name = "cap-primitives"
-version = "4.0.2"
+version = "4.0.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cdadbd7c002d3a484b35243669abdae85a0ebaded5a61117169dc3400f9a7ff0"
+checksum = "8b5f74729fd2f44701d1a8eb47e906cdb3ccd9ec0f02baad85a744b791940b18"
 dependencies = [
  "ambient-authority",
  "fs-set-times",
@@ -638,9 +654,9 @@ source = "git+https://seed.radicle.garden/z3cWBCK7VPbEmbL5MAvKJWKjCE745.git?rev=
 
 [[package]]
 name = "cap-std"
-version = "4.0.2"
+version = "4.0.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7281235d6e96d3544ca18bba9049be92f4190f8d923e3caef1b5f66cfa752608"
+checksum = "c1ec78e242cfa2cfe276807ac2ecc00315a6c97786977414bcd1c3963b6c91b8"
 dependencies = [
  "cap-primitives",
  "io-extras",
@@ -705,7 +721,7 @@ dependencies = [
  "choregraph-kamacite",
  "serde",
  "serde_json",
- "verified-logic 0.2.0 (git+https://github.com/OnixResearch/trellis.git?rev=d65974b14978e1a44b0f5067beb9ef6d83317dc8)",
+ "verified-logic 0.2.0 (git+https://github.com/brittonr/terrane.git?rev=65058ec60d69e405ffd324c44cf9fcba5177d453)",
 ]
 
 [[package]]
@@ -2687,6 +2703,7 @@ dependencies = [
  "bounded-exec",
  "budget-ledger-core",
  "bytes",
+ "cap-fs-ext",
  "cap-root-core",
  "cap-std",
  "choregraph-choreography",
@@ -3032,6 +3049,8 @@ name = "mantle-wasm-consumer-verifier"
 version = "0.1.0"
 dependencies = [
  "blake3",
+ "bounded-tree-cap",
+ "bounded-tree-core",
  "cap-fs-ext",
  "cap-std",
  "crunch-wasm-component-core",
@@ -5995,11 +6014,12 @@ dependencies = [
 [[package]]
 name = "verified-logic"
 version = "0.2.0"
-source = "git+https://github.com/OnixResearch/trellis.git?rev=d65974b14978e1a44b0f5067beb9ef6d83317dc8#d65974b14978e1a44b0f5067beb9ef6d83317dc8"
+source = "git+https://github.com/brittonr/terrane.git?rev=65058ec60d69e405ffd324c44cf9fcba5177d453#65058ec60d69e405ffd324c44cf9fcba5177d453"
 dependencies = [
  "anyhow",
  "blake3",
  "bs58",
+ "cap-std",
  "ed25519-dalek",
  "redb 2.6.3",
  "regex",

@@ -31,9 +31,8 @@ pub(crate) enum ReleaseRootKind {
     ContentBoundRequirementEvidence,
     ReleaseTreeSource,
     ReleaseTreeDestination,
-    WitnessRebuild,
-    Bootstrap,
     BuildArtifact,
+    #[cfg(test)]
     Store,
     RemoteFailureCapture,
 }
@@ -81,6 +80,7 @@ impl ValidatedReleasePath {
 }
 
 impl ReleaseCapabilityRoot {
+    #[cfg(test)]
     pub(crate) fn open_ambient(kind: ReleaseRootKind, root_path: &Path) -> io::Result<Self> {
         Self::open_ambient_nofollow(kind, root_path)
     }
@@ -111,6 +111,7 @@ impl ReleaseCapabilityRoot {
         Ok(self.dir.entries()?.next().is_none())
     }
 
+    #[cfg(test)]
     pub(crate) fn read(&self, path: &ValidatedReleasePath) -> io::Result<Vec<u8>> {
         self.dir.read(path.as_str())
     }
@@ -126,6 +127,7 @@ impl ReleaseCapabilityRoot {
         self.dir.open_with(path.as_str(), &options)
     }
 
+    #[cfg(test)]
     pub(crate) fn write(&self, path: &ValidatedReleasePath, bytes: &[u8]) -> io::Result<()> {
         self.dir.write(path.as_str(), bytes)
     }
@@ -411,6 +413,27 @@ mod tests {
         let read = root.read(&path);
 
         assert!(read.is_err(), "capability read should reject symlink escape");
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn cap_std_root_rejects_trailing_slash_symlink_escape() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let root_path = temp.path().join("root");
+        let outside_path = temp.path().join("outside");
+        std::fs::create_dir(&root_path).expect("root dir");
+        std::fs::create_dir(&outside_path).expect("outside dir");
+        std::fs::write(outside_path.join("secret.txt"), b"secret").expect("outside secret");
+        std::os::unix::fs::symlink("../outside", root_path.join("escape")).expect("symlink");
+        std::os::unix::fs::symlink("../outside/", root_path.join("escape-slash")).expect("trailing-slash symlink");
+        let root = ReleaseCapabilityRoot::open_ambient(ReleaseRootKind::ReleaseEvidence, &root_path).expect("cap root");
+
+        for probe in ["escape/", "escape-slash", "escape-slash/"] {
+            assert!(root.dir().open_dir(probe).is_err(), "open_dir({probe}) must reject symlink escape");
+            assert!(root.dir().read_dir(probe).is_err(), "read_dir({probe}) must reject symlink escape");
+            assert!(root.dir().open(probe).is_err(), "open({probe}) must reject symlink escape");
+            assert!(root.dir().canonicalize(probe).is_err(), "canonicalize({probe}) must reject symlink escape");
+        }
     }
 
     #[test]

@@ -6,8 +6,6 @@ use std::path::PathBuf;
 use std::process::Command;
 use std::process::Output;
 use std::time::Duration;
-use std::time::SystemTime;
-use std::time::UNIX_EPOCH;
 
 use crunch_attestation::ReleaseAttestation;
 use serde::Deserialize;
@@ -126,7 +124,7 @@ const MAX_SOURCE_ARCHIVE_FETCH_BYTES: u64 = 4_294_967_296;
 const SOURCE_FETCH_BUFFER_BYTES: usize = 65_536;
 const MAX_SCRATCH_ROOT_ENTRIES: usize = 16;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub(crate) struct ExpectedRebuiltOutput {
     pub published_name: String,
     pub expected_digest_blake3: String,
@@ -262,11 +260,7 @@ pub(crate) struct WitnessBootstrapDivergenceDiagnostic {
     pub path_leak_scan_summary: Vec<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub(crate) struct WitnessExpectedOutputDiagnostic {
-    pub published_name: String,
-    pub expected_digest_blake3: String,
-}
+pub(crate) type WitnessExpectedOutputDiagnostic = ExpectedRebuiltOutput;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub(crate) struct WitnessAvailableProofDigest {
@@ -305,11 +299,7 @@ fn no_proof_bundle_binary() -> Option<ProofBundleBinary> {
     None
 }
 
-#[derive(Debug, Deserialize)]
-struct ProofBundleBinary {
-    path: String,
-    digest_blake3: String,
-}
+type ProofBundleBinary = crate::nickel_export::ExportSourceRef;
 
 #[derive(Debug, Deserialize)]
 struct ProofBundleStage {
@@ -705,19 +695,32 @@ fn build_expected_outputs(
     Ok(outputs)
 }
 
+fn validate_output_field_match(
+    index_u32: u32,
+    field: &str,
+    quote_values: bool,
+    manifest_value: &str,
+    attested_value: &str,
+) -> Result<(), RunError> {
+    if manifest_value == attested_value {
+        return Ok(());
+    }
+    if quote_values {
+        return Err(RunError::Internal(format!(
+            "published output {field} mismatch at index {index_u32}: release evidence has '{manifest_value}', release attestation has '{attested_value}'"
+        )));
+    }
+    Err(RunError::Internal(format!(
+        "published output {field} mismatch at index {index_u32}: release evidence has {manifest_value}, release attestation has {attested_value}"
+    )))
+}
+
 fn validate_output_name_match(
     index_u32: u32,
     manifest_name: &str,
     attested_name: impl AsRef<str>,
 ) -> Result<(), RunError> {
-    let attested_name = attested_name.as_ref();
-    if manifest_name == attested_name {
-        return Ok(());
-    }
-    Err(RunError::Internal(format!(
-        "published output name mismatch at index {index_u32}: release evidence has '{}', release attestation has '{}'",
-        manifest_name, attested_name
-    )))
+    validate_output_field_match(index_u32, "name", true, manifest_name, attested_name.as_ref())
 }
 
 fn validate_output_digest_match(
@@ -725,14 +728,7 @@ fn validate_output_digest_match(
     manifest_digest: &str,
     attested_digest: impl AsRef<str>,
 ) -> Result<(), RunError> {
-    let attested_digest = attested_digest.as_ref();
-    if manifest_digest == attested_digest {
-        return Ok(());
-    }
-    Err(RunError::Internal(format!(
-        "published output digest mismatch at index {index_u32}: release evidence has {}, release attestation has {}",
-        manifest_digest, attested_digest
-    )))
+    validate_output_field_match(index_u32, "digest", false, manifest_digest, attested_digest.as_ref())
 }
 
 fn derive_witness_rebuild_layout(scratch_root: &Path, release_id: &str) -> Result<WitnessRebuildLayout, RunError> {
@@ -1924,8 +1920,7 @@ fn collect_matching_excerpt_lines(text: &str, excerpts: &mut Vec<String>) {
 }
 
 fn unix_time_ms_now() -> Result<u64, RunError> {
-    let elapsed = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
+    let elapsed = crate::host_environment::unix_time_now()
         .map_err(|err| RunError::Internal(format!("system time before Unix epoch: {err}")))?;
     duration_to_unix_time_ms(elapsed)
 }

@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 #![no_std]
 #![feature(register_tool)]
 #![register_tool(tigerstyle)]
@@ -10,20 +11,27 @@
 
 extern crate alloc;
 
+mod aspen_dag;
 mod catalog;
 mod domains;
 mod error;
 mod impact;
 mod manifest;
+mod minify;
+mod nix_onramp;
 mod render;
+pub mod sbom;
 mod updates;
 mod versions;
 
+pub use aspen_dag::*;
 pub use catalog::*;
 pub use domains::*;
 pub use error::*;
 pub use impact::*;
 pub use manifest::*;
+pub use minify::*;
+pub use nix_onramp::*;
 pub use render::*;
 pub use updates::*;
 pub use versions::*;

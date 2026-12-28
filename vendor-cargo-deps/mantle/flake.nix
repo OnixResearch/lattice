@@ -1,5 +1,5 @@
 {
-  description = "crunch — Rust project built with Crane";
+  description = "Mantle — Nickel-authored Rust build system on the Nix store protocol";
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixpkgs-unstable";
@@ -11,7 +11,7 @@
     };
     flake-utils.url = "github:numtide/flake-utils";
     tigerstyle = {
-      url = "git+ssh://git@github.com/brittonr/tigerstyle-rs.git?ref=main";
+      url = "git+https://github.com/brittonr/tigerstyle-rs.git?ref=main";
       inputs.nixpkgs.follows = "nixpkgs";
       inputs.crane.follows = "crane";
       inputs.rust-overlay.follows = "rust-overlay";
@@ -26,7 +26,7 @@
       flake = false;
     };
     artifactAuthSource = {
-      url = "git+ssh://git@github.com/OnixResearch/onix-artifact.git?rev=5f3962d7471d1547e044f57daeda72f56621fd52";
+      url = "git+https://github.com/OnixResearch/onix-artifact.git?rev=5f3962d7471d1547e044f57daeda72f56621fd52";
       flake = false;
     };
     secretSpecSource = {
@@ -38,21 +38,28 @@
       flake = false;
     };
     boundedTreeSource = {
-      url = "git+https://seed.radicle.garden/zqhtZvsteJhxCJE96dMAZSZ9y1PX.git?rev=cc9e0fb611e75bb2d7f662435d1918653c93ce07";
+      url = "git+https://seed.radicle.garden/zqhtZvsteJhxCJE96dMAZSZ9y1PX.git?rev=250f3b25d0933c2fa106aa82d1cc17a496716f06";
       flake = false;
     };
     transactionalReconciliationSource = {
       url = "git+https://seed.radicle.garden/z4Tky6zvC8w4Y6c4YBzNxVbq5n752.git?rev=606489b5f40298181214bb76bc3457b607f225d9";
       flake = false;
     };
-    octet.url = "github:OnixResearch/octet/86ee46b3b9257b145d2dbeb6ce9d9897607db99c";
-    cairn.url = "github:OnixResearch/cairn/007ba5193dd8fec9067a1c0e0f8ef487807af872";
+    octet.url = "github:OnixResearch/octet/f43a1d9e81a45b15b830930be9ec5c54bfd6db00";
+    cairn = {
+      url = "github:OnixResearch/cairn/8f5df65624d1a06c3e483febbb877f8d8a8f425c";
+      inputs.durable-file-publication.follows = "durablePublicationSource";
+    };
     # Pinned Nickel CLI cohort 1.17.0 (tag 1.17.0). Mantle validates sources
     # and runs CLI checks with this exact evaluator, never a floating nixpkgs
     # nickel.
     nickelCohort.url = "github:tweag/nickel/1320a983e6c3d1e2fb53dd2464b084b4903b1426";
     casitaSource = {
       url = "github:cachix/casita/90404fcb1cfb3d83f2233715448dfefe913f5fd1";
+      flake = false;
+    };
+    advisory-db = {
+      url = "github:rustsec/advisory-db";
       flake = false;
     };
   };
@@ -76,6 +83,7 @@
       cairn,
       nickelCohort,
       casitaSource,
+      advisory-db,
       ...
     }:
     flake-utils.lib.eachDefaultSystem (
@@ -184,7 +192,7 @@
             rustToolchain;
         cargoManifest = builtins.fromTOML (builtins.readFile ./Cargo.toml);
         artifactAuthRevision = "5f3962d7471d1547e044f57daeda72f56621fd52";
-        artifactAuthRepository = "ssh://git@github.com/OnixResearch/onix-artifact.git";
+        artifactAuthRepository = "https://github.com/OnixResearch/onix-artifact.git";
         artifactAuthNarHash = "sha256-Xr7ocFkPN15XYb6NA4bv3I9Q42NvoSYtXWfsrj7I3WY=";
         artifactAuthExpectedPackages = [
           "artifact-auth-core"
@@ -275,7 +283,7 @@
             && durablePublicationManifest.package.publish == false
           ) "Mantle durable-file-publication Cargo/Nix source identity, package, RID, or license drifted";
           true;
-        boundedTreeRevision = "cc9e0fb611e75bb2d7f662435d1918653c93ce07";
+        boundedTreeRevision = "250f3b25d0933c2fa106aa82d1cc17a496716f06";
         boundedTreeRid = "rad:zqhtZvsteJhxCJE96dMAZSZ9y1PX";
         boundedTreeRepository = "https://seed.radicle.garden/zqhtZvsteJhxCJE96dMAZSZ9y1PX.git";
         boundedTreePackageNames = [
@@ -285,10 +293,15 @@
         boundedTreeReleaseCoreManifest = builtins.fromTOML (
           builtins.readFile ./crates/crunch-release-core/Cargo.toml
         );
+        boundedTreeVerifierManifest = builtins.fromTOML (
+          builtins.readFile ./crates/mantle-wasm-consumer-verifier/Cargo.toml
+        );
         boundedTreeCargoDependencies = [
           cargoManifest.dependencies.bounded-tree-cap
           cargoManifest.dependencies.bounded-tree-core
           boundedTreeReleaseCoreManifest.dependencies.bounded-tree-core
+          boundedTreeVerifierManifest.dependencies.bounded-tree-cap
+          boundedTreeVerifierManifest.dependencies.bounded-tree-core
         ];
         boundedTreeLockPackages = builtins.filter (
           package: builtins.elem package.name boundedTreePackageNames
@@ -495,6 +508,7 @@
             )
             || pkgs.lib.hasPrefix "${toString ./vendor/trellis-fenced-attempt}/" pathString
             || pathString == toString ./README.md
+            || pathString == toString ./dylint.toml
             || pathString == toString ./flake.nix
             || pkgs.lib.hasPrefix "${toString ./.github/workflows}/" pathString
             || pkgs.lib.hasPrefix "${toString ./lib}/" pathString
@@ -508,12 +522,19 @@
             || pathString == toString ./.cairn/changes/separate-remote-build-hexagon
             || pathString == toString ./.cairn/changes/separate-remote-build-hexagon/evidence
             || pkgs.lib.hasPrefix "${toString ./.cairn/changes/separate-remote-build-hexagon/evidence}/" pathString
-            || pkgs.lib.hasPrefix "${toString ./.cairn/archive}/" pathString
+            || pathString == toString ./.cairn/archive
+            || pathString == toString ./.cairn/archive/2026-07-14-prove-hardware-simulation-build-flow
+            || pathString == toString ./.cairn/archive/2026-07-14-prove-hardware-simulation-build-flow/evidence
+            || pkgs.lib.hasPrefix "${toString ./.cairn/archive/2026-07-14-prove-hardware-simulation-build-flow/evidence}/" pathString
+            || pathString == toString ./.cairn/archive/2026-10-04-add-store-backend-selection
+            || pathString == toString ./.cairn/archive/2026-10-04-add-store-backend-selection/evidence
+            || pkgs.lib.hasPrefix "${toString ./.cairn/archive/2026-10-04-add-store-backend-selection/evidence}/" pathString
             || pathString == toString ./config
             || pkgs.lib.hasPrefix "${toString ./config}/" pathString
             || pkgs.lib.hasPrefix "${toString ./contracts}/" pathString
             || pkgs.lib.hasPrefix "${toString ./fixtures/mantle-build-contract}/" pathString
             || pkgs.lib.hasPrefix "${toString ./fixtures/lock-vendor-two-crate}/" pathString
+            || pkgs.lib.hasPrefix "${toString ./fixtures/wasm-component-effects}/" pathString
             || builtins.elem pathString catalogExamplePaths
             || pathString == toString ./examples/catalog.ncl
             || pathString == toString ./examples/README.md
@@ -532,6 +553,7 @@
             || pkgs.lib.hasPrefix "${toString ./docs}/" pathString
             || pkgs.lib.hasPrefix "${toString ./scripts}/" pathString
             || pkgs.lib.hasPrefix "${toString ./openspec}/" pathString
+            || pkgs.lib.hasSuffix ".proto" pathString
           );
         src = pkgs.lib.cleanSourceWith {
           src = ./.;
@@ -597,7 +619,10 @@
             lld
             git
             cmake
+            protobuf
             bash
+            # Regression tests execute the emitted PerlAsm source wrapper.
+            perl
           ]
           ++ pkgs.lib.optionals pkgs.stdenv.isLinux [
             pkgs.bubblewrap
@@ -659,11 +684,18 @@
             '';
 
         wasiVirtVersion = "0.2.0";
-        octetSourceRevision = "86ee46b3b9257b145d2dbeb6ce9d9897607db99c";
+        octetSourceRevision = "f43a1d9e81a45b15b830930be9ec5c54bfd6db00";
         octetSourceRepository = "https://github.com/OnixResearch/octet";
         octetPackageName = "cargo-octet";
-        octetPackageVersion = "0.1.0";
+        octetPackageVersion = "0.1.1-rc.1";
         octetProfileId = "portable-component-baseline";
+        octetProfileIds = [
+          octetProfileId
+          "molten-component-baseline"
+          "molten-component-effects-v1"
+          "wrpc-reference"
+          "wrpc-telemetry-reference"
+        ];
         octetPackage = octet.packages.${system}.cargo-octet;
         octetProfileConfig = "${octet}/standards/wasm-artifact/generated/profiles.json";
         wasiVirt = pkgs.rustPlatform.buildRustPackage {
@@ -761,25 +793,50 @@
 
                 octet_config="$out/share/mantle/octet/wasm-artifact-profiles.json"
                 octet_config_digest="$(${pkgs.b3sum}/bin/b3sum --no-names "$octet_config")"
-                "$out/bin/wasm-tools" parse "${octet}/standards/wasm-artifact/fixtures/positive/component.wat" \
-                  -o "$TMPDIR/octet-positive-component.wasm"
-                "$out/bin/cargo-octet" evidence collect \
-                  --rail wasm-artifact \
-                  --input "$TMPDIR/octet-positive-component.wasm" \
-                  --config "$octet_config" \
-                  --profile "${octetProfileId}" \
-                  --artifact-dir "$TMPDIR/octet-profile-evidence" \
-                  --output-format json > "$TMPDIR/octet-profile-run.json"
-                "$out/bin/cargo-octet" artifact verify \
-                  --artifact-dir "$TMPDIR/octet-profile-evidence" \
-                  --output-format json > "$TMPDIR/octet-profile-verify.json"
-                ${pkgs.jq}/bin/jq --exit-status '.status == "valid" and (.diagnostics | length) == 0' \
-                  "$TMPDIR/octet-profile-verify.json" > /dev/null
-                octet_profile_identity="$(${pkgs.jq}/bin/jq --raw-output '.wasm_artifact.profile_identity | sub("^b3:"; "")' "$TMPDIR/octet-profile-evidence/evidence-rail-receipt.json")"
-                octet_cohort_identity="$(${pkgs.jq}/bin/jq --raw-output '.wasm_artifact.cohort_identity | sub("^b3:"; "")' "$TMPDIR/octet-profile-evidence/evidence-rail-receipt.json")"
-                octet_registry_identity="$(${pkgs.jq}/bin/jq --raw-output '.wasm_artifact.registry_identity | sub("^b3:"; "")' "$TMPDIR/octet-profile-evidence/evidence-rail-receipt.json")"
-                test "$octet_registry_identity" = "$octet_config_digest"
-                test "$octet_cohort_identity" = "c50e2d7f0e8c49de4a1d44afae196bdf96bb14e67e7de0a153de146a6207449a"
+                octet_profiles="$TMPDIR/octet-profiles.jsonl"
+                : > "$octet_profiles"
+                for profile_id in ${pkgs.lib.escapeShellArgs octetProfileIds}; do
+                  case "$profile_id" in
+                    portable-component-baseline|molten-component-baseline)
+                      seed="${octet}/standards/wasm-artifact/fixtures/positive/component.wat"
+                      "$out/bin/wasm-tools" parse "$seed" -o "$TMPDIR/octet-positive-component.wasm" ;;
+                    molten-component-effects-v1)
+                      seed="${octet}/standards/wasm-artifact/fixtures/positive/component-effects.wat"
+                      "$out/bin/wasm-tools" parse "$seed" -o "$TMPDIR/octet-positive-component.wasm" ;;
+                    wrpc-reference)
+                      seed="${octet}/standards/wasm-artifact/fixtures/positive/wrpc-hello-component.wasm"
+                      cp "$seed" "$TMPDIR/octet-positive-component.wasm" ;;
+                    wrpc-telemetry-reference)
+                      seed="${octet}/standards/wasm-artifact/fixtures/positive/wrpc-telemetry-emitter-component.wasm"
+                      cp "$seed" "$TMPDIR/octet-positive-component.wasm" ;;
+                    *) echo "unknown Octet component profile: $profile_id" >&2; exit 1 ;;
+                  esac
+                  artifact_dir="$TMPDIR/octet-$profile_id-evidence"
+                  "$out/bin/cargo-octet" evidence collect \
+                    --rail wasm-artifact \
+                    --input "$TMPDIR/octet-positive-component.wasm" \
+                    --config "$octet_config" \
+                    --profile "$profile_id" \
+                    --artifact-dir "$artifact_dir" \
+                    --output-format json > "$TMPDIR/octet-$profile_id-run.json"
+                  "$out/bin/cargo-octet" artifact verify \
+                    --artifact-dir "$artifact_dir" \
+                    --output-format json > "$TMPDIR/octet-$profile_id-verify.json"
+                  ${pkgs.jq}/bin/jq --exit-status '.status == "valid" and (.diagnostics | length) == 0' \
+                    "$TMPDIR/octet-$profile_id-verify.json" > /dev/null
+                  octet_profile_identity="$(${pkgs.jq}/bin/jq --raw-output '.wasm_artifact.profile_identity | sub("^b3:"; "")' "$artifact_dir/evidence-rail-receipt.json")"
+                  octet_cohort_identity="$(${pkgs.jq}/bin/jq --raw-output '.wasm_artifact.cohort_identity | sub("^b3:"; "")' "$artifact_dir/evidence-rail-receipt.json")"
+                  octet_registry_identity="$(${pkgs.jq}/bin/jq --raw-output '.wasm_artifact.registry_identity | sub("^b3:"; "")' "$artifact_dir/evidence-rail-receipt.json")"
+                  test "$octet_registry_identity" = "$octet_config_digest"
+                  test "$octet_cohort_identity" = "c50e2d7f0e8c49de4a1d44afae196bdf96bb14e67e7de0a153de146a6207449a"
+                  ${pkgs.jq}/bin/jq --null-input --compact-output --sort-keys \
+                    --arg profileId "$profile_id" \
+                    --arg profileIdentity "$octet_profile_identity" \
+                    '{profile_id: $profileId, profile_identity_blake3: $profileIdentity}' >> "$octet_profiles"
+                done
+                octet_profile_identity="$(${pkgs.jq}/bin/jq --raw-output --slurp \
+                  --arg profileId "${octetProfileId}" \
+                  '.[] | select(.profile_id == $profileId) | .profile_identity_blake3' "$octet_profiles")"
                 ${pkgs.jq}/bin/jq --null-input --compact-output --sort-keys \
                   --arg sourceRepository "${octetSourceRepository}" \
                   --arg sourceRevision "${octetSourceRevision}" \
@@ -790,6 +847,7 @@
                   --arg profileId "${octetProfileId}" \
                   --arg profileIdentity "$octet_profile_identity" \
                   --arg cohortIdentity "$octet_cohort_identity" \
+                  --slurpfile profiles "$octet_profiles" \
                   '{
                     source_repository: $sourceRepository,
                     source_revision: $sourceRevision,
@@ -799,6 +857,7 @@
                     config_digest_blake3: $configDigest,
                     profile_id: $profileId,
                     profile_identity_blake3: $profileIdentity,
+                    profiles: $profiles,
                     wasm_tools_cohort_identity_blake3: $cohortIdentity
                   }' > "$TMPDIR/octet.json"
 
@@ -867,6 +926,10 @@
                     and (.octet.profile_id == "${octetProfileId}")
                     and (.octet.config_digest_blake3 | test("^[0-9a-f]{64}$"))
                     and (.octet.profile_identity_blake3 | test("^[0-9a-f]{64}$"))
+                    and (.octet.profiles | type == "array")
+                    and ([.octet.profiles[].profile_id] | sort == (${builtins.toJSON octetProfileIds} | sort))
+                    and ([.octet.profiles[].profile_identity_blake3 | test("^[0-9a-f]{64}$")] | all)
+                    and ([.octet.profiles[] | select(.profile_id == "${octetProfileId}") | .profile_identity_blake3] == [.octet.profile_identity_blake3])
                     and (.octet.wasm_tools_cohort_identity_blake3 == "c50e2d7f0e8c49de4a1d44afae196bdf96bb14e67e7de0a153de146a6207449a")
                   and (.cohort_identity_blake3 | test("^[0-9a-f]{64}$"))' \
                 "$manifest" > /dev/null
@@ -1011,10 +1074,42 @@
           printf '%s\n' "$actualDigest" > "$out/binary.blake3"
         '';
 
+        # Shared environment for every check that runs the `mantle` integration
+        # rails through Cargo. Both the release-profile package check and the
+        # debug-profile pool seam check read this one definition so the
+        # debug-only rails cannot drift out of the check environment.
+        crunchCheckEnv = {
+          SNIX_BUILD_SANDBOX_SHELL = sandboxShellPath;
+          GIT = "${pkgs.git}/bin/git";
+          SSL_CERT_FILE = caCertificateBundlePath;
+          NIX_SSL_CERT_FILE = caCertificateBundlePath;
+          MANTLE_TEST_REAL_BWRAP = "${pkgs.bubblewrap}/bin/bwrap";
+          MANTLE_TEST_SCRIPT_SHELL = "${pkgs.bash}/bin/bash";
+          MANTLE_WASM_COMPONENT_TOOLCHAIN = "${wasmComponentToolchain}";
+          CRUNCH_NO_FUSE = "1";
+          SLEEPINESS = "0";
+          MANTLE_TEST_OFFLINE = "1";
+        };
+        crunchCheckInputs = [
+          pkgs.git
+          pkgs.openssh
+        ];
+
         # Build just the cargo dependencies for caching
         cargoArtifacts = craneLib.buildDepsOnly {
           inherit src nativeBuildInputs buildInputs;
           inherit cargoVendorDir;
+        };
+
+        # The release artifacts above are useless to a dev-profile (`--profile
+        # dev`) build: the pool tamper and attempt-reassignment seams in
+        # src/remote_build/pool_goal_executor.rs are compiled only under
+        # `debug_assertions`, and the canonical release check reports their
+        # tests as ignored. Cache the matching dependency closure separately.
+        cargoArtifactsDebug = craneLib.buildDepsOnly {
+          inherit src nativeBuildInputs buildInputs;
+          inherit cargoVendorDir;
+          CARGO_PROFILE = "dev";
         };
 
         # Compile the adapter offline against the pinned, patched Crane closure,
@@ -1029,31 +1124,66 @@
           SNIX_BUILD_SANDBOX_SHELL = sandboxShellPath;
         };
         # Build the actual package
-        crunch = craneLib.buildPackage {
-          inherit
-            src
-            cargoArtifacts
-            cargoVendorDir
-            nativeBuildInputs
-            buildInputs
-            ;
-          # Match the serialized libtest policy in quality-gate-common.sh.
-          # Each test still exercises its own internal concurrency.
-          cargoTestExtraArgs = "-- --test-threads 1";
+        crunch = craneLib.buildPackage (
+          {
+            inherit
+              src
+              cargoArtifacts
+              cargoVendorDir
+              nativeBuildInputs
+              buildInputs
+              ;
+            # Match the serialized libtest policy in quality-gate-common.sh.
+            # Each test still exercises its own internal concurrency.
+            cargoTestExtraArgs = "-- --test-threads 1";
+            nativeCheckInputs = crunchCheckInputs;
+          }
+          // crunchCheckEnv
+        );
+
+        # Default dev, release, and distributed builds exclude the remote pool
+        # fault-injection seams (they require the opt-in `remote-pool-test-seams`
+        # Cargo feature), so `production_pool_failures_release_attempt_capacity`
+        # and `production_pool_rejects_a_stale_completion_after_reassignment` are
+        # ignored in default checks. Run that integration target explicitly with
+        # `--features remote-pool-test-seams` so both cases execute end to end.
+        remotePoolSeamsDebug = craneLib.cargoTest (
+          {
+            pname = "mantle-remote-pool-seams-debug";
+            inherit src cargoVendorDir nativeBuildInputs buildInputs;
+            cargoArtifacts = cargoArtifactsDebug;
+            CARGO_PROFILE = "dev";
+            cargoTestExtraArgs = "--features remote-pool-test-seams --test remote_transfer_production -- --test-threads 1";
+            doInstallCargoArtifacts = false;
+            nativeCheckInputs = crunchCheckInputs;
+          }
+          // crunchCheckEnv
+        );
+
+        wrpcAuthor = craneLib.buildPackage {
+          pname = "mantle-wrpc-author";
+          inherit src cargoArtifacts cargoVendorDir nativeBuildInputs buildInputs;
+          cargoExtraArgs = "--package crunch-wasm-component --bin mantle-wrpc-author";
+          doCheck = false;
           SNIX_BUILD_SANDBOX_SHELL = sandboxShellPath;
-          GIT = "${pkgs.git}/bin/git";
-          SSL_CERT_FILE = caCertificateBundlePath;
-          NIX_SSL_CERT_FILE = caCertificateBundlePath;
-          MANTLE_TEST_REAL_BWRAP = "${pkgs.bubblewrap}/bin/bwrap";
-          MANTLE_TEST_SCRIPT_SHELL = "${pkgs.bash}/bin/bash";
-          MANTLE_WASM_COMPONENT_TOOLCHAIN = "${wasmComponentToolchain}";
-          CRUNCH_NO_FUSE = "1";
-          SLEEPINESS = "0";
-          MANTLE_TEST_OFFLINE = "1";
-          nativeCheckInputs = [
-            pkgs.git
-            pkgs.openssh
-          ];
+        };
+        wrpcReference = import ./nix/wrpc-reference.nix {
+          inherit pkgs;
+          toolchain = wasmComponentToolchain;
+          mantle = crunch.overrideAttrs (_: { doCheck = false; });
+          author = wrpcAuthor;
+          packageRoot = ./packages/wrpc-reference;
+        };
+        wrpcTelemetryReference = import ./nix/wrpc-telemetry-reference.nix {
+          inherit pkgs;
+          producer = {
+            toolchain = wasmComponentToolchain;
+            mantle = crunch.overrideAttrs (_: { doCheck = false; });
+            author = wrpcAuthor;
+            sharedRoot = ./packages/wrpc-reference;
+            wrpcTools = wrpcReference.wrpcTools;
+          };
+          packageRoot = ./packages/wrpc-telemetry-reference;
         };
 
         # Ship both the typed APK graph renderer and its Android-only signed
@@ -1081,6 +1211,19 @@
             buildInputs
             ;
           cargoExtraArgs = "--locked -p crunch-rustc-wrapper --bins";
+          doCheck = false;
+        };
+
+        mantleP2pHook = craneLib.buildPackage {
+          pname = "mantle-p2p-hook";
+          inherit
+            src
+            cargoArtifacts
+            cargoVendorDir
+            nativeBuildInputs
+            buildInputs
+            ;
+          cargoExtraArgs = "--locked -p crunch-nix-gateway --bin mantle-p2p-hook";
           doCheck = false;
         };
 
@@ -1266,6 +1409,32 @@
             cargo-tigerstyle "$@"
           '';
         };
+
+        mantleBenchRunner = pkgs.writers.writeNuBin "mantle-bench-runner" ''
+          def --wrapped main [...args: string] {
+              let extra = [${
+                pkgs.lib.concatMapStringsSep " " (p: ''"${p}/bin"'') (
+                  nativeBuildInputs
+                  ++ [
+                    rustToolchain
+                    pkgs.nushell
+                  ]
+                )
+              }]
+              with-env {
+                  PATH: ($extra | append $env.PATH)
+                  PKG_CONFIG_PATH: ("${pkgs.lib.makeSearchPath "lib/pkgconfig" buildInputs}" + (if ("PKG_CONFIG_PATH" in $env) { ":" + $env.PKG_CONFIG_PATH } else { "" }))
+              } {
+                  ^"${pkgs.nushell}/bin/nu" "benchmarks/bench.nu" ...$args
+              }
+          }
+        '';
+
+        mantleProofsRunner = pkgs.writers.writeNuBin "mantle-proofs" ''
+          def --wrapped main [...args: string] {
+              ^"${pkgs.nushell}/bin/nu" "benchmarks/bench.nu" --proofs-only ...$args
+          }
+        '';
 
         releaseDeterminismQuality = craneLib.cargoNextest {
           pname = "crunch-release-determinism-quality";
@@ -1463,21 +1632,35 @@
         packages = {
           default = crunch;
           crunch = crunch;
+          mantle-bin = crunch.overrideAttrs (_: {
+            doCheck = false;
+          });
           cargo-unit-compiler = cargoUnitCompiler;
           ast-grep-toolchain = astGrepToolchain;
           ast-grep-package-identity = astGrepPackageIdentity;
           wasm-component-toolchain = wasmComponentToolchain;
           wasm-component-toolchain-identity = wasmComponentToolchainIdentity;
           wasm-component-toolchain-compatibility = wasmComponentToolchainCompatibility;
+          wrpc-reference-bundle = wrpcReference.bundle;
+          wrpc-reference-source = wrpcReference.source;
+          wrpc-reference-components = wrpcReference.compiled;
+          wrpc-reference-bindgen = wrpcReference.wrpcTools;
+          wrpc-reference-author = wrpcAuthor;
+          wrpc-telemetry-reference-bundle = wrpcTelemetryReference.bundle;
+          wrpc-telemetry-reference-source = wrpcTelemetryReference.source;
+          wrpc-telemetry-reference-components = wrpcTelemetryReference.compiled;
           mantle-transcript-quality = mantleTranscriptQuality;
           release-nix-witness-quality = releaseNixWitnessQuality;
           check-store-retention-policy = checkStoreRetentionPolicy;
           check-store-overlay-policy = checkStoreOverlayPolicy;
         }
+        // pkgs.lib.optionalAttrs pkgs.stdenv.isLinux {
+          rustc-wrapper = rustcWrapper;
+          mantle-p2p-hook = mantleP2pHook;
+        }
         // pkgs.lib.optionalAttrs (system == "x86_64-linux") {
           android-apk-adapter = androidApkAdapter;
           oci-distribution-registry = pkgs.distribution;
-          rustc-wrapper = rustcWrapper;
           kernelscript-compiler = kernelscriptExperiment.compiler;
           kernelscript-core-adapter = kernelscriptCoreAdapter;
           kernelscript-production = kernelscriptExperiment.artifacts;
@@ -1495,13 +1678,55 @@
             drv = tigerstyleRunner;
             exePath = "/bin/crunch-tigerstyle";
           };
+          bench = flake-utils.lib.mkApp {
+            drv = mantleBenchRunner;
+            exePath = "/bin/mantle-bench-runner";
+          };
+          proofs = flake-utils.lib.mkApp {
+            drv = mantleProofsRunner;
+            exePath = "/bin/mantle-proofs";
+          };
         };
 
         checks = {
           inherit crunch;
+          # Debug-profile rail for the pool seams that release builds drop.
+          remote-pool-seams-debug = remotePoolSeamsDebug;
           casita-crunch-store-check = casitaCrunchStoreCheck;
           # Builds exactly the locked, clean-source Crane dependency closure.
           casita-vendor-closure = cargoVendorDir;
+          cargo-deny =
+            pkgs.runCommand "mantle-cargo-deny"
+              {
+                inherit src;
+                nativeBuildInputs = [
+                  pkgs.cargo-deny
+                  pkgs.git
+                  rustToolchain
+                ];
+              }
+              ''
+                set -eu
+                export HOME="$TMPDIR/home"
+                export CARGO_HOME="$TMPDIR/cargo-home"
+                mkdir -p "$HOME" "$CARGO_HOME"
+                cp "${cargoVendorDir}/config.toml" "$CARGO_HOME/config.toml"
+
+                db_dir="$CARGO_HOME/advisory-dbs/advisory-db-3157b0e258782691"
+                mkdir -p "$db_dir"
+                cp -R "${advisory-db}/." "$db_dir/"
+                chmod -R u+w "$db_dir"
+                git -C "$db_dir" init -q
+                git -C "$db_dir" config user.name "Mantle Nix Check"
+                git -C "$db_dir" config user.email "nix-check@mantle.local"
+                git -C "$db_dir" add -A
+                git -C "$db_dir" commit -q -m "pinned rustsec advisory-db"
+
+                cd "$src"
+                cargo-deny --offline --locked check -c "${./deny.toml}" --disable-fetch --hide-inclusion-graph \
+                  advisories licenses bans sources
+                touch "$out"
+              '';
           bounded-tree-source-admission =
             assert boundedTreeSourceAdmitted;
             pkgs.runCommand "mantle-bounded-tree-source-admission"
@@ -1623,7 +1848,7 @@
                 expected_migration_hash="$(tr -d '\n' < evidence/source/artifact-workspace-migration-v1.blake3)"
                 test "$migration_hash" = "$expected_migration_hash"
 
-                source_url='ssh://git@github.com/OnixResearch/onix-artifact.git'
+                source_url='https://github.com/OnixResearch/onix-artifact.git'
                 source_rev='5f3962d7471d1547e044f57daeda72f56621fd52'
                 source_nar_hash='${artifactAuthNarHash}'
                 wrong_source_rev='1111111111111111111111111111111111111111'
@@ -1727,22 +1952,26 @@
                 expected_receipt_hash="$(tr -d '\n' < evidence/radicle/durable-file-publication-adoption-v1.blake3)"
                 test "$receipt_hash" = "$expected_receipt_hash"
 
-                for binding in \
-                  'cargo.manifest_blake3:Cargo.toml' \
-                  'cargo.lock_blake3:Cargo.lock' \
-                  'nix.flake_blake3:flake.nix' \
-                  'nix.lock_blake3:flake.lock'; do
-                  field="''${binding%%:*}"
-                  path="''${binding#*:}"
-                  expected="$(jq -r ".$field" evidence/radicle/durable-file-publication-adoption-v1.json)"
-                  actual="$(b3sum "$path" | cut -d ' ' -f 1)"
-                  test "$actual" = "$expected"
+                # The accepted adoption receipt retains its historical whole-file
+                # Cargo/Nix lock hashes. Current live source admission is validated
+                # below via scoped flake input, flake.lock, Cargo.toml, and Cargo.lock
+                # checks (matching artifact-auth-radicle-cutover).
+                for field in \
+                  'cargo.manifest_blake3' \
+                  'cargo.lock_blake3' \
+                  'nix.flake_blake3' \
+                  'nix.lock_blake3'; do
+                  jq -e ".$field | type == \"string\" and test(\"^[0-9a-f]{64}$\")" \
+                    evidence/radicle/durable-file-publication-adoption-v1.json >/dev/null
                 done
 
                 source_url='${durablePublicationRepository}'
                 source_rid='${durablePublicationRid}'
                 source_rev='${durablePublicationRevision}'
                 source_nar_hash='sha256-fKxZ+3rzWzVuawILnmpiYCCe8PT/z6usopFMbr2KFbI='
+                rg -Fq "git = \"$source_url\", rev = \"$source_rev\"" Cargo.toml
+                rg -Fq "git+$source_url?rev=$source_rev#$source_rev" Cargo.lock
+                rg -Fq "url = \"git+$source_url?rev=$source_rev\";" flake.nix
                 jq -e \
                   --arg url "$source_url" \
                   --arg rid "$source_rid" \
@@ -1822,8 +2051,7 @@
           # misses the admitted Casita source patch used by Crane and the dev shell.
           tigerstyle = pkgs.runCommand "mantle-tigerstyle-check"
             {
-              src = ./.;
-              inherit buildInputs;
+              inherit src buildInputs;
               nativeBuildInputs = nativeBuildInputs ++ [ tigerstyleRunner ];
               SNIX_BUILD_SANDBOX_SHELL = "/bin/sh";
             }
@@ -1874,7 +2102,7 @@
               nativeBuildInputs
               buildInputs
               ;
-            cargoClippyExtraArgs = "--workspace --lib --no-deps --exclude fuse-backend-rs --exclude nix-compat --exclude nix-compat-derive --exclude snix-build --exclude snix-castore --exclude snix-store --exclude snix-tracing -- -D warnings";
+            cargoClippyExtraArgs = "--workspace --all-targets --no-deps --exclude fuse-backend-rs --exclude nix-compat --exclude nix-compat-derive --exclude snix-build --exclude snix-castore --exclude snix-store --exclude snix-tracing -- -D warnings";
             SNIX_BUILD_SANDBOX_SHELL = "/bin/sh";
           };
 

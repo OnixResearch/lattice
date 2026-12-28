@@ -102,7 +102,7 @@ fn build_snapshot(
     outputs: &BTreeMap<String, Vec<u8>>,
 ) -> (ProgressSnapshot, BTreeMap<Id, Vec<u8>>) {
     let run = request.run_id().unwrap();
-    let spec_ref = codec::identity("job-spec.v1", job).unwrap();
+    let spec_ref = codec::identity("job-spec.v2", job).unwrap();
     let ids: BTreeMap<_, _> = outputs
         .iter()
         .map(|(task, bytes)| (task.clone(), render_pilot::content_id(ContentKind::Data, bytes).unwrap()))
@@ -131,19 +131,21 @@ fn build_snapshot(
         let execution = ExecutionRequest {
             fence: fence.clone(),
             policy_ref: request.route.policy_ref,
-            component: task.component,
+            workload: task.workload,
             inputs,
             resources: task.resources,
             fuel: task.fuel,
             timeout_ms: task.timeout_ms,
             max_output_bytes: task.max_output_bytes,
+            max_attempts: task.max_attempts,
         };
-        let request_ref = codec::identity("execution-request.v1", &execution).unwrap();
+        let request_ref = codec::identity("execution-request.v2", &execution).unwrap();
         let output = ids[&task.id];
-        let result = codec::identity("execution-result.v1", &ExecutionResult {
+        let result = codec::identity("execution-result.v2", &ExecutionResult {
             request_ref,
             outcome: ExecutionOutcome::Succeeded { output },
             stopped: true,
+            report: None,
         })
         .unwrap();
         tasks.insert(task.id.clone(), ProgressTask::Accepted {

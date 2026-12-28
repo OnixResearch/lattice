@@ -161,11 +161,7 @@ enum CompilerRoute {
     Predecessor,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct ExpectedOutput {
-    pub artifact_id: &'static str,
-    pub digest_blake3: &'static str,
-}
+pub(crate) type ExpectedOutput = crate::stagex_common::StagexExpectedOutput;
 
 pub(crate) const EXPECTED_OUTPUTS: [ExpectedOutput; OUTPUT_COUNT] = [
     ExpectedOutput {
@@ -230,13 +226,7 @@ pub(crate) const EXPECTED_OUTPUTS: [ExpectedOutput; OUTPUT_COUNT] = [
     },
 ];
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub(crate) struct OutputReport {
-    pub artifact_id: String,
-    pub path: PathBuf,
-    pub bytes_len: u64,
-    pub digest_blake3: String,
-}
+pub(crate) type OutputReport = crate::stagex_common::StagexOutputReport;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub(crate) struct InventoryReport {
@@ -262,40 +252,7 @@ pub(crate) struct InventoryRequest<'a> {
     pub protected_exec_enforced: bool,
 }
 
-#[derive(Debug)]
-pub(crate) enum Error {
-    Materialization(String),
-    Runtime(crate::stagex_mes_lib::MesLibraryPlanError),
-}
-
-impl std::fmt::Display for Error {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Materialization(message) => write!(formatter, "native musl materialization failed: {message}"),
-            Self::Runtime(error) => write!(formatter, "native musl runtime failed: {error}"),
-        }
-    }
-}
-
-impl std::error::Error for Error {}
-
-impl From<crate::stagex_mes_lib::MesLibraryPlanError> for Error {
-    fn from(error: crate::stagex_mes_lib::MesLibraryPlanError) -> Self {
-        Self::Runtime(error)
-    }
-}
-
-impl From<crate::stagex_musl::StagexMuslError> for Error {
-    fn from(error: crate::stagex_musl::StagexMuslError) -> Self {
-        Self::Materialization(error.to_string())
-    }
-}
-
-impl From<crate::stagex_tinycc::TinyccError> for Error {
-    fn from(error: crate::stagex_tinycc::TinyccError) -> Self {
-        Self::Materialization(error.to_string())
-    }
-}
+pub(crate) type Error = crate::stagex_common::StagexRuntimeError;
 
 pub(crate) fn source_artifact_digests() -> [(&'static str, &'static str); 1] {
     [(RECIPE_ARTIFACT_ID, RECIPE_BLAKE3)]
@@ -714,8 +671,9 @@ fn remove_glob_sources(root: &Path) -> Result<(), Error> {
 }
 
 fn should_remove_glob_source(relative: &str) -> bool {
-    let matched = REMOVED_GLOB_PREFIXES.iter().any(|prefix| relative.starts_with(prefix) && relative.ends_with(".c"));
-    let direct_thread = matches!(
+    let is_matched =
+        REMOVED_GLOB_PREFIXES.iter().any(|prefix| relative.starts_with(prefix) && relative.ends_with(".c"));
+    let is_direct_thread = matches!(
         relative,
         "src/thread/pthread_create.c"
             | "src/thread/pthread_join.c"
@@ -725,8 +683,10 @@ fn should_remove_glob_source(relative: &str) -> bool {
             | "src/thread/pthread_setspecific.c"
     );
     assert!(!relative.is_empty());
-    assert!(!direct_thread || relative.ends_with(".c"));
-    matched || direct_thread
+    if is_direct_thread {
+        assert!(relative.ends_with(".c"));
+    }
+    is_matched || is_direct_thread
 }
 
 fn rewrite_native_alltypes(path: &Path) -> Result<(), Error> {
@@ -871,8 +831,16 @@ fn compile_source_closure(
                 Error::Materialization(format!("creating native musl object parent {}: {error}", parent.display()))
             })?;
         }
-        let object_rewrite_count =
-            compile_one(request, root, relative, &object, route, &selfhost, &predecessor, index)?;
+        let object_rewrite_count = compile_one(MuslCompileRequest {
+            request,
+            root,
+            relative,
+            object: &object,
+            route,
+            selfhost: &selfhost,
+            predecessor: &predecessor,
+            index,
+        })?;
         canonical_rewrite_count = canonical_rewrite_count
             .checked_add(object_rewrite_count)
             .ok_or_else(|| Error::Materialization("native musl canonical rewrite count overflow".to_string()))?;
@@ -921,28 +889,39 @@ fn compile_source_closure(
 }
 
 fn compiler_route(relative: &str) -> CompilerRoute {
-    let predecessor_assembly =
+    let is_predecessor_assembly =
         relative.starts_with("src/") && relative.contains("/x86_64/") && relative.ends_with(".s");
-    let predecessor_math = relative.starts_with("src/math/") && relative.ends_with(".c");
-    let predecessor_crt1 = relative == "crt/crt1.c";
-    if predecessor_assembly || predecessor_math || predecessor_crt1 {
+    let is_predecessor_math = relative.starts_with("src/math/") && relative.ends_with(".c");
+    let is_predecessor_crt1 = relative == "crt/crt1.c";
+    if is_predecessor_assembly || is_predecessor_math || is_predecessor_crt1 {
         CompilerRoute::Predecessor
     } else {
         CompilerRoute::SelfHosted
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn compile_one(
-    request: &InventoryRequest<'_>,
-    root: &Path,
-    relative: &str,
-    object: &Path,
+struct MuslCompileRequest<'a> {
+    request: &'a InventoryRequest<'a>,
+    root: &'a Path,
+    relative: &'a str,
+    object: &'a Path,
     route: CompilerRoute,
-    selfhost: &Path,
-    predecessor: &Path,
+    selfhost: &'a Path,
+    predecessor: &'a Path,
     index: usize,
-) -> Result<u32, Error> {
+}
+
+fn compile_one(params: MuslCompileRequest<'_>) -> Result<u32, Error> {
+    let MuslCompileRequest {
+        request,
+        root,
+        relative,
+        object,
+        route,
+        selfhost,
+        predecessor,
+        index,
+    } = params;
     let (compiler, source_argument) = match route {
         CompilerRoute::SelfHosted => (selfhost, relative.to_string()),
         CompilerRoute::Predecessor if relative.ends_with(".s") => {
@@ -1163,7 +1142,13 @@ fn run_smokes(request: &InventoryRequest<'_>, root: &Path, output_root: &Path) -
     crate::stagex_tinycc::set_owner_executable(&binary)?;
     run(request, &binary, &[], &smoke, "native-musl-smoke.stderr.txt")?;
     let diagnostic_compiler = request.predecessor_root.join("bin/tcc-0.9.27-musl-v2");
-    require_expected_compile_failure(request, &diagnostic_compiler, &smoke)?;
+    crate::stagex_common::require_expected_process_failure(
+        &diagnostic_compiler,
+        &["-c", "malformed.c", "-o", "malformed.o"],
+        &smoke,
+        &request.scratch_dir.join("native-musl-malformed.stderr.txt"),
+        "native musl compiler accepted malformed source",
+    )?;
     let validation_receipt = smoke.join("native-musl-validation-receipt.txt");
     crate::stagex_mes_lib::write_create_new(&validation_receipt, VALIDATION_RECEIPT_BYTES)?;
     validate_nonempty_file(&binary, "native musl smoke binary")?;
@@ -1191,33 +1176,6 @@ fn run(
     assert!(executable.is_file());
     assert!(current_dir.is_dir());
     Ok(())
-}
-
-fn require_expected_compile_failure(
-    request: &InventoryRequest<'_>,
-    compiler: &Path,
-    smoke: &Path,
-) -> Result<(), Error> {
-    let args = ["-c", "malformed.c", "-o", "malformed.o"];
-    match crate::stagex_mes_lib::run_bounded_process(
-        compiler,
-        &args,
-        smoke,
-        &BTreeMap::<String, String>::new(),
-        &request.scratch_dir.join("native-musl-malformed.stderr.txt"),
-    ) {
-        Err(crate::stagex_mes_lib::MesLibraryPlanError::ProcessFailure {
-            exit_code: Some(exit_code),
-            stderr,
-            ..
-        }) if exit_code != 0 && !stderr.trim().is_empty() => {
-            assert_ne!(exit_code, 0);
-            assert!(!stderr.trim().is_empty());
-            Ok(())
-        }
-        Ok(()) => Err(Error::Materialization("native musl compiler accepted malformed source".to_string())),
-        Err(error) => Err(Error::Runtime(error)),
-    }
 }
 
 fn collect_outputs(
@@ -1274,21 +1232,15 @@ fn output_identity(path: &Path, tree: bool) -> Result<(u64, String), Error> {
 }
 
 fn validate_expected_outputs(outputs: &[OutputReport]) -> Result<(), Error> {
-    let mut mismatches = Vec::new();
-    for expected in EXPECTED_OUTPUTS {
-        let observed = outputs.iter().find(|output| output.artifact_id == expected.artifact_id).ok_or_else(|| {
-            Error::Materialization(format!("native musl output is missing: {}", expected.artifact_id))
-        })?;
-        if observed.digest_blake3 != expected.digest_blake3 {
-            mismatches.push(format!("{}={}", expected.artifact_id, observed.digest_blake3));
-        }
-    }
-    if !mismatches.is_empty() {
-        return Err(Error::Materialization(format!("native musl output BLAKE3 mismatches: {}", mismatches.join(","))));
-    }
-    assert_eq!(outputs.len(), EXPECTED_OUTPUTS.len());
-    assert!(outputs.iter().all(|output| output.digest_blake3.len() == blake3::OUT_LEN * 2));
-    Ok(())
+    crate::stagex_common::validate_expected_outputs(
+        outputs,
+        &EXPECTED_OUTPUTS,
+        crate::stagex_common::ExpectedOutputsValidationSpec::collect_missing_immediate(
+            "native musl",
+            crate::stagex_common::OutputCountCheck::None,
+            crate::stagex_common::MissingOutputStyle::OutputIsMissingColon,
+        ),
+    )
 }
 
 fn validate_file_digest(path: &Path, expected: &str, label: &str) -> Result<(), Error> {
@@ -1316,7 +1268,7 @@ fn validate_nonempty_file(path: &Path, label: &str) -> Result<(), Error> {
 
 fn bounded_tree_paths(root: &Path) -> Result<Vec<PathBuf>, Error> {
     let mut pending = vec![root.to_path_buf()];
-    let mut paths = Vec::new();
+    let mut paths = Vec::with_capacity(TREE_ENTRY_COUNT_MAX.min(256));
     while let Some(directory) = pending.pop() {
         let mut children = fs::read_dir(&directory)
             .map_err(|error| {

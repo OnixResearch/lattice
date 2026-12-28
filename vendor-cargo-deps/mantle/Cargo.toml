@@ -35,6 +35,13 @@ members = [
   "crates/crunch-remote-core",
   "crates/crunch-remote-app",
   "crates/mantle-causal-trace-core",
+  "crates/mantle-drvcs-core",
+  "crates/mantle-drvcs",
+  "crates/mantle-iroh-mesh",
+  "crates/mantle-bench",
+  "crates/mantle-fast",
+  "crates/mantle-dice",
+  "crates/mantle-platform",
   "crates/crunch-composition-core",
   "crates/crunch-nar",
   "crates/crunch-rust-cache-core",
@@ -49,7 +56,9 @@ members = [
   "crates/mantle-application-contract",
   "crates/mantle-portable-client-core",
   "crates/mantle-build-contract",
+  "crates/mantle-store-contract",
   "crates/crunch-eval",
+  "crates/mantle-nix-eval",
   "crates/crunch-eval-budget-core",
   "crates/crunch-evaluation-stream-core",
   "crates/crunch-glue",
@@ -79,10 +88,13 @@ members = [
   "crates/crunch-wasm-component-core",
   "crates/crunch-wasm-component",
   "crates/mantle-wasm-consumer-verifier",
+  "crates/mantle-client",
   "vendor/nix-compat",
   "vendor/nix-compat-derive",
   "vendor/snix-build",
   "vendor/snix-castore",
+  "vendor/snix-eval",
+  "vendor/snix-eval-builtin-macros",
   "vendor/snix-store",
   "vendor/snix-tracing",
 ]
@@ -91,6 +103,10 @@ members = [
 version = "0.1.0"
 edition = "2024"
 license = "AGPL-3.0-or-later"
+
+[workspace.dependencies]
+mantle-store-contract = { path = "crates/mantle-store-contract" }
+serde = { version = "1.0", default-features = false, features = ["alloc", "derive"] }
 
 [workspace.metadata.octet]
 default_scope = ["-p", "crunch-build"]
@@ -131,6 +147,8 @@ default_scope = [
   "-p", "mantle-rust-plan-app",
   "-p", "mantle-cargo-unit-plan",
   "-p", "mantle-causal-trace-core",
+  "-p", "mantle-drvcs-core",
+  "-p", "mantle-drvcs",
   "-p", "mantle-application-contract",
   "-p", "mantle-portable-client-core",
   "-p", "mantle-build-contract",
@@ -180,13 +198,20 @@ edition.workspace = true
 license.workspace = true
 autoexamples = false
 
+[features]
+default = []
+# Default-off fault-injection seams for remote pool output-NAR tampering and
+# attempt-reassignment integration tests. Excluded from default, release, and
+# distributed builds.
+remote-pool-test-seams = []
+
 [[bin]]
 name = "mantle"
 path = "src/main.rs"
 
 [[bin]]
 name = "crunch"
-path = "src/main.rs"
+path = "src/bin/crunch.rs"
 
 [[bin]]
 name = "generate-operator-command-contract"
@@ -196,9 +221,25 @@ path = "tools/generate_operator_command_contract.rs"
 name = "generate-portable-platform-profiles"
 path = "tools/generate_portable_platform_profiles.rs"
 
+[[bin]]
+name = "adopt-source-built-stagex"
+path = "tools/adopt_source_built_stagex.rs"
+test = false
+bench = false
+
+[[bin]]
+name = "check-native-row-receipts"
+path = "tools/check_native_row_receipts.rs"
+test = false
+bench = false
+
 [[example]]
 name = "benchmark_compare"
 path = "examples/benchmark_compare.rs"
+
+[[bin]]
+name = "mantle-protected-build-runner"
+path = "src/bin/mantle-protected-build-runner.rs"
 
 [[example]]
 name = "picolibc_compare"
@@ -255,6 +296,9 @@ path = "examples/projects/shared-action-result-roundtrip/publish.rs"
 [dependencies]
 crunch-nar = { path = "crates/crunch-nar" }
 mantle-build-contract = { path = "crates/mantle-build-contract" }
+mantle-iroh-mesh = { path = "crates/mantle-iroh-mesh" }
+mantle-dice = { path = "crates/mantle-dice" }
+mantle-platform = { path = "crates/mantle-platform" }
 mantle-application-contract = { path = "crates/mantle-application-contract" }
 mantle-rust-plan-core = { path = "crates/mantle-rust-plan-core" }
 mantle-rust-plan-app = { path = "crates/mantle-rust-plan-app" }
@@ -291,16 +335,17 @@ crunch-shell = { path = "crates/crunch-shell" }
 crunch-bootstrap-core = { path = "crates/crunch-bootstrap-core" }
 crunch-release-core = { path = "crates/crunch-release-core" }
 crunch-source-core = { path = "crates/crunch-source-core" }
-artifact-auth-core = { git = "ssh://git@github.com/OnixResearch/onix-artifact.git", rev = "5f3962d7471d1547e044f57daeda72f56621fd52", default-features = false }
-artifact-auth-ed25519 = { git = "ssh://git@github.com/OnixResearch/onix-artifact.git", rev = "5f3962d7471d1547e044f57daeda72f56621fd52", default-features = false }
-basalt = { git = "ssh://git@github.com/OnixResearch/basalt.git", rev = "4c5c9e919b4573a7865559db2dc98a99c0c58144", default-features = false, features = ["durable-authority"] }
-valence-core = { git = "ssh://git@github.com/OnixResearch/valence.git", rev = "15e72b5a330b08139ac7c809ac31e7e87f825b22" }
-bounded-tree-core = { git = "https://seed.radicle.garden/zqhtZvsteJhxCJE96dMAZSZ9y1PX.git", rev = "cc9e0fb611e75bb2d7f662435d1918653c93ce07" }
-bounded-tree-cap = { git = "https://seed.radicle.garden/zqhtZvsteJhxCJE96dMAZSZ9y1PX.git", rev = "cc9e0fb611e75bb2d7f662435d1918653c93ce07" }
+artifact-auth-core = { git = "https://github.com/OnixResearch/onix-artifact.git", rev = "5f3962d7471d1547e044f57daeda72f56621fd52", default-features = false }
+artifact-auth-ed25519 = { git = "https://github.com/OnixResearch/onix-artifact.git", rev = "5f3962d7471d1547e044f57daeda72f56621fd52", default-features = false }
+basalt = { git = "https://github.com/OnixResearch/basalt.git", rev = "187c1626e04d537e93447d7c4f3ac4b394af7d7e", default-features = false, features = ["durable-authority"] }
+valence-core = { git = "https://github.com/OnixResearch/valence.git", rev = "15e72b5a330b08139ac7c809ac31e7e87f825b22" }
+bounded-tree-core = { git = "https://seed.radicle.garden/zqhtZvsteJhxCJE96dMAZSZ9y1PX.git", rev = "4d5e4edd56d33427f3530a65e55c4fa62a73c354" }
+bounded-tree-cap = { git = "https://seed.radicle.garden/zqhtZvsteJhxCJE96dMAZSZ9y1PX.git", rev = "4d5e4edd56d33427f3530a65e55c4fa62a73c354" }
 durable-file-publication = { git = "https://git.onix.computer/z3tAR4For7qw8ZirkJzoDw1VNDDLM.git", rev = "951c27f59003cea9bfdb40ed4d89653d50fada1f" }
 crunch-delta = { path = "crates/crunch-delta" }
 nix-compat = { path = "vendor/nix-compat" }
 nix-derivation = "=0.1.0"
+mantle-nix-eval = { path = "crates/mantle-nix-eval" }
 snix-build = { path = "vendor/snix-build" }
 snix-castore = { path = "vendor/snix-castore" }
 snix-store = { path = "vendor/snix-store" }
@@ -317,7 +362,8 @@ ed25519-dalek = "2.1.1"
 tempfile = "3"
 bstr = "=1.12.1"
 base64 = "0.22"
-blake3 = "=1.8.5"
+blake3 = { version = "=1.8.5", features = ["rayon", "mmap"] }
+rayon = "1.11"
 rand = "0.8"
 digest = "=0.10.7"
 secretspec = { version = "=0.17.0", default-features = false, features = ["sops"] }
@@ -327,6 +373,8 @@ sha2 = "0.10.8"
 ureq = { version = "3.0", default-features = false, features = ["rustls"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
+async-trait = "0.1"
+tonic = "0.14"
 postcard = { version = "1", default-features = false, features = ["use-std"] }
 toml = "0.8.19"
 libc = "0.2"
@@ -335,9 +383,23 @@ url = "2"
 tar = "0.4"
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 chapter-tgz = "=0.1.0"
+xz2 = "0.1"
+zstd = "0.13"
+syn = { version = "2.0.117", features = ["full"] }
+quote = "1.0.45"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+fuse-backend-rs = { path = "vendor/fuse-backend-rs" }
 
 [patch.crates-io]
 fuse-backend-rs = { path = "vendor/fuse-backend-rs" }
+
+# The pinned valence revision still names onix-artifact over SSH. Redirect that
+# transitive source to the identical HTTPS revision so a clean runner never
+# needs an SSH agent, key, or Git URL rewrite.
+[patch."ssh://git@github.com/OnixResearch/onix-artifact.git"]
+artifact-auth-core = { git = "https://github.com/OnixResearch/onix-artifact.git", rev = "5f3962d7471d1547e044f57daeda72f56621fd52" }
+artifact-auth-ed25519 = { git = "https://github.com/OnixResearch/onix-artifact.git", rev = "5f3962d7471d1547e044f57daeda72f56621fd52" }
 
 [dev-dependencies]
 casita = { git = "https://github.com/cachix/casita", rev = "90404fcb1cfb3d83f2233715448dfefe913f5fd1", default-features = false, features = ["native", "experimental"] }
@@ -347,6 +409,7 @@ crunch-gc-core = { path = "crates/crunch-gc-core" }
 crunch-hardware-simulation = { path = "crates/crunch-hardware-simulation" }
 crunch-kernelscript-core = { path = "crates/crunch-kernelscript-core" }
 crunch-wasm-component-core = { path = "crates/crunch-wasm-component-core" }
+mantle-wasm-consumer-verifier = { path = "crates/mantle-wasm-consumer-verifier" }
 crunch-store = { path = "crates/crunch-store", features = ["test-support"] }
 transactional-reconciliation-core = { git = "https://seed.radicle.garden/z4Tky6zvC8w4Y6c4YBzNxVbq5n752.git", rev = "606489b5f40298181214bb76bc3457b607f225d9" }
 pretty_assertions = "1.0"
@@ -358,3 +421,4 @@ serde_json = "1.0"
 futures = "0.3"
 sha2 = "0.10.8"
 tar = "0.4"
+zstd = "0.13"

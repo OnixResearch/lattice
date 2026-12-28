@@ -1,8 +1,3 @@
-// HARDENING-BACKLOG 2026-09-09: pre-existing tigerstyle findings in this file are
-// recorded in the store-capability-migration change evidence and scheduled for the
-// standalone hardening pass. Scoped to the lint categories present at recording time.
-#![allow(tigerstyle::assertion_density, tigerstyle::unbounded_collection_growth)]
-
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::path::Path;
@@ -334,10 +329,124 @@ impl TransferObjectStore<'_> {
     }
 }
 
+/// Owned transfer-object authority for an executor that must outlive a single
+/// borrowed store handle. It exposes the same bounded surface as
+/// `TransferObjectStore` and holds no raw pathinfo or signing authority.
+#[derive(Clone)]
+pub struct OwnedTransferObjectStore {
+    blob_service: Arc<dyn BlobService>,
+    directory_service: Arc<dyn DirectoryService>,
+    store_dir: String,
+    output_dir: String,
+}
+
+impl OwnedTransferObjectStore {
+    /// Configured logical store prefix.
+    pub fn store_dir(&self) -> &str {
+        &self.store_dir
+    }
+
+    /// Configured physical output directory.
+    pub fn output_dir_str(&self) -> &str {
+        &self.output_dir
+    }
+
+    /// Render a castore node as a NAR stream.
+    pub async fn render_nar<W: tokio::io::AsyncWrite + Unpin + Send>(
+        &self,
+        node: &Node,
+        dest: &mut W,
+    ) -> Result<(), Error> {
+        snix_store::nar::write_nar(dest, node, self.blob_service.clone(), self.directory_service.clone())
+            .await
+            .map_err(|err| Error::Export(format!("rendering NAR: {err}")))
+    }
+
+    /// Open a stored castore blob for reading.
+    pub async fn open_blob(&self, digest: &snix_castore::B3Digest) -> Result<Option<TransferBlobReader>, Error> {
+        let reader = self
+            .blob_service
+            .open_read(digest)
+            .await
+            .map_err(|err| Error::Export(format!("opening castore blob: {err}")))?;
+        Ok(reader.map(|inner| TransferBlobReader { inner }))
+    }
+
+    /// Read the canonical postcard-encoded directory payload for a digest.
+    pub async fn read_directory_canonical_bytes(&self, digest: &snix_castore::B3Digest) -> Result<Vec<u8>, Error> {
+        let digest_hex = data_encoding::HEXLOWER.encode(digest.as_ref());
+        let directory = self
+            .directory_service
+            .get(digest)
+            .await
+            .map_err(|err| Error::Export(format!("reading castore directory {digest_hex}: {err}")))?
+            .ok_or_else(|| Error::Export(format!("castore directory missing: {digest_hex}")))?;
+        let bytes = postcard::to_stdvec(&snix_castore::proto::Directory::from(directory))
+            .map_err(|err| Error::Export(format!("serializing castore directory: {err}")))?;
+        assert_eq!(blake3::hash(&bytes).to_hex().as_str(), digest_hex, "directory bytes must hash to the digest");
+        Ok(bytes)
+    }
+
+    /// Ingest a host filesystem path into the castore and return its node.
+    pub async fn ingest_host_path(&self, path: &Path) -> Result<Node, Error> {
+        snix_castore::import::fs::ingest_path::<_, _, _, &[u8]>(
+            self.blob_service.clone(),
+            self.directory_service.clone(),
+            path,
+            None,
+        )
+        .await
+        .map_err(|err| Error::Export(format!("ingesting host path {}: {err}", path.display())))
+    }
+
+    /// Ingest a NAR stream into the castore.
+    pub async fn ingest_nar<R: tokio::io::AsyncRead + Unpin + Send>(
+        &self,
+        reader: &mut R,
+        expected_ca_hash: &Option<CAHash>,
+    ) -> Result<(Node, [u8; NAR_SHA256_BYTES], u64), Error> {
+        snix_store::nar::ingest_nar_and_hash(
+            self.blob_service.clone(),
+            self.directory_service.clone(),
+            reader,
+            expected_ca_hash,
+        )
+        .await
+        .map_err(|err| Error::Export(format!("ingesting NAR: {err}")))
+    }
+
+    /// Export a castore node to its physical output location.
+    pub async fn export_node_to_output(&self, node: &Node, logical_path: &str) -> Result<(), Error> {
+        let relative = logical_path.strip_prefix(&self.store_dir).unwrap_or_else(|| {
+            assert!(logical_path.starts_with('/'), "export logical path must be absolute under the store prefix");
+            logical_path
+        });
+        let host_path = Path::new(&self.output_dir).join(relative.trim_start_matches('/'));
+        assert!(!host_path.is_symlink(), "export target must not be an existing symlink: {host_path:?}");
+        if host_path.exists() {
+            return Ok(());
+        }
+        let dest = host_path.to_string_lossy().into_owned();
+        export_castore_to_disk(node, &dest, &self.blob_service, &self.directory_service)
+            .await
+            .map_err(|err| Error::Export(format!("exporting output {logical_path}: {err}")))
+    }
+}
+
 impl StoreHandle {
     /// Borrow the transfer-object read authority.
     pub fn transfer_objects(&self) -> TransferObjectStore<'_> {
         TransferObjectStore { handle: self }
+    }
+
+    /// Clone an owned transfer-object authority for a long-lived executor.
+    pub fn owned_transfer_objects(&self) -> OwnedTransferObjectStore {
+        OwnedTransferObjectStore {
+            blob_service: self.blob_service(),
+            directory_service: self.directory_service(),
+            store_dir: self.store_dir().to_owned(),
+            output_dir: self.output_dir_str().to_owned(),
+        }
     }
 }
 
@@ -476,6 +585,11 @@ impl BuildStore {
 
     pub fn set_root_registration(&mut self, registration: Option<RootRegistration>) {
         self.handle.set_root_registration(registration);
+    }
+
+    /// Set the effective caller/destination trust used at remote admission.
+    pub fn set_remote_admission_trust(&mut self, keys: Vec<nix_compat::narinfo::VerifyingKey>, trust_unsigned: bool) {
+        self.handle.set_remote_admission_trust(keys, trust_unsigned);
     }
 
     pub async fn read_file_node(&self, node: &Node, max_bytes: u64) -> Result<Vec<u8>, Error> {
@@ -1215,10 +1329,12 @@ impl StoreAdmin<'_> {
     }
 }
 
-/// Local execution-only mounts. These never enter a serialized build request.
-pub struct LocalRuntimeSockets {
-    pub compile_cache: Option<PathBuf>,
-    pub rust_waits: Option<PathBuf>,
+/// Local execution-only bindings. These never enter a serialized build request.
+pub struct LocalBuildRuntime {
+    pub compile_cache_socket: Option<PathBuf>,
+    pub rust_wait_socket: Option<PathBuf>,
+    pub command_factory: Option<Arc<dyn snix_build::bwrap::BwrapCommandFactory>>,
+    pub max_concurrent_builds: Option<u32>,
 }
 
 impl BuildServiceStore {
@@ -1248,36 +1364,50 @@ impl BuildServiceStore {
         }
     }
 
-    /// Local execution-only socket mapping. Does not expose store services or
-    /// turn runtime policy into a derivation/store identity input.
-    pub fn bubblewrap_build_service_with_compile_socket(
+    /// Construct a local Bubblewrap sandbox sized from the resolved job policy
+    /// under the declared file-descriptor safety budget.
+    pub fn bubblewrap_build_service_with_concurrency(
         &self,
         work_directory: PathBuf,
-        host_socket: PathBuf,
+        failure_workspace_root: Option<PathBuf>,
+        max_concurrent_builds: u32,
     ) -> std::io::Result<impl snix_build::buildservice::BuildService + use<>> {
-        snix_build::buildservice::BubblewrapBuildService::new(
+        assert!(!work_directory.as_os_str().is_empty(), "work directory must not be empty");
+        assert!(max_concurrent_builds >= 1, "sandbox concurrency must be at least 1");
+        let service = snix_build::buildservice::BubblewrapBuildService::new(
             work_directory,
             self.blob_service.clone(),
             self.directory_service.clone(),
         )
-        .with_compile_socket(host_socket)
+        .with_max_concurrent_builds(max_concurrent_builds)?;
+        Ok(match failure_workspace_root {
+            Some(root) => service.with_failure_workspace_root(root),
+            None => service,
+        })
     }
 
-    pub fn bubblewrap_build_service_with_runtime_sockets(
+    /// Local runtime mappings and supervision, outside derivation/store identity.
+    pub fn bubblewrap_build_service_with_runtime(
         &self,
         work_directory: PathBuf,
-        sockets: LocalRuntimeSockets,
+        runtime: LocalBuildRuntime,
     ) -> std::io::Result<impl snix_build::buildservice::BuildService + use<>> {
         let mut service = snix_build::buildservice::BubblewrapBuildService::new(
             work_directory,
             self.blob_service.clone(),
             self.directory_service.clone(),
         );
-        if let Some(socket) = sockets.compile_cache {
+        if let Some(max_concurrent) = runtime.max_concurrent_builds {
+            service = service.with_max_concurrent_builds(max_concurrent)?;
+        }
+        if let Some(socket) = runtime.compile_cache_socket {
             service = service.with_compile_socket(socket)?;
         }
-        if let Some(socket) = sockets.rust_waits {
+        if let Some(socket) = runtime.rust_wait_socket {
             service = service.with_rust_wait_socket(socket)?;
+        }
+        if let Some(factory) = runtime.command_factory {
+            service = service.with_command_factory(factory);
         }
         Ok(service)
     }
@@ -1325,6 +1455,15 @@ mod tests {
                     pending.push(path);
                 } else {
                     assert!(metadata.is_file(), "unexpected store state member: {}", path.display());
+                    // Ignore Casita's ephemeral reader-lease heartbeat sidecar whose background
+                    // counter/timestamp ticks independently of durable store mutations.
+                    if path
+                        .file_name()
+                        .and_then(|name| name.to_str())
+                        .is_some_and(|name| name.ends_with(".online-pins.readers"))
+                    {
+                        continue;
+                    }
                     snapshot.insert(relative, Some(std::fs::read(path).unwrap()));
                 }
             }
@@ -1629,5 +1768,36 @@ mod tests {
                 build_ca_path_with_store_dir(&names[0], &first_ca, Vec::<&str>::new(), false, STORE_PREFIX).unwrap();
             assert!(parts.slice_admission.pathinfo_service.get(*first_excess_path.digest()).await.unwrap().is_none());
         }
+    }
+
+    #[tokio::test]
+    async fn owned_transfer_objects_outlive_the_borrowed_handle() {
+        const STORE_PREFIX: &str = "/nix/store";
+        let root = tempfile::tempdir().unwrap();
+        let state = root.path().join("state");
+        let output = root.path().join("store");
+        std::fs::create_dir_all(&state).unwrap();
+        std::fs::create_dir_all(&output).unwrap();
+        let handle = StoreHandle::open(crate::StoreConfig::new(
+            StoreBackend::Snix,
+            state,
+            output.clone(),
+            STORE_PREFIX.to_string(),
+        ))
+        .await
+        .unwrap();
+        let owned = handle.owned_transfer_objects();
+        drop(handle);
+
+        let source = root.path().join("payload.txt");
+        std::fs::write(&source, b"owned transfer payload").unwrap();
+        let node = owned.ingest_host_path(&source).await.unwrap();
+        let mut nar = Vec::new();
+        owned.render_nar(&node, &mut nar).await.unwrap();
+        assert!(!nar.is_empty());
+
+        let logical = format!("{STORE_PREFIX}/owned-transfer-output");
+        owned.export_node_to_output(&node, &logical).await.unwrap();
+        assert_eq!(std::fs::read(output.join("owned-transfer-output")).unwrap(), b"owned transfer payload");
     }
 }

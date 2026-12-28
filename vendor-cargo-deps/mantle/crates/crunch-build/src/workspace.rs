@@ -11,6 +11,7 @@ use std::collections::BTreeSet;
 use std::path::Component;
 use std::path::Path;
 
+use crunch_remote_core::is_canonical_blake3_hex as is_blake3_hex;
 use serde::Deserialize;
 use serde::Serialize;
 
@@ -39,13 +40,23 @@ const BLAKE3_HEX_LENGTH: usize = 64;
 const COMPATIBILITY_DIGEST_DOMAIN: &str = "mantle-workspace-compatibility-v1";
 const SNAPSHOT_DIGEST_DOMAIN: &str = "mantle-workspace-snapshot-v1";
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum WorkspaceMode {
     #[default]
     None,
     ImmutableSnapshot,
     MutableSession,
+}
+
+impl WorkspaceMode {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::ImmutableSnapshot => "immutable-snapshot",
+            Self::MutableSession => "mutable-session",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -349,13 +360,7 @@ pub struct WorkspaceSnapshotManifest {
     pub total_bytes: u64,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum WorkspaceRetentionState {
-    Active,
-    Idle,
-    Quarantined,
-}
+pub type WorkspaceRetentionState = WorkspaceLeaseState;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WorkspaceRetentionRecord {
@@ -1321,10 +1326,6 @@ fn sorted_unique(mut values: Vec<String>) -> Vec<String> {
     values.sort();
     values.dedup();
     values
-}
-
-fn is_blake3_hex(value: &str) -> bool {
-    value.len() == BLAKE3_HEX_LENGTH && value.bytes().all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
 }
 
 fn hash_part(hasher: &mut blake3::Hasher, value: &str) -> Result<(), WorkspaceReasonCode> {

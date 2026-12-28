@@ -13,6 +13,7 @@ use std::pin::Pin;
 use std::task::Context;
 use std::task::Poll;
 
+use nix_compat::narinfo::Signature;
 use nix_compat::narinfo::VerifyingKey;
 use nix_compat::store_path::StorePath;
 use nix_compat::store_path::StorePathRef;
@@ -39,10 +40,15 @@ use crate::path_identity::require_ca_path_identity;
 pub const ARCHIVE_FORMAT_NAME: &str = "mantle-store-archive-v1";
 pub const ARCHIVE_VERSION: u32 = 1;
 pub const ARCHIVE_COMPATIBILITY: &str = "mantle-native; nario-v2 byte compatibility unproven";
-pub const MAX_ARCHIVE_RECORDS: usize = 1_000_000;
-pub const MAX_ARCHIVE_METADATA_BYTES: usize = 1_048_576;
+const MANTLE_FUZZING_ENABLED: bool = matches!(
+    option_env!("MANTLE_FUZZING"),
+    Some(value) if !value.is_empty() && !matches!(value.as_bytes(), b"0")
+);
+pub const MAX_ARCHIVE_RECORDS: usize = if MANTLE_FUZZING_ENABLED { 16 } else { 1_000_000 };
+pub const MAX_ARCHIVE_METADATA_BYTES: usize = if MANTLE_FUZZING_ENABLED { 64 * 1_024 } else { 1_048_576 };
 pub const ARCHIVE_IO_BUFFER_BYTES: usize = 65_536;
 
+const INITIAL_ARCHIVE_REPORT_CAPACITY: usize = 64;
 const ARCHIVE_MAGIC: &[u8] = b"mantle-store-archive-v1\n";
 const FRAME_LEN_BYTES: usize = 4;
 const TEMP_ARCHIVE_RENDER_DIR: &str = "archive-render-tmp";
@@ -108,13 +114,12 @@ pub struct ArchiveListedPath {
     pub payload_blake3: String,
 }
 
-/// Bounded wire frames stay inline so serde reads and writes one complete frame value.
-#[allow(clippy::large_enum_variant)]
+/// Bounded wire frames keep large path frames boxed to minimize enum footprint.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "frame", rename_all = "kebab-case")]
 enum ArchiveFrame {
     Header(ArchiveHeaderFrame),
-    Path(ArchivePathFrame),
+    Path(Box<ArchivePathFrame>),
     End(ArchiveEndFrame),
 }
 
@@ -217,7 +222,7 @@ pub async fn export_store_archive<W: AsyncWrite + Unpin + Send>(
     let planned = plan_export_closure(handle, roots, options).await?;
     let root_set = roots.iter().map(|pi| pi.store_path.to_string()).collect::<BTreeSet<_>>();
     let record_count = checked_record_count(planned.len())?;
-    let root_labels = roots.iter().map(|pi| pi.store_path.to_string()).collect::<Vec<_>>();
+    let root_labels = root_set.iter().cloned().collect::<Vec<_>>();
 
     writer.write_all(ARCHIVE_MAGIC).await.map_err(write_archive_error("writing archive magic"))?;
     write_frame(
@@ -243,14 +248,15 @@ pub async fn export_store_archive<W: AsyncWrite + Unpin + Send>(
     for path_info in &planned {
         handle.revalidate_overlay_bases()?;
         let rendered = render_payload_to_temp(handle, path_info).await?;
+        let canonical_path_info = canonicalize_export_path_info(path_info, options);
         write_frame(
             writer,
-            &ArchiveFrame::Path(ArchivePathFrame {
-                path_info: path_info.clone(),
+            &ArchiveFrame::Path(Box::new(ArchivePathFrame {
+                path_info: canonical_path_info,
                 root: root_set.contains(&path_info.store_path.to_string()),
                 payload_len: rendered.payload_len,
                 payload_blake3: rendered.payload_blake3.clone(),
-            }),
+            })),
         )
         .await?;
         copy_payload_file(writer, &rendered.path).await?;
@@ -288,14 +294,17 @@ pub async fn list_store_archive<R: AsyncRead + Unpin>(reader: &mut R) -> Result<
         record_count: header.record_count,
         total_payload_bytes: 0,
         compatibility: header.compatibility,
-        paths: Vec::with_capacity(planned_path_count),
+        paths: Vec::with_capacity(planned_path_count.min(INITIAL_ARCHIVE_REPORT_CAPACITY)),
     };
 
     let mut seen = BTreeSet::new();
-    for record_index in 0..MAX_ARCHIVE_RECORDS {
+    for _record_index in 0..=MAX_ARCHIVE_RECORDS {
         let frame = read_frame(reader).await?;
         match frame {
             ArchiveFrame::Path(path_frame) => {
+                if list_result.paths.len() >= MAX_ARCHIVE_RECORDS {
+                    return Err(Error::Store(format!("archive record count exceeded {MAX_ARCHIVE_RECORDS}")));
+                }
                 let listed = listed_path_from_frame(&path_frame)?;
                 if !seen.insert(listed.store_path.clone()) {
                     return Err(Error::Store(format!("archive contains duplicate path record {}", listed.store_path)));
@@ -312,9 +321,6 @@ pub async fn list_store_archive<R: AsyncRead + Unpin>(reader: &mut R) -> Result<
             ArchiveFrame::Header(_) => {
                 return Err(Error::Store("archive header frame repeated after first frame".to_string()));
             }
-        }
-        if record_index == MAX_ARCHIVE_RECORDS.saturating_sub(1) {
-            return Err(Error::Store(format!("archive record count exceeded {MAX_ARCHIVE_RECORDS}")));
         }
     }
 
@@ -345,14 +351,17 @@ pub async fn import_store_archive<R: AsyncRead + Unpin + Send>(
         imported_count: 0,
         skipped_already_present_count: 0,
         total_payload_bytes: 0,
-        paths: Vec::with_capacity(planned_path_count),
+        paths: Vec::with_capacity(planned_path_count.min(INITIAL_ARCHIVE_REPORT_CAPACITY)),
     };
     let mut seen = BTreeSet::new();
 
-    for record_index in 0..MAX_ARCHIVE_RECORDS {
+    for _record_index in 0..=MAX_ARCHIVE_RECORDS {
         let frame = read_frame(reader).await?;
         match frame {
             ArchiveFrame::Path(path_frame) => {
+                if seen.len() >= MAX_ARCHIVE_RECORDS {
+                    return Err(Error::Store(format!("archive record count exceeded {MAX_ARCHIVE_RECORDS}")));
+                }
                 let listed = listed_path_from_frame(&path_frame)?;
                 if !seen.insert(listed.store_path.clone()) {
                     return Err(Error::Store(format!("archive contains duplicate path record {}", listed.store_path)));
@@ -363,7 +372,15 @@ pub async fn import_store_archive<R: AsyncRead + Unpin + Send>(
                     options,
                     result: &mut archive_state,
                 };
-                import_or_skip_path(reader, ArchiveImportRecord { path_frame, listed }, &mut context).await?;
+                import_or_skip_path(
+                    reader,
+                    ArchiveImportRecord {
+                        path_frame: *path_frame,
+                        listed,
+                    },
+                    &mut context,
+                )
+                .await?;
                 handle.revalidate_overlay_bases()?;
             }
             ArchiveFrame::End(end) => {
@@ -374,9 +391,6 @@ pub async fn import_store_archive<R: AsyncRead + Unpin + Send>(
             ArchiveFrame::Header(_) => {
                 return Err(Error::Store("archive header frame repeated after first frame".to_string()));
             }
-        }
-        if record_index == MAX_ARCHIVE_RECORDS.saturating_sub(1) {
-            return Err(Error::Store(format!("archive record count exceeded {MAX_ARCHIVE_RECORDS}")));
         }
     }
 
@@ -585,14 +599,19 @@ async fn import_or_skip_path<R: AsyncRead + Unpin + Send>(
         )));
     }
     let local_state = local_archive_path_state(context.handle, &record.path_frame.path_info).await?;
-    if local_state == LocalArchivePathState::ConflictingMetadata {
-        return Err(Error::Store(format!(
-            "local PathInfo for {} conflicts with archive metadata",
-            record.listed.store_path
-        )));
-    }
+    let (is_local_present, writable_local) = match local_state {
+        LocalArchivePathState::ConflictingMetadata => {
+            return Err(Error::Store(format!(
+                "local PathInfo for {} conflicts with archive metadata",
+                record.listed.store_path
+            )));
+        }
+        LocalArchivePathState::PresentWritable(local) => (true, Some(local)),
+        LocalArchivePathState::PresentReadOnlyBase => (true, None),
+        LocalArchivePathState::Missing => (false, None),
+    };
     let facts = ArchiveImportFacts {
-        is_local_present: local_state == LocalArchivePathState::Present,
+        is_local_present,
         is_store_prefix_matching: true,
         are_signatures_trusted: signatures_trusted(
             &record.path_frame.path_info,
@@ -604,6 +623,18 @@ async fn import_or_skip_path<R: AsyncRead + Unpin + Send>(
     match decision.action {
         ArchiveImportAction::SkipExisting => {
             drain_payload(reader, &record.path_frame).await?;
+            if let Some(local) = writable_local
+                && let Some(enriched) = enrich_local_path_info(
+                    &local,
+                    &record.path_frame.path_info,
+                    context.handle.store_dir(),
+                    context.options,
+                )
+            {
+                context.handle.pathinfo_service().put(enriched).await.map_err(|err| {
+                    Error::PathInfoService(format!("enriching local PathInfo for {}: {err}", record.listed.store_path))
+                })?;
+            }
             context.result.skipped_already_present_count =
                 context.result.skipped_already_present_count.saturating_add(1);
             Ok(())
@@ -615,38 +646,94 @@ async fn import_or_skip_path<R: AsyncRead + Unpin + Send>(
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum LocalArchivePathState {
     Missing,
-    Present,
+    PresentWritable(Box<PathInfo>),
+    PresentReadOnlyBase,
     ConflictingMetadata,
+}
+
+fn path_info_content_matches(local: &PathInfo, incoming: &PathInfo) -> bool {
+    local.store_path == incoming.store_path
+        && local.node == incoming.node
+        && local.nar_size == incoming.nar_size
+        && local.nar_sha256 == incoming.nar_sha256
+        && local.references == incoming.references
+        && local.ca == incoming.ca
+}
+
+fn enrich_local_path_info(
+    local: &PathInfo,
+    incoming: &PathInfo,
+    store_dir: &str,
+    options: &ArchiveImportOptions,
+) -> Option<PathInfo> {
+    assert!(path_info_content_matches(local, incoming), "enrichment requires identical PathInfo content");
+    assert!(!store_dir.is_empty());
+    assert!(store_dir.starts_with('/'));
+    let verified_incoming = verified_trusted_signatures(incoming, store_dir, &options.trusted_public_keys);
+    if verified_incoming.is_empty() {
+        return None;
+    }
+
+    let mut enriched = local.clone();
+    let mut changed = false;
+
+    for signature in verified_incoming {
+        if !enriched.signatures.contains(&signature) {
+            enriched.signatures.push(signature);
+            changed = true;
+        }
+    }
+
+    if enriched.deriver.is_none()
+        && let Some(deriver) = incoming.deriver.clone()
+    {
+        enriched.deriver = Some(deriver);
+        changed = true;
+    }
+
+    if !changed {
+        return None;
+    }
+
+    enriched.signatures.sort_by_key(|signature| signature.to_string());
+    enriched.signatures.dedup();
+    assert!(path_info_content_matches(local, &enriched), "enrichment must preserve PathInfo content identity");
+    Some(enriched)
 }
 
 async fn local_archive_path_state(handle: &StoreHandle, path_info: &PathInfo) -> Result<LocalArchivePathState, Error> {
     assert!(!path_info.store_path.name().is_empty(), "archive import path name must not be empty");
     assert_eq!(path_info.store_path.digest().len(), STORE_PATH_DIGEST_BYTES);
-    let local = handle
+    let local_read = handle
         .pathinfo_service()
-        .get(*path_info.store_path.digest())
+        .get_with_layer(*path_info.store_path.digest())
         .await
         .map_err(|err| Error::PathInfoService(format!("checking local archive import path: {err}")))?;
-    let Some(local) = local else {
+    let Some(local_read) = local_read else {
         return Ok(LocalArchivePathState::Missing);
     };
+    let layer_index = local_read.layer_index;
+    let local = local_read.value;
     if local.store_path != path_info.store_path {
         return Err(Error::PathInfoService(format!(
             "PathInfo digest collision for {}: stored path was {}",
             path_info.store_path, local.store_path
         )));
     }
-    if local != *path_info {
+    if !path_info_content_matches(&local, path_info) {
         return Ok(LocalArchivePathState::ConflictingMetadata);
     }
     if handle.castore_has_content(&local.node).await? {
         require_current_final_nar_facts(&local, handle)
             .await
             .map_err(|message| Error::Store(format!("archive import rejects local {message}")))?;
-        return Ok(LocalArchivePathState::Present);
+        if layer_index == 0 {
+            return Ok(LocalArchivePathState::PresentWritable(Box::new(local)));
+        }
+        return Ok(LocalArchivePathState::PresentReadOnlyBase);
     }
     Ok(LocalArchivePathState::Missing)
 }
@@ -736,14 +823,15 @@ fn validate_imported_payload(
     Ok(())
 }
 
-fn signatures_trusted(path_info: &PathInfo, store_dir: &str, options: &ArchiveImportOptions) -> bool {
+fn verified_trusted_signatures(
+    path_info: &PathInfo,
+    store_dir: &str,
+    trusted_public_keys: &[VerifyingKey],
+) -> Vec<Signature<String>> {
     assert!(!store_dir.is_empty());
     assert!(store_dir.starts_with('/'));
-    if options.trust_unsigned {
-        return true;
-    }
-    if path_info.signatures.is_empty() {
-        return false;
+    if path_info.signatures.is_empty() || trusted_public_keys.is_empty() {
+        return Vec::new();
     }
     let store_path_ref: StorePathRef = path_info.store_path.as_ref();
     let refs: Vec<StorePathRef> = path_info.references.iter().map(StorePath::as_ref).collect();
@@ -757,7 +845,18 @@ fn signatures_trusted(path_info: &PathInfo, store_dir: &str, options: &ArchiveIm
     path_info
         .signatures
         .iter()
-        .any(|signature| options.trusted_public_keys.iter().any(|key| key.verify(&fp, &signature.as_ref())))
+        .filter(|signature| trusted_public_keys.iter().any(|key| key.verify(&fp, &signature.as_ref())))
+        .cloned()
+        .collect()
+}
+
+fn signatures_trusted(path_info: &PathInfo, store_dir: &str, options: &ArchiveImportOptions) -> bool {
+    assert!(!store_dir.is_empty());
+    assert!(store_dir.starts_with('/'));
+    if options.trust_unsigned {
+        return true;
+    }
+    !verified_trusted_signatures(path_info, store_dir, &options.trusted_public_keys).is_empty()
 }
 
 fn listed_path_from_frame(path_frame: &ArchivePathFrame) -> Result<ArchiveListedPath, Error> {
@@ -846,6 +945,24 @@ fn validate_import_end(
         )));
     }
     Ok(())
+}
+
+fn canonicalize_export_path_info(path_info: &PathInfo, options: &ArchiveExportOptions) -> PathInfo {
+    assert!(!path_info.store_path.name().is_empty(), "archive path name must not be empty");
+    let mut canonical = path_info.clone();
+    canonical.references.sort_by_key(|reference| reference.to_string());
+    canonical.references.dedup();
+    if options.trust_unsigned {
+        canonical.signatures.clear();
+    } else {
+        canonical.signatures.sort_by_key(|signature| signature.to_string());
+        canonical.signatures.dedup();
+    }
+    assert!(
+        !options.trust_unsigned || canonical.signatures.is_empty(),
+        "unsigned archive export must not embed host-local signatures"
+    );
+    canonical
 }
 
 fn summary_for_pathinfo(path_info: &PathInfo) -> ArchivePathSummary {
@@ -1091,7 +1208,6 @@ impl<R: AsyncRead + Unpin> AsyncRead for Blake3AsyncReader<R> {
 }
 
 #[cfg(test)]
-#[allow(clippy::cloned_ref_to_slice_refs)]
 mod tests {
     use std::num::NonZeroUsize;
     use std::sync::Arc;
@@ -1316,6 +1432,122 @@ mod tests {
             self.pos = end;
             Poll::Ready(Ok(()))
         }
+    }
+
+    #[tokio::test]
+    async fn archive_export_is_bit_for_bit_deterministic_across_independent_stores() {
+        let host_a_dir = tempfile::tempdir().unwrap();
+        let host_a = open_test_store(host_a_dir.path(), "/mantle/store").await;
+
+        // Distinct per-host auto-generated signing keys (matching two independent hosts).
+        let key_a_raw = ed25519_dalek::SigningKey::from_bytes(&[0x11_u8; 32]);
+        let key_a = SigningKey::new("crunch-aspen1-1".to_string(), key_a_raw);
+        let key_b_raw = ed25519_dalek::SigningKey::from_bytes(&[0x22_u8; 32]);
+        let key_b = SigningKey::new("crunch-aspen3-1".to_string(), key_b_raw);
+
+        let mut dep_a1 = signed_pathinfo(&host_a, "det-dep-alpha", b"dep alpha bytes").await;
+        dep_a1.signatures.clear();
+        sign_pathinfo_with_key(&mut dep_a1, &key_a);
+        let mut dep_a2 = signed_pathinfo(&host_a, "det-dep-beta", b"dep beta bytes").await;
+        dep_a2.signatures.clear();
+        sign_pathinfo_with_key(&mut dep_a2, &key_a);
+        let mut root_a = signed_pathinfo(&host_a, "det-root", b"reproducible output").await;
+        root_a.references = vec![dep_a2.store_path.clone(), dep_a1.store_path.clone()];
+        root_a.signatures.clear();
+        sign_pathinfo_with_key(&mut root_a, &key_a);
+        host_a.pathinfo_service().put(dep_a1.clone()).await.unwrap();
+        host_a.pathinfo_service().put(dep_a2.clone()).await.unwrap();
+        host_a.pathinfo_service().put(root_a.clone()).await.unwrap();
+
+        let mut archive_a = Vec::new();
+        let report_a =
+            export_store_archive(&host_a, &[root_a.clone(), dep_a1.clone()], &mut archive_a, &ArchiveExportOptions {
+                trust_unsigned: true,
+            })
+            .await
+            .unwrap();
+
+        // Advance wall-clock between initializing the two fresh stores.
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+
+        let host_b_dir = tempfile::tempdir().unwrap();
+        let host_b = open_test_store(host_b_dir.path(), "/mantle/store").await;
+        let mut dep_b1 = signed_pathinfo(&host_b, "det-dep-alpha", b"dep alpha bytes").await;
+        dep_b1.signatures.clear();
+        sign_pathinfo_with_key(&mut dep_b1, &key_b);
+        let mut dep_b2 = signed_pathinfo(&host_b, "det-dep-beta", b"dep beta bytes").await;
+        dep_b2.signatures.clear();
+        sign_pathinfo_with_key(&mut dep_b2, &key_b);
+        let mut root_b = signed_pathinfo(&host_b, "det-root", b"reproducible output").await;
+        // Reversed reference order compared to host A.
+        root_b.references = vec![dep_b1.store_path.clone(), dep_b2.store_path.clone()];
+        root_b.signatures.clear();
+        sign_pathinfo_with_key(&mut root_b, &key_b);
+        host_b.pathinfo_service().put(dep_b1.clone()).await.unwrap();
+        host_b.pathinfo_service().put(dep_b2.clone()).await.unwrap();
+        host_b.pathinfo_service().put(root_b.clone()).await.unwrap();
+
+        let mut archive_b = Vec::new();
+        // Reversed root argument order compared to host A.
+        let report_b =
+            export_store_archive(&host_b, &[dep_b1.clone(), root_b.clone()], &mut archive_b, &ArchiveExportOptions {
+                trust_unsigned: true,
+            })
+            .await
+            .unwrap();
+
+        assert_eq!(report_a, report_b);
+        assert_eq!(archive_a, archive_b, "unsigned archives across independent hosts must be bit-for-bit identical");
+        let sha_a: [u8; 32] = sha2::Sha256::digest(&archive_a).into();
+        let sha_b: [u8; 32] = sha2::Sha256::digest(&archive_b).into();
+        assert_eq!(sha_a, sha_b);
+
+        // Signed exports with shared key material and different root/signature orderings also match
+        // bit-for-bit.
+        let mut sorted_refs = vec![dep_a2.store_path.clone(), dep_a1.store_path.clone()];
+        sorted_refs.sort_by_key(|reference| reference.to_string());
+        let mut signed_a = signed_pathinfo(&host_a, "det-signed-root", b"signed deterministic bytes").await;
+        signed_a.references = sorted_refs.clone();
+        signed_a.signatures.clear();
+        sign_pathinfo(&mut signed_a);
+        sign_pathinfo_with_key(&mut signed_a, &key_a);
+        let dep_s1_a = signed_pathinfo(&host_a, "det-dep-alpha", b"dep alpha bytes").await;
+        let dep_s2_a = signed_pathinfo(&host_a, "det-dep-beta", b"dep beta bytes").await;
+        host_a.pathinfo_service().put(dep_s1_a.clone()).await.unwrap();
+        host_a.pathinfo_service().put(dep_s2_a.clone()).await.unwrap();
+        host_a.pathinfo_service().put(signed_a.clone()).await.unwrap();
+
+        let mut signed_b = signed_pathinfo(&host_b, "det-signed-root", b"signed deterministic bytes").await;
+        signed_b.references = sorted_refs;
+        signed_b.signatures.clear();
+        // Reversed signature insertion order compared to host A.
+        sign_pathinfo_with_key(&mut signed_b, &key_a);
+        sign_pathinfo(&mut signed_b);
+        let dep_s1_b = signed_pathinfo(&host_b, "det-dep-alpha", b"dep alpha bytes").await;
+        let dep_s2_b = signed_pathinfo(&host_b, "det-dep-beta", b"dep beta bytes").await;
+        host_b.pathinfo_service().put(dep_s1_b.clone()).await.unwrap();
+        host_b.pathinfo_service().put(dep_s2_b.clone()).await.unwrap();
+        host_b.pathinfo_service().put(signed_b.clone()).await.unwrap();
+
+        let mut signed_archive_a = Vec::new();
+        export_store_archive(
+            &host_a,
+            &[signed_a.clone(), dep_s1_a.clone()],
+            &mut signed_archive_a,
+            &ArchiveExportOptions { trust_unsigned: false },
+        )
+        .await
+        .unwrap();
+        let mut signed_archive_b = Vec::new();
+        export_store_archive(
+            &host_b,
+            &[dep_s1_b.clone(), signed_b.clone()],
+            &mut signed_archive_b,
+            &ArchiveExportOptions { trust_unsigned: false },
+        )
+        .await
+        .unwrap();
+        assert_eq!(signed_archive_a, signed_archive_b, "signed archives must be canonical across root/signature order");
     }
 
     #[tokio::test]
@@ -2025,6 +2257,500 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn archive_import_skips_content_identical_unsigned_local_pathinfo() {
+        let temp = tempfile::tempdir().unwrap();
+        let source_store = open_test_store(temp.path(), "/mantle/store").await;
+        let signed = signed_pathinfo(&source_store, "adopted-root", b"identical content").await;
+        source_store.pathinfo_service().put(signed.clone()).await.unwrap();
+        let mut archive = Vec::new();
+        export_store_archive(&source_store, std::slice::from_ref(&signed), &mut archive, &ArchiveExportOptions {
+            trust_unsigned: false,
+        })
+        .await
+        .unwrap();
+
+        let dest_temp = tempfile::tempdir().unwrap();
+        let dest_store = open_test_store(dest_temp.path(), "/mantle/store").await;
+        let mut unsigned_local = signed_pathinfo(&dest_store, "adopted-root", b"identical content").await;
+        unsigned_local.signatures.clear();
+        unsigned_local.deriver = None;
+        dest_store.pathinfo_service().put(unsigned_local.clone()).await.unwrap();
+
+        let mut reader = std::io::Cursor::new(archive);
+        let report = import_store_archive(&dest_store, &mut reader, &ArchiveImportOptions {
+            trust_unsigned: false,
+            trusted_public_keys: vec![test_keypair().1],
+            materialize: false,
+        })
+        .await
+        .unwrap();
+        assert_eq!(report.imported_count, 0);
+        assert_eq!(report.skipped_already_present_count, 1);
+    }
+
+    #[tokio::test]
+    async fn archive_import_enriches_unsigned_local_pathinfo_with_trusted_signatures() {
+        let temp = tempfile::tempdir().unwrap();
+        let source_store = open_test_store(temp.path(), "/mantle/store").await;
+        let mut signed = signed_pathinfo(&source_store, "enrich-root", b"identical enriched content").await;
+        signed.deriver = Some(StorePath::from_name_and_digest_fixed("enrich-root.drv", [0x33u8; 20]).unwrap());
+        source_store.pathinfo_service().put(signed.clone()).await.unwrap();
+        let mut archive = Vec::new();
+        export_store_archive(&source_store, std::slice::from_ref(&signed), &mut archive, &ArchiveExportOptions {
+            trust_unsigned: false,
+        })
+        .await
+        .unwrap();
+
+        let dest_temp = tempfile::tempdir().unwrap();
+        let dest_store = open_test_store(dest_temp.path(), "/mantle/store").await;
+        let mut unsigned_local = signed_pathinfo(&dest_store, "enrich-root", b"identical enriched content").await;
+        unsigned_local.signatures.clear();
+        unsigned_local.deriver = None;
+        dest_store.pathinfo_service().put(unsigned_local.clone()).await.unwrap();
+
+        let options = ArchiveImportOptions {
+            trust_unsigned: false,
+            trusted_public_keys: vec![test_keypair().1],
+            materialize: false,
+        };
+        let mut reader = std::io::Cursor::new(archive.clone());
+        let report = import_store_archive(&dest_store, &mut reader, &options).await.unwrap();
+        assert_eq!(report.imported_count, 0);
+        assert_eq!(report.skipped_already_present_count, 1);
+
+        let enriched = dest_store.pathinfo_service().get(*unsigned_local.store_path.digest()).await.unwrap().unwrap();
+        assert_eq!(enriched.signatures, signed.signatures);
+        assert_eq!(enriched.deriver, signed.deriver);
+        assert_eq!(enriched.store_path, unsigned_local.store_path);
+        assert_eq!(enriched.node, unsigned_local.node);
+        assert_eq!(enriched.nar_size, unsigned_local.nar_size);
+        assert_eq!(enriched.nar_sha256, unsigned_local.nar_sha256);
+        assert_eq!(enriched.references, unsigned_local.references);
+        assert_eq!(enriched.ca, unsigned_local.ca);
+
+        let mut second_reader = std::io::Cursor::new(archive);
+        let second_report = import_store_archive(&dest_store, &mut second_reader, &options).await.unwrap();
+        assert_eq!(second_report.imported_count, 0);
+        assert_eq!(second_report.skipped_already_present_count, 1);
+        let after_second =
+            dest_store.pathinfo_service().get(*unsigned_local.store_path.digest()).await.unwrap().unwrap();
+        assert_eq!(after_second, enriched);
+    }
+
+    #[tokio::test]
+    async fn archive_import_rejects_untrusted_signature_even_when_content_matches_unsigned_local() {
+        let temp = tempfile::tempdir().unwrap();
+        let source_store = open_test_store(temp.path(), "/mantle/store").await;
+        let signed = signed_pathinfo(&source_store, "untrusted-local-match", b"shared content").await;
+        source_store.pathinfo_service().put(signed.clone()).await.unwrap();
+        let mut signed_archive = Vec::new();
+        export_store_archive(
+            &source_store,
+            std::slice::from_ref(&signed),
+            &mut signed_archive,
+            &ArchiveExportOptions { trust_unsigned: false },
+        )
+        .await
+        .unwrap();
+
+        let mut unsigned_archive = Vec::new();
+        export_store_archive(
+            &source_store,
+            std::slice::from_ref(&signed),
+            &mut unsigned_archive,
+            &ArchiveExportOptions { trust_unsigned: true },
+        )
+        .await
+        .unwrap();
+
+        let dest_temp = tempfile::tempdir().unwrap();
+        let dest_store = open_test_store(dest_temp.path(), "/mantle/store").await;
+        let mut unsigned_local = signed_pathinfo(&dest_store, "untrusted-local-match", b"shared content").await;
+        unsigned_local.signatures.clear();
+        unsigned_local.deriver = None;
+        dest_store.pathinfo_service().put(unsigned_local.clone()).await.unwrap();
+
+        let mut wrong_key_reader = std::io::Cursor::new(signed_archive);
+        let err = import_store_archive(&dest_store, &mut wrong_key_reader, &ArchiveImportOptions {
+            trust_unsigned: false,
+            trusted_public_keys: vec![wrong_verifying_key()],
+            materialize: false,
+        })
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("untrusted-signature"), "{err}");
+
+        let retained = dest_store.pathinfo_service().get(*unsigned_local.store_path.digest()).await.unwrap().unwrap();
+        assert!(retained.signatures.is_empty());
+        assert_eq!(retained, unsigned_local);
+
+        let mut unsigned_reader = std::io::Cursor::new(unsigned_archive);
+        let unsigned_err = import_store_archive(&dest_store, &mut unsigned_reader, &ArchiveImportOptions {
+            trust_unsigned: false,
+            trusted_public_keys: vec![test_keypair().1],
+            materialize: false,
+        })
+        .await
+        .unwrap_err();
+        assert!(unsigned_err.to_string().contains("untrusted-signature"), "{unsigned_err}");
+
+        let retained_after_unsigned =
+            dest_store.pathinfo_service().get(*unsigned_local.store_path.digest()).await.unwrap().unwrap();
+        assert!(retained_after_unsigned.signatures.is_empty());
+        assert_eq!(retained_after_unsigned, unsigned_local);
+    }
+
+    #[tokio::test]
+    async fn archive_import_enrichment_merges_only_verified_signatures_and_preserves_existing_deriver() {
+        let raw_a = ed25519_dalek::SigningKey::from_bytes(&[0x11u8; 32]);
+        let key_a = SigningKey::new("enrich-a-1".to_string(), raw_a.clone());
+        let pub_a = VerifyingKey::new("enrich-a-1".to_string(), raw_a.verifying_key());
+
+        let raw_b = ed25519_dalek::SigningKey::from_bytes(&[0x22u8; 32]);
+        let key_b = SigningKey::new("enrich-b-1".to_string(), raw_b.clone());
+        let pub_b = VerifyingKey::new("enrich-b-1".to_string(), raw_b.verifying_key());
+
+        let raw_untrusted = ed25519_dalek::SigningKey::from_bytes(&[0x33u8; 32]);
+        let key_untrusted = SigningKey::new("enrich-untrusted-1".to_string(), raw_untrusted);
+
+        let drv_first = StorePath::from_name_and_digest_fixed("multi-sig.drv", [0x44u8; 20]).unwrap();
+        let drv_second = StorePath::from_name_and_digest_fixed("multi-sig-other.drv", [0x55u8; 20]).unwrap();
+
+        let source_temp = tempfile::tempdir().unwrap();
+        let source_store = open_test_store(source_temp.path(), "/mantle/store").await;
+        let mut incoming = signed_pathinfo(&source_store, "multi-sig-root", b"multi-sig payload").await;
+        incoming.signatures.clear();
+        sign_pathinfo_with_key(&mut incoming, &key_a);
+        sign_pathinfo_with_key(&mut incoming, &key_b);
+        sign_pathinfo_with_key(&mut incoming, &key_untrusted);
+        incoming.deriver = Some(drv_first.clone());
+        source_store.pathinfo_service().put(incoming.clone()).await.unwrap();
+
+        let mut archive = Vec::new();
+        export_store_archive(&source_store, std::slice::from_ref(&incoming), &mut archive, &ArchiveExportOptions {
+            trust_unsigned: false,
+        })
+        .await
+        .unwrap();
+
+        let dest_temp = tempfile::tempdir().unwrap();
+        let dest_store = open_test_store(dest_temp.path(), "/mantle/store").await;
+        let mut local = signed_pathinfo(&dest_store, "multi-sig-root", b"multi-sig payload").await;
+        local.signatures.clear();
+        sign_pathinfo_with_key(&mut local, &key_a);
+        local.deriver = None;
+        dest_store.pathinfo_service().put(local.clone()).await.unwrap();
+
+        let options = ArchiveImportOptions {
+            trust_unsigned: false,
+            trusted_public_keys: vec![pub_a.clone(), pub_b.clone()],
+            materialize: false,
+        };
+        let report = import_store_archive(&dest_store, &mut std::io::Cursor::new(archive), &options).await.unwrap();
+        assert_eq!(report.imported_count, 0);
+        assert_eq!(report.skipped_already_present_count, 1);
+
+        let enriched = dest_store.pathinfo_service().get(*local.store_path.digest()).await.unwrap().unwrap();
+        assert_eq!(enriched.signatures.len(), 2);
+        let sig_names: BTreeSet<&str> = enriched.signatures.iter().map(|sig| sig.name().as_str()).collect();
+        assert_eq!(sig_names, BTreeSet::from(["enrich-a-1", "enrich-b-1"]));
+        assert_eq!(enriched.deriver, Some(drv_first.clone()));
+        assert!(path_info_content_matches(&local, &enriched));
+
+        // A subsequent archive with a different deriver must not overwrite the existing deriver.
+        let mut second_incoming = incoming.clone();
+        second_incoming.deriver = Some(drv_second);
+        source_store.pathinfo_service().put(second_incoming.clone()).await.unwrap();
+        let mut second_archive = Vec::new();
+        export_store_archive(
+            &source_store,
+            std::slice::from_ref(&second_incoming),
+            &mut second_archive,
+            &ArchiveExportOptions { trust_unsigned: false },
+        )
+        .await
+        .unwrap();
+
+        let second_report = import_store_archive(&dest_store, &mut std::io::Cursor::new(second_archive), &options)
+            .await
+            .unwrap();
+        assert_eq!(second_report.imported_count, 0);
+        assert_eq!(second_report.skipped_already_present_count, 1);
+        let after_second = dest_store.pathinfo_service().get(*local.store_path.digest()).await.unwrap().unwrap();
+        assert_eq!(after_second.deriver, Some(drv_first));
+        assert_eq!(after_second.signatures, enriched.signatures);
+    }
+
+    #[tokio::test]
+    async fn archive_import_enrichment_does_not_persist_on_tampered_payload() {
+        let temp = tempfile::tempdir().unwrap();
+        let source_store = open_test_store(temp.path(), "/mantle/store").await;
+        let payload = b"untampered archive bytes";
+        let signed = signed_pathinfo(&source_store, "tamper-enrich", payload).await;
+        source_store.pathinfo_service().put(signed.clone()).await.unwrap();
+        let mut archive = Vec::new();
+        export_store_archive(&source_store, std::slice::from_ref(&signed), &mut archive, &ArchiveExportOptions {
+            trust_unsigned: false,
+        })
+        .await
+        .unwrap();
+        tamper_payload_content(&mut archive, payload);
+
+        let dest_temp = tempfile::tempdir().unwrap();
+        let dest_store = open_test_store(dest_temp.path(), "/mantle/store").await;
+        let mut unsigned_local = signed_pathinfo(&dest_store, "tamper-enrich", payload).await;
+        unsigned_local.signatures.clear();
+        dest_store.pathinfo_service().put(unsigned_local.clone()).await.unwrap();
+
+        let err = import_store_archive(&dest_store, &mut std::io::Cursor::new(archive), &ArchiveImportOptions {
+            trust_unsigned: false,
+            trusted_public_keys: vec![test_keypair().1],
+            materialize: false,
+        })
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("mismatch"), "{err}");
+
+        let retained = dest_store.pathinfo_service().get(*unsigned_local.store_path.digest()).await.unwrap().unwrap();
+        assert!(retained.signatures.is_empty());
+        assert_eq!(retained, unsigned_local);
+    }
+
+    #[tokio::test]
+    async fn archive_import_enrichment_rejects_conflicting_references_even_with_trusted_signature() {
+        let temp = tempfile::tempdir().unwrap();
+        let source_store = open_test_store(temp.path(), "/mantle/store").await;
+        let dep = signed_pathinfo(&source_store, "conflict-ref-dep", b"dep bytes").await;
+        let mut signed = signed_pathinfo(&source_store, "conflict-ref-root", b"same root bytes").await;
+        signed.references = vec![dep.store_path.clone()];
+        signed.signatures.clear();
+        sign_pathinfo(&mut signed);
+        source_store.pathinfo_service().put(dep.clone()).await.unwrap();
+        source_store.pathinfo_service().put(signed.clone()).await.unwrap();
+        let mut archive = Vec::new();
+        export_store_archive(&source_store, std::slice::from_ref(&signed), &mut archive, &ArchiveExportOptions {
+            trust_unsigned: false,
+        })
+        .await
+        .unwrap();
+
+        let dest_temp = tempfile::tempdir().unwrap();
+        let dest_store = open_test_store(dest_temp.path(), "/mantle/store").await;
+        let mut unsigned_local = signed_pathinfo(&dest_store, "conflict-ref-root", b"same root bytes").await;
+        unsigned_local.signatures.clear();
+        unsigned_local.references.clear();
+        dest_store.pathinfo_service().put(unsigned_local.clone()).await.unwrap();
+
+        let err = import_store_archive(&dest_store, &mut std::io::Cursor::new(archive), &ArchiveImportOptions {
+            trust_unsigned: false,
+            trusted_public_keys: vec![test_keypair().1],
+            materialize: false,
+        })
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("conflicts with archive metadata"), "{err}");
+
+        let retained = dest_store.pathinfo_service().get(*unsigned_local.store_path.digest()).await.unwrap().unwrap();
+        assert!(retained.signatures.is_empty());
+        assert!(retained.references.is_empty());
+    }
+
+    #[tokio::test]
+    async fn archive_import_trust_unsigned_does_not_enrich_deriver_without_verified_signature() {
+        let forged_drv = StorePath::from_name_and_digest_fixed("forged-deriver.drv", [0x66u8; 20]).unwrap();
+        let rogue_raw = ed25519_dalek::SigningKey::from_bytes(&[0x77u8; 32]);
+        let rogue_key = SigningKey::new("rogue-signer-1".to_string(), rogue_raw);
+
+        let source_temp = tempfile::tempdir().unwrap();
+        let source_store = open_test_store(source_temp.path(), "/mantle/store").await;
+        let mut rogue_entry = signed_pathinfo(&source_store, "unsigned-no-enrich", b"shared immutable bytes").await;
+        rogue_entry.signatures.clear();
+        sign_pathinfo_with_key(&mut rogue_entry, &rogue_key);
+        rogue_entry.deriver = Some(forged_drv.clone());
+        source_store.pathinfo_service().put(rogue_entry.clone()).await.unwrap();
+
+        let mut unsigned_archive = Vec::new();
+        export_store_archive(
+            &source_store,
+            std::slice::from_ref(&rogue_entry),
+            &mut unsigned_archive,
+            &ArchiveExportOptions { trust_unsigned: true },
+        )
+        .await
+        .unwrap();
+
+        let mut rogue_signed_archive = Vec::new();
+        export_store_archive(
+            &source_store,
+            std::slice::from_ref(&rogue_entry),
+            &mut rogue_signed_archive,
+            &ArchiveExportOptions { trust_unsigned: false },
+        )
+        .await
+        .unwrap();
+
+        let dest_temp = tempfile::tempdir().unwrap();
+        let dest_store = open_test_store(dest_temp.path(), "/mantle/store").await;
+        let mut local = signed_pathinfo(&dest_store, "unsigned-no-enrich", b"shared immutable bytes").await;
+        local.signatures.clear();
+        local.deriver = None;
+        dest_store.pathinfo_service().put(local.clone()).await.unwrap();
+
+        let options = ArchiveImportOptions {
+            trust_unsigned: true,
+            trusted_public_keys: vec![test_keypair().1],
+            materialize: false,
+        };
+
+        let unsigned_report = import_store_archive(&dest_store, &mut std::io::Cursor::new(unsigned_archive), &options)
+            .await
+            .unwrap();
+        assert_eq!(unsigned_report.imported_count, 0);
+        assert_eq!(unsigned_report.skipped_already_present_count, 1);
+        let after_unsigned = dest_store.pathinfo_service().get(*local.store_path.digest()).await.unwrap().unwrap();
+        assert_eq!(after_unsigned, local);
+        assert!(after_unsigned.deriver.is_none());
+        assert!(after_unsigned.signatures.is_empty());
+
+        let rogue_report = import_store_archive(&dest_store, &mut std::io::Cursor::new(rogue_signed_archive), &options)
+            .await
+            .unwrap();
+        assert_eq!(rogue_report.imported_count, 0);
+        assert_eq!(rogue_report.skipped_already_present_count, 1);
+        let after_rogue = dest_store.pathinfo_service().get(*local.store_path.digest()).await.unwrap().unwrap();
+        assert_eq!(after_rogue, local);
+        assert!(after_rogue.deriver.is_none());
+        assert!(after_rogue.signatures.is_empty());
+    }
+
+    struct ReadOnlyTreeGuard {
+        saved: Vec<(PathBuf, std::fs::Permissions)>,
+    }
+
+    impl ReadOnlyTreeGuard {
+        fn lock(root: &std::path::Path) -> Self {
+            let mut directories = vec![root.to_path_buf()];
+            let mut visited_directories = Vec::new();
+            let mut saved = Vec::new();
+            while let Some(directory) = directories.pop() {
+                let dir_permissions = std::fs::metadata(&directory).unwrap().permissions();
+                visited_directories.push((directory.clone(), dir_permissions));
+                for entry in std::fs::read_dir(&directory).unwrap() {
+                    let path = entry.unwrap().path();
+                    let metadata = std::fs::symlink_metadata(&path).unwrap();
+                    if metadata.file_type().is_symlink() {
+                        continue;
+                    }
+                    if metadata.is_dir() {
+                        directories.push(path);
+                        continue;
+                    }
+                    let original = metadata.permissions();
+                    let mut readonly = original.clone();
+                    readonly.set_readonly(true);
+                    std::fs::set_permissions(&path, readonly).unwrap();
+                    saved.push((path, original));
+                }
+            }
+            for (directory, original) in visited_directories.into_iter().rev() {
+                let mut readonly = original.clone();
+                readonly.set_readonly(true);
+                std::fs::set_permissions(&directory, readonly).unwrap();
+                saved.push((directory, original));
+            }
+            Self { saved }
+        }
+    }
+
+    impl Drop for ReadOnlyTreeGuard {
+        fn drop(&mut self) {
+            for (path, original) in self.saved.iter().rev() {
+                if path.exists() {
+                    let _ = std::fs::set_permissions(path, original.clone());
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn archive_import_skips_read_only_base_layer_without_overlay_backfill() {
+        let base_temp = tempfile::tempdir().unwrap();
+        let base_store = open_test_store(base_temp.path(), "/mantle/store").await;
+        let base_state_dir = base_store.state_dir().to_path_buf();
+        std::fs::write(base_state_dir.join("overlay-trusted-public-keys"), format!("{}\n", test_keypair().1)).unwrap();
+
+        let mut base_entry = signed_pathinfo(&base_store, "overlay-base-root", b"base layer payload").await;
+        base_entry.deriver = None;
+        base_store.pathinfo_service().put(base_entry.clone()).await.unwrap();
+        drop(base_store);
+        let _restore_writable = ReadOnlyTreeGuard::lock(&base_state_dir);
+
+        // Build a content-identical archive carrying an extra signing key (not in overlay trust
+        // policy) and a deriver so any erroneous backfill into layer 0 would both write layer 0
+        // and fail overlay trust validation on subsequent reads.
+        let extra_raw = ed25519_dalek::SigningKey::from_bytes(&[0x88u8; 32]);
+        let extra_signer = SigningKey::new("archive-extra-1".to_string(), extra_raw.clone());
+        let extra_pub = VerifyingKey::new("archive-extra-1".to_string(), extra_raw.verifying_key());
+        let extra_drv = StorePath::from_name_and_digest_fixed("overlay-base-root.drv", [0x99u8; 20]).unwrap();
+
+        let source_temp = tempfile::tempdir().unwrap();
+        let source_store = open_test_store(source_temp.path(), "/mantle/store").await;
+        let mut incoming = signed_pathinfo(&source_store, "overlay-base-root", b"base layer payload").await;
+        incoming.signatures.clear();
+        sign_pathinfo_with_key(&mut incoming, &extra_signer);
+        incoming.deriver = Some(extra_drv);
+        source_store.pathinfo_service().put(incoming.clone()).await.unwrap();
+
+        let mut archive = Vec::new();
+        export_store_archive(&source_store, std::slice::from_ref(&incoming), &mut archive, &ArchiveExportOptions {
+            trust_unsigned: false,
+        })
+        .await
+        .unwrap();
+
+        let overlay_temp = tempfile::tempdir().unwrap();
+        let overlay_state_dir = overlay_temp.path().join("state");
+        std::fs::create_dir_all(&overlay_state_dir).unwrap();
+        std::fs::write(overlay_state_dir.join("overlay-trusted-public-keys"), format!("{}\n", test_keypair().1))
+            .unwrap();
+        let overlay_store = StoreHandle::open_overlay(StoreConfig {
+            source_admission: Some(Arc::new(crate::source_admission::TestSourceAdmission)),
+            backend: crate::StoreBackend::Snix,
+            state_dir: overlay_state_dir.clone(),
+            output_dir: overlay_temp.path().join("store"),
+            remote_cache_urls: Vec::new(),
+            fallback_mode: StoreFallbackMode::Practical,
+            store_dir: "/mantle/store".to_string(),
+            base_state_dirs: vec![base_state_dir],
+        })
+        .await
+        .unwrap();
+
+        let report = import_store_archive(&overlay_store, &mut std::io::Cursor::new(archive), &ArchiveImportOptions {
+            trust_unsigned: false,
+            trusted_public_keys: vec![extra_pub],
+            materialize: false,
+        })
+        .await
+        .unwrap();
+        assert_eq!(report.imported_count, 0);
+        assert_eq!(report.skipped_already_present_count, 1);
+
+        let layered = overlay_store.path_info_with_layer(&base_entry.store_path).await.unwrap().unwrap();
+        assert_eq!(layered.layer, crate::layer::StoreLayer::Base { index: 1 });
+        assert!(layered.shadows.is_empty());
+        assert_eq!(layered.value, base_entry);
+        drop(overlay_store);
+
+        let standalone_overlay = open_test_store(overlay_temp.path(), "/mantle/store").await;
+        assert!(
+            standalone_overlay.pathinfo_service().get(*base_entry.store_path.digest()).await.unwrap().is_none(),
+            "read-only base-layer hit must not backfill into writable layer 0"
+        );
+    }
+
+    #[tokio::test]
     async fn archive_list_drains_non_seekable_payloads_in_bounded_chunks() {
         const NON_SEEK_CHUNK_BYTES: usize = 7;
         let temp = tempfile::tempdir().unwrap();
@@ -2154,5 +2880,196 @@ mod tests {
         }
         let service = LruPathInfoService::with_capacity("archive-fixture".to_string(), NonZeroUsize::new(32).unwrap());
         let _: Arc<dyn PathInfoService> = Arc::new(service);
+    }
+
+    fn encode_test_frame(frame: &ArchiveFrame) -> Vec<u8> {
+        let encoded = serde_json::to_vec(frame).unwrap();
+        let len = u32::try_from(encoded.len()).unwrap();
+        let mut out = Vec::with_capacity(FRAME_LEN_BYTES + encoded.len());
+        out.extend_from_slice(&len.to_le_bytes());
+        out.extend_from_slice(&encoded);
+        out
+    }
+
+    fn header_frame_bytes(record_count: u32) -> Vec<u8> {
+        let mut bytes = Vec::from(ARCHIVE_MAGIC);
+        bytes.extend_from_slice(&encode_test_frame(&ArchiveFrame::Header(ArchiveHeaderFrame {
+            format: ARCHIVE_FORMAT_NAME.to_string(),
+            version: ARCHIVE_VERSION,
+            store_prefix: "/mantle/store".to_string(),
+            record_count,
+            roots: Vec::new(),
+            compatibility: ARCHIVE_COMPATIBILITY.to_string(),
+            payload_len: 0,
+        })));
+        bytes
+    }
+
+    #[tokio::test]
+    async fn archive_list_rejects_inflated_record_count_header_without_oom() {
+        let max_records_u32 = u32::try_from(MAX_ARCHIVE_RECORDS).unwrap();
+        let bytes = header_frame_bytes(max_records_u32);
+        let mut reader = std::io::Cursor::new(bytes);
+        let err = list_store_archive(&mut reader).await.unwrap_err();
+        assert!(err.to_string().contains("reading archive frame length"));
+
+        let over_limit = header_frame_bytes(max_records_u32.saturating_add(1));
+        let mut over_reader = std::io::Cursor::new(over_limit);
+        let over_err = list_store_archive(&mut over_reader).await.unwrap_err();
+        assert!(over_err.to_string().contains("archive record count exceeds"));
+    }
+
+    #[tokio::test]
+    async fn archive_list_rejects_malformed_frames_and_headers() {
+        let mut zero_len = Vec::from(ARCHIVE_MAGIC);
+        zero_len.extend_from_slice(&0u32.to_le_bytes());
+        assert!(
+            list_store_archive(&mut std::io::Cursor::new(zero_len))
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("outside 1..=")
+        );
+
+        let mut oversized_len = Vec::from(ARCHIVE_MAGIC);
+        let too_big = u32::try_from(MAX_ARCHIVE_METADATA_BYTES + 1).unwrap();
+        oversized_len.extend_from_slice(&too_big.to_le_bytes());
+        assert!(
+            list_store_archive(&mut std::io::Cursor::new(oversized_len))
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("outside 1..=")
+        );
+
+        let mut end_before_header = Vec::from(ARCHIVE_MAGIC);
+        end_before_header.extend_from_slice(&encode_test_frame(&ArchiveFrame::End(ArchiveEndFrame {
+            record_count: 0,
+            total_payload_bytes: 0,
+            payload_len: 0,
+        })));
+        assert!(
+            list_store_archive(&mut std::io::Cursor::new(end_before_header))
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("before header")
+        );
+
+        let mut repeated_header = header_frame_bytes(0);
+        repeated_header.extend_from_slice(&encode_test_frame(&ArchiveFrame::Header(ArchiveHeaderFrame {
+            format: ARCHIVE_FORMAT_NAME.to_string(),
+            version: ARCHIVE_VERSION,
+            store_prefix: "/mantle/store".to_string(),
+            record_count: 0,
+            roots: Vec::new(),
+            compatibility: ARCHIVE_COMPATIBILITY.to_string(),
+            payload_len: 0,
+        })));
+        assert!(
+            list_store_archive(&mut std::io::Cursor::new(repeated_header))
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("repeated after first frame")
+        );
+    }
+
+    #[tokio::test]
+    async fn archive_list_accepts_exact_max_archive_records_when_fuzz_bounded() {
+        if !MANTLE_FUZZING_ENABLED {
+            return;
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let store = open_test_store(temp.path(), "/mantle/store").await;
+        let payload = b"bound";
+        let path_info = signed_pathinfo(&store, "bound-item", payload).await;
+        let nar = render_nar_bytes(&store, &path_info.node).await;
+        let nar_blake3 = blake3::hash(&nar).to_hex().to_string();
+
+        let build_n_records = |count: usize, header_count: u32, end_count: u32| -> Vec<u8> {
+            let mut out = header_frame_bytes(header_count);
+            for index in 0..count {
+                let mut entry = path_info.clone();
+                let mut digest = [0u8; 20];
+                digest[0..8].copy_from_slice(&(index as u64).to_le_bytes());
+                entry.store_path = StorePath::from_name_and_digest_fixed("bound-item", digest).unwrap();
+                out.extend_from_slice(&encode_test_frame(&ArchiveFrame::Path(Box::new(ArchivePathFrame {
+                    path_info: entry,
+                    root: true,
+                    payload_len: nar.len() as u64,
+                    payload_blake3: nar_blake3.clone(),
+                }))));
+                out.extend_from_slice(&nar);
+            }
+            out.extend_from_slice(&encode_test_frame(&ArchiveFrame::End(ArchiveEndFrame {
+                record_count: end_count,
+                total_payload_bytes: (nar.len() as u64) * u64::from(end_count),
+                payload_len: 0,
+            })));
+            out
+        };
+
+        let max_u32 = u32::try_from(MAX_ARCHIVE_RECORDS).unwrap();
+        let exact = build_n_records(MAX_ARCHIVE_RECORDS, max_u32, max_u32);
+        let listed = list_store_archive(&mut std::io::Cursor::new(exact)).await.unwrap();
+        assert_eq!(listed.paths.len(), MAX_ARCHIVE_RECORDS);
+
+        let extra = build_n_records(MAX_ARCHIVE_RECORDS + 1, max_u32, max_u32);
+        let err = list_store_archive(&mut std::io::Cursor::new(extra)).await.unwrap_err();
+        assert!(err.to_string().contains("archive record count exceeded"));
+    }
+
+    proptest::proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig::with_cases(32))]
+
+        #[test]
+        fn proptest_list_store_archive_chunk_invariance_and_roundtrip(
+            payload_a in proptest::collection::vec(proptest::prelude::any::<u8>(), 0..=128),
+            payload_b in proptest::collection::vec(proptest::prelude::any::<u8>(), 0..=128),
+            chunk_size in 1usize..=64,
+            mutate_idx in proptest::option::of(0usize..512),
+            mutate_xor in 1u8..=255,
+        ) {
+            let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+            rt.block_on(async {
+                let temp = tempfile::tempdir().unwrap();
+                let store = open_test_store(temp.path(), "/mantle/store").await;
+                let info_a = signed_pathinfo(&store, "prop-a", &payload_a).await;
+                let info_b = signed_pathinfo(&store, "prop-b", &payload_b).await;
+                store.pathinfo_service().put(info_a.clone()).await.unwrap();
+                store.pathinfo_service().put(info_b.clone()).await.unwrap();
+
+                let mut archive = Vec::new();
+                let exported = export_store_archive(
+                    &store,
+                    &[info_a.clone(), info_b.clone()],
+                    &mut archive,
+                    &ArchiveExportOptions { trust_unsigned: false },
+                )
+                .await
+                .unwrap();
+                assert_eq!(exported.exported_count, 2);
+
+                let direct = list_store_archive(&mut std::io::Cursor::new(archive.clone())).await.unwrap();
+                let chunked = list_store_archive(&mut ChunkedAsyncRead::new(archive.clone(), chunk_size))
+                    .await
+                    .unwrap();
+                assert_eq!(direct, chunked);
+                assert_eq!(direct.record_count, 2);
+                assert_eq!(direct.total_payload_bytes, exported.total_payload_bytes);
+
+                if let Some(raw_idx) = mutate_idx && !archive.is_empty() {
+                    let idx = raw_idx % archive.len();
+                    archive[idx] ^= mutate_xor;
+                    let r1 = list_store_archive(&mut std::io::Cursor::new(archive.clone())).await;
+                    let r2 = list_store_archive(&mut ChunkedAsyncRead::new(archive, chunk_size)).await;
+                    assert_eq!(r1.is_ok(), r2.is_ok());
+                    if let (Ok(ok1), Ok(ok2)) = (r1, r2) {
+                        assert_eq!(ok1, ok2);
+                    }
+                }
+            });
+        }
     }
 }

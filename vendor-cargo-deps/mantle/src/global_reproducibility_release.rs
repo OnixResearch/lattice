@@ -8,6 +8,7 @@ use crunch_release_core::GlobalReproducibilityUniverse;
 use crunch_release_core::GlobalSurfaceEvidence;
 use crunch_release_core::GlobalWitnessEvidence;
 use crunch_release_core::GlobalWitnessTrustStatus;
+use crunch_release_core::ProviderFixedPointReleaseArtifactBinding as ManifestArtifactSubset;
 use crunch_release_core::global_reproducibility_policy_digest_blake3;
 use crunch_release_core::global_reproducibility_universe_digest_blake3;
 use serde::Deserialize;
@@ -82,12 +83,6 @@ struct ReleaseManifestSubset {
     provider_fixed_point_proof: Option<ManifestArtifactSubset>,
     #[serde(default = "absent_value")]
     proof_linkage: Option<ProofLinkageSubset>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-struct ManifestArtifactSubset {
-    relative_path: String,
-    digest_blake3: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -579,6 +574,7 @@ fn witnesses_for_surface(
                 perturbation_axes: Vec::new(),
                 trust_status: GlobalWitnessTrustStatus::Valid,
                 output_digest_set_blake3: vec![output_digest.to_string()],
+                execution_machine: None,
             });
         }
     }

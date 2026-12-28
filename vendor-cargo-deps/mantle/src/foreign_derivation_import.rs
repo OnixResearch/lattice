@@ -1,5 +1,3 @@
-#![allow(dead_code)]
-
 // r[impl foreign_derivation_import.prefix_aware_aterm]
 // r[verify foreign_derivation_import.prefix_aware_aterm]
 
@@ -24,6 +22,7 @@ use crate::nix_derivation_adapter::parse_derivation as parse_reviewed_nix_deriva
 const GRAPH_SCHEMA: &str = "foreign-derivation-graph-v1";
 const PACKAGE_INDEX_SCHEMA: &str = "foreign-package-index-v1";
 const IMPORT_RECEIPT_SCHEMA: &str = "foreign-derivation-import-receipt-v1";
+#[cfg(test)]
 const MANTLE_ADAPTER_SCHEMA: &str = "mantle-foreign-derivation-adapter-plan-v1";
 const DIGEST_ALGORITHM: &str = "blake3";
 const SHA256_ALGORITHM: &str = "sha256";
@@ -32,8 +31,11 @@ pub(crate) const RECOMPUTE_BLAKE3_MODE: &str = "recompute-blake3-v1";
 pub(crate) const PRESERVE_CACHE_PATHS_MODE: &str = "preserve-cache-paths-v1";
 const SOURCE_REF_FIELD: &str = "source-ref";
 const OUT_OUTPUT_NAME: &str = "out";
+#[cfg(test)]
 const HELLO_PACKAGE_NAME: &str = "hello";
+#[cfg(test)]
 const HELLO_SYSTEM: &str = "x86_64-linux";
+#[cfg(test)]
 const DEFAULT_TARGET_PREFIX: &str = "/mantle/store";
 const GUIX_SOURCE_PREFIX: &str = "/gnu/store";
 pub(crate) const NIX_SOURCE_PREFIX: &str = "/nix/store";
@@ -47,6 +49,8 @@ const MAX_ATERM_BUNDLE_MEBIBYTES: usize = 256;
 pub(crate) const MAX_ATERM_DERIVATION_BYTES: usize = MAX_ATERM_DERIVATION_MEBIBYTES * MEBIBYTE_BYTES;
 pub(crate) const MAX_ATERM_BUNDLE_BYTES: usize = MAX_ATERM_BUNDLE_MEBIBYTES * MEBIBYTE_BYTES;
 pub(crate) const MAX_ATERM_BUNDLE_DERIVATIONS: usize = MAX_GRAPH_NODES;
+/// Per-collection item bound for parsed ATerm derivations; input derivation lists are the
+/// exception and use `MAX_GRAPH_EDGES`, because real producer nodes exceed 256 inputs.
 const MAX_ATERM_COLLECTION_ITEMS: usize = 256;
 const MAX_ATERM_DYNAMIC_DEPTH: usize = 256;
 const MAX_ATERM_STORE_REFERENCES_PER_FIELD: usize = 256;
@@ -56,16 +60,25 @@ const NIX_STRUCTURED_ATTRS_ENV: &str = "__json";
 const NIX_URL_ENV: &str = "url";
 const NIX_URLS_ENV: &str = "urls";
 const UNKNOWN_FOREIGN_PREFIX: &str = "/foreign/store";
+#[cfg(test)]
 const GUIX_HELLO_NODE_ID: &str = "guix:hello";
+#[cfg(test)]
 const NIX_HELLO_NODE_ID: &str = "nix:hello";
 const NIXPKGS_PRODUCER_KIND: &str = "nixpkgs";
+#[cfg(test)]
 const NIX_DERIVATION_BUILTIN: &str = "nix.derivation";
 const FIXED_OUTPUT_FETCH_BUILTIN: &str = "fixed-output-fetch";
 const OUTPUT_HASH_MODE_ENV: &str = "outputHashMode";
+const OUTPUT_HASH_ALGO_ENV: &str = "outputHashAlgo";
+const NAR_OUTPUT_HASH_METHOD: &str = "nar";
+const FLAT_OUTPUT_HASH_METHOD: &str = "flat";
 const RECURSIVE_OUTPUT_HASH_MODE: &str = "recursive";
 const FLAT_OUTPUT_HASH_MODE: &str = "flat";
+#[cfg(test)]
 const CHMOD_SETUID_CAPABILITY: &str = "chmod-setuid";
+#[cfg(test)]
 const TRUSTED_CACHE_SCOPE: &str = "trusted-binary-cache";
+#[cfg(test)]
 const CACHE_NIXOS_ORG_URL: &str = "https://cache.nixos.org";
 const NIX_COMPATIBLE_HASH_DOMAIN: &str = "nix-compatible";
 const MANTLE_RECEIPT_HASH_DOMAIN: &str = "mantle-receipt";
@@ -73,23 +86,40 @@ const DERIVATION_STORE_PATH_HASH_KIND: &str = "derivation-store-path";
 const RAW_GRAPH_HASH_KIND: &str = "raw-graph";
 const TRANSLATION_POLICY_HASH_KIND: &str = "translation-policy";
 const TRANSLATED_GRAPH_HASH_KIND: &str = "translated-graph";
+#[cfg(test)]
 const SUBSTITUTION_POLICY_CLASSIFICATION: &str = "cache-hint-policy-data-store-admission-required";
 const OUTPUT_HASH_HEX_CHARS: usize = 32;
 const SOURCE_PAYLOAD_HASH_HEX_CHARS: usize = 32;
+#[cfg(test)]
 const SHA256_HEX_CHARS: usize = 64;
-const NIX_STORE_BASENAME_HASH_CHARS: usize = 32;
-const NIX_BASE32_ALPHABET: &[u8] = b"0123456789abcdfghijklmnpqrsvwxyz";
-const MAX_GRAPH_NODES: usize = 2048;
-const MAX_GRAPH_EDGES: usize = 256;
+pub(crate) const NIX_STORE_BASENAME_HASH_CHARS: usize = 32;
+pub(crate) const NIX_BASE32_ALPHABET: &[u8] = b"0123456789abcdfghijklmnpqrsvwxyz";
+// r[impl foreign_derivation_import.producer_graph_bounds]
+/// Graph node bound, equal to the producer tool-graph contract the verification bridge admits
+/// (`crunch_verification_bridge_core::producer::MAX_TOOL_DERIVATIONS` = 32,768; that module is
+/// private, so the tie is the reviewed value recorded in ADR 0166 and asserted below). A real
+/// nixpkgs closure is thousands of derivations, so the bound must admit the whole planned graph.
+pub(crate) const MAX_GRAPH_NODES: usize = 32_768;
+/// Per-node input derivation edge bound. The frozen Octet producer export reaches 611 edges on
+/// two `vendor-registry` derivations, so the bound carries headroom well above that.
+pub(crate) const MAX_GRAPH_EDGES: usize = 4_096;
 const MAX_PACKAGE_INDEX_ENTRIES: usize = 128;
-const MAX_FIELD_BYTES: usize = 32768;
-const MAX_SOURCE_PAYLOADS: usize = 512;
+/// Foreign-import field byte bound. The frozen Octet producer export carries `buildCommand`
+/// env values up to 102,597 bytes, so fields admit 256 KiB with headroom.
+pub(crate) const MAX_FIELD_BYTES: usize = 262_144;
+/// Source payload bound, tied to the producer export contract (Octet's exporter admits 16,384
+/// source objects), so every payload of a planned producer graph fits.
+pub(crate) const MAX_SOURCE_PAYLOADS: usize = 16_384;
 const MAX_MIRROR_CANDIDATES: usize = 16;
-const MAX_SANDBOX_CAPABILITIES: usize = 16;
+pub(crate) const MAX_SANDBOX_CAPABILITIES: usize = 16;
 const MAX_CACHE_HINTS: usize = 16;
 const MAX_UNSUPPORTED_FEATURES: usize = 32;
-const MAX_HASH_DOMAIN_RECORDS: usize = 4096;
+/// `nix_hash_domain_records` emits one `nix-compatible` derivation-store-path record per closure
+/// node, so a maximum-size graph must have room for exactly one record per node.
+const HASH_DOMAIN_RECORDS_PER_NODE: usize = 1;
+const MAX_HASH_DOMAIN_RECORDS: usize = MAX_GRAPH_NODES.saturating_mul(HASH_DOMAIN_RECORDS_PER_NODE);
 const EMPTY_OUTPUT_COUNT: usize = 0;
+#[cfg(test)]
 const EMPTY_COMMAND_INVOCATION_COUNT: usize = 0;
 const REQUIRED_HELLO_ROOT_COUNT: usize = 1;
 const RECEIPT_HASH_DOMAIN_ADDITIONS: usize = 3;
@@ -98,6 +128,7 @@ fn empty_hash_domain_records() -> Vec<HashDomainRecord> {
     Vec::new()
 }
 
+#[cfg(test)]
 fn empty_substitution_audit_events() -> Vec<SubstitutionAuditEvent> {
     Vec::new()
 }
@@ -201,8 +232,12 @@ pub(crate) struct SourcePayload {
     pub(crate) content_ref: String,
     pub(crate) embedded_text: Option<String>,
     pub(crate) mirrors: Vec<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default = "absent_string", skip_serializing_if = "Option::is_none")]
     pub(crate) expected_content_blake3: Option<String>,
+}
+
+fn absent_json_value() -> Option<serde_json::Value> {
+    None
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
@@ -299,6 +334,7 @@ pub(crate) struct ImportReceipt {
     pub(crate) non_claims: Vec<String>,
 }
 
+#[cfg(test)]
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub(crate) struct MantleForeignPlan {
     pub(crate) schema: String,
@@ -311,6 +347,7 @@ pub(crate) struct MantleForeignPlan {
     pub(crate) non_claims: Vec<String>,
 }
 
+#[cfg(test)]
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub(crate) struct MantleForeignRoot {
     pub(crate) package_name: String,
@@ -358,6 +395,10 @@ pub(crate) struct NixDerivationJsonOutput {
     pub(crate) hash: Option<String>,
     #[serde(rename = "hashAlgo", default = "absent_string")]
     pub(crate) hash_algo: Option<String>,
+    /// Fixed-output method recorded by Nix v4 derivation JSON (`flat`/`nar`); absent in the
+    /// legacy `nix derivation show` shape, which carries `outputHashMode` in the environment.
+    #[serde(rename = "method", default = "absent_string")]
+    pub(crate) method: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -397,7 +438,7 @@ pub(crate) struct NixDerivationJsonVersionedNode {
     #[serde(default = "empty_string_map")]
     pub(crate) env: BTreeMap<String, String>,
     pub(crate) outputs: BTreeMap<String, NixDerivationJsonOutput>,
-    #[serde(rename = "structuredAttrs", default)]
+    #[serde(rename = "structuredAttrs", default = "absent_json_value")]
     pub(crate) structured_attrs: Option<serde_json::Value>,
     #[serde(default = "empty_versioned_inputs")]
     pub(crate) inputs: NixDerivationJsonVersionedInputs,
@@ -471,6 +512,7 @@ pub(crate) fn translate_foreign_graph(
     Ok((translated_graph, receipt))
 }
 
+#[cfg(test)]
 pub(crate) fn plan_mantle_foreign_import(
     translated_graph: &TranslatedGraph,
     package_index: &PackageIndex,
@@ -523,6 +565,7 @@ pub(crate) fn plan_mantle_foreign_import(
     })
 }
 
+#[cfg(test)]
 pub(crate) fn lookup_package<'a>(
     index: &'a PackageIndex,
     package_name: &str,
@@ -633,6 +676,9 @@ pub(crate) fn parse_prefix_aware_aterm_bundle(
             ));
         }
         let node = parse_prefix_aware_aterm_derivation(input, source_prefix)?;
+        if closure.len() >= input_count {
+            return Err(diagnostic("foreign-aterm-limit", None, "parsed closure exceeded declared input count"));
+        }
         let replaced = closure.insert(input.logical_path.clone(), node);
         debug_assert!(replaced.is_none(), "duplicate logical paths are rejected before insertion");
         debug_assert!(closure.len() <= input_count, "parsed closure cannot exceed declared inputs");
@@ -684,14 +730,14 @@ fn parse_prefix_rewritten_aterm_derivation(
     validate_foreign_aterm_limits(&derivation, &input.logical_path)?;
     let node = normalize_prefix_aware_aterm_node(&input.logical_path, derivation, source_prefix)?;
     debug_assert!(input.logical_path.starts_with(source_prefix));
-    debug_assert!(node.input_drvs.len() <= MAX_ATERM_COLLECTION_ITEMS);
+    debug_assert!(node.input_drvs.len() <= MAX_GRAPH_EDGES);
     Ok(node)
 }
 
 fn reviewed_nix_adapter_limits() -> AdapterLimits {
     AdapterLimits {
         derivation_bytes_max: MAX_ATERM_DERIVATION_BYTES,
-        collection_items_max: MAX_ATERM_COLLECTION_ITEMS,
+        collection_items_max: MAX_GRAPH_EDGES,
         input_edges_max: MAX_GRAPH_EDGES,
         field_bytes_max: MAX_FIELD_BYTES,
         structured_attrs_bytes_max: MAX_STRUCTURED_ATTRS_BYTES,
@@ -750,6 +796,7 @@ fn normalize_reviewed_nix_derivation(derivation: AdapterDerivation) -> Result<Ni
 fn normalize_reviewed_nix_environment(
     derivation: &AdapterDerivation,
 ) -> Result<BTreeMap<String, String>, ImportDiagnostic> {
+    let env_bound = derivation.environment.len();
     let mut env = BTreeMap::new();
     for (key, bytes) in &derivation.environment {
         let value = std::str::from_utf8(bytes).map_err(|_| {
@@ -760,7 +807,9 @@ fn normalize_reviewed_nix_environment(
             )
         })?;
         validate_embedded_foreign_store_paths(value, NIX_SOURCE_PREFIX, "environment")?;
-        env.insert(key.clone(), value.to_string());
+        if env.len() < env_bound {
+            env.insert(key.clone(), value.to_string());
+        }
     }
     if let Some(json) = derivation.structured_attrs_json.as_ref() {
         let json = std::str::from_utf8(json).map_err(|_| {
@@ -824,6 +873,7 @@ fn normalize_reviewed_nix_output(
         path: Some(path),
         hash,
         hash_algo,
+        method: None,
     }))
 }
 
@@ -889,9 +939,15 @@ fn validate_foreign_aterm_limits(
     derivation: &nix_compat::derivation::Derivation,
     logical_path: &str,
 ) -> Result<(), ImportDiagnostic> {
+    if derivation.input_derivations.len() > MAX_GRAPH_EDGES {
+        return Err(diagnostic(
+            "foreign-aterm-collection-limit-exceeded",
+            None,
+            &format!("foreign ATerm input derivation count exceeds limit: {logical_path}"),
+        ));
+    }
     let collections = [
         derivation.outputs.len(),
-        derivation.input_derivations.len(),
         derivation.input_sources.len(),
         derivation.arguments.len(),
         derivation.environment.len(),
@@ -945,6 +1001,7 @@ fn validate_foreign_aterm_limits(
         }
     }
     debug_assert!(collections.iter().all(|count| *count <= MAX_ATERM_COLLECTION_ITEMS));
+    debug_assert!(derivation.input_derivations.len() <= MAX_GRAPH_EDGES);
     debug_assert!(input_edge_count <= MAX_GRAPH_EDGES);
     debug_assert!(derivation.builder.len() <= MAX_FIELD_BYTES);
     Ok(())
@@ -996,7 +1053,7 @@ fn normalize_prefix_aware_aterm_node(
         input_srcs,
     };
     debug_assert!(!node.outputs.is_empty());
-    debug_assert!(node.input_drvs.len() <= MAX_ATERM_COLLECTION_ITEMS);
+    debug_assert!(node.input_drvs.len() <= MAX_GRAPH_EDGES);
     Ok(node)
 }
 
@@ -1016,10 +1073,14 @@ fn normalize_foreign_aterm_outputs(
             .or_else(|| env.get(&name).cloned())
             .ok_or_else(|| diagnostic("missing-foreign-output-path", None, "foreign ATerm output is missing a path"))?;
         validate_foreign_store_path(&path, source_prefix)?;
+        if normalized.len() >= output_count {
+            return Err(diagnostic("foreign-aterm-output-limit", None, "normalized outputs exceeded declared count"));
+        }
         let replaced = normalized.insert(name, NixDerivationJsonOutput {
             path: Some(path),
             hash,
             hash_algo,
+            method: None,
         });
         debug_assert!(replaced.is_none(), "ATerm parser rejects duplicate output names");
         debug_assert!(normalized.len() <= output_count);
@@ -1028,18 +1089,22 @@ fn normalize_foreign_aterm_outputs(
         return Err(diagnostic("missing-output-declaration", None, "foreign ATerm derivation has no outputs"));
     }
     debug_assert_eq!(normalized.len(), output_count);
-    debug_assert!(normalized.len() <= MAX_ATERM_COLLECTION_ITEMS);
+    debug_assert!(normalized.len() <= MAX_GRAPH_EDGES);
     Ok(normalized)
 }
 
 fn foreign_aterm_environment_to_strings(
     derivation: &nix_compat::derivation::Derivation,
 ) -> Result<BTreeMap<String, String>, ImportDiagnostic> {
+    let env_bound = derivation.environment.len();
     let mut env = BTreeMap::new();
     for (key, value) in &derivation.environment {
         let value = std::str::from_utf8(value.as_ref()).map_err(|_| {
             diagnostic("non-utf8-foreign-aterm-field", None, "foreign ATerm environment contains non-UTF-8 bytes")
         })?;
+        if env.len() >= env_bound {
+            return Err(diagnostic("foreign-aterm-env-limit", None, "environment entries exceeded declared count"));
+        }
         let replaced = env.insert(key.clone(), value.to_string());
         debug_assert!(replaced.is_none(), "ATerm parser rejects duplicate environment keys");
         debug_assert!(env.len() <= derivation.environment.len());
@@ -1307,6 +1372,13 @@ fn lower_aterm_nodes(
             &lowering_context,
             &mut source_payloads,
         )?);
+        if source_payloads.len() > MAX_SOURCE_PAYLOADS {
+            return Err(diagnostic(
+                "source-payload-limit-exceeded",
+                None,
+                "foreign producer graph exceeds the source payload limit",
+            ));
+        }
     }
     debug_assert_eq!(nodes.len(), closure.len());
     debug_assert!(source_payloads.len() <= MAX_SOURCE_PAYLOADS);
@@ -1358,6 +1430,7 @@ fn build_aterm_producer_artifacts(
     NixProducerArtifacts { graph, package_index }
 }
 
+#[cfg(test)]
 pub(crate) fn guix_like_hello_fixture() -> (ForeignDerivationGraph, PackageIndex) {
     hello_fixture(HelloFixtureSpec {
         producer_kind: "guix",
@@ -1367,6 +1440,7 @@ pub(crate) fn guix_like_hello_fixture() -> (ForeignDerivationGraph, PackageIndex
     })
 }
 
+#[cfg(test)]
 pub(crate) fn nix_like_hello_fixture() -> (ForeignDerivationGraph, PackageIndex) {
     hello_fixture(HelloFixtureSpec {
         producer_kind: "nix",
@@ -1376,6 +1450,7 @@ pub(crate) fn nix_like_hello_fixture() -> (ForeignDerivationGraph, PackageIndex)
     })
 }
 
+#[cfg(test)]
 struct HelloFixtureSpec<'a> {
     producer_kind: &'a str,
     source_prefix: &'a str,
@@ -1383,6 +1458,7 @@ struct HelloFixtureSpec<'a> {
     producer_identity: &'a str,
 }
 
+#[cfg(test)]
 fn hello_fixture(spec: HelloFixtureSpec<'_>) -> (ForeignDerivationGraph, PackageIndex) {
     let graph = hello_fixture_graph(&spec);
     let index = hello_fixture_index(&spec);
@@ -1391,6 +1467,7 @@ fn hello_fixture(spec: HelloFixtureSpec<'_>) -> (ForeignDerivationGraph, Package
     (graph, index)
 }
 
+#[cfg(test)]
 fn hello_fixture_graph(spec: &HelloFixtureSpec<'_>) -> ForeignDerivationGraph {
     let payload_id = format!("{}-hello-source", spec.producer_kind);
     let store_source = format!("{}/00000000000000000000000000000000-hello-source", spec.source_prefix);
@@ -1457,6 +1534,7 @@ fn hello_fixture_graph(spec: &HelloFixtureSpec<'_>) -> ForeignDerivationGraph {
     graph
 }
 
+#[cfg(test)]
 fn hello_fixture_index(spec: &HelloFixtureSpec<'_>) -> PackageIndex {
     PackageIndex {
         schema: PACKAGE_INDEX_SCHEMA.to_string(),
@@ -1707,7 +1785,12 @@ fn nix_aterm_outputs_to_json(
         .map(|(name, output)| {
             let (hash, hash_algo) = nix_aterm_output_hash_fields(output.ca_hash.as_ref());
             let path = output.path.map(|path| path.to_absolute_path());
-            (name, NixDerivationJsonOutput { path, hash, hash_algo })
+            (name, NixDerivationJsonOutput {
+                path,
+                hash,
+                hash_algo,
+                method: None,
+            })
         })
         .collect()
 }
@@ -2052,19 +2135,14 @@ fn nix_fixed_output_metadata(
     outputs: &BTreeMap<String, NixDerivationJsonOutput>,
     env: &BTreeMap<String, String>,
 ) -> Result<Option<FixedOutputMetadata>, ImportDiagnostic> {
-    let output_hash_mode = env.get(OUTPUT_HASH_MODE_ENV).map(String::as_str).filter(|mode| !mode.is_empty());
+    let env_algorithm = env.get(OUTPUT_HASH_ALGO_ENV).map(String::as_str).filter(|algorithm| !algorithm.is_empty());
+    let env_mode = env.get(OUTPUT_HASH_MODE_ENV).map(String::as_str).filter(|mode| !mode.is_empty());
     let mut metadata: Option<FixedOutputMetadata> = None;
     for output in outputs.values() {
         let Some(digest) = output.hash.as_ref() else {
             continue;
         };
-        let hash_algo = output.hash_algo.as_deref().unwrap_or(SHA256_ALGORITHM);
-        let (algorithm, recursive) = parse_nix_fixed_output_hash(hash_algo, output_hash_mode)?;
-        let candidate = FixedOutputMetadata {
-            algorithm,
-            digest: digest.clone(),
-            recursive,
-        };
+        let candidate = nix_output_fixed_output_metadata(output, digest, env_algorithm, env_mode)?;
         if let Some(existing) = metadata.as_ref() {
             if existing != &candidate {
                 return Err(diagnostic(
@@ -2082,10 +2160,120 @@ fn nix_fixed_output_metadata(
     Ok(metadata)
 }
 
+/// Derive one fixed-output metadata record from a declared digest and its companion fields.
+///
+/// Nix v4 derivation JSON records the digest as an SRI string (`sha256-…`, `sha512-…`) with a
+/// `method` (`flat`/`nar`) and no `hashAlgo`; the legacy shape records lowercase hex plus
+/// `hashAlgo` (optionally `r:`-prefixed for recursion) and `outputHashMode` in the environment.
+fn resolve_fixed_output_recursion(
+    method_declared: Option<&str>,
+    env_mode: Option<&str>,
+    is_declared_recursive: bool,
+) -> Result<bool, ImportDiagnostic> {
+    let method_recursive = match method_declared {
+        Some(NAR_OUTPUT_HASH_METHOD) => Some(true),
+        Some(FLAT_OUTPUT_HASH_METHOD) => Some(false),
+        Some(other) => {
+            return Err(diagnostic(
+                "unsupported-fixed-output-method",
+                None,
+                &format!("Nix derivation declares an unsupported fixed-output method: {other}"),
+            ));
+        }
+        None => None,
+    };
+    let mode_recursive = match env_mode {
+        None => None,
+        Some(RECURSIVE_OUTPUT_HASH_MODE) => Some(true),
+        Some(FLAT_OUTPUT_HASH_MODE) => Some(false),
+        Some(_) => {
+            return Err(diagnostic(
+                "unsupported-fixed-output-hash-mode",
+                None,
+                "Nix derivation declares an unsupported fixed-output hash mode",
+            ));
+        }
+    };
+    if let (Some(method), Some(mode)) = (method_recursive, mode_recursive)
+        && method != mode
+    {
+        return Err(diagnostic(
+            "conflicting-fixed-output-method-mode",
+            None,
+            "Nix derivation fixed-output method and outputHashMode declare conflicting recursion",
+        ));
+    }
+    if let (true, Some(false)) = (is_declared_recursive, method_recursive.or(mode_recursive)) {
+        return Err(diagnostic(
+            "conflicting-fixed-output-hash-mode",
+            None,
+            "Nix derivation hash algorithm and method declare conflicting fixed-output modes",
+        ));
+    }
+    Ok(method_recursive.or(mode_recursive).unwrap_or(is_declared_recursive))
+}
+
+fn nix_output_fixed_output_metadata(
+    output: &NixDerivationJsonOutput,
+    digest: &str,
+    env_algorithm: Option<&str>,
+    env_mode: Option<&str>,
+) -> Result<FixedOutputMetadata, ImportDiagnostic> {
+    assert!(!digest.is_empty(), "fixed-output digest must be non-empty");
+    assert!(output.hash.is_some(), "fixed-output metadata is derived only from a hashed output");
+    let sri_algorithm =
+        digest.split_once('-').map(|(algorithm, _)| algorithm).filter(|algorithm| !algorithm.is_empty());
+    let method_declared = output.method.as_deref().filter(|method| !method.is_empty());
+    if sri_algorithm.is_none() && method_declared.is_none() {
+        let legacy_algorithm = output
+            .hash_algo
+            .as_deref()
+            .filter(|algorithm| !algorithm.is_empty())
+            .or(env_algorithm)
+            .unwrap_or(SHA256_ALGORITHM);
+        let (algorithm, is_recursive) = parse_nix_fixed_output_hash(legacy_algorithm, env_mode)?;
+        return Ok(FixedOutputMetadata {
+            algorithm,
+            digest: digest.to_string(),
+            recursive: is_recursive,
+        });
+    }
+    let declared = output
+        .hash_algo
+        .as_deref()
+        .filter(|algorithm| !algorithm.is_empty())
+        .or(env_algorithm)
+        .map(parse_nix_hash_algorithm);
+    let (algorithm, is_declared_recursive) = match declared {
+        Some((declared_algorithm, is_declared_recursive)) => {
+            if let Some(sri_algorithm) = sri_algorithm
+                && declared_algorithm != sri_algorithm
+            {
+                return Err(diagnostic(
+                    "conflicting-fixed-output-hash-algorithm",
+                    None,
+                    "Nix derivation fixed-output SRI hash algorithm differs from declared metadata",
+                ));
+            }
+            (sri_algorithm.map_or(declared_algorithm, ToString::to_string), is_declared_recursive)
+        }
+        None => (sri_algorithm.map_or_else(|| SHA256_ALGORITHM.to_string(), ToString::to_string), false),
+    };
+    let is_recursive = resolve_fixed_output_recursion(method_declared, env_mode, is_declared_recursive)?;
+    debug_assert!(!algorithm.is_empty());
+    debug_assert!(sri_algorithm.is_none() || algorithm == sri_algorithm.unwrap_or_default());
+    Ok(FixedOutputMetadata {
+        algorithm,
+        digest: digest.to_string(),
+        recursive: is_recursive,
+    })
+}
+
 fn parse_nix_fixed_output_hash(
     hash_algo: &str,
     output_hash_mode: Option<&str>,
 ) -> Result<(String, bool), ImportDiagnostic> {
+    assert!(!hash_algo.is_empty(), "fixed-output hash algorithm must not be empty");
     let (algorithm, algorithm_marks_recursive) = parse_nix_hash_algorithm(hash_algo);
     let mode_marks_recursive = match output_hash_mode {
         None => None,
@@ -2106,6 +2294,7 @@ fn parse_nix_fixed_output_hash(
             "Nix derivation hash algorithm and outputHashMode declare conflicting fixed-output modes",
         ));
     }
+    debug_assert!(!algorithm.is_empty());
     Ok((algorithm, mode_marks_recursive.unwrap_or(algorithm_marks_recursive)))
 }
 
@@ -2275,8 +2464,8 @@ fn validate_nix_fetch_candidates(candidates: Vec<String>) -> Result<Vec<String>,
 }
 
 fn foreign_aterm_builtin(source_prefix: &str, fixed_output: bool, builder: &str) -> String {
-    let builtin_fetchurl = builder == "builtin:fetchurl" || builder.ends_with("-builtin-fetchurl");
-    if fixed_output && builtin_fetchurl {
+    let is_builtin_fetchurl = builder == "builtin:fetchurl" || builder.ends_with("-builtin-fetchurl");
+    if fixed_output && is_builtin_fetchurl {
         return FIXED_OUTPUT_FETCH_BUILTIN.to_string();
     }
     format!("{}.derivation", foreign_store_namespace(source_prefix))
@@ -2707,7 +2896,12 @@ fn validate_legacy_candidate_agreement(
             "canonical fetch candidates conflict with the legacy primary URL",
         ));
     }
-    let mut mirrors = Vec::new();
+    let mirror_cap = node
+        .source_refs
+        .iter()
+        .filter_map(|source_ref| payloads.get(source_ref.payload_id.as_str()).map(|p| p.mirrors.len()))
+        .fold(0usize, usize::saturating_add);
+    let mut mirrors = Vec::with_capacity(mirror_cap);
     for source_ref in &node.source_refs {
         let payload = payloads.get(source_ref.payload_id.as_str()).ok_or_else(|| {
             diagnostic("missing-source-payload-ref", Some(&node.node_id), "node references missing source payload")
@@ -2988,6 +3182,7 @@ pub(crate) fn foreign_import_non_claims() -> Vec<String> {
     ]
 }
 
+// r[verify foreign_derivation_import.producer_graph_bounds]
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3660,6 +3855,436 @@ mod tests {
     }
 
     #[test]
+    fn versioned_nix_export_accepts_sha512_flat_fixed_output() {
+        const SHA512_SRI: &str =
+            "sha512-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==";
+        let export = versioned_nix_fixed_output_export(SHA512_SRI, Some("flat"), None, None);
+        let closure = normalize_nix_derivation_json_export(NixDerivationJsonExport::Versioned(export))
+            .expect("sha512 flat export must normalize");
+        let artifacts = lower_nix_derivation_json_closure(&closure, &versioned_fixed_output_config())
+            .expect("sha512 flat fixed output must lower");
+
+        let fixed_output = artifacts.graph.nodes[0].fixed_output.clone().expect("fixed-output metadata");
+        assert_eq!(fixed_output.algorithm, "sha512");
+        assert_eq!(fixed_output.digest, SHA512_SRI);
+        assert!(!fixed_output.recursive);
+        validate_graph(&artifacts.graph).expect("sha512 flat graph must validate");
+    }
+
+    #[test]
+    fn versioned_nix_export_takes_recursion_from_the_nar_method_without_env_mode() {
+        let export = versioned_nix_fixed_output_export(NIXPKGS_SOURCE_HASH, Some("nar"), None, None);
+        let closure = normalize_nix_derivation_json_export(NixDerivationJsonExport::Versioned(export))
+            .expect("nar-method export must normalize");
+        let artifacts = lower_nix_derivation_json_closure(&closure, &versioned_fixed_output_config())
+            .expect("nar-method fixed output must lower");
+
+        let fixed_output = artifacts.graph.nodes[0].fixed_output.clone().expect("fixed-output metadata");
+        assert_eq!(fixed_output.algorithm, "sha256");
+        assert!(fixed_output.recursive);
+    }
+
+    #[test]
+    fn versioned_nix_export_rejects_method_and_env_mode_conflict() {
+        let export = versioned_nix_fixed_output_export(NIXPKGS_SOURCE_HASH, Some("nar"), None, Some("flat"));
+
+        assert_error_class(
+            normalize_nix_derivation_json_export(NixDerivationJsonExport::Versioned(export))
+                .and_then(|closure| lower_nix_derivation_json_closure(&closure, &versioned_fixed_output_config())),
+            "conflicting-fixed-output-method-mode",
+        );
+    }
+
+    #[test]
+    fn versioned_nix_export_rejects_sri_and_hash_algo_conflict() {
+        const SHA512_SRI: &str =
+            "sha512-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==";
+        let export = versioned_nix_fixed_output_export(SHA512_SRI, Some("flat"), Some("sha256"), None);
+
+        assert_error_class(
+            normalize_nix_derivation_json_export(NixDerivationJsonExport::Versioned(export))
+                .and_then(|closure| lower_nix_derivation_json_closure(&closure, &versioned_fixed_output_config())),
+            "conflicting-fixed-output-hash-algorithm",
+        );
+    }
+
+    #[test]
+    fn versioned_nix_export_rejects_unknown_fixed_output_method() {
+        let export = versioned_nix_fixed_output_export(NIXPKGS_SOURCE_HASH, Some("git"), None, None);
+
+        assert_error_class(
+            normalize_nix_derivation_json_export(NixDerivationJsonExport::Versioned(export))
+                .and_then(|closure| lower_nix_derivation_json_closure(&closure, &versioned_fixed_output_config())),
+            "unsupported-fixed-output-method",
+        );
+    }
+
+    const NIXPKGS_SOURCE_HASH: &str = "sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
+
+    /// One v4 export node whose single output is a fixed output with the given SRI digest,
+    /// optional `method`, and optional environment `outputHashAlgo`/`outputHashMode`.
+    fn versioned_nix_fixed_output_export(
+        hash: &str,
+        method: Option<&str>,
+        env_algorithm: Option<&str>,
+        env_mode: Option<&str>,
+    ) -> NixDerivationJsonVersionedExport {
+        assert!(hash.contains('-'), "synthetic fixed-output digest must be SRI");
+        let mut env = BTreeMap::from([
+            ("builder".to_string(), "builtin:fetchurl".to_string()),
+            ("name".to_string(), "hello-source".to_string()),
+            ("system".to_string(), "builtin".to_string()),
+            (NIX_URL_ENV.to_string(), "https://source.example.invalid/hello.txt".to_string()),
+            (OUT_OUTPUT_NAME.to_string(), NIXPKGS_SOURCE_OUT.to_string()),
+        ]);
+        if let Some(algorithm) = env_algorithm {
+            env.insert(OUTPUT_HASH_ALGO_ENV.to_string(), algorithm.to_string());
+        }
+        if let Some(mode) = env_mode {
+            env.insert(OUTPUT_HASH_MODE_ENV.to_string(), mode.to_string());
+        }
+        let source_key = NIXPKGS_SOURCE_DRV
+            .strip_prefix(NIX_STORE_PREFIX_WITH_SLASH)
+            .expect("fixture drv should have Nix store prefix")
+            .to_string();
+        let mut derivations = BTreeMap::new();
+        derivations.insert(source_key, NixDerivationJsonVersionedNode {
+            name: "hello-source".to_string(),
+            system: "builtin".to_string(),
+            builder: "builtin:fetchurl".to_string(),
+            args: Vec::new(),
+            env,
+            outputs: BTreeMap::from([(OUT_OUTPUT_NAME.to_string(), NixDerivationJsonOutput {
+                path: None,
+                hash: Some(hash.to_string()),
+                hash_algo: None,
+                method: method.map(str::to_string),
+            })]),
+            structured_attrs: None,
+            inputs: NixDerivationJsonVersionedInputs::default(),
+        });
+        NixDerivationJsonVersionedExport {
+            derivations,
+            version: 4,
+        }
+    }
+
+    fn versioned_fixed_output_config() -> NixProducerConfig {
+        NixProducerConfig {
+            package_name: HELLO_PACKAGE_NAME.to_string(),
+            system: HELLO_SYSTEM.to_string(),
+            root_derivation: NIXPKGS_SOURCE_DRV.to_string(),
+            producer_identity: "nixpkgs:synthetic-fixed-output".to_string(),
+            producer_revision: "synthetic-revision".to_string(),
+            cache_hints: Vec::new(),
+            unsupported_metadata_classes: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn graph_node_bound_matches_the_producer_tool_derivation_contract_value() {
+        // The bridge's `producer` module is private; ADR 0166 records 32,768 as the contract value.
+        const PRODUCER_TOOL_DERIVATIONS: usize = 32_768;
+
+        const _: () = {
+            assert!(MAX_GRAPH_NODES == PRODUCER_TOOL_DERIVATIONS);
+            assert!(MAX_ATERM_BUNDLE_DERIVATIONS == PRODUCER_TOOL_DERIVATIONS);
+            assert!(MAX_HASH_DOMAIN_RECORDS >= PRODUCER_TOOL_DERIVATIONS);
+            assert!(MAX_GRAPH_NODES < 65_536);
+        };
+    }
+
+    #[test]
+    fn foreign_nix_export_admits_four_thousand_ninety_six_derivations_through_lowering_and_planning() {
+        const DERIVATION_COUNT: usize = 4_096;
+        let export = synthetic_nix_chain_export(DERIVATION_COUNT, 0);
+        let config = synthetic_nix_producer_config(DERIVATION_COUNT);
+        let closure = normalize_nix_derivation_json_export(NixDerivationJsonExport::Versioned(export))
+            .expect("4,096-derivation export must normalize");
+        assert_eq!(closure.len(), DERIVATION_COUNT);
+
+        let artifacts = lower_nix_derivation_json_closure(&closure, &config).expect("4,096-derivation lowering");
+        assert_eq!(artifacts.graph.nodes.len(), DERIVATION_COUNT);
+        assert_eq!(artifacts.graph.hash_domains.len(), DERIVATION_COUNT);
+        validate_graph(&artifacts.graph).expect("4,096-node graph must validate");
+
+        let (plan, receipt) = crate::foreign_executable_plan::compile_foreign_executable_plan(
+            &artifacts.graph,
+            &artifacts.package_index,
+            &nixpkgs_fixture_policy(),
+            &config.package_name,
+            &config.system,
+        )
+        .expect("4,096-node graph must plan");
+        assert_eq!(plan.native_units.len(), DERIVATION_COUNT);
+        assert_eq!(plan.selected_roots.len(), REQUIRED_HELLO_ROOT_COUNT);
+        assert_eq!(receipt.hash_domains.len(), DERIVATION_COUNT + RECEIPT_HASH_DOMAIN_ADDITIONS);
+    }
+
+    /// This graph exceeded 15 minutes in a release build on 2026-11-19 (loaded host), so it stays
+    /// ignored; ADR 0166 records the measured limit. Run it with
+    /// `cargo test --release -p mantle --bin mantle \
+    ///   foreign_derivation_import::tests::foreign_nix_export_admits_the_producer_tool_graph_derivation_bound \
+    ///   -- --ignored --exact`.
+    #[test]
+    #[ignore = "max-size producer graph (exceeded 15 min in release on 2026-11-19); run with --release -- --ignored"]
+    fn foreign_nix_export_admits_the_producer_tool_graph_derivation_bound() {
+        let count = MAX_GRAPH_NODES;
+        let export = synthetic_nix_chain_export(count, 0);
+        let config = synthetic_nix_producer_config(count);
+        let closure = normalize_nix_derivation_json_export(NixDerivationJsonExport::Versioned(export))
+            .expect("maximum-size export must normalize");
+        assert_eq!(closure.len(), count);
+
+        let artifacts = lower_nix_derivation_json_closure(&closure, &config).expect("maximum-size lowering");
+        assert_eq!(artifacts.graph.nodes.len(), count);
+        assert_eq!(artifacts.graph.hash_domains.len(), count);
+        validate_graph(&artifacts.graph).expect("maximum-size graph must validate");
+
+        let (plan, _receipt) = crate::foreign_executable_plan::compile_foreign_executable_plan(
+            &artifacts.graph,
+            &artifacts.package_index,
+            &nixpkgs_fixture_policy(),
+            &config.package_name,
+            &config.system,
+        )
+        .expect("maximum-size graph must plan");
+        assert_eq!(plan.native_units.len(), count);
+    }
+
+    #[test]
+    fn foreign_nix_export_rejects_one_derivation_past_the_producer_tool_graph_bound() {
+        let count = MAX_GRAPH_NODES.checked_add(1).expect("node bound increment");
+        let export = synthetic_nix_chain_export(count, 0);
+
+        assert_error_class(
+            normalize_nix_derivation_json_export(NixDerivationJsonExport::Versioned(export)),
+            "nix-derivation-count-out-of-range",
+        );
+    }
+
+    #[test]
+    fn foreign_graph_admits_the_producer_source_payload_bound() {
+        let count = MAX_SOURCE_PAYLOADS;
+        let export = synthetic_nix_chain_export(count, count);
+        let config = synthetic_nix_producer_config(count);
+        let closure = normalize_nix_derivation_json_export(NixDerivationJsonExport::Versioned(export))
+            .expect("source-payload bound export must normalize");
+        let artifacts = lower_nix_derivation_json_closure(&closure, &config).expect("source-payload bound lowering");
+
+        assert_eq!(artifacts.graph.source_payloads.len(), count);
+        validate_graph(&artifacts.graph).expect("maximum source payload graph must validate");
+        let (translated, _receipt) =
+            translate_foreign_graph(&artifacts.graph, Some(&artifacts.package_index), &nixpkgs_fixture_policy())
+                .expect("maximum source payload graph must translate");
+        let plan =
+            plan_mantle_foreign_import(&translated, &artifacts.package_index, &config.package_name, &config.system)
+                .expect("maximum source payload graph must plan");
+        assert_eq!(plan.source_payloads.len(), count);
+    }
+
+    #[test]
+    fn foreign_graph_rejects_one_source_payload_past_the_producer_bound() {
+        let count = MAX_SOURCE_PAYLOADS.checked_add(1).expect("source payload bound increment");
+        let export = synthetic_nix_chain_export(count, count);
+        let config = synthetic_nix_producer_config(count);
+
+        assert_error_class(
+            normalize_nix_derivation_json_export(NixDerivationJsonExport::Versioned(export))
+                .and_then(|closure| lower_nix_derivation_json_closure(&closure, &config).map(|_| ())),
+            "source-payload-limit-exceeded",
+        );
+
+        let accepted = synthetic_nix_chain_export(MAX_SOURCE_PAYLOADS, MAX_SOURCE_PAYLOADS);
+        let accepted_config = synthetic_nix_producer_config(MAX_SOURCE_PAYLOADS);
+        let closure = normalize_nix_derivation_json_export(NixDerivationJsonExport::Versioned(accepted))
+            .expect("accepted export must normalize");
+        let mut artifacts = lower_nix_derivation_json_closure(&closure, &accepted_config).expect("accepted lowering");
+        let extra_payload = artifacts.graph.source_payloads[0].clone();
+        artifacts.graph.source_payloads.push(SourcePayload {
+            payload_id: format!("{}-overflow", extra_payload.payload_id),
+            ..extra_payload
+        });
+
+        assert_error_class(validate_graph(&artifacts.graph).map(|_| ()), "source-payload-limit-exceeded");
+    }
+
+    #[test]
+    fn foreign_nix_export_admits_the_per_node_input_edge_bound() {
+        let edges = MAX_GRAPH_EDGES;
+        let export = synthetic_nix_fan_in_export(edges);
+        let config = synthetic_nix_producer_config(edges.checked_add(1).expect("fan-in node count"));
+        let closure = normalize_nix_derivation_json_export(NixDerivationJsonExport::Versioned(export))
+            .expect("edge-bound export must normalize");
+
+        let artifacts = lower_nix_derivation_json_closure(&closure, &config).expect("edge-bound lowering");
+        let root = artifacts
+            .graph
+            .nodes
+            .iter()
+            .find(|node| node.original_derivation == config.root_derivation)
+            .expect("edge-bound root node");
+        assert_eq!(root.input_derivations.len(), edges);
+        validate_graph(&artifacts.graph).expect("edge-bound graph must validate");
+    }
+
+    #[test]
+    fn foreign_nix_export_rejects_one_input_edge_past_the_per_node_bound() {
+        let edges = MAX_GRAPH_EDGES.checked_add(1).expect("edge bound increment");
+        let export = synthetic_nix_fan_in_export(edges);
+        let closure = normalize_nix_derivation_json_export(NixDerivationJsonExport::Versioned(export))
+            .expect("over-bound export must normalize");
+
+        assert_error_class(
+            lower_nix_derivation_json_closure(&closure, &synthetic_nix_producer_config(edges + 1)).map(|_| ()),
+            "edge-limit-exceeded",
+        );
+    }
+
+    #[test]
+    fn foreign_graph_admits_the_field_byte_bound_and_rejects_one_byte_more() {
+        let (mut graph, _index) = nix_like_hello_fixture();
+        graph.nodes[0].env.insert("syntheticField".to_string(), "a".repeat(MAX_FIELD_BYTES));
+        validate_graph(&graph).expect("field at the byte bound must validate");
+
+        graph.nodes[0].env.insert("syntheticField".to_string(), "a".repeat(MAX_FIELD_BYTES + 1));
+        assert_error_class(validate_graph(&graph).map(|_| ()), "field-limit-exceeded");
+    }
+
+    /// One root plus `edge_count` leaves, where the root declares one input derivation edge per
+    /// leaf.
+    fn synthetic_nix_fan_in_export(edge_count: usize) -> NixDerivationJsonVersionedExport {
+        assert!(edge_count > 0, "synthetic fan-in needs at least one edge");
+        let mut derivations = BTreeMap::new();
+        for index in 0..=edge_count {
+            let drv_path = synthetic_store_path("pkg", index, "drv");
+            let output_path = synthetic_store_path("pkg", index, "");
+            let mut input_drvs = BTreeMap::new();
+            if index == edge_count {
+                for leaf in 0..edge_count {
+                    input_drvs.insert(synthetic_store_path("pkg", leaf, "drv"), NixDerivationJsonInput {
+                        outputs: vec![OUT_OUTPUT_NAME.to_string()],
+                    });
+                }
+            }
+            derivations.insert(drv_path, NixDerivationJsonVersionedNode {
+                name: format!("pkg{index}"),
+                system: SYNTHETIC_NIX_SYSTEM.to_string(),
+                builder: SYNTHETIC_NIX_BUILDER.to_string(),
+                args: vec!["-c".to_string(), "true".to_string()],
+                env: BTreeMap::from([(OUT_OUTPUT_NAME.to_string(), output_path.clone())]),
+                outputs: BTreeMap::from([(OUT_OUTPUT_NAME.to_string(), NixDerivationJsonOutput {
+                    path: Some(output_path),
+                    hash: None,
+                    hash_algo: None,
+                    method: None,
+                })]),
+                structured_attrs: None,
+                inputs: NixDerivationJsonVersionedInputs {
+                    drvs: input_drvs,
+                    srcs: Vec::new(),
+                },
+            });
+        }
+        debug_assert_eq!(derivations.len(), edge_count + 1);
+        NixDerivationJsonVersionedExport {
+            derivations,
+            version: 4,
+        }
+    }
+
+    const SYNTHETIC_NIX_SYSTEM: &str = "x86_64-linux";
+    /// Interpreter outside any declared foreign store prefix, so compilation needs no builder
+    /// mapping (a real closure carries its shell as an input derivation instead).
+    const SYNTHETIC_NIX_BUILDER: &str = "/bin/sh";
+
+    /// One synthetic v4 Nix derivation export: `derivation_count` chained `nix.derivation` nodes
+    /// whose root is the last one, and `source_payload_count` distinct `inputSrcs` spread over the
+    /// lowest derivation indexes.
+    fn synthetic_nix_chain_export(
+        derivation_count: usize,
+        source_payload_count: usize,
+    ) -> NixDerivationJsonVersionedExport {
+        assert!(derivation_count > 0, "synthetic export needs at least one derivation");
+        assert!(source_payload_count <= derivation_count, "a node can contribute at most one source");
+        let mut derivations = BTreeMap::new();
+        for index in 0..derivation_count {
+            let drv_path = synthetic_store_path("pkg", index, "drv");
+            let output_path = synthetic_store_path("pkg", index, "");
+            let mut env = BTreeMap::from([(OUT_OUTPUT_NAME.to_string(), output_path.clone())]);
+            let mut input_drvs = BTreeMap::new();
+            if index > 0 {
+                input_drvs.insert(synthetic_store_path("pkg", index - 1, "drv"), NixDerivationJsonInput {
+                    outputs: vec![OUT_OUTPUT_NAME.to_string()],
+                });
+            }
+            let input_srcs = if index < source_payload_count {
+                let source_path = synthetic_store_path("src", index, "");
+                env.insert("src".to_string(), source_path.clone());
+                vec![source_path]
+            } else {
+                Vec::new()
+            };
+            derivations.insert(drv_path, NixDerivationJsonVersionedNode {
+                name: format!("pkg{index}"),
+                system: SYNTHETIC_NIX_SYSTEM.to_string(),
+                builder: SYNTHETIC_NIX_BUILDER.to_string(),
+                args: vec!["-c".to_string(), "true".to_string()],
+                env,
+                outputs: BTreeMap::from([(OUT_OUTPUT_NAME.to_string(), NixDerivationJsonOutput {
+                    path: Some(output_path),
+                    hash: None,
+                    hash_algo: None,
+                    method: None,
+                })]),
+                structured_attrs: None,
+                inputs: NixDerivationJsonVersionedInputs {
+                    drvs: input_drvs,
+                    srcs: input_srcs,
+                },
+            });
+        }
+        debug_assert_eq!(derivations.len(), derivation_count);
+        NixDerivationJsonVersionedExport {
+            derivations,
+            version: 4,
+        }
+    }
+
+    fn synthetic_nix_producer_config(derivation_count: usize) -> NixProducerConfig {
+        assert!(derivation_count > 0, "synthetic producer config needs a root derivation");
+        NixProducerConfig {
+            package_name: HELLO_PACKAGE_NAME.to_string(),
+            system: SYNTHETIC_NIX_SYSTEM.to_string(),
+            root_derivation: synthetic_store_path("pkg", derivation_count - 1, "drv"),
+            producer_identity: "nixpkgs:synthetic-chain".to_string(),
+            producer_revision: "synthetic-revision".to_string(),
+            cache_hints: Vec::new(),
+            unsupported_metadata_classes: Vec::new(),
+        }
+    }
+
+    /// Deterministic 32-character Nix base32 digest for a synthetic store object.
+    fn synthetic_store_path(prefix: &str, index: usize, suffix: &str) -> String {
+        assert!(!prefix.is_empty(), "synthetic store object needs a name prefix");
+        let mut value = index as u64;
+        let radix = NIX_BASE32_ALPHABET.len() as u64;
+        assert!(radix == 32, "Nix base32 alphabet must have 32 symbols");
+        let mut digest = [NIX_BASE32_ALPHABET[0]; NIX_STORE_BASENAME_HASH_CHARS];
+        for slot in digest.iter_mut().rev() {
+            let symbol = usize::try_from(value % radix).expect("base32 symbol index must fit usize");
+            *slot = NIX_BASE32_ALPHABET[symbol];
+            value /= radix;
+        }
+        let digest = std::str::from_utf8(&digest).expect("Nix base32 digest must be ASCII");
+        if suffix.is_empty() {
+            format!("{NIX_STORE_PREFIX_WITH_SLASH}{digest}-{prefix}{index}")
+        } else {
+            format!("{NIX_STORE_PREFIX_WITH_SLASH}{digest}-{prefix}{index}.{suffix}")
+        }
+    }
+
+    #[test]
     fn translation_rejects_unsupported_builtins_references_stale_receipts_indexes_and_features() {
         let policy = fixture_policy(&[GUIX_SOURCE_PREFIX]);
         let (graph, index) = guix_like_hello_fixture();
@@ -3843,6 +4468,7 @@ mod tests {
                 path: None,
                 hash: Some("sha256-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa=".to_string()),
                 hash_algo: None,
+                method: None,
             })]),
             structured_attrs: None,
             inputs: NixDerivationJsonVersionedInputs::default(),
@@ -3859,6 +4485,7 @@ mod tests {
             path: Some(NIXPKGS_SOURCE_OUT.to_string()),
             hash: Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string()),
             hash_algo: Some("r:sha256".to_string()),
+            method: None,
         });
         NixDerivationJsonNode {
             name: "hello-source".to_string(),
@@ -3878,6 +4505,7 @@ mod tests {
             path: Some(NIXPKGS_HELLO_OUT.to_string()),
             hash: None,
             hash_algo: None,
+            method: None,
         });
         let mut input_drvs = BTreeMap::new();
         input_drvs.insert(NIXPKGS_SOURCE_DRV.to_string(), NixDerivationJsonInput {

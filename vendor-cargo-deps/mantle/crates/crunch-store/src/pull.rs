@@ -1,47 +1,45 @@
-// HARDENING-BACKLOG 2026-09-09: pre-existing tigerstyle findings in this file are
-// recorded in .cairn/archive/1970-01-01-complete-store-capability-migration/evidence/
-// tigerstyle-remaining-2026-09-09.log and scheduled for the standalone store-shell
-// hardening pass. Scoped to the lint categories present at recording time.
-#![allow(
-    tigerstyle::assertion_density,
-    tigerstyle::bool_naming,
-    tigerstyle::compound_condition,
-    tigerstyle::no_unwrap,
-    tigerstyle::numeric_units,
-    tigerstyle::platform_dependent_cast,
-    tigerstyle::too_many_parameters,
-    tigerstyle::unbounded_collection_growth
-)]
-
 //! Binary cache pull: import narinfo + NAR files into the local store.
 
 use std::collections::BTreeMap;
+use std::collections::BTreeSet;
+use std::io::SeekFrom;
 use std::path::Path;
 use std::path::PathBuf;
 use std::time::Duration;
 
 use crunch_nar::CaseHackPolicy;
 use crunch_nar::FilesystemNarRequest;
+use futures::StreamExt;
 use futures::TryStreamExt;
 use nix_compat::narinfo::NarInfo;
 use nix_compat::narinfo::VerifyingKey;
 use nix_compat::nixbase32;
+use nix_compat::nixhash::CAHash;
 use nix_compat::nixhash::HashAlgo;
+use nix_compat::nixhash::NixHash;
 use nix_compat::store_path::StorePath;
 use reqwest::StatusCode;
 use reqwest::redirect::Policy;
 use serde::Serialize;
+use sha2::Digest;
+use sha2::Sha256;
 use snix_castore::Node;
+use snix_castore::refscan::ReferencePattern;
+use snix_castore::refscan::ReferenceReader;
+use snix_castore::refscan::ReferenceScanner;
 use snix_store::nar::ingest_nar_and_hash;
 use snix_store::path_info::PathInfo;
 use snix_store::pathinfoservice::PathInfoService;
 use tokio::io::AsyncBufRead;
 use tokio::io::AsyncRead;
 use tokio::io::AsyncReadExt;
+use tokio::io::AsyncSeekExt;
+use tokio::io::AsyncWriteExt;
 use tokio_util::io::StreamReader;
 use url::Url;
 
 use crate::Error;
+use crate::cache_auth::CacheAuthConfig;
 use crate::export::export_castore_to_disk;
 use crate::handle::StoreHandle;
 use crate::http_closure::HttpClosureLimits;
@@ -65,9 +63,140 @@ const HTTP_PULL_MAX_REDIRECT_HOPS: usize = 10;
 /// Default user-agent prefix for HTTP pull requests.
 const HTTP_PULL_USER_AGENT_PREFIX: &str = "crunch";
 /// Cache metadata file name.
-const NIX_CACHE_INFO_FILE_NAME: &str = "nix-cache-info";
+pub(crate) const NIX_CACHE_INFO_FILE_NAME: &str = "nix-cache-info";
+/// Default binary cache priority per the Nix binary cache specification (lower = higher priority).
+pub const DEFAULT_NIX_CACHE_PRIORITY: u32 = 40;
 /// Bound the physical NAR observation to the same 16 TiB limit as `store verify`.
 const MAX_PULL_NAR_OBSERVATION_BYTES: u64 = 17_592_186_044_416;
+/// Sane policy upper bound on compressed HTTP transport bytes for a single NAR pull (16 GiB).
+const MAX_SINGLE_PULL_BYTES: u64 = 16 * 1024 * 1024 * 1024;
+/// Fixed framing overhead allowance for compressed NAR streams beyond signed `NarSize`.
+const MAX_COMPRESSED_TRANSPORT_OVERHEAD_BYTES: u64 = 64 * 1024;
+/// Maximum bytes of a NAR refusal detail carried into an operator-visible error.
+const MAX_NAR_REFUSAL_DETAIL_BYTES: usize = 512;
+/// Bytes appended to a truncation message at the end of a bounded refusal detail.
+const NAR_REFUSAL_TRUNCATION_MARKER: &str = "...";
+
+/// Parsed metadata from a binary cache's `nix-cache-info` document.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NixCacheInfo {
+    /// Declared `StoreDir:` prefix (e.g. `/nix/store` or `/mantle/store`).
+    pub store_dir: Option<String>,
+    /// Declared `Priority:` value (defaults to [`DEFAULT_NIX_CACHE_PRIORITY`] = 40; lower is
+    /// preferred).
+    pub priority: u32,
+    /// Declared `WantMassQuery:` flag, if present.
+    pub want_mass_query: Option<bool>,
+}
+
+/// Typed integrity error raised when compressed transport bytes disagree with
+/// `.narinfo` `FileSize` or `FileHash` before or during decompression.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum TransportIntegrityError {
+    #[error("file-size-mismatch: expected {expected} bytes, got {actual} bytes")]
+    FileSizeMismatch { expected: u64, actual: u64 },
+    #[error("file-hash-mismatch: expected sha256:{expected}, got sha256:{actual}")]
+    FileHashMismatch { expected: String, actual: String },
+}
+
+/// Losslessly extracted `.narinfo` metadata fields (`Deriver`, `CA`, and `System`).
+///
+/// `snix_store::path_info::PathInfo` stores `deriver` and `ca` directly; `system` is
+/// preserved here alongside them for callers and reports that retain full `.narinfo` fidelity.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NarinfoMetadata {
+    pub deriver: Option<StorePath<String>>,
+    pub ca: Option<CAHash>,
+    pub system: Option<String>,
+}
+
+/// Extract `Deriver`, `CA`, and `System` from a parsed [`NarInfo`].
+pub fn extract_narinfo_metadata(narinfo: &NarInfo<'_>) -> NarinfoMetadata {
+    NarinfoMetadata {
+        deriver: narinfo.deriver.as_ref().map(StorePath::to_owned),
+        ca: narinfo.ca.clone(),
+        system: narinfo.system.map(ToString::to_string),
+    }
+}
+
+/// Construct a [`PathInfo`] from a verified [`NarInfo`] and ingested NAR facts,
+/// preserving `references`, `signatures`, `deriver`, and `ca` losslessly.
+pub(crate) fn path_info_from_narinfo(
+    store_path: StorePath<String>,
+    node: Node,
+    nar_sha256: [u8; 32],
+    nar_size: u64,
+    narinfo: &NarInfo<'_>,
+) -> PathInfo {
+    let metadata = extract_narinfo_metadata(narinfo);
+    PathInfo {
+        store_path,
+        node,
+        references: narinfo.references.iter().map(StorePath::to_owned).collect(),
+        nar_sha256,
+        nar_size,
+        signatures: narinfo.signatures.iter().map(|signature| signature.to_owned()).collect(),
+        deriver: metadata.deriver,
+        ca: metadata.ca,
+    }
+}
+
+/// Parse `StoreDir`, `Priority` (default 40), and `WantMassQuery` from a `nix-cache-info` document.
+pub fn parse_nix_cache_info(cache_info_text: &str) -> NixCacheInfo {
+    let mut store_dir = None;
+    let mut priority = DEFAULT_NIX_CACHE_PRIORITY;
+    let mut want_mass_query = None;
+
+    for raw_line in cache_info_text.lines() {
+        let trimmed = raw_line.trim();
+        if let Some(value) = trimmed.strip_prefix("StoreDir:") {
+            let parsed = value.trim();
+            if !parsed.is_empty() {
+                store_dir = Some(parsed.to_string());
+            }
+        } else if let Some(value) = trimmed.strip_prefix("Priority:") {
+            if let Ok(parsed) = value.trim().parse::<u32>() {
+                priority = parsed;
+            }
+        } else if let Some(value) = trimmed.strip_prefix("WantMassQuery:") {
+            match value.trim() {
+                "1" | "true" | "yes" => want_mass_query = Some(true),
+                "0" | "false" | "no" => want_mass_query = Some(false),
+                _ => {}
+            }
+        }
+    }
+
+    NixCacheInfo {
+        store_dir,
+        priority,
+        want_mass_query,
+    }
+}
+
+/// Enforce `StoreDir` compatibility between a cache's `nix-cache-info` and the active store prefix.
+///
+/// Fails closed with an actionable error naming both prefixes and suggesting `--nix-compat`
+/// whenever pulling `/nix/store` paths into a non-`/nix/store` prefix (such as `/mantle/store`).
+pub fn validate_store_dir_compatibility(
+    cache_label: &str,
+    remote_store_dir: &str,
+    local_store_dir: &str,
+) -> Result<(), Error> {
+    if remote_store_dir == local_store_dir {
+        return Ok(());
+    }
+    if remote_store_dir == nix_compat::store_path::STORE_DIR {
+        return Err(Error::Store(format!(
+            "remote cache {cache_label} uses StoreDir {remote_store_dir}, expected {local_store_dir}; \
+             pass --nix-compat (or configure store_dir={remote_store_dir}) to pull {remote_store_dir} paths"
+        )));
+    }
+    Err(Error::Store(format!(
+        "remote cache {cache_label} uses StoreDir {remote_store_dir}, expected {local_store_dir}; \
+         store prefixes must match"
+    )))
+}
 
 /// Options controlling pull behavior.
 #[derive(Debug, Clone)]
@@ -107,13 +236,13 @@ pub struct PullReport {
     pub paths: Vec<PulledPath>,
 }
 
-/// Strict single-root HTTP closure import result.
+/// Strict seeded HTTP closure import result.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HttpClosurePullReport {
     pub plan: HttpClosurePlan,
     pub pull: PullReport,
     pub reused_complete_count: u32,
-    pub root_admitted: bool,
+    pub roots_admitted: bool,
 }
 
 /// Import PathInfo entries from a flat Nix binary cache directory.
@@ -186,7 +315,7 @@ fn http_pull_user_agent() -> String {
     format!("{HTTP_PULL_USER_AGENT_PREFIX}/{}", env!("CARGO_PKG_VERSION"))
 }
 
-fn build_http_pull_client() -> Result<reqwest::Client, Error> {
+pub(crate) fn build_http_pull_client() -> Result<reqwest::Client, Error> {
     let config = http_pull_client_config();
     reqwest::Client::builder()
         .user_agent(http_pull_user_agent())
@@ -197,14 +326,60 @@ fn build_http_pull_client() -> Result<reqwest::Client, Error> {
         .map_err(|e| Error::Store(format!("building HTTP pull client: {e}")))
 }
 
-fn validate_http_cache_url(cache_url: &Url) -> Result<(), Error> {
+fn is_allowed_plain_http_ipv4(ip: std::net::Ipv4Addr) -> bool {
+    let octets = ip.octets();
+    let is_loopback = ip == std::net::Ipv4Addr::LOCALHOST;
+    let is_tailscale_cgnat = octets[0] == 100 && (64..=127).contains(&octets[1]);
+    let is_rfc1918 = matches!(octets, [10, ..] | [172, 16..=31, ..] | [192, 168, ..]);
+    is_loopback || is_tailscale_cgnat || is_rfc1918
+}
+
+pub(crate) fn validate_http_cache_url(cache_url: &Url) -> Result<(), Error> {
     if !matches!(cache_url.scheme(), "http" | "https") {
         return Err(Error::Store(format!("HTTP pull requires http:// or https:// source, got {}", cache_url.scheme())));
     }
     if !cache_url.username().is_empty() || cache_url.password().is_some() {
         return Err(Error::Store(format!("HTTP pull source must not include URL credentials: {cache_url}")));
     }
-    Ok(())
+    match (cache_url.scheme(), cache_url.host()) {
+        ("https", Some(url::Host::Domain(domain))) if !domain.is_empty() => Ok(()),
+        ("https", Some(url::Host::Ipv4(ip)))
+            if !ip.is_unspecified() && !ip.is_broadcast() && !ip.is_multicast() && !ip.is_link_local() =>
+        {
+            Ok(())
+        }
+        ("https", Some(url::Host::Ipv6(ip))) if !ip.is_unspecified() && !ip.is_multicast() => Ok(()),
+        ("http", Some(url::Host::Ipv4(ip))) if is_allowed_plain_http_ipv4(ip) => Ok(()),
+        ("http", Some(url::Host::Ipv6(ip))) if ip.is_loopback() => Ok(()),
+        ("http", _) => Err(Error::Store(format!(
+            "HTTP pull plain http:// requires loopback, Tailscale CGNAT, or RFC1918 LAN IPv4 host: {cache_url}"
+        ))),
+        _ => Err(Error::Store(format!("HTTP pull source host is not permitted: {cache_url}"))),
+    }
+}
+
+// r[impl cache_substitution.transport_normalization]
+fn multi_frame_bzip2_decoder<R>(reader: R) -> async_compression::tokio::bufread::BzDecoder<R>
+where R: AsyncBufRead {
+    let mut decoder = async_compression::tokio::bufread::BzDecoder::new(reader);
+    decoder.multiple_members(true);
+    decoder
+}
+
+// r[impl cache_substitution.transport_normalization]
+fn multi_frame_gzip_decoder<R>(reader: R) -> async_compression::tokio::bufread::GzipDecoder<R>
+where R: AsyncBufRead {
+    let mut decoder = async_compression::tokio::bufread::GzipDecoder::new(reader);
+    decoder.multiple_members(true);
+    decoder
+}
+
+// r[impl cache_substitution.transport_normalization]
+fn multi_frame_xz_decoder<R>(reader: R) -> async_compression::tokio::bufread::XzDecoder<R>
+where R: AsyncBufRead {
+    let mut decoder = async_compression::tokio::bufread::XzDecoder::new(reader);
+    decoder.multiple_members(true);
+    decoder
 }
 
 // r[impl cache_substitution.transport_normalization]
@@ -218,20 +393,25 @@ where R: AsyncBufRead {
 // r[impl cache_substitution.transport_normalization]
 /// Decode cache transport bytes before ingesting and hashing the signed NAR.
 /// NarHash covers the uncompressed NAR, not the URL payload.
-fn decoded_nar_reader<R>(reader: R, compression: Option<&str>) -> Option<Box<dyn AsyncRead + Send + Unpin>>
+///
+/// Note on `br` (brotli): `brotli` is not present in the offline workspace `Cargo.lock`,
+/// so `Some("br")` is explicitly rejected with a clean unsupported-compression error rather
+/// than adding an unvendored crate dependency.
+pub(crate) fn decoded_nar_reader<R>(reader: R, compression: Option<&str>) -> Option<Box<dyn AsyncRead + Send + Unpin>>
 where R: AsyncBufRead + Send + Unpin + 'static {
     match compression {
         None => Some(Box::new(reader)),
-        Some("bzip2") => Some(Box::new(async_compression::tokio::bufread::BzDecoder::new(reader))),
-        Some("gzip") => Some(Box::new(async_compression::tokio::bufread::GzipDecoder::new(reader))),
-        Some("xz") => Some(Box::new(async_compression::tokio::bufread::XzDecoder::new(reader))),
+        Some("bzip2") => Some(Box::new(multi_frame_bzip2_decoder(reader))),
+        Some("gzip") => Some(Box::new(multi_frame_gzip_decoder(reader))),
+        Some("xz") => Some(Box::new(multi_frame_xz_decoder(reader))),
         Some("zstd") => Some(Box::new(multi_frame_zstd_decoder(reader))),
+        Some("br") => None,
         Some(_) => None,
     }
 }
 
 // r[impl cache_substitution.transport_normalization]
-fn normalize_http_cache_base_url(cache_url: &Url) -> Url {
+pub(crate) fn normalize_http_cache_base_url(cache_url: &Url) -> Url {
     let mut normalized = cache_url.clone();
     normalized.set_query(None);
     normalized.set_fragment(None);
@@ -242,40 +422,27 @@ fn normalize_http_cache_base_url(cache_url: &Url) -> Url {
     normalized
 }
 
-fn narinfo_url_for_digest(cache_url: &Url, digest: [u8; 20]) -> Result<Url, Error> {
+pub(crate) fn narinfo_url_for_digest(cache_url: &Url, digest: [u8; 20]) -> Result<Url, Error> {
     let narinfo_name = format!("{}.narinfo", nixbase32::encode(&digest));
     cache_url
         .join(&narinfo_name)
         .map_err(|e| Error::Store(format!("joining cache URL {cache_url} with {narinfo_name}: {e}")))
 }
 
-fn nix_cache_info_url(cache_url: &Url) -> Result<Url, Error> {
+pub(crate) fn nix_cache_info_url(cache_url: &Url) -> Result<Url, Error> {
     cache_url
         .join(NIX_CACHE_INFO_FILE_NAME)
         .map_err(|e| Error::Store(format!("joining cache URL {cache_url} with {NIX_CACHE_INFO_FILE_NAME}: {e}")))
 }
 
-fn parse_store_dir_from_nix_cache_info(cache_info_text: &str) -> Option<String> {
-    for raw_line in cache_info_text.lines() {
-        let trimmed = raw_line.trim();
-        let Some(store_dir_value) = trimmed.strip_prefix("StoreDir:") else {
-            continue;
-        };
-        let parsed_store_dir = store_dir_value.trim();
-        if !parsed_store_dir.is_empty() {
-            return Some(parsed_store_dir.to_string());
-        }
-    }
-    None
-}
-
-async fn fetch_remote_nix_cache_info(client: &reqwest::Client, cache_url: &Url) -> Result<Option<String>, String> {
+async fn fetch_remote_nix_cache_info(
+    client: &reqwest::Client,
+    cache_url: &Url,
+    auth: &CacheAuthConfig,
+) -> Result<Option<NixCacheInfo>, String> {
     let cache_info_url = nix_cache_info_url(cache_url).map_err(|e| e.to_string())?;
-    let response = client
-        .get(cache_info_url.clone())
-        .send()
-        .await
-        .map_err(|e| format!("requesting {cache_info_url}: {e}"))?;
+    let request = auth.apply_to_http_request(client.get(cache_info_url.clone()), &cache_info_url);
+    let response = request.send().await.map_err(|e| format!("requesting {cache_info_url}: {e}"))?;
 
     if response.status() == StatusCode::NOT_FOUND {
         return Ok(None);
@@ -285,22 +452,23 @@ async fn fetch_remote_nix_cache_info(client: &reqwest::Client, cache_url: &Url) 
     }
 
     let cache_info_text = response.text().await.map_err(|e| format!("reading {cache_info_url}: {e}"))?;
-    parse_store_dir_from_nix_cache_info(&cache_info_text)
-        .ok_or_else(|| format!("{cache_info_url} does not contain a parseable StoreDir"))
-        .map(Some)
+    let parsed = parse_nix_cache_info(&cache_info_text);
+    if parsed.store_dir.is_none() {
+        return Err(format!("{cache_info_url} does not contain a parseable StoreDir"));
+    }
+    Ok(Some(parsed))
 }
 
 async fn validate_remote_store_dir(
     client: &reqwest::Client,
     cache_url: &Url,
     local_store_dir: &str,
+    auth: &CacheAuthConfig,
 ) -> Result<(), Error> {
-    match fetch_remote_nix_cache_info(client, cache_url).await {
-        Ok(Some(remote_store_dir)) => {
-            if remote_store_dir != local_store_dir {
-                return Err(Error::Store(format!(
-                    "remote cache {cache_url} uses StoreDir {remote_store_dir}, expected {local_store_dir}"
-                )));
+    match fetch_remote_nix_cache_info(client, cache_url, auth).await {
+        Ok(Some(cache_info)) => {
+            if let Some(remote_store_dir) = cache_info.store_dir.as_deref() {
+                validate_store_dir_compatibility(cache_url.as_str(), remote_store_dir, local_store_dir)?;
             }
         }
         Ok(None) => {
@@ -313,9 +481,12 @@ async fn validate_remote_store_dir(
     Ok(())
 }
 
-fn verify_narinfo_signatures(narinfo: &NarInfo<'_>, store_dir: &str, options: &PullOptions) -> bool {
+pub(crate) fn verify_narinfo_signatures(narinfo: &NarInfo<'_>, store_dir: &str, options: &PullOptions) -> bool {
     if options.trust_unsigned {
         return true;
+    }
+    if options.trusted_public_keys.is_empty() {
+        return false;
     }
     let fingerprint = narinfo.fingerprint_with_store_dir(store_dir);
     narinfo
@@ -328,8 +499,9 @@ async fn fetch_http_narinfo_text(
     client: &reqwest::Client,
     cache_url: &Url,
     digest: [u8; 20],
+    auth: &CacheAuthConfig,
 ) -> Result<Option<String>, String> {
-    fetch_http_narinfo_text_bounded(client, cache_url, digest, MAX_HTTP_CLOSURE_NARINFO_BYTES).await
+    fetch_http_narinfo_text_bounded(client, cache_url, digest, MAX_HTTP_CLOSURE_NARINFO_BYTES, auth).await
 }
 
 async fn fetch_http_narinfo_text_bounded(
@@ -337,16 +509,14 @@ async fn fetch_http_narinfo_text_bounded(
     cache_url: &Url,
     digest: [u8; 20],
     max_bytes: u64,
+    auth: &CacheAuthConfig,
 ) -> Result<Option<String>, String> {
     if max_bytes == 0 {
         return Err("narinfo byte limit must be positive".to_string());
     }
     let narinfo_url = narinfo_url_for_digest(cache_url, digest).map_err(|error| error.to_string())?;
-    let response = client
-        .get(narinfo_url.clone())
-        .send()
-        .await
-        .map_err(|error| format!("requesting {narinfo_url}: {error}"))?;
+    let request = auth.apply_to_http_request(client.get(narinfo_url.clone()), &narinfo_url);
+    let response = request.send().await.map_err(|error| format!("requesting {narinfo_url}: {error}"))?;
 
     if matches!(response.status(), StatusCode::NOT_FOUND | StatusCode::FORBIDDEN) {
         return Ok(None);
@@ -376,14 +546,14 @@ async fn fetch_http_narinfo_text_bounded(
     Ok(Some(text))
 }
 
-fn resolve_relative_nar_url(cache_url: &Url, narinfo_url_field: &str) -> Result<Url, String> {
+pub(crate) fn resolve_relative_nar_url(cache_url: &Url, narinfo_url_field: &str) -> Result<Url, String> {
     let has_scheme = Url::parse(narinfo_url_field).is_ok();
     if has_scheme || narinfo_url_field.starts_with("//") || narinfo_url_field.starts_with('/') {
         return Err(format!("narinfo URL must be relative, got {narinfo_url_field}"));
     }
     cache_url
         .join(narinfo_url_field)
-        .map_err(|e| format!("joining cache URL {cache_url} with {narinfo_url_field}: {e}"))
+        .map_err(|e| format!("joining narinfo URL {narinfo_url_field}: {e}"))
 }
 
 pub async fn import_paths_from_http_cache(
@@ -391,6 +561,18 @@ pub async fn import_paths_from_http_cache(
     cache_url: &Url,
     paths: &[StorePath<String>],
     options: &PullOptions,
+) -> Result<PullReport, Error> {
+    let auth = CacheAuthConfig::default();
+    import_paths_from_http_cache_with_auth(handle, cache_url, paths, options, &auth).await
+}
+
+/// Import specific store paths from an HTTP(S) binary cache with optional authentication.
+pub async fn import_paths_from_http_cache_with_auth(
+    handle: &StoreHandle,
+    cache_url: &Url,
+    paths: &[StorePath<String>],
+    options: &PullOptions,
+    auth: &CacheAuthConfig,
 ) -> Result<PullReport, Error> {
     assert!(!cache_url.as_str().is_empty(), "cache URL must not be empty");
     assert!(paths.len() <= MAX_PULL_PATHS, "pull batch exceeds limit of {MAX_PULL_PATHS}");
@@ -401,7 +583,7 @@ pub async fn import_paths_from_http_cache(
 
     let client = build_http_pull_client()?;
     let normalized_cache_url = normalize_http_cache_base_url(cache_url);
-    validate_remote_store_dir(&client, &normalized_cache_url, handle.store_dir()).await?;
+    validate_remote_store_dir(&client, &normalized_cache_url, handle.store_dir(), auth).await?;
 
     let mut pull_result = empty_pull_report(paths.len());
     let context = HttpPullContext {
@@ -409,6 +591,7 @@ pub async fn import_paths_from_http_cache(
         client: &client,
         cache_url: &normalized_cache_url,
         options,
+        auth,
     };
 
     for requested_path in paths {
@@ -429,14 +612,55 @@ pub async fn import_http_cache_closure(
     options: &PullOptions,
     limits: HttpClosureLimits,
 ) -> Result<HttpClosurePullReport, Error> {
-    import_http_cache_closure_with_validator(handle, cache_url, root, options, limits, |_| Ok(())).await
+    import_http_cache_closures(handle, cache_url, std::slice::from_ref(root), options, limits).await
+}
+
+/// Discover and import one complete signed HTTP cache closure with optional authentication.
+pub async fn import_http_cache_closure_with_auth(
+    handle: &StoreHandle,
+    cache_url: &Url,
+    root: &StorePath<String>,
+    options: &PullOptions,
+    limits: HttpClosureLimits,
+    auth: &CacheAuthConfig,
+) -> Result<HttpClosurePullReport, Error> {
+    import_http_cache_closures_with_auth(handle, cache_url, std::slice::from_ref(root), options, limits, auth).await
+}
+
+/// Discover and import one or more complete signed HTTP cache closures in one batch.
+///
+/// Shares a single HTTP client (keep-alive) across all roots, deduplicates shared
+/// closure members, and skips all network I/O when the complete transitive closure
+/// for every root is already present, trusted, and complete locally.
+pub async fn import_http_cache_closures(
+    handle: &StoreHandle,
+    cache_url: &Url,
+    roots: &[StorePath<String>],
+    options: &PullOptions,
+    limits: HttpClosureLimits,
+) -> Result<HttpClosurePullReport, Error> {
+    let auth = CacheAuthConfig::default();
+    import_http_cache_closures_with_auth(handle, cache_url, roots, options, limits, &auth).await
+}
+
+/// Discover and import one or more complete signed HTTP cache closures with optional
+/// authentication.
+pub async fn import_http_cache_closures_with_auth(
+    handle: &StoreHandle,
+    cache_url: &Url,
+    roots: &[StorePath<String>],
+    options: &PullOptions,
+    limits: HttpClosureLimits,
+    auth: &CacheAuthConfig,
+) -> Result<HttpClosurePullReport, Error> {
+    import_http_cache_closure_with_validator_and_auth(handle, cache_url, roots, options, limits, auth, |_| Ok(())).await
 }
 
 /// Discover and validate the complete metadata closure before content import.
 pub async fn import_http_cache_closure_with_validator<F>(
     handle: &StoreHandle,
     cache_url: &Url,
-    root: &StorePath<String>,
+    roots: &[StorePath<String>],
     options: &PullOptions,
     limits: HttpClosureLimits,
     validate_plan: F,
@@ -444,22 +668,124 @@ pub async fn import_http_cache_closure_with_validator<F>(
 where
     F: FnOnce(&HttpClosurePlan) -> Result<(), String>,
 {
+    let auth = CacheAuthConfig::default();
+    import_http_cache_closure_with_validator_and_auth(handle, cache_url, roots, options, limits, &auth, validate_plan)
+        .await
+}
+
+/// Discover and validate the complete metadata closure before content import, with authentication.
+pub async fn import_http_cache_closure_with_validator_and_auth<F>(
+    handle: &StoreHandle,
+    cache_url: &Url,
+    roots: &[StorePath<String>],
+    options: &PullOptions,
+    limits: HttpClosureLimits,
+    auth: &CacheAuthConfig,
+    validate_plan: F,
+) -> Result<HttpClosurePullReport, Error>
+where
+    F: FnOnce(&HttpClosurePlan) -> Result<(), String>,
+{
+    if roots.is_empty() {
+        return Err(Error::Store("http-closure-roots-empty".to_string()));
+    }
     let _source_lease = handle.admit_http_source(cache_url)?;
     handle.revalidate_overlay_bases()?;
     validate_http_cache_url(cache_url)?;
-    let client = build_http_pull_client()?;
     let normalized_cache_url = normalize_http_cache_base_url(cache_url);
-    validate_remote_store_dir(&client, &normalized_cache_url, handle.store_dir()).await?;
+
+    // 100x warm fast-path: if every requested root and every transitive reference
+    // is already persisted with trusted signatures and complete castore content,
+    // return immediately with zero HTTP requests.
+    if let Some((plan, local_members)) =
+        try_resolve_local_complete_closure(handle, &normalized_cache_url, roots, options, limits).await?
+    {
+        if !verify_http_closure_plan_identity(&plan).map_err(http_closure_plan_error)? {
+            return Err(Error::Store("http-closure-plan-identity-mismatch".to_string()));
+        }
+        validate_plan(&plan).map_err(Error::Store)?;
+        for member in &plan.members {
+            let path_info = local_members
+                .get(&member.store_path)
+                .ok_or_else(|| Error::Store(format!("http-closure-local-member-missing: {}", member.store_path)))?;
+            ensure_local_path_materialized(handle, path_info).await?;
+        }
+        let reused_complete_count = u32::try_from(plan.members.len())
+            .map_err(|_| Error::Store("http-closure-reused-count-overflow".to_string()))?;
+        let mut pull = empty_pull_report(0);
+        pull.skipped_already_present_count = reused_complete_count;
+        handle.revalidate_overlay_bases()?;
+        return Ok(HttpClosurePullReport {
+            plan,
+            pull,
+            reused_complete_count,
+            roots_admitted: true,
+        });
+    }
+
+    let client = build_http_pull_client()?;
+    validate_remote_store_dir(&client, &normalized_cache_url, handle.store_dir(), auth).await?;
 
     let discovered =
-        discover_http_cache_closure(&client, &normalized_cache_url, root, handle.store_dir(), options, limits).await?;
+        discover_http_cache_closure(handle, &client, &normalized_cache_url, roots, options, limits, auth).await?;
     if !verify_http_closure_plan_identity(&discovered.plan).map_err(http_closure_plan_error)? {
         return Err(Error::Store("http-closure-plan-identity-mismatch".to_string()));
     }
     validate_plan(&discovered.plan).map_err(Error::Store)?;
-    let report = import_discovered_http_closure(handle, &client, &normalized_cache_url, options, discovered).await?;
+    let report =
+        import_discovered_http_closure(handle, &client, &normalized_cache_url, options, auth, discovered).await?;
     handle.revalidate_overlay_bases()?;
     Ok(report)
+}
+
+/// Probe whether one path is offered by the signed HTTP cache, without importing content.
+///
+/// A hit requires a bounded narinfo response whose store path matches and whose
+/// signature verifies against `options.trusted_public_keys`.
+pub async fn probe_http_cache_path(
+    handle: &StoreHandle,
+    cache_url: &Url,
+    path: &StorePath<String>,
+    options: &PullOptions,
+) -> Result<bool, Error> {
+    let auth = CacheAuthConfig::default();
+    probe_http_cache_path_with_auth(handle, cache_url, path, options, &auth).await
+}
+
+/// Probe whether one path is offered by an authenticated signed HTTP cache, without importing
+/// content.
+pub async fn probe_http_cache_path_with_auth(
+    handle: &StoreHandle,
+    cache_url: &Url,
+    path: &StorePath<String>,
+    options: &PullOptions,
+    auth: &CacheAuthConfig,
+) -> Result<bool, Error> {
+    assert!(!cache_url.as_str().is_empty(), "cache URL must not be empty");
+    if options.trusted_public_keys.is_empty() {
+        assert!(options.trust_unsigned, "probe requires a trust set");
+    }
+    let _source_lease = handle.admit_http_source(cache_url)?;
+    validate_http_cache_url(cache_url)?;
+    let client = build_http_pull_client()?;
+    let normalized_cache_url = normalize_http_cache_base_url(cache_url);
+    validate_remote_store_dir(&client, &normalized_cache_url, handle.store_dir(), auth).await?;
+    match fetch_http_narinfo_text_bounded(
+        &client,
+        &normalized_cache_url,
+        *path.digest(),
+        MAX_HTTP_CLOSURE_NARINFO_BYTES,
+        auth,
+    )
+    .await
+    {
+        Ok(Some(text)) => {
+            strict_http_closure_observation(&text, path, handle.store_dir(), options)?;
+            Ok(true)
+        }
+        Ok(None) => Ok(false),
+        Err(detail) => Err(Error::Store(format!("http-cache-probe-failed: {path}: {detail}"))),
+    }
 }
 
 #[derive(Debug)]
@@ -469,47 +795,175 @@ struct DiscoveredHttpNarinfo {
 }
 
 #[derive(Debug)]
+enum DiscoveredClosureMember {
+    Http(DiscoveredHttpNarinfo),
+    LocalComplete(Box<PathInfo>),
+}
+
+#[derive(Debug)]
 struct DiscoveredHttpClosure {
     plan: HttpClosurePlan,
-    narinfos: BTreeMap<String, DiscoveredHttpNarinfo>,
+    members: BTreeMap<String, DiscoveredClosureMember>,
+}
+
+fn local_pathinfo_observation_blake3(path_info: &PathInfo, store_dir: &str) -> [u8; 32] {
+    const LOCAL_CLOSURE_OBSERVATION_DOMAIN: &[u8] = b"mantle-local-closure-reuse-v1\0";
+    let mut references = path_info.references.iter().map(ToString::to_string).collect::<Vec<_>>();
+    references.sort();
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(LOCAL_CLOSURE_OBSERVATION_DOMAIN);
+    hasher.update(store_dir.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(path_info.store_path.to_string().as_bytes());
+    hasher.update(b"\0");
+    hasher.update(&path_info.nar_sha256);
+    hasher.update(&path_info.nar_size.to_le_bytes());
+    for reference in &references {
+        hasher.update(reference.as_bytes());
+        hasher.update(b"\0");
+    }
+    *hasher.finalize().as_bytes()
+}
+
+fn pathinfo_has_duplicate_references(references: &[StorePath<String>]) -> bool {
+    let mut seen = std::collections::BTreeSet::new();
+    for reference in references {
+        if !seen.insert(reference.digest()) {
+            return true;
+        }
+    }
+    false
+}
+
+pub(crate) async fn local_closure_observation(
+    handle: &StoreHandle,
+    requested_path: &StorePath<String>,
+    options: &PullOptions,
+) -> Result<Option<(HttpClosureObservation, PathInfo)>, Error> {
+    let Some(path_info) = handle
+        .pathinfo_service()
+        .get(*requested_path.digest())
+        .await
+        .map_err(|error| Error::PathInfoService(format!("checking local closure member PathInfo: {error}")))?
+    else {
+        return Ok(None);
+    };
+    if path_info.store_path != *requested_path {
+        return Ok(None);
+    }
+    if !verify_pathinfo_signatures(&path_info, handle.store_dir(), options) {
+        return Ok(None);
+    }
+    if !handle.castore_has_complete_content(&path_info.node).await? {
+        return Ok(None);
+    }
+    if pathinfo_has_duplicate_references(&path_info.references) {
+        return Ok(None);
+    }
+    let observation = HttpClosureObservation {
+        requested_path: requested_path.clone(),
+        returned_path: path_info.store_path.clone(),
+        references: path_info.references.clone(),
+        nar_sha256: path_info.nar_sha256,
+        nar_size: path_info.nar_size,
+        narinfo_blake3: local_pathinfo_observation_blake3(&path_info, handle.store_dir()),
+    };
+    Ok(Some((observation, path_info)))
+}
+
+async fn try_resolve_local_complete_closure(
+    handle: &StoreHandle,
+    cache_url: &Url,
+    roots: &[StorePath<String>],
+    options: &PullOptions,
+    limits: HttpClosureLimits,
+) -> Result<Option<(HttpClosurePlan, BTreeMap<String, PathInfo>)>, Error> {
+    let trust_policy_blake3 = http_pull_trust_policy_blake3(options)?;
+    let mut builder = HttpClosurePlanBuilder::new(
+        roots.to_vec(),
+        cache_url.to_string(),
+        trust_policy_blake3,
+        handle.store_dir().to_string(),
+        limits,
+    )
+    .map_err(http_closure_plan_error)?;
+    let mut local_members = BTreeMap::new();
+
+    while let Some(request) = builder.take_next_request().map_err(http_closure_plan_error)? {
+        let Some((observation, path_info)) = local_closure_observation(handle, &request.path, options).await? else {
+            return Ok(None);
+        };
+        let map_key = request.path.to_string();
+        if builder.observe(observation).is_err() {
+            return Ok(None);
+        }
+        local_members.insert(map_key, path_info);
+    }
+    let plan = builder.finalize().map_err(http_closure_plan_error)?;
+    if plan.members.len() != local_members.len() {
+        return Ok(None);
+    }
+    Ok(Some((plan, local_members)))
+}
+
+pub(crate) async fn ensure_local_path_materialized(handle: &StoreHandle, path_info: &PathInfo) -> Result<(), Error> {
+    let abs_path = path_info.store_path.to_absolute_path_with_prefix(handle.output_dir_str());
+    match std::fs::symlink_metadata(Path::new(&abs_path)) {
+        Ok(_) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            export_admitted_path(handle, path_info, PullTransport::Http).await
+        }
+        Err(error) => Err(Error::Export(format!("inspecting materialized closure member {abs_path}: {error}"))),
+    }
 }
 
 async fn discover_http_cache_closure(
+    handle: &StoreHandle,
     client: &reqwest::Client,
     cache_url: &Url,
-    root: &StorePath<String>,
-    store_dir: &str,
+    roots: &[StorePath<String>],
     options: &PullOptions,
     limits: HttpClosureLimits,
+    auth: &CacheAuthConfig,
 ) -> Result<DiscoveredHttpClosure, Error> {
+    let store_dir = handle.store_dir();
     let trust_policy_blake3 = http_pull_trust_policy_blake3(options)?;
     let mut builder = HttpClosurePlanBuilder::new(
-        root.clone(),
+        roots.to_vec(),
         cache_url.to_string(),
         trust_policy_blake3,
         store_dir.to_string(),
         limits,
     )
     .map_err(http_closure_plan_error)?;
-    let mut narinfos = BTreeMap::new();
+    let mut members = BTreeMap::new();
 
     while let Some(request) = builder.take_next_request().map_err(http_closure_plan_error)? {
-        let text = fetch_required_closure_narinfo(client, cache_url, &request.path, limits.max_narinfo_bytes).await?;
-        let observation = strict_http_closure_observation(&text, &request.path, store_dir, options)?;
         let map_key = request.path.to_string();
+        if let Some((observation, path_info)) = local_closure_observation(handle, &request.path, options).await? {
+            builder.observe(observation).map_err(http_closure_plan_error)?;
+            members.insert(map_key, DiscoveredClosureMember::LocalComplete(Box::new(path_info)));
+            continue;
+        }
+        let text =
+            fetch_required_closure_narinfo(client, cache_url, &request.path, limits.max_narinfo_bytes, auth).await?;
+        let observation = strict_http_closure_observation(&text, &request.path, store_dir, options)?;
         builder.observe(observation).map_err(http_closure_plan_error)?;
-        narinfos.insert(map_key, DiscoveredHttpNarinfo {
-            path: request.path,
-            text,
-        });
+        members.insert(
+            map_key,
+            DiscoveredClosureMember::Http(DiscoveredHttpNarinfo {
+                path: request.path,
+                text,
+            }),
+        );
     }
     let plan = builder.finalize().map_err(http_closure_plan_error)?;
-    if plan.members.len() != narinfos.len() {
+    if plan.members.len() != members.len() {
         return Err(Error::Store("http-closure-plan-member-count-mismatch".to_string()));
     }
-    debug_assert_eq!(plan.root, root.to_string());
-    debug_assert_eq!(plan.members.len(), narinfos.len());
-    Ok(DiscoveredHttpClosure { plan, narinfos })
+    debug_assert!(!plan.roots.is_empty() && plan.roots.len() <= roots.len());
+    debug_assert_eq!(plan.members.len(), members.len());
+    Ok(DiscoveredHttpClosure { plan, members })
 }
 
 async fn fetch_required_closure_narinfo(
@@ -517,8 +971,9 @@ async fn fetch_required_closure_narinfo(
     cache_url: &Url,
     path: &StorePath<String>,
     max_bytes: u64,
+    auth: &CacheAuthConfig,
 ) -> Result<String, Error> {
-    match fetch_http_narinfo_text_bounded(client, cache_url, *path.digest(), max_bytes).await {
+    match fetch_http_narinfo_text_bounded(client, cache_url, *path.digest(), max_bytes, auth).await {
         Ok(Some(text)) => Ok(text),
         Ok(None) => Err(Error::Store(format!("http-closure-missing-narinfo: {path}"))),
         Err(detail) => Err(Error::Store(format!("http-closure-narinfo-fetch-failed: {path}: {detail}"))),
@@ -560,6 +1015,7 @@ async fn import_discovered_http_closure(
     client: &reqwest::Client,
     cache_url: &Url,
     options: &PullOptions,
+    auth: &CacheAuthConfig,
     discovered: DiscoveredHttpClosure,
 ) -> Result<HttpClosurePullReport, Error> {
     let mut pull = empty_pull_report(discovered.plan.members.len());
@@ -569,46 +1025,66 @@ async fn import_discovered_http_closure(
         client,
         cache_url,
         options,
+        auth,
     };
 
     for member in &discovered.plan.members {
-        let discovered_narinfo = discovered
-            .narinfos
+        let discovered_member = discovered
+            .members
             .get(&member.store_path)
             .ok_or_else(|| Error::Store(format!("http-closure-missing-planned-metadata: {}", member.store_path)))?;
-        if local_member_is_complete(handle, discovered_narinfo, member, options).await? {
-            ensure_local_member_exported(handle, &discovered_narinfo.path).await?;
-            reused_complete_count = reused_complete_count.saturating_add(1);
-            pull.skipped_already_present_count = pull.skipped_already_present_count.saturating_add(1);
-            continue;
+        match discovered_member {
+            DiscoveredClosureMember::LocalComplete(path_info) => {
+                ensure_local_path_materialized(handle, path_info).await?;
+                reused_complete_count = reused_complete_count.saturating_add(1);
+                pull.skipped_already_present_count = pull.skipped_already_present_count.saturating_add(1);
+            }
+            DiscoveredClosureMember::Http(discovered_narinfo) => {
+                if local_member_is_complete(handle, discovered_narinfo, member, options).await? {
+                    ensure_local_member_exported(handle, &discovered_narinfo.path).await?;
+                    reused_complete_count = reused_complete_count.saturating_add(1);
+                    pull.skipped_already_present_count = pull.skipped_already_present_count.saturating_add(1);
+                    continue;
+                }
+                import_planned_http_member(&context, discovered_narinfo, member, &mut pull).await?;
+            }
         }
-        import_planned_http_member(&context, discovered_narinfo, member, &mut pull).await?;
     }
 
-    let root_member = discovered
-        .narinfos
-        .get(&discovered.plan.root)
-        .ok_or_else(|| Error::Store("http-closure-root-metadata-missing-after-import".to_string()))?;
-    let root_admitted = local_member_is_complete(
-        handle,
-        root_member,
-        discovered.plan.members.last().expect("closure plan must contain the root"),
-        options,
-    )
-    .await?;
-    if !root_admitted {
-        return Err(Error::Store("http-closure-root-not-admitted".to_string()));
+    let members_by_path = discovered
+        .plan
+        .members
+        .iter()
+        .map(|member| (member.store_path.as_str(), member))
+        .collect::<BTreeMap<_, _>>();
+    let mut roots_admitted = true;
+    for root in &discovered.plan.roots {
+        let root_member = discovered
+            .members
+            .get(root)
+            .ok_or_else(|| Error::Store(format!("http-closure-seed-metadata-missing-after-import: {root}")))?;
+        let member = members_by_path
+            .get(root.as_str())
+            .ok_or_else(|| Error::Store(format!("http-closure-seed-not-in-plan: {root}")))?;
+        let admitted = match root_member {
+            DiscoveredClosureMember::LocalComplete(path_info) => {
+                local_path_is_complete(handle, &path_info.store_path, member, options).await?
+            }
+            DiscoveredClosureMember::Http(discovered_narinfo) => {
+                local_member_is_complete(handle, discovered_narinfo, member, options).await?
+            }
+        };
+        roots_admitted = roots_admitted && admitted;
     }
-    debug_assert_eq!(
-        discovered.plan.members.last().map(|member| member.store_path.as_str()),
-        Some(discovered.plan.root.as_str())
-    );
+    if !roots_admitted {
+        return Err(Error::Store("http-closure-seed-not-admitted".to_string()));
+    }
     debug_assert_eq!(pull.imported_count.saturating_add(reused_complete_count) as usize, discovered.plan.members.len());
     Ok(HttpClosurePullReport {
         plan: discovered.plan,
         pull,
         reused_complete_count,
-        root_admitted,
+        roots_admitted,
     })
 }
 
@@ -618,33 +1094,42 @@ async fn local_member_is_complete(
     member: &HttpClosurePlanMember,
     options: &PullOptions,
 ) -> Result<bool, Error> {
+    local_path_is_complete(handle, &discovered.path, member, options).await
+}
+
+async fn local_path_is_complete(
+    handle: &StoreHandle,
+    expected_path: &StorePath<String>,
+    member: &HttpClosurePlanMember,
+    options: &PullOptions,
+) -> Result<bool, Error> {
     let Some(path_info) = handle
         .pathinfo_service()
-        .get(*discovered.path.digest())
+        .get(*expected_path.digest())
         .await
         .map_err(|error| Error::PathInfoService(format!("checking closure member PathInfo: {error}")))?
     else {
         return Ok(false);
     };
-    ensure_pathinfo_matches_plan(&path_info, discovered, member)?;
+    ensure_pathinfo_matches_plan(&path_info, expected_path, member)?;
     if !verify_pathinfo_signatures(&path_info, handle.store_dir(), options) {
         return Ok(false);
     }
     let is_complete = handle.castore_has_complete_content(&path_info.node).await?;
-    debug_assert_eq!(path_info.store_path, discovered.path);
+    debug_assert_eq!(path_info.store_path, *expected_path);
     debug_assert_eq!(path_info.nar_size, member.nar_size);
     Ok(is_complete)
 }
 
 fn ensure_pathinfo_matches_plan(
     path_info: &PathInfo,
-    discovered: &DiscoveredHttpNarinfo,
+    expected_path: &StorePath<String>,
     member: &HttpClosurePlanMember,
 ) -> Result<(), Error> {
     let mut references = path_info.references.iter().map(ToString::to_string).collect::<Vec<_>>();
     references.sort();
     let nar_sha256_hex = data_encoding::HEXLOWER.encode(&path_info.nar_sha256);
-    if path_info.store_path != discovered.path
+    if path_info.store_path != *expected_path
         || path_info.store_path.to_string() != member.store_path
         || path_info.nar_size != member.nar_size
         || nar_sha256_hex != member.nar_sha256_hex
@@ -657,9 +1142,12 @@ fn ensure_pathinfo_matches_plan(
     Ok(())
 }
 
-fn verify_pathinfo_signatures(path_info: &PathInfo, store_dir: &str, options: &PullOptions) -> bool {
+pub(crate) fn verify_pathinfo_signatures(path_info: &PathInfo, store_dir: &str, options: &PullOptions) -> bool {
     if options.trust_unsigned {
         return true;
+    }
+    if options.trusted_public_keys.is_empty() {
+        return false;
     }
     let store_path_ref = path_info.store_path.as_ref();
     let references = path_info.references.iter().map(StorePath::as_ref).collect::<Vec<_>>();
@@ -704,22 +1192,26 @@ async fn import_planned_http_member(
         Error::Store(format!("http-closure-planned-narinfo-parse-failed: {}: {error}", member.store_path))
     })?;
     ensure_narinfo_matches_plan(&narinfo, &discovered.text, member, context.options, context.handle.store_dir())?;
-    let ingested = ingest_http_nar(context, &narinfo, &member.store_path, result)
-        .await?
-        .ok_or_else(|| Error::Store(format!("http-closure-content-admission-failed: {}", member.store_path)))?;
+    let ingested = match ingest_http_nar(context, &narinfo, &member.store_path, result).await? {
+        NarIngestion::Ingested(ingested) => ingested,
+        NarIngestion::Refused(refusal) => {
+            return Err(Error::Store(format!(
+                "http-closure-content-admission-failed: {}: {}",
+                member.store_path,
+                refusal.render()
+            )));
+        }
+    };
     if ingested.nar_sha256 != narinfo.nar_hash || ingested.nar_size_bytes != narinfo.nar_size {
         return Err(Error::Store(format!("http-closure-nar-facts-mismatch: {}", member.store_path)));
     }
-    let path_info = PathInfo {
-        store_path: discovered.path.clone(),
-        node: ingested.node,
-        references: narinfo.references.iter().map(StorePath::to_owned).collect(),
-        nar_sha256: ingested.nar_sha256,
-        nar_size: ingested.nar_size_bytes,
-        signatures: narinfo.signatures.iter().map(|signature| signature.to_owned()).collect(),
-        deriver: narinfo.deriver.as_ref().map(StorePath::to_owned),
-        ca: narinfo.ca.clone(),
-    };
+    let path_info = path_info_from_narinfo(
+        discovered.path.clone(),
+        ingested.node,
+        ingested.nar_sha256,
+        ingested.nar_size_bytes,
+        &narinfo,
+    );
     persist_pulled_admission(
         context.handle,
         PulledPathAdmission {
@@ -807,6 +1299,7 @@ struct HttpPullContext<'a> {
     client: &'a reqwest::Client,
     cache_url: &'a Url,
     options: &'a PullOptions,
+    auth: &'a CacheAuthConfig,
 }
 
 async fn pull_single_http_path(
@@ -850,23 +1343,21 @@ async fn pull_single_http_path(
     ) else {
         return Ok(());
     };
-    let Some(ingested) = ingest_http_nar(context, &narinfo, &requested_path_text, result).await? else {
+    let NarIngestion::Ingested(ingested) = ingest_http_nar(context, &narinfo, &requested_path_text, result).await?
+    else {
         return Ok(());
     };
     if ingested.nar_sha256 != narinfo.nar_hash || ingested.nar_size_bytes != narinfo.nar_size {
         result.skipped_hash_mismatch_count = result.skipped_hash_mismatch_count.saturating_add(1);
         return Ok(());
     }
-    let path_info = PathInfo {
-        store_path: requested_path.clone(),
-        node: ingested.node,
-        references: narinfo.references.iter().map(StorePath::to_owned).collect(),
-        nar_sha256: ingested.nar_sha256,
-        nar_size: ingested.nar_size_bytes,
-        signatures: narinfo.signatures.iter().map(|signature| signature.to_owned()).collect(),
-        deriver: narinfo.deriver.as_ref().map(StorePath::to_owned),
-        ca: narinfo.ca.clone(),
-    };
+    let path_info = path_info_from_narinfo(
+        requested_path.clone(),
+        ingested.node,
+        ingested.nar_sha256,
+        ingested.nar_size_bytes,
+        &narinfo,
+    );
     persist_pulled_admission(
         context.handle,
         PulledPathAdmission {
@@ -886,7 +1377,7 @@ async fn fetch_http_narinfo_for_path(
 ) -> Option<String> {
     assert!(!requested_path_text.is_empty());
     assert!(matches!(context.cache_url.scheme(), "http" | "https"));
-    match fetch_http_narinfo_text(context.client, context.cache_url, requested_digest).await {
+    match fetch_http_narinfo_text(context.client, context.cache_url, requested_digest, context.auth).await {
         Ok(Some(text)) => Some(text),
         Ok(None) => {
             result.skipped_missing_nar_count = result.skipped_missing_nar_count.saturating_add(1);
@@ -934,10 +1425,433 @@ fn parse_http_narinfo<'a>(input: HttpNarinfoParseInput<'a>, result: &mut PullRep
     Some(narinfo)
 }
 
-struct IngestedNar {
-    node: Node,
-    nar_sha256: [u8; 32],
-    nar_size_bytes: u64,
+#[derive(Debug)]
+pub(crate) struct IngestedNar {
+    pub(crate) node: Node,
+    pub(crate) nar_sha256: [u8; 32],
+    pub(crate) nar_size_bytes: u64,
+}
+
+/// Why one HTTP NAR ingestion was refused.
+// r[impl foreign_derivation_import.content_admission_diagnostics]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct NarRefusal {
+    /// Stable kebab-case refusal class.
+    class: &'static str,
+    /// Bounded operator-facing detail, never empty.
+    detail: String,
+}
+
+impl NarRefusal {
+    pub(crate) fn new(class: &'static str, detail: impl Into<String>) -> Self {
+        assert!(!class.is_empty(), "NAR refusal class must not be empty");
+        assert!(
+            MAX_NAR_REFUSAL_DETAIL_BYTES > NAR_REFUSAL_TRUNCATION_MARKER.len(),
+            "NAR refusal detail limit must leave room for the truncation marker"
+        );
+        let detail = bounded_nar_refusal_detail(&detail.into());
+        assert!(!detail.is_empty(), "NAR refusal detail must not be empty");
+        Self { class, detail }
+    }
+
+    pub(crate) fn render(&self) -> String {
+        assert!(!self.class.is_empty());
+        assert!(!self.detail.is_empty());
+        format!("{}: {}", self.class, self.detail)
+    }
+}
+
+/// Outcome of one HTTP NAR download and ingestion attempt.
+#[derive(Debug)]
+pub(crate) enum NarIngestion {
+    Ingested(IngestedNar),
+    Refused(NarRefusal),
+}
+
+/// Maximum compressed NAR bytes buffered in memory during pre-decompression `FileHash`/`FileSize`
+/// verification before spilling cleanly to an unlinked temporary file.
+const TRANSPORT_VERIFY_MEMORY_LIMIT_BYTES: usize = 8 * 1024 * 1024;
+/// Chunk size used when streaming-verifying local cache NAR files before decompression.
+const TRANSPORT_VERIFY_FILE_CHUNK_BYTES: usize = 64 * 1024;
+
+enum VerifiedTransportPayload {
+    Memory(Vec<u8>),
+    TempFile(tokio::fs::File),
+}
+
+fn check_transport_integrity(
+    expected_size: Option<u64>,
+    expected_hash: Option<[u8; 32]>,
+    actual_size: u64,
+    actual_hash: [u8; 32],
+) -> Result<(), TransportIntegrityError> {
+    if let Some(expected) = expected_size
+        && actual_size != expected
+    {
+        return Err(TransportIntegrityError::FileSizeMismatch {
+            expected,
+            actual: actual_size,
+        });
+    }
+    if let Some(expected) = expected_hash
+        && actual_hash != expected
+    {
+        return Err(TransportIntegrityError::FileHashMismatch {
+            expected: nixbase32::encode(&expected),
+            actual: nixbase32::encode(&actual_hash),
+        });
+    }
+    Ok(())
+}
+
+/// Compute the strict maximum allowed compressed transport bytes as a function of the
+/// signed `NarInfo::nar_size` (`nar_size + nar_size/8 + 64 KiB`, capped at
+/// `MAX_SINGLE_PULL_BYTES`).
+#[must_use]
+pub(crate) fn max_compressed_transport_bytes_for_nar_size(nar_size: u64) -> u64 {
+    nar_size
+        .saturating_add(nar_size / 8)
+        .saturating_add(MAX_COMPRESSED_TRANSPORT_OVERHEAD_BYTES)
+        .min(MAX_SINGLE_PULL_BYTES)
+}
+
+/// Download and verify compressed HTTP response bytes against `.narinfo` `FileSize` and `FileHash`
+/// BEFORE handing any bytes to a decompressor, strictly bounded by `max_compressed_bytes`.
+async fn read_and_verify_http_transport(
+    nar_response: reqwest::Response,
+    expected_size: Option<u64>,
+    expected_hash: Option<[u8; 32]>,
+    max_compressed_bytes: u64,
+    nar_url_label: &str,
+) -> Result<VerifiedTransportPayload, NarRefusal> {
+    if let Some(expected) = expected_size
+        && expected > max_compressed_bytes
+    {
+        return Err(NarRefusal::new(
+            "nar-ingestion-failed",
+            format!("{nar_url_label}: declared FileSize {expected} exceeds compressed limit {max_compressed_bytes}"),
+        ));
+    }
+    if let Some(content_len) = nar_response.content_length()
+        && content_len > max_compressed_bytes
+    {
+        return Err(NarRefusal::new(
+            "nar-ingestion-failed",
+            format!(
+                "{nar_url_label}: HTTP Content-Length {content_len} exceeds compressed limit {max_compressed_bytes}"
+            ),
+        ));
+    }
+    if let (Some(expected), Some(content_len)) = (expected_size, nar_response.content_length())
+        && content_len != expected
+    {
+        let integrity_err = TransportIntegrityError::FileSizeMismatch {
+            expected,
+            actual: content_len,
+        };
+        return Err(NarRefusal::new("nar-ingestion-failed", format!("{nar_url_label}: {integrity_err}")));
+    }
+
+    let mut hasher = Sha256::new();
+    let mut total_bytes: u64 = 0;
+    let initial_cap = expected_size
+        .and_then(|size| usize::try_from(size).ok())
+        .map_or(0, |size| size.min(TRANSPORT_VERIFY_MEMORY_LIMIT_BYTES));
+    let mut mem_buf: Vec<u8> = Vec::with_capacity(initial_cap);
+    let mut spill_file: Option<tokio::fs::File> = None;
+
+    let mut stream = nar_response.bytes_stream();
+    while let Some(chunk_res) = stream.next().await {
+        let chunk = chunk_res.map_err(|error| {
+            NarRefusal::new("nar-ingestion-failed", format!("{nar_url_label}: {}", error.without_url()))
+        })?;
+        let chunk_len = u64::try_from(chunk.len()).unwrap_or(u64::MAX);
+        total_bytes = total_bytes.saturating_add(chunk_len);
+        if let Some(expected) = expected_size
+            && total_bytes > expected
+        {
+            let integrity_err = TransportIntegrityError::FileSizeMismatch {
+                expected,
+                actual: total_bytes,
+            };
+            return Err(NarRefusal::new("nar-ingestion-failed", format!("{nar_url_label}: {integrity_err}")));
+        }
+        if total_bytes > max_compressed_bytes {
+            return Err(NarRefusal::new(
+                "nar-ingestion-failed",
+                format!("{nar_url_label}: compressed payload exceeds maximum size {max_compressed_bytes}"),
+            ));
+        }
+
+        hasher.update(&chunk);
+
+        if let Some(file) = spill_file.as_mut() {
+            file.write_all(&chunk).await.map_err(|error| {
+                NarRefusal::new("nar-ingestion-failed", format!("{nar_url_label}: staging transport bytes: {error}"))
+            })?;
+        } else if mem_buf.len().saturating_add(chunk.len()) <= TRANSPORT_VERIFY_MEMORY_LIMIT_BYTES {
+            mem_buf.extend_from_slice(&chunk);
+        } else {
+            let std_file = tempfile::tempfile().map_err(|error| {
+                NarRefusal::new("nar-ingestion-failed", format!("{nar_url_label}: creating staging temp file: {error}"))
+            })?;
+            let mut file = tokio::fs::File::from_std(std_file);
+            if !mem_buf.is_empty() {
+                file.write_all(&mem_buf).await.map_err(|error| {
+                    NarRefusal::new(
+                        "nar-ingestion-failed",
+                        format!("{nar_url_label}: flushing staged transport bytes: {error}"),
+                    )
+                })?;
+                mem_buf.clear();
+                mem_buf.shrink_to_fit();
+            }
+            file.write_all(&chunk).await.map_err(|error| {
+                NarRefusal::new("nar-ingestion-failed", format!("{nar_url_label}: staging transport bytes: {error}"))
+            })?;
+            spill_file = Some(file);
+        }
+    }
+
+    let actual_hash: [u8; 32] = hasher.finalize().into();
+    if let Err(integrity_err) = check_transport_integrity(expected_size, expected_hash, total_bytes, actual_hash) {
+        return Err(NarRefusal::new("nar-ingestion-failed", format!("{nar_url_label}: {integrity_err}")));
+    }
+
+    match spill_file {
+        Some(mut file) => {
+            file.flush().await.map_err(|error| {
+                NarRefusal::new("nar-ingestion-failed", format!("{nar_url_label}: flushing staging temp file: {error}"))
+            })?;
+            file.seek(SeekFrom::Start(0)).await.map_err(|error| {
+                NarRefusal::new(
+                    "nar-ingestion-failed",
+                    format!("{nar_url_label}: rewinding staging temp file: {error}"),
+                )
+            })?;
+            Ok(VerifiedTransportPayload::TempFile(file))
+        }
+        None => Ok(VerifiedTransportPayload::Memory(mem_buf)),
+    }
+}
+
+/// Verify a local cache NAR file's exact byte length (`FileSize`) and SHA-256 (`FileHash`)
+/// BEFORE decompressing, then rewind to offset 0.
+pub(crate) async fn verify_local_file_transport(
+    file: &mut tokio::fs::File,
+    expected_size: Option<u64>,
+    expected_hash: Option<[u8; 32]>,
+) -> Result<(), TransportIntegrityError> {
+    if expected_size.is_none() && expected_hash.is_none() {
+        return Ok(());
+    }
+    if let (Some(expected), Ok(meta)) = (expected_size, file.metadata().await)
+        && meta.len() != expected
+    {
+        return Err(TransportIntegrityError::FileSizeMismatch {
+            expected,
+            actual: meta.len(),
+        });
+    }
+    let mut hasher = Sha256::new();
+    let mut total_bytes: u64 = 0;
+    let mut buf = vec![0u8; TRANSPORT_VERIFY_FILE_CHUNK_BYTES];
+    loop {
+        let n = file.read(&mut buf).await.unwrap_or(0);
+        if n == 0 {
+            break;
+        }
+        total_bytes = total_bytes.saturating_add(u64::try_from(n).unwrap_or(u64::MAX));
+        if let Some(expected) = expected_size
+            && total_bytes > expected
+        {
+            return Err(TransportIntegrityError::FileSizeMismatch {
+                expected,
+                actual: total_bytes,
+            });
+        }
+        hasher.update(&buf[..n]);
+    }
+    let actual_hash: [u8; 32] = hasher.finalize().into();
+    check_transport_integrity(expected_size, expected_hash, total_bytes, actual_hash)?;
+    let _ = file.seek(SeekFrom::Start(0)).await;
+    Ok(())
+}
+
+fn unsupported_compression_detail(compression: Option<&str>) -> String {
+    match compression {
+        Some("br") => "unsupported compression \"br\" (brotli feature not enabled in offline build)".to_string(),
+        other => format!("unsupported compression {other:?}"),
+    }
+}
+
+/// Decompress and ingest an already transport-verified (or unpinned) NAR reader, verifying
+/// uncompressed `NarSize` and `NarHash` against the signed `.narinfo`.
+pub(crate) async fn ingest_decoded_nar_reader(
+    handle: &StoreHandle,
+    nar_reader: Box<dyn AsyncRead + Send + Unpin>,
+    narinfo: &NarInfo<'_>,
+    source_label: &str,
+) -> Result<IngestedNar, NarRefusal> {
+    let nar_read_limit = narinfo.nar_size.saturating_add(1);
+    let mut bounded_nar_reader = nar_reader.take(nar_read_limit);
+    let ingestion =
+        ingest_nar_and_hash(handle.blob_service(), handle.directory_service(), &mut bounded_nar_reader, &narinfo.ca)
+            .await;
+    match ingestion {
+        Ok((node, nar_sha256, nar_size_bytes)) => {
+            // Drain any remaining decompressed byte so truncated multi-frame streams or
+            // trailing decompressed data beyond NarSize are caught deterministically.
+            let mut trailing = [0u8; 1];
+            match bounded_nar_reader.read(&mut trailing).await {
+                Ok(0) => {}
+                Ok(_) => {
+                    return Err(NarRefusal::new(
+                        "nar-ingestion-failed",
+                        format!("{source_label}: decompressed stream exceeds declared NarSize {}", narinfo.nar_size),
+                    ));
+                }
+                Err(error) => {
+                    return Err(NarRefusal::new("nar-ingestion-failed", format!("{source_label}: {error}")));
+                }
+            }
+            Ok(IngestedNar {
+                node,
+                nar_sha256,
+                nar_size_bytes,
+            })
+        }
+        Err(error) => Err(NarRefusal::new("nar-ingestion-failed", format!("{source_label}: {error}"))),
+    }
+}
+
+/// Verify compressed transport bytes (`FileSize`/`FileHash` when present), decompress, and ingest
+/// a successful HTTP `reqwest::Response` into castore.
+pub(crate) async fn ingest_verified_http_response(
+    handle: &StoreHandle,
+    nar_response: reqwest::Response,
+    narinfo: &NarInfo<'_>,
+    requested_path_text: &str,
+    result: &mut PullReport,
+) -> Result<NarIngestion, Error> {
+    if narinfo.compression.is_some()
+        && decoded_nar_reader(tokio::io::BufReader::new(std::io::Cursor::new(Vec::<u8>::new())), narinfo.compression)
+            .is_none()
+    {
+        tracing::warn!(requested_path = %requested_path_text, "unsupported HTTP NAR compression: {:?}", narinfo.compression);
+        result.skipped_parse_error_count = result.skipped_parse_error_count.saturating_add(1);
+        return Ok(NarIngestion::Refused(NarRefusal::new(
+            "nar-compression-unsupported",
+            unsupported_compression_detail(narinfo.compression),
+        )));
+    }
+
+    let max_compressed = max_compressed_transport_bytes_for_nar_size(narinfo.nar_size);
+    if let Some(expected_file_size) = narinfo.file_size
+        && expected_file_size > max_compressed
+    {
+        let refusal = NarRefusal::new(
+            "nar-ingestion-failed",
+            format!(
+                "{}: declared FileSize {expected_file_size} exceeds compressed limit {max_compressed} for NarSize {}",
+                narinfo.url, narinfo.nar_size
+            ),
+        );
+        tracing::warn!(requested_path = %requested_path_text, "HTTP NAR FileSize rejected before download: {}", refusal.render());
+        result.skipped_hash_mismatch_count = result.skipped_hash_mismatch_count.saturating_add(1);
+        return Ok(NarIngestion::Refused(refusal));
+    }
+
+    let nar_reader: Box<dyn AsyncRead + Send + Unpin> = if narinfo.file_hash.is_some() || narinfo.file_size.is_some() {
+        let verified = match read_and_verify_http_transport(
+            nar_response,
+            narinfo.file_size,
+            narinfo.file_hash,
+            max_compressed,
+            narinfo.url,
+        )
+        .await
+        {
+            Ok(payload) => payload,
+            Err(refusal) => {
+                tracing::warn!(requested_path = %requested_path_text, "HTTP NAR transport verification failed: {}", refusal.render());
+                result.skipped_hash_mismatch_count = result.skipped_hash_mismatch_count.saturating_add(1);
+                return Ok(NarIngestion::Refused(refusal));
+            }
+        };
+        match verified {
+            VerifiedTransportPayload::Memory(bytes) => {
+                let reader = tokio::io::BufReader::new(std::io::Cursor::new(bytes));
+                decoded_nar_reader(reader, narinfo.compression).expect("compression pre-checked above")
+            }
+            VerifiedTransportPayload::TempFile(file) => {
+                let reader = tokio::io::BufReader::new(file);
+                decoded_nar_reader(reader, narinfo.compression).expect("compression pre-checked above")
+            }
+        }
+    } else {
+        if let Some(content_len) = nar_response.content_length()
+            && content_len > max_compressed
+        {
+            let refusal = NarRefusal::new(
+                "nar-ingestion-failed",
+                format!(
+                    "{}: HTTP Content-Length {content_len} exceeds compressed limit {max_compressed} for NarSize {}",
+                    narinfo.url, narinfo.nar_size
+                ),
+            );
+            tracing::warn!(requested_path = %requested_path_text, "HTTP NAR Content-Length rejected: {}", refusal.render());
+            result.skipped_hash_mismatch_count = result.skipped_hash_mismatch_count.saturating_add(1);
+            return Ok(NarIngestion::Refused(refusal));
+        }
+        // A cache URL can carry userinfo or query tokens; the stream error must not echo it.
+        // Always wrap in a strict compressed-byte limiter derived from signed NarSize so
+        // zstd skippable-frame bombs cannot stream unbounded bytes when FileSize is omitted.
+        let mut compressed_seen: u64 = 0;
+        let response_stream = nar_response.bytes_stream().map(move |chunk_res| match chunk_res {
+            Ok(chunk) => {
+                let chunk_len = u64::try_from(chunk.len()).unwrap_or(u64::MAX);
+                compressed_seen = compressed_seen.saturating_add(chunk_len);
+                if compressed_seen > max_compressed {
+                    Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        format!("compressed HTTP transport stream exceeded limit of {max_compressed} bytes"),
+                    ))
+                } else {
+                    Ok(chunk)
+                }
+            }
+            Err(error) => Err(std::io::Error::other(error.without_url().to_string())),
+        });
+        let response_reader = tokio::io::BufReader::new(StreamReader::new(response_stream));
+        decoded_nar_reader(response_reader, narinfo.compression).expect("compression pre-checked above")
+    };
+
+    match ingest_decoded_nar_reader(handle, nar_reader, narinfo, narinfo.url).await {
+        Ok(ingested) => Ok(NarIngestion::Ingested(ingested)),
+        Err(refusal) => {
+            tracing::warn!(requested_path = %requested_path_text, "HTTP NAR ingestion failed: {}", refusal.render());
+            result.skipped_hash_mismatch_count = result.skipped_hash_mismatch_count.saturating_add(1);
+            Ok(NarIngestion::Refused(refusal))
+        }
+    }
+}
+
+fn bounded_nar_refusal_detail(detail: &str) -> String {
+    assert!(!detail.is_empty(), "NAR refusal detail must not be empty");
+    if detail.len() <= MAX_NAR_REFUSAL_DETAIL_BYTES {
+        return detail.to_string();
+    }
+    let keep = MAX_NAR_REFUSAL_DETAIL_BYTES.saturating_sub(NAR_REFUSAL_TRUNCATION_MARKER.len());
+    let mut end = keep;
+    while end > 0 && !detail.is_char_boundary(end) {
+        end = end.saturating_sub(1);
+    }
+    let mut bounded = detail[..end].to_string();
+    bounded.push_str(NAR_REFUSAL_TRUNCATION_MARKER);
+    assert!(bounded.len() <= MAX_NAR_REFUSAL_DETAIL_BYTES);
+    assert!(bounded.len() >= NAR_REFUSAL_TRUNCATION_MARKER.len());
+    bounded
 }
 
 async fn ingest_http_nar(
@@ -945,7 +1859,7 @@ async fn ingest_http_nar(
     narinfo: &NarInfo<'_>,
     requested_path_text: &str,
     result: &mut PullReport,
-) -> Result<Option<IngestedNar>, Error> {
+) -> Result<NarIngestion, Error> {
     assert!(!requested_path_text.is_empty());
     assert!(matches!(context.cache_url.scheme(), "http" | "https"));
     let nar_url = match resolve_relative_nar_url(context.cache_url, narinfo.url) {
@@ -953,61 +1867,39 @@ async fn ingest_http_nar(
         Err(detail) => {
             tracing::warn!(requested_path = %requested_path_text, "rejecting HTTP narinfo URL: {detail}");
             result.skipped_parse_error_count = result.skipped_parse_error_count.saturating_add(1);
-            return Ok(None);
+            return Ok(NarIngestion::Refused(NarRefusal::new("nar-url-rejected", detail)));
         }
     };
-    let nar_response = match context.client.get(nar_url.clone()).send().await {
+    let request = context.auth.apply_to_http_request(context.client.get(nar_url.clone()), &nar_url);
+    let nar_response = match request.send().await {
         Ok(response) if response.status().is_success() => response,
         Ok(response) if response.status().is_redirection() => {
             tracing::warn!(requested_path = %requested_path_text, nar_url = %nar_url, "HTTP NAR redirect rejected with status {}", response.status());
             result.skipped_parse_error_count = result.skipped_parse_error_count.saturating_add(1);
-            return Ok(None);
+            let detail = format!("{} returned redirect status {}", narinfo.url, response.status());
+            return Ok(NarIngestion::Refused(NarRefusal::new("nar-redirect-rejected", detail)));
         }
         Ok(response) => {
             tracing::warn!(requested_path = %requested_path_text, nar_url = %nar_url, "HTTP NAR download failed with status {}", response.status());
             result.skipped_missing_nar_count = result.skipped_missing_nar_count.saturating_add(1);
-            return Ok(None);
+            let detail = format!("{} returned status {}", narinfo.url, response.status());
+            return Ok(NarIngestion::Refused(NarRefusal::new("nar-http-status", detail)));
         }
         Err(error) => {
             tracing::warn!(requested_path = %requested_path_text, nar_url = %nar_url, "HTTP NAR request failed: {error}");
             result.skipped_parse_error_count = result.skipped_parse_error_count.saturating_add(1);
-            return Ok(None);
+            let detail = format!("request for {} failed: {}", narinfo.url, error.without_url());
+            return Ok(NarIngestion::Refused(NarRefusal::new("nar-request-failed", detail)));
         }
     };
-    let response_stream = nar_response.bytes_stream().map_err(|error| std::io::Error::other(error.to_string()));
-    let response_reader = tokio::io::BufReader::new(StreamReader::new(response_stream));
-    let Some(nar_reader) = decoded_nar_reader(response_reader, narinfo.compression) else {
-        tracing::warn!(requested_path = %requested_path_text, "unsupported HTTP NAR compression: {:?}", narinfo.compression);
-        result.skipped_parse_error_count = result.skipped_parse_error_count.saturating_add(1);
-        return Ok(None);
-    };
-    let nar_read_limit = narinfo.nar_size.saturating_add(1);
-    let mut bounded_nar_reader = nar_reader.take(nar_read_limit);
-    let ingestion = ingest_nar_and_hash(
-        context.handle.blob_service(),
-        context.handle.directory_service(),
-        &mut bounded_nar_reader,
-        &narinfo.ca,
-    )
-    .await;
-    match ingestion {
-        Ok((node, nar_sha256, nar_size_bytes)) => Ok(Some(IngestedNar {
-            node,
-            nar_sha256,
-            nar_size_bytes,
-        })),
-        Err(error) => {
-            tracing::warn!(requested_path = %requested_path_text, nar_url = %nar_url, "HTTP NAR ingestion failed: {error}");
-            result.skipped_hash_mismatch_count = result.skipped_hash_mismatch_count.saturating_add(1);
-            Ok(None)
-        }
-    }
+    ingest_verified_http_response(context.handle, nar_response, narinfo, requested_path_text, result).await
 }
 
 #[derive(Debug, Clone, Copy)]
-enum PullTransport {
+pub(crate) enum PullTransport {
     Directory,
     Http,
+    CatalogDelta,
 }
 
 impl PullTransport {
@@ -1018,6 +1910,9 @@ impl PullTransport {
             }
             Self::Http => {
                 Error::Export(format!("exporting imported HTTP path {}: {}", failure.abs_path, failure.error))
+            }
+            Self::CatalogDelta => {
+                Error::Export(format!("exporting imported catalog delta path {}: {}", failure.abs_path, failure.error))
             }
         }
     }
@@ -1033,7 +1928,7 @@ struct PulledPathAdmission {
     transport: PullTransport,
 }
 
-async fn materialized_nar_matches(path: &Path, path_info: &PathInfo) -> Result<bool, Error> {
+pub(crate) async fn materialized_nar_matches(path: &Path, path_info: &PathInfo) -> Result<bool, Error> {
     match std::fs::symlink_metadata(path) {
         Ok(_) => {}
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
@@ -1207,7 +2102,7 @@ impl PullExportPublication<'_> {
     }
 }
 
-async fn export_admitted_path(
+pub(crate) async fn export_admitted_path(
     handle: &StoreHandle,
     path_info: &PathInfo,
     transport: PullTransport,
@@ -1344,16 +2239,13 @@ async fn pull_single_narinfo(
         result.skipped_hash_mismatch_count = result.skipped_hash_mismatch_count.saturating_add(1);
         return Ok(());
     }
-    let path_info = PathInfo {
-        store_path: narinfo.store_path.to_owned(),
-        node: ingested.node,
-        references: narinfo.references.iter().map(StorePath::to_owned).collect(),
-        nar_sha256: ingested.nar_sha256,
-        nar_size: ingested.nar_size_bytes,
-        signatures: narinfo.signatures.iter().map(|signature| signature.to_owned()).collect(),
-        deriver: narinfo.deriver.map(|deriver| deriver.to_owned()),
-        ca: narinfo.ca.clone(),
-    };
+    let path_info = path_info_from_narinfo(
+        narinfo.store_path.to_owned(),
+        ingested.node,
+        ingested.nar_sha256,
+        ingested.nar_size_bytes,
+        &narinfo,
+    );
     persist_pulled_admission(
         context.handle,
         PulledPathAdmission {
@@ -1455,43 +2347,455 @@ async fn ingest_directory_nar(
 ) -> Result<Option<IngestedNar>, Error> {
     assert!(!nar_file_path.as_os_str().is_empty());
     assert!(!narinfo.store_path.name().is_empty());
-    let nar_file = tokio::fs::File::open(nar_file_path)
+    let mut nar_file = tokio::fs::File::open(nar_file_path)
         .await
         .map_err(|error| Error::Store(format!("opening NAR {}: {error}", nar_file_path.display())))?;
+    if let Err(integrity_err) = verify_local_file_transport(&mut nar_file, narinfo.file_size, narinfo.file_hash).await {
+        tracing::warn!(path = %nar_file_path.display(), "directory NAR transport verification failed: {integrity_err}");
+        result.skipped_hash_mismatch_count = result.skipped_hash_mismatch_count.saturating_add(1);
+        return Ok(None);
+    }
     let nar_reader = tokio::io::BufReader::new(nar_file);
     let Some(nar_reader) = decoded_nar_reader(nar_reader, narinfo.compression) else {
-        tracing::warn!(path = %nar_file_path.display(), "unsupported file cache NAR compression: {:?}", narinfo.compression);
+        tracing::warn!(
+            path = %nar_file_path.display(),
+            "{}",
+            unsupported_compression_detail(narinfo.compression)
+        );
         result.skipped_parse_error_count = result.skipped_parse_error_count.saturating_add(1);
         return Ok(None);
     };
-    let mut bounded_nar_reader = nar_reader.take(narinfo.nar_size.saturating_add(1));
-    let ingestion = ingest_nar_and_hash(
-        context.handle.blob_service(),
-        context.handle.directory_service(),
-        &mut bounded_nar_reader,
-        &narinfo.ca,
-    )
-    .await;
-    match ingestion {
-        Ok((node, nar_sha256, nar_size_bytes)) => Ok(Some(IngestedNar {
-            node,
-            nar_sha256,
-            nar_size_bytes,
-        })),
-        Err(error) => {
-            tracing::warn!(path = %nar_file_path.display(), "NAR ingestion failed (corrupt data?): {error}");
+    match ingest_decoded_nar_reader(context.handle, nar_reader, narinfo, narinfo.url).await {
+        Ok(ingested) => Ok(Some(ingested)),
+        Err(refusal) => {
+            tracing::warn!(path = %nar_file_path.display(), "NAR ingestion failed (corrupt data?): {}", refusal.render());
             result.skipped_hash_mismatch_count = result.skipped_hash_mismatch_count.saturating_add(1);
             Ok(None)
         }
     }
 }
 
+/// Chunk size for streaming BLAKE3 verification and reference scanning of catalog NAR files.
+const CATALOG_NAR_STREAM_CHUNK_BYTES: usize = 64 * 1024;
+/// Expected lowercase hex string length for a 32-byte BLAKE3 digest.
+const CATALOG_BLAKE3_HEX_LEN: usize = 64;
+/// Raw byte length of a BLAKE3 digest.
+const CATALOG_BLAKE3_DIGEST_BYTES: usize = 32;
+
+/// Verified local catalog NAR file scheduled for batch ingestion into a Mantle store.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CatalogNarImportItem {
+    /// Canonical absolute logical store path (e.g. `/nix/store/<32-nixbase32>-<name>`).
+    pub store_path: String,
+    /// Path to the verified raw NAR file on disk.
+    pub nar_file: PathBuf,
+    /// Expected 64-character lowercase hex BLAKE3 digest of the raw NAR file.
+    pub expected_blake3_hex: String,
+    /// Optional expected SRI NAR SHA-256 digest (e.g. `sha256-<base64>`).
+    pub expected_nar_hash_sri: Option<String>,
+    /// Optional extra candidate store paths (e.g. from the same catalog) used for reference
+    /// scanning.
+    pub candidate_store_paths: Vec<String>,
+}
+
+/// Deterministic summary emitted by [`import_verified_catalog_nars`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CatalogNarImportReport {
+    pub imported_count: u64,
+    pub skipped_already_present_count: u64,
+    pub total_nar_bytes: u64,
+    pub imported_store_paths: Vec<String>,
+}
+
+struct ValidatedCatalogNarImportItem {
+    abs_store_path: String,
+    store_path: StorePath<String>,
+    nar_file: PathBuf,
+    expected_blake3: [u8; CATALOG_BLAKE3_DIGEST_BYTES],
+    expected_sha256: Option<[u8; 32]>,
+    extra_candidates: Vec<StorePath<String>>,
+}
+
+/// Fail-closed batch ingestion and materialization of pre-synced catalog NAR files into a single
+/// opened [`StoreHandle`].
+///
+/// Validates all store paths, digests, and NAR payloads (BLAKE3 + NAR parse + optional SRI
+/// SHA-256) before persisting any `PathInfo` record or materializing any output tree on disk.
+pub async fn import_verified_catalog_nars(
+    handle: &StoreHandle,
+    items: &[CatalogNarImportItem],
+) -> Result<CatalogNarImportReport, Error> {
+    if items.len() > MAX_PULL_PATHS {
+        return Err(Error::Store(format!(
+            "catalog NAR import batch exceeds limit ({} > {MAX_PULL_PATHS})",
+            items.len()
+        )));
+    }
+    handle.revalidate_overlay_bases()?;
+    if items.is_empty() {
+        return Ok(CatalogNarImportReport {
+            imported_count: 0,
+            skipped_already_present_count: 0,
+            total_nar_bytes: 0,
+            imported_store_paths: Vec::new(),
+        });
+    }
+
+    let store_dir = handle.store_dir();
+    let validated_items = validate_catalog_nar_import_items(items, store_dir)?;
+    let mut skipped_already_present_count: u64 = 0;
+    let mut to_import: Vec<&ValidatedCatalogNarImportItem> = Vec::with_capacity(validated_items.len());
+
+    for item in &validated_items {
+        if let Some(existing) = handle.pathinfo_service().get(*item.store_path.digest()).await.map_err(|error| {
+            Error::PathInfoService(format!("checking existing PathInfo for {}: {error}", item.abs_store_path))
+        })? {
+            if existing.store_path != item.store_path {
+                return Err(Error::Store(format!(
+                    "existing PathInfo identity conflict for {}: found {}",
+                    item.abs_store_path, existing.store_path
+                )));
+            }
+            if let Some(expected_sha256) = item.expected_sha256
+                && existing.nar_sha256 != expected_sha256
+            {
+                return Err(Error::Store(format!(
+                    "existing PathInfo NAR SHA-256 conflicts with catalog nar_hash for {}",
+                    item.abs_store_path
+                )));
+            }
+            let materialized_path = Path::new(handle.output_dir_str()).join(item.store_path.to_string());
+            if handle.castore_has_complete_content(&existing.node).await?
+                && materialized_nar_matches(&materialized_path, &existing).await?
+            {
+                skipped_already_present_count = skipped_already_present_count.saturating_add(1);
+                continue;
+            }
+        }
+        to_import.push(item);
+    }
+
+    if to_import.is_empty() {
+        handle.revalidate_overlay_bases()?;
+        return Ok(CatalogNarImportReport {
+            imported_count: 0,
+            skipped_already_present_count,
+            total_nar_bytes: 0,
+            imported_store_paths: Vec::new(),
+        });
+    }
+
+    let (candidate_map, reference_pattern) = collect_catalog_reference_candidates(handle, &validated_items).await?;
+
+    // Verify BLAKE3, scan references, ingest NAR into castore, and verify SRI SHA-256 for EVERY
+    // item before persisting any PathInfo or materializing any tree on disk.
+    let mut prepared_admissions: Vec<PathInfo> = Vec::with_capacity(to_import.len());
+    for item in &to_import {
+        handle.revalidate_overlay_bases()?;
+        let path_info = ingest_verified_catalog_nar(handle, item, &reference_pattern, &candidate_map).await?;
+        prepared_admissions.push(path_info);
+    }
+
+    let mut imported_count: u64 = 0;
+    let mut total_nar_bytes: u64 = 0;
+    let mut imported_store_paths: Vec<String> = Vec::with_capacity(prepared_admissions.len());
+
+    for path_info in prepared_admissions {
+        handle.revalidate_overlay_bases()?;
+        handle.pathinfo_service().put(path_info.clone()).await.map_err(|error| {
+            Error::PathInfoService(format!(
+                "persisting catalog PathInfo for {}: {error}",
+                path_info.store_path.to_absolute_path_with_prefix(store_dir)
+            ))
+        })?;
+        export_admitted_path(handle, &path_info, PullTransport::CatalogDelta).await?;
+        handle.revalidate_overlay_bases()?;
+
+        imported_count = imported_count.saturating_add(1);
+        total_nar_bytes = total_nar_bytes.saturating_add(path_info.nar_size);
+        imported_store_paths.push(path_info.store_path.to_absolute_path_with_prefix(store_dir));
+    }
+
+    imported_store_paths.sort();
+    debug_assert_eq!(imported_store_paths.len(), usize::try_from(imported_count).unwrap_or(usize::MAX));
+    Ok(CatalogNarImportReport {
+        imported_count,
+        skipped_already_present_count,
+        total_nar_bytes,
+        imported_store_paths,
+    })
+}
+
+fn parse_expected_blake3_hex(hex_str: &str) -> Result<[u8; CATALOG_BLAKE3_DIGEST_BYTES], Error> {
+    let trimmed = hex_str.trim();
+    if trimmed.len() != CATALOG_BLAKE3_HEX_LEN {
+        return Err(Error::Store(format!(
+            "catalog NAR expected BLAKE3 hex length mismatch: expected {CATALOG_BLAKE3_HEX_LEN} lowercase hex chars, got {}",
+            trimmed.len()
+        )));
+    }
+    let decoded = data_encoding::HEXLOWER
+        .decode(trimmed.as_bytes())
+        .map_err(|error| Error::Store(format!("invalid lowercase hex catalog BLAKE3 digest '{trimmed}': {error}")))?;
+    if decoded.len() != CATALOG_BLAKE3_DIGEST_BYTES {
+        return Err(Error::Store(format!(
+            "decoded catalog BLAKE3 digest length mismatch: expected {CATALOG_BLAKE3_DIGEST_BYTES} bytes, got {}",
+            decoded.len()
+        )));
+    }
+    let mut digest = [0u8; CATALOG_BLAKE3_DIGEST_BYTES];
+    digest.copy_from_slice(&decoded);
+    Ok(digest)
+}
+
+fn parse_expected_nar_sha256_sri(sri: &str) -> Result<[u8; 32], Error> {
+    let trimmed = sri.trim();
+    if trimmed.is_empty() {
+        return Err(Error::Store("catalog NAR expected SRI hash must not be empty".to_string()));
+    }
+    let parsed = NixHash::from_sri(trimmed)
+        .map_err(|error| Error::Store(format!("malformed catalog NAR SRI hash '{trimmed}': {error}")))?;
+    match parsed {
+        NixHash::Sha256(digest) => Ok(digest),
+        other => Err(Error::Store(format!(
+            "unsupported catalog NAR SRI hash algorithm '{}' in '{trimmed}'; expected sha256",
+            other.algo()
+        ))),
+    }
+}
+
+fn validate_catalog_nar_import_items(
+    items: &[CatalogNarImportItem],
+    store_dir: &str,
+) -> Result<Vec<ValidatedCatalogNarImportItem>, Error> {
+    assert!(!store_dir.is_empty(), "store_dir must not be empty");
+    type SeenCatalogNarEntry = ([u8; CATALOG_BLAKE3_DIGEST_BYTES], Option<[u8; 32]>, String);
+    let mut validated = Vec::with_capacity(items.len());
+    let mut seen: BTreeMap<[u8; 20], SeenCatalogNarEntry> = BTreeMap::new();
+
+    for item in items {
+        if item.nar_file.as_os_str().is_empty() {
+            return Err(Error::Store(format!(
+                "catalog NAR import item for '{}' has empty nar_file path",
+                item.store_path
+            )));
+        }
+        let store_path = StorePath::<String>::from_absolute_path_with_prefix(item.store_path.as_bytes(), store_dir)
+            .map_err(|error| {
+                Error::Store(format!(
+                    "catalog NAR import store_path '{}' is invalid for store_dir '{store_dir}': {error}",
+                    item.store_path
+                ))
+            })?;
+        let canonical = store_path.to_absolute_path_with_prefix(store_dir);
+        if canonical != item.store_path {
+            return Err(Error::Store(format!(
+                "catalog NAR import store_path '{}' is not canonical (expected '{canonical}')",
+                item.store_path
+            )));
+        }
+        let expected_blake3 = parse_expected_blake3_hex(&item.expected_blake3_hex)?;
+        let expected_sha256 = match item.expected_nar_hash_sri.as_deref() {
+            Some(sri) => Some(parse_expected_nar_sha256_sri(sri)?),
+            None => None,
+        };
+
+        let digest_key = *store_path.digest();
+        if let Some((prev_blake3, prev_sha256, prev_path)) = seen.get(&digest_key) {
+            if *prev_path != canonical || *prev_blake3 != expected_blake3 || *prev_sha256 != expected_sha256 {
+                return Err(Error::Store(format!("conflicting duplicate catalog NAR import item for '{canonical}'")));
+            }
+            continue;
+        }
+        seen.insert(digest_key, (expected_blake3, expected_sha256, canonical.clone()));
+
+        let mut extra_candidates = Vec::new();
+        for raw_candidate in &item.candidate_store_paths {
+            if let Ok(candidate_path) =
+                StorePath::<String>::from_absolute_path_with_prefix(raw_candidate.as_bytes(), store_dir)
+                && candidate_path.to_absolute_path_with_prefix(store_dir) == *raw_candidate
+            {
+                extra_candidates.push(candidate_path);
+            }
+        }
+
+        validated.push(ValidatedCatalogNarImportItem {
+            abs_store_path: canonical,
+            store_path,
+            nar_file: item.nar_file.clone(),
+            expected_blake3,
+            expected_sha256,
+            extra_candidates,
+        });
+    }
+
+    Ok(validated)
+}
+
+fn store_path_reference_prefix(store_dir: &str, store_path: &StorePath<String>) -> String {
+    format!("{store_dir}/{}", nixbase32::encode(store_path.digest()))
+}
+
+async fn collect_catalog_reference_candidates(
+    handle: &StoreHandle,
+    validated_items: &[ValidatedCatalogNarImportItem],
+) -> Result<(BTreeMap<String, StorePath<String>>, ReferencePattern<String>), Error> {
+    let store_dir = handle.store_dir();
+    let mut candidate_map: BTreeMap<String, StorePath<String>> = BTreeMap::new();
+
+    for item in validated_items {
+        let key = store_path_reference_prefix(store_dir, &item.store_path);
+        candidate_map.entry(key).or_insert_with(|| item.store_path.clone());
+        for extra in &item.extra_candidates {
+            let extra_key = store_path_reference_prefix(store_dir, extra);
+            candidate_map.entry(extra_key).or_insert_with(|| extra.clone());
+        }
+    }
+
+    let mut pathinfo_stream = handle.pathinfo_service().list();
+    for _ in 0..MAX_PULL_PATHS {
+        let Some(next_res) = pathinfo_stream.next().await else {
+            break;
+        };
+        let path_info = next_res.map_err(|error| {
+            Error::PathInfoService(format!("listing existing PathInfo entries for reference scanning: {error}"))
+        })?;
+        let key = store_path_reference_prefix(store_dir, &path_info.store_path);
+        candidate_map.entry(key).or_insert(path_info.store_path);
+    }
+
+    let patterns: Vec<String> = candidate_map.keys().cloned().collect();
+    let reference_pattern = ReferencePattern::new(patterns);
+    Ok((candidate_map, reference_pattern))
+}
+
+async fn verify_nar_blake3_and_scan_references(
+    nar_file: &Path,
+    expected_blake3: &[u8; CATALOG_BLAKE3_DIGEST_BYTES],
+    reference_pattern: &ReferencePattern<String>,
+    candidate_map: &BTreeMap<String, StorePath<String>>,
+) -> Result<(u64, Vec<StorePath<String>>), Error> {
+    let file = tokio::fs::File::open(nar_file)
+        .await
+        .map_err(|error| Error::Store(format!("opening verified catalog NAR {}: {error}", nar_file.display())))?;
+    let scanner = ReferenceScanner::new(reference_pattern.clone());
+    let mut reader = ReferenceReader::with_capacity(CATALOG_NAR_STREAM_CHUNK_BYTES, &scanner, file);
+
+    let mut blake3_hasher = blake3::Hasher::new();
+    let mut buffer = vec![0u8; CATALOG_NAR_STREAM_CHUNK_BYTES];
+    let mut total_bytes: u64 = 0;
+
+    let max_reads = MAX_PULL_NAR_OBSERVATION_BYTES
+        .checked_div(u64::try_from(CATALOG_NAR_STREAM_CHUNK_BYTES).unwrap_or(1))
+        .unwrap_or(0)
+        .saturating_add(2);
+    let mut reached_eof = false;
+    for _ in 0..max_reads {
+        let read_count = reader
+            .read(&mut buffer)
+            .await
+            .map_err(|error| Error::Store(format!("reading catalog NAR {}: {error}", nar_file.display())))?;
+        if read_count == 0 {
+            reached_eof = true;
+            break;
+        }
+        let read_bytes = u64::try_from(read_count)
+            .map_err(|_| Error::Store(format!("catalog NAR {} read size overflow", nar_file.display())))?;
+        total_bytes = total_bytes.saturating_add(read_bytes);
+        if total_bytes > MAX_PULL_NAR_OBSERVATION_BYTES {
+            return Err(Error::Store(format!(
+                "catalog NAR {} exceeds maximum observation size ({MAX_PULL_NAR_OBSERVATION_BYTES} bytes)",
+                nar_file.display()
+            )));
+        }
+        blake3_hasher.update(&buffer[..read_count]);
+    }
+    if !reached_eof {
+        return Err(Error::Store(format!(
+            "catalog NAR {} exceeded bounded streaming read iterations",
+            nar_file.display()
+        )));
+    }
+
+    let actual_blake3 = *blake3_hasher.finalize().as_bytes();
+    if actual_blake3 != *expected_blake3 {
+        return Err(Error::Store(format!(
+            "catalog NAR {} failed BLAKE3 verification (expected {}, got {})",
+            nar_file.display(),
+            data_encoding::HEXLOWER.encode(expected_blake3),
+            data_encoding::HEXLOWER.encode(&actual_blake3)
+        )));
+    }
+    if total_bytes == 0 {
+        return Err(Error::Store(format!("catalog NAR {} is empty", nar_file.display())));
+    }
+
+    let matched_keys: BTreeSet<String> = scanner.finalise();
+    let mut references: Vec<StorePath<String>> =
+        matched_keys.iter().filter_map(|matched_key| candidate_map.get(matched_key).cloned()).collect();
+    references.sort_by_key(ToString::to_string);
+    references.dedup_by(|left, right| left.digest() == right.digest());
+
+    Ok((total_bytes, references))
+}
+
+async fn ingest_verified_catalog_nar(
+    handle: &StoreHandle,
+    item: &ValidatedCatalogNarImportItem,
+    reference_pattern: &ReferencePattern<String>,
+    candidate_map: &BTreeMap<String, StorePath<String>>,
+) -> Result<PathInfo, Error> {
+    let (file_bytes, references) =
+        verify_nar_blake3_and_scan_references(&item.nar_file, &item.expected_blake3, reference_pattern, candidate_map)
+            .await?;
+
+    let nar_file = tokio::fs::File::open(&item.nar_file).await.map_err(|error| {
+        Error::Store(format!("re-opening verified catalog NAR {}: {error}", item.nar_file.display()))
+    })?;
+    let nar_reader = tokio::io::BufReader::new(nar_file);
+    let mut bounded_nar_reader = nar_reader.take(file_bytes.saturating_add(1));
+    let (node, nar_sha256, nar_size) =
+        ingest_nar_and_hash(handle.blob_service(), handle.directory_service(), &mut bounded_nar_reader, &None)
+            .await
+            .map_err(|error| {
+                Error::Store(format!(
+                    "ingesting catalog NAR {} for {}: {error}",
+                    item.nar_file.display(),
+                    item.abs_store_path
+                ))
+            })?;
+
+    if nar_size != file_bytes {
+        return Err(Error::Store(format!(
+            "catalog NAR {} for {} has trailing or truncated bytes (ingested {nar_size} bytes, file is {file_bytes} bytes)",
+            item.nar_file.display(),
+            item.abs_store_path
+        )));
+    }
+    if let Some(expected_sha256) = item.expected_sha256
+        && nar_sha256 != expected_sha256
+    {
+        return Err(Error::Store(format!(
+            "catalog NAR SHA-256 mismatch for {}: expected {}, got {}",
+            item.abs_store_path,
+            data_encoding::HEXLOWER.encode(&expected_sha256),
+            data_encoding::HEXLOWER.encode(&nar_sha256)
+        )));
+    }
+
+    Ok(PathInfo {
+        store_path: item.store_path.clone(),
+        node,
+        references,
+        nar_sha256,
+        nar_size,
+        signatures: Vec::new(),
+        deriver: None,
+        ca: None,
+    })
+}
+
 #[cfg(test)]
-#[allow(
-    clippy::cloned_ref_to_slice_refs,
-    clippy::type_complexity,
-    clippy::useless_conversion
-)]
 mod tests {
     use std::collections::BTreeMap;
     use std::io::Read;
@@ -1972,9 +3276,11 @@ mod tests {
         let push_store = open_test_store(&tmp.path().join("push")).await;
         let pi = make_signed_pathinfo(&push_store, "hello", b"hello world").await;
         let cache_dir = tmp.path().join("cache");
-        export_paths_to_cache_dir(&push_store, &[pi.clone()], &cache_dir, &PushOptions { trust_unsigned: false })
-            .await
-            .unwrap();
+        export_paths_to_cache_dir(&push_store, std::slice::from_ref(&pi), &cache_dir, &PushOptions {
+            trust_unsigned: false,
+        })
+        .await
+        .unwrap();
 
         // Pull side: import into a fresh store.
         let pull_store = open_test_store(&tmp.path().join("pull")).await;
@@ -1993,7 +3299,7 @@ mod tests {
         // Verify PathInfo was persisted.
         let imported_pi = pull_store
             .pathinfo_service()
-            .get((*pi.store_path.digest()).into())
+            .get(*pi.store_path.digest())
             .await
             .unwrap()
             .expect("imported PathInfo must exist");
@@ -2066,9 +3372,11 @@ mod tests {
 
         // Push and pull once.
         let cache_dir = tmp.path().join("cache");
-        export_paths_to_cache_dir(&store, &[pi.clone()], &cache_dir, &PushOptions { trust_unsigned: false })
-            .await
-            .unwrap();
+        export_paths_to_cache_dir(&store, std::slice::from_ref(&pi), &cache_dir, &PushOptions {
+            trust_unsigned: false,
+        })
+        .await
+        .unwrap();
 
         let pull_store = open_test_store(&tmp.path().join("pull")).await;
         import_paths_from_cache_dir(&pull_store, &cache_dir, None, &default_pull_options()).await.unwrap();
@@ -2223,15 +3531,74 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn pull_fails_closed_when_verifying_keys_empty_and_trust_unsigned_false() {
+        let tmp = tempfile::tempdir().unwrap();
+        let push_store = open_test_store(&tmp.path().join("push")).await;
+        let signed_pi = make_signed_pathinfo(&push_store, "signed-empty-keys", b"signed payload").await;
+        let mut unsigned_pi = make_signed_pathinfo(&push_store, "unsigned-empty-keys", b"unsigned payload").await;
+        unsigned_pi.signatures.clear();
+
+        let strict_empty_opts = PullOptions {
+            trust_unsigned: false,
+            trusted_public_keys: vec![],
+        };
+
+        // Direct PathInfo signature checks fail closed with empty verifying keys.
+        assert!(!verify_pathinfo_signatures(&signed_pi, push_store.store_dir(), &strict_empty_opts));
+        assert!(!verify_pathinfo_signatures(&unsigned_pi, push_store.store_dir(), &strict_empty_opts));
+
+        let cache_dir = tmp.path().join("cache");
+        export_paths_to_cache_dir(&push_store, &[signed_pi.clone(), unsigned_pi.clone()], &cache_dir, &PushOptions {
+            trust_unsigned: true,
+        })
+        .await
+        .unwrap();
+
+        // Direct NarInfo signature checks also fail closed with empty verifying keys.
+        let signed_b32 = nixbase32::encode(signed_pi.store_path.digest());
+        let signed_text = std::fs::read_to_string(cache_dir.join(format!("{signed_b32}.narinfo"))).unwrap();
+        let signed_narinfo = NarInfo::parse_with_store_dir(&signed_text, push_store.store_dir()).unwrap();
+        assert!(!verify_narinfo_signatures(&signed_narinfo, push_store.store_dir(), &strict_empty_opts));
+
+        let unsigned_b32 = nixbase32::encode(unsigned_pi.store_path.digest());
+        let unsigned_text = std::fs::read_to_string(cache_dir.join(format!("{unsigned_b32}.narinfo"))).unwrap();
+        let unsigned_narinfo = NarInfo::parse_with_store_dir(&unsigned_text, push_store.store_dir()).unwrap();
+        assert!(!verify_narinfo_signatures(&unsigned_narinfo, push_store.store_dir(), &strict_empty_opts));
+
+        // Directory pull with empty verifying keys and trust_unsigned=false rejects both paths.
+        let pull_store = open_test_store(&tmp.path().join("pull-dir")).await;
+        let dir_report = import_paths_from_cache_dir(&pull_store, &cache_dir, None, &strict_empty_opts).await.unwrap();
+        assert_eq!(dir_report.imported_count, 0);
+        assert_eq!(dir_report.skipped_untrusted_count, 2);
+
+        // HTTP pull with empty verifying keys and trust_unsigned=false rejects without fetching NARs.
+        let server = HttpTestServer::spawn(cache_routes(&cache_dir));
+        let http_store = open_test_store(&tmp.path().join("pull-http")).await;
+        let http_report = import_paths_from_http_cache(
+            &http_store,
+            &server.base_url,
+            &[signed_pi.store_path.clone(), unsigned_pi.store_path.clone()],
+            &strict_empty_opts,
+        )
+        .await
+        .unwrap();
+        assert_eq!(http_report.imported_count, 0);
+        assert_eq!(http_report.skipped_untrusted_count, 2);
+        assert_eq!(server.stats().nar_requests, 0);
+    }
+
+    #[tokio::test]
     async fn pull_detects_nar_hash_mismatch() {
         let tmp = tempfile::tempdir().unwrap();
         let push_store = open_test_store(&tmp.path().join("push")).await;
         let pi = make_signed_pathinfo(&push_store, "hello", b"hello world").await;
 
         let cache_dir = tmp.path().join("cache");
-        export_paths_to_cache_dir(&push_store, &[pi.clone()], &cache_dir, &PushOptions { trust_unsigned: false })
-            .await
-            .unwrap();
+        export_paths_to_cache_dir(&push_store, std::slice::from_ref(&pi), &cache_dir, &PushOptions {
+            trust_unsigned: false,
+        })
+        .await
+        .unwrap();
 
         // Corrupt the NAR file.
         let nar_hash_b32 = nixbase32::encode(&pi.nar_sha256);
@@ -2253,9 +3620,11 @@ mod tests {
         let pi = make_signed_pathinfo(&push_store, "hello", b"hello world").await;
 
         let cache_dir = tmp.path().join("cache");
-        export_paths_to_cache_dir(&push_store, &[pi.clone()], &cache_dir, &PushOptions { trust_unsigned: false })
-            .await
-            .unwrap();
+        export_paths_to_cache_dir(&push_store, std::slice::from_ref(&pi), &cache_dir, &PushOptions {
+            trust_unsigned: false,
+        })
+        .await
+        .unwrap();
 
         // Remove the NAR file.
         let nar_hash_b32 = nixbase32::encode(&pi.nar_sha256);
@@ -2370,9 +3739,11 @@ mod tests {
         let push_store = open_test_store(&tmp.path().join("push")).await;
         let pi = make_signed_pathinfo(&push_store, "http-hello", b"hello over http").await;
         let cache_dir = tmp.path().join("cache");
-        export_paths_to_cache_dir(&push_store, &[pi.clone()], &cache_dir, &PushOptions { trust_unsigned: false })
-            .await
-            .unwrap();
+        export_paths_to_cache_dir(&push_store, std::slice::from_ref(&pi), &cache_dir, &PushOptions {
+            trust_unsigned: false,
+        })
+        .await
+        .unwrap();
 
         let server = HttpTestServer::spawn(cache_routes(&cache_dir));
         let pull_store = open_test_store(&tmp.path().join("pull")).await;
@@ -2389,7 +3760,7 @@ mod tests {
         assert_eq!(report.skipped_missing_nar_count, 0);
         let imported_pi = pull_store
             .pathinfo_service()
-            .get((*pi.store_path.digest()).into())
+            .get(*pi.store_path.digest())
             .await
             .unwrap()
             .expect("imported PathInfo must exist");
@@ -2430,7 +3801,7 @@ mod tests {
         assert_eq!(report.plan.members.last().unwrap().store_path, root.store_path.to_string());
         assert_eq!(report.pull.imported_count, 2);
         assert_eq!(report.reused_complete_count, 0);
-        assert!(report.root_admitted);
+        assert!(report.roots_admitted);
         let stats = server.stats();
         assert_eq!(stats.narinfo_requests, 2);
         assert_eq!(stats.nar_requests, 2);
@@ -2458,7 +3829,7 @@ mod tests {
         let error = import_http_cache_closure_with_validator(
             &pull_store,
             &server.base_url,
-            &root.store_path,
+            std::slice::from_ref(&root.store_path),
             &default_pull_options(),
             HttpClosureLimits::default(),
             |_| Err("fixture-plan-rejected".to_string()),
@@ -2509,7 +3880,7 @@ mod tests {
         assert_eq!(report.pull.imported_count, 1);
         assert_eq!(report.reused_complete_count, 1);
         assert_eq!(report.pull.skipped_already_present_count, 1);
-        assert!(report.root_admitted);
+        assert!(report.roots_admitted);
     }
 
     // r[verify cache_substitution.complete_http_closure_pull]
@@ -2747,7 +4118,7 @@ mod tests {
         .unwrap();
         assert_eq!(report.pull.imported_count, 2);
         assert_eq!(report.reused_complete_count, 0);
-        assert!(report.root_admitted);
+        assert!(report.roots_admitted);
         assert!(pull_store.castore_has_complete_content(&child.node).await.unwrap());
     }
 
@@ -2859,15 +4230,488 @@ mod tests {
         assert!(pull_store.pathinfo_service().get(*root.store_path.digest()).await.unwrap().is_none());
     }
 
+    #[test]
+    fn nar_refusal_detail_is_bounded_and_utf8_safe() {
+        assert_eq!(bounded_nar_refusal_detail("short detail"), "short detail");
+
+        let ascii = "a".repeat(MAX_NAR_REFUSAL_DETAIL_BYTES.saturating_mul(2));
+        let bounded = bounded_nar_refusal_detail(&ascii);
+        assert_eq!(bounded.len(), MAX_NAR_REFUSAL_DETAIL_BYTES);
+        assert!(bounded.ends_with(NAR_REFUSAL_TRUNCATION_MARKER));
+
+        let multibyte = "é".repeat(MAX_NAR_REFUSAL_DETAIL_BYTES);
+        let bounded = bounded_nar_refusal_detail(&multibyte);
+        assert!(bounded.len() <= MAX_NAR_REFUSAL_DETAIL_BYTES);
+        assert!(bounded.ends_with(NAR_REFUSAL_TRUNCATION_MARKER));
+        assert!(std::str::from_utf8(bounded.as_bytes()).is_ok());
+
+        let refusal = NarRefusal::new("nar-http-status", "status 503 Service Unavailable");
+        assert_eq!(refusal.render(), "nar-http-status: status 503 Service Unavailable");
+    }
+
+    #[tokio::test]
+    async fn http_closure_content_admission_failure_names_the_http_status() {
+        let tmp = tempfile::tempdir().unwrap();
+        let push_store = open_test_store(&tmp.path().join("push-status-refusal")).await;
+        let child = make_signed_pathinfo(&push_store, "status-refusal-child", b"child").await;
+        let root = make_signed_pathinfo_with_references(&push_store, "status-refusal-root", b"root", vec![
+            child.store_path.clone(),
+        ])
+        .await;
+        let cache_dir = tmp.path().join("cache-status-refusal");
+        export_paths_to_cache_dir(&push_store, &[child.clone(), root.clone()], &cache_dir, &PushOptions {
+            trust_unsigned: false,
+        })
+        .await
+        .unwrap();
+        let mut routes = cache_routes(&cache_dir);
+        routes.insert(nar_route(&cache_dir, &child.store_path), HttpResponse::Fixed {
+            status_line: "HTTP/1.1 503 Service Unavailable".to_string(),
+            headers: vec![("Content-Type".to_string(), "text/plain".to_string())],
+            body: b"pool is full".to_vec(),
+        });
+        let server = HttpTestServer::spawn(routes);
+        let pull_store = open_test_store(&tmp.path().join("pull-status-refusal")).await;
+
+        let error = import_http_cache_closure(
+            &pull_store,
+            &server.base_url,
+            &root.store_path,
+            &default_pull_options(),
+            HttpClosureLimits::default(),
+        )
+        .await
+        .unwrap_err();
+
+        let message = error.to_string();
+        assert!(message.contains("http-closure-content-admission-failed"), "message: {message}");
+        assert!(message.contains(child.store_path.name()), "message: {message}");
+        assert!(message.contains("nar-http-status"), "message: {message}");
+        assert!(message.contains("503 Service Unavailable"), "message: {message}");
+        assert!(pull_store.pathinfo_service().get(*child.store_path.digest()).await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn http_closure_content_admission_failure_names_the_ingestion_error() {
+        let tmp = tempfile::tempdir().unwrap();
+        let push_store = open_test_store(&tmp.path().join("push-ingestion-refusal")).await;
+        let child = make_signed_pathinfo(&push_store, "ingestion-refusal-child", b"child").await;
+        let root = make_signed_pathinfo_with_references(&push_store, "ingestion-refusal-root", b"root", vec![
+            child.store_path.clone(),
+        ])
+        .await;
+        let cache_dir = tmp.path().join("cache-ingestion-refusal");
+        export_paths_to_cache_dir(&push_store, &[child.clone(), root.clone()], &cache_dir, &PushOptions {
+            trust_unsigned: false,
+        })
+        .await
+        .unwrap();
+        let mut routes = cache_routes(&cache_dir);
+        routes.insert(nar_route(&cache_dir, &child.store_path), HttpResponse::ok_bytes(b"not a nix archive".to_vec()));
+        let server = HttpTestServer::spawn(routes);
+        let pull_store = open_test_store(&tmp.path().join("pull-ingestion-refusal")).await;
+
+        let error = import_http_cache_closure(
+            &pull_store,
+            &server.base_url,
+            &root.store_path,
+            &default_pull_options(),
+            HttpClosureLimits::default(),
+        )
+        .await
+        .unwrap_err();
+
+        let message = error.to_string();
+        assert!(message.contains("http-closure-content-admission-failed"), "message: {message}");
+        assert!(message.contains(child.store_path.name()), "message: {message}");
+        let (_, detail) = message
+            .split_once("nar-ingestion-failed: ")
+            .unwrap_or_else(|| panic!("message must name the ingestion class: {message}"));
+        assert!(!detail.trim().is_empty(), "ingestion detail must not be empty: {message}");
+        assert!(detail.len() <= MAX_NAR_REFUSAL_DETAIL_BYTES, "detail must be bounded: {message}");
+    }
+
+    #[tokio::test]
+    async fn http_nar_refusal_does_not_echo_cache_credentials() {
+        let tmp = tempfile::tempdir().unwrap();
+        let push_store = open_test_store(&tmp.path().join("push-redaction")).await;
+        let root = make_signed_pathinfo(&push_store, "redaction-root", b"root").await;
+        let cache_dir = tmp.path().join("cache-redaction");
+        export_paths_to_cache_dir(&push_store, std::slice::from_ref(&root), &cache_dir, &PushOptions {
+            trust_unsigned: false,
+        })
+        .await
+        .unwrap();
+        let narinfo_text = read_narinfo_text(&cache_dir, &root.store_path);
+        let locator =
+            narinfo_text.lines().find_map(|line| line.strip_prefix("URL: ")).expect("narinfo URL").to_string();
+        let mut routes = cache_routes(&cache_dir);
+        routes.insert(nar_route(&cache_dir, &root.store_path), HttpResponse::Fixed {
+            status_line: "HTTP/1.1 503 Service Unavailable".to_string(),
+            headers: vec![("Content-Type".to_string(), "text/plain".to_string())],
+            body: b"pool is full".to_vec(),
+        });
+        let server = HttpTestServer::spawn(routes);
+        // Source admission rejects credentialed cache URLs; ingest it directly to prove that a
+        // refusal value never carries the cache URL anyway.
+        let mut cache_url = server.base_url.clone();
+        cache_url.set_username("user").unwrap();
+        cache_url.set_password(Some("s3cret")).unwrap();
+        cache_url.set_query(Some("token=t0k3n"));
+        let pull_store = open_test_store(&tmp.path().join("pull-redaction")).await;
+        let client = reqwest::Client::new();
+        let options = default_pull_options();
+        let auth = CacheAuthConfig::default();
+        let context = HttpPullContext {
+            handle: &pull_store,
+            client: &client,
+            cache_url: &cache_url,
+            options: &options,
+            auth: &auth,
+        };
+        let narinfo = NarInfo::parse_with_store_dir(&narinfo_text, pull_store.store_dir()).unwrap();
+        let mut report = empty_pull_report(1);
+
+        let refusal = match ingest_http_nar(&context, &narinfo, "redaction-root", &mut report).await.unwrap() {
+            NarIngestion::Refused(refusal) => refusal,
+            NarIngestion::Ingested(_) => panic!("a 503 NAR must be refused"),
+        };
+        let message = refusal.render();
+
+        assert!(message.contains("nar-http-status"), "message: {message}");
+        assert!(message.contains(&locator), "message must name the narinfo locator: {message}");
+        assert!(!message.contains("s3cret"), "detail must not echo cache credentials: {message}");
+        assert!(!message.contains("t0k3n"), "detail must not echo cache query tokens: {message}");
+        assert!(!message.contains("user:"), "detail must not echo cache userinfo: {message}");
+        assert_eq!(report.skipped_missing_nar_count, 1);
+    }
+
+    #[tokio::test]
+    async fn http_pull_status_refusal_still_skips_and_counts() {
+        let tmp = tempfile::tempdir().unwrap();
+        let push_store = open_test_store(&tmp.path().join("push-skip-status")).await;
+        let pi = make_signed_pathinfo(&push_store, "skip-status", b"skip status").await;
+        let cache_dir = tmp.path().join("cache-skip-status");
+        export_paths_to_cache_dir(&push_store, std::slice::from_ref(&pi), &cache_dir, &PushOptions {
+            trust_unsigned: false,
+        })
+        .await
+        .unwrap();
+        let mut routes = cache_routes(&cache_dir);
+        routes.insert(nar_route(&cache_dir, &pi.store_path), HttpResponse::Fixed {
+            status_line: "HTTP/1.1 503 Service Unavailable".to_string(),
+            headers: vec![("Content-Type".to_string(), "text/plain".to_string())],
+            body: b"pool is full".to_vec(),
+        });
+        let server = HttpTestServer::spawn(routes);
+        let pull_store = open_test_store(&tmp.path().join("pull-skip-status")).await;
+
+        let report = import_paths_from_http_cache(
+            &pull_store,
+            &server.base_url,
+            std::slice::from_ref(&pi.store_path),
+            &default_pull_options(),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(report.imported_count, 0);
+        assert_eq!(report.skipped_missing_nar_count, 1);
+        assert_eq!(report.skipped_parse_error_count, 0);
+        assert!(pull_store.pathinfo_service().get(*pi.store_path.digest()).await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn http_closure_successful_import_keeps_its_report() {
+        let tmp = tempfile::tempdir().unwrap();
+        let push_store = open_test_store(&tmp.path().join("push-unchanged")).await;
+        let pi = make_signed_pathinfo(&push_store, "unchanged-success", b"payload").await;
+        let cache_dir = tmp.path().join("cache-unchanged");
+        export_paths_to_cache_dir(&push_store, std::slice::from_ref(&pi), &cache_dir, &PushOptions {
+            trust_unsigned: false,
+        })
+        .await
+        .unwrap();
+        let server = HttpTestServer::spawn(cache_routes(&cache_dir));
+        let pull_store = open_test_store(&tmp.path().join("pull-unchanged")).await;
+
+        let report = import_http_cache_closure(
+            &pull_store,
+            &server.base_url,
+            &pi.store_path,
+            &default_pull_options(),
+            HttpClosureLimits::default(),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(report.pull.imported_count, 1);
+        assert_eq!(report.pull.paths.len(), 1);
+        assert_eq!(report.pull.paths[0].store_path, pi.store_path.to_string());
+        assert_eq!(report.pull.paths[0].nar_size, pi.nar_size);
+        assert_eq!(report.pull.skipped_missing_nar_count, 0);
+        assert_eq!(report.pull.skipped_parse_error_count, 0);
+        assert_eq!(report.reused_complete_count, 0);
+        assert!(report.roots_admitted);
+    }
+
+    #[tokio::test]
+    async fn http_closure_warm_repeat_makes_zero_http_requests() {
+        let tmp = tempfile::tempdir().unwrap();
+        let push_store = open_test_store(&tmp.path().join("push-warm-skip")).await;
+        let child = make_signed_pathinfo(&push_store, "warm-skip-child", b"child-bytes").await;
+        let root = make_signed_pathinfo_with_references(&push_store, "warm-skip-root", b"root-bytes", vec![
+            child.store_path.clone(),
+        ])
+        .await;
+        let cache_dir = tmp.path().join("cache-warm-skip");
+        export_paths_to_cache_dir(&push_store, &[child.clone(), root.clone()], &cache_dir, &PushOptions {
+            trust_unsigned: false,
+        })
+        .await
+        .unwrap();
+        let server = HttpTestServer::spawn(cache_routes(&cache_dir));
+        let pull_store = open_test_store(&tmp.path().join("pull-warm-skip")).await;
+
+        let cold = import_http_cache_closure(
+            &pull_store,
+            &server.base_url,
+            &root.store_path,
+            &default_pull_options(),
+            HttpClosureLimits::default(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(cold.pull.imported_count, 2);
+        assert_eq!(cold.reused_complete_count, 0);
+        assert!(cold.roots_admitted);
+        let after_cold = server.stats();
+
+        // Warm repeat against the same counting server: ZERO additional HTTP requests.
+        let warm = import_http_cache_closure(
+            &pull_store,
+            &server.base_url,
+            &root.store_path,
+            &default_pull_options(),
+            HttpClosureLimits::default(),
+        )
+        .await
+        .unwrap();
+        let after_warm = server.stats();
+        assert_eq!(warm.plan.members.len(), 2);
+        assert_eq!(warm.reused_complete_count, 2);
+        assert_eq!(warm.pull.imported_count, 0);
+        assert_eq!(warm.pull.skipped_already_present_count, 2);
+        assert_eq!(warm.pull.total_nar_bytes, 0);
+        assert!(warm.roots_admitted);
+        assert_eq!(after_warm.request_paths.len(), after_cold.request_paths.len());
+        assert_eq!(after_warm.narinfo_requests, after_cold.narinfo_requests);
+        assert_eq!(after_warm.nar_requests, after_cold.nar_requests);
+
+        // Even against an unreachable closed loopback port, complete local closure succeeds with 0 HTTP
+        // I/O.
+        let dead_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let dead_port = dead_listener.local_addr().unwrap().port();
+        drop(dead_listener);
+        let dead_url = Url::parse(&format!("http://127.0.0.1:{dead_port}")).unwrap();
+        let offline = import_http_cache_closure(
+            &pull_store,
+            &dead_url,
+            &root.store_path,
+            &default_pull_options(),
+            HttpClosureLimits::default(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(offline.reused_complete_count, 2);
+        assert_eq!(offline.pull.imported_count, 0);
+        assert_eq!(offline.pull.total_nar_bytes, 0);
+        assert!(offline.roots_admitted);
+    }
+
+    #[tokio::test]
+    async fn http_closure_incomplete_local_closure_does_not_falsely_skip() {
+        let tmp = tempfile::tempdir().unwrap();
+        let push_store = open_test_store(&tmp.path().join("push-missing-child")).await;
+        let child = make_signed_pathinfo(&push_store, "partial-local-child", b"child-data").await;
+        let root = make_signed_pathinfo_with_references(&push_store, "partial-local-root", b"root-data", vec![
+            child.store_path.clone(),
+        ])
+        .await;
+        let cache_dir = tmp.path().join("cache-missing-child");
+        export_paths_to_cache_dir(&push_store, &[child.clone(), root.clone()], &cache_dir, &PushOptions {
+            trust_unsigned: false,
+        })
+        .await
+        .unwrap();
+        let server = HttpTestServer::spawn(cache_routes(&cache_dir));
+        let pull_store = open_test_store(&tmp.path().join("pull-missing-child")).await;
+
+        // Seed ONLY root (complete in pathinfo + castore + disk), leaving its referenced child absent!
+        let seed_report = import_paths_from_http_cache(
+            &pull_store,
+            &server.base_url,
+            std::slice::from_ref(&root.store_path),
+            &default_pull_options(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(seed_report.imported_count, 1);
+        assert!(pull_store.pathinfo_service().get(*child.store_path.digest()).await.unwrap().is_none());
+
+        // Closure pull MUST NOT skip when a transitive reference is missing locally!
+        let report = import_http_cache_closure(
+            &pull_store,
+            &server.base_url,
+            &root.store_path,
+            &default_pull_options(),
+            HttpClosureLimits::default(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(report.plan.members.len(), 2);
+        assert_eq!(report.pull.imported_count, 1);
+        assert_eq!(report.reused_complete_count, 1);
+        assert!(report.roots_admitted);
+        assert!(pull_store.pathinfo_service().get(*child.store_path.digest()).await.unwrap().is_some());
+        let child_disk = child.store_path.to_absolute_path_with_prefix(pull_store.output_dir_str());
+        assert!(Path::new(&child_disk).exists(), "missing child must be materialized on disk");
+    }
+
+    #[tokio::test]
+    async fn http_closure_multi_root_batch_deduplicates_and_skips_warm() {
+        let tmp = tempfile::tempdir().unwrap();
+        let push_store = open_test_store(&tmp.path().join("push-multi-root")).await;
+        let shared = make_signed_pathinfo(&push_store, "multi-shared-leaf", b"shared").await;
+        let extra = make_signed_pathinfo(&push_store, "multi-extra-leaf", b"extra").await;
+        let root_a = make_signed_pathinfo_with_references(&push_store, "multi-root-a", b"root-a", vec![
+            shared.store_path.clone(),
+        ])
+        .await;
+        let root_b = make_signed_pathinfo_with_references(&push_store, "multi-root-b", b"root-b", vec![
+            shared.store_path.clone(),
+            extra.store_path.clone(),
+        ])
+        .await;
+        let cache_dir = tmp.path().join("cache-multi-root");
+        export_paths_to_cache_dir(
+            &push_store,
+            &[shared.clone(), extra.clone(), root_a.clone(), root_b.clone()],
+            &cache_dir,
+            &PushOptions { trust_unsigned: false },
+        )
+        .await
+        .unwrap();
+        let server = HttpTestServer::spawn(cache_routes(&cache_dir));
+        let pull_store = open_test_store(&tmp.path().join("pull-multi-root")).await;
+
+        let roots = vec![root_a.store_path.clone(), root_b.store_path.clone()];
+        let cold = import_http_cache_closures(
+            &pull_store,
+            &server.base_url,
+            &roots,
+            &default_pull_options(),
+            HttpClosureLimits::default(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(cold.plan.roots.len(), 2);
+        assert_eq!(cold.plan.members.len(), 4);
+        assert_eq!(cold.pull.imported_count, 4);
+        assert_eq!(cold.reused_complete_count, 0);
+        assert!(cold.roots_admitted);
+        let after_cold = server.stats();
+        assert_eq!(after_cold.narinfo_requests, 4);
+        assert_eq!(after_cold.nar_requests, 4);
+
+        // Warm repeat of both roots: 0 HTTP requests!
+        let warm = import_http_cache_closures(
+            &pull_store,
+            &server.base_url,
+            &roots,
+            &default_pull_options(),
+            HttpClosureLimits::default(),
+        )
+        .await
+        .unwrap();
+        let after_warm = server.stats();
+        assert_eq!(warm.plan.roots.len(), 2);
+        assert_eq!(warm.plan.members.len(), 4);
+        assert_eq!(warm.reused_complete_count, 4);
+        assert_eq!(warm.pull.imported_count, 0);
+        assert_eq!(warm.pull.total_nar_bytes, 0);
+        assert!(warm.roots_admitted);
+        assert_eq!(after_warm.request_paths.len(), after_cold.request_paths.len());
+    }
+
+    #[tokio::test]
+    async fn http_closure_mixed_batch_reuses_local_root_without_fetching_its_narinfo() {
+        let tmp = tempfile::tempdir().unwrap();
+        let push_store = open_test_store(&tmp.path().join("push-mixed-batch")).await;
+        let shared = make_signed_pathinfo(&push_store, "mixed-shared", b"shared").await;
+        let root_a = make_signed_pathinfo_with_references(&push_store, "mixed-root-a", b"root-a", vec![
+            shared.store_path.clone(),
+        ])
+        .await;
+        let root_b = make_signed_pathinfo_with_references(&push_store, "mixed-root-b", b"root-b", vec![
+            shared.store_path.clone(),
+        ])
+        .await;
+        let cache_dir = tmp.path().join("cache-mixed-batch");
+        export_paths_to_cache_dir(
+            &push_store,
+            &[shared.clone(), root_a.clone(), root_b.clone()],
+            &cache_dir,
+            &PushOptions { trust_unsigned: false },
+        )
+        .await
+        .unwrap();
+        let server = HttpTestServer::spawn(cache_routes(&cache_dir));
+        let pull_store = open_test_store(&tmp.path().join("pull-mixed-batch")).await;
+
+        // First pull only root_a (+ shared).
+        let first = import_http_cache_closure(
+            &pull_store,
+            &server.base_url,
+            &root_a.store_path,
+            &default_pull_options(),
+            HttpClosureLimits::default(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(first.pull.imported_count, 2);
+        let after_first = server.stats();
+
+        // Batch pull [root_a, root_b]: only root_b should be fetched over HTTP!
+        let mixed = import_http_cache_closures(
+            &pull_store,
+            &server.base_url,
+            &[root_a.store_path.clone(), root_b.store_path.clone()],
+            &default_pull_options(),
+            HttpClosureLimits::default(),
+        )
+        .await
+        .unwrap();
+        let after_mixed = server.stats();
+        assert_eq!(mixed.plan.members.len(), 3);
+        assert_eq!(mixed.pull.imported_count, 1);
+        assert_eq!(mixed.reused_complete_count, 2);
+        assert!(mixed.roots_admitted);
+        assert_eq!(after_mixed.narinfo_requests - after_first.narinfo_requests, 1);
+        assert_eq!(after_mixed.nar_requests - after_first.nar_requests, 1);
+    }
+
     #[tokio::test]
     async fn http_pull_skips_already_present_without_narinfo_request() {
         let tmp = tempfile::tempdir().unwrap();
         let push_store = open_test_store(&tmp.path().join("push")).await;
         let pi = make_signed_pathinfo(&push_store, "http-present", b"present").await;
         let cache_dir = tmp.path().join("cache");
-        export_paths_to_cache_dir(&push_store, &[pi.clone()], &cache_dir, &PushOptions { trust_unsigned: false })
-            .await
-            .unwrap();
+        export_paths_to_cache_dir(&push_store, std::slice::from_ref(&pi), &cache_dir, &PushOptions {
+            trust_unsigned: false,
+        })
+        .await
+        .unwrap();
         let server = HttpTestServer::spawn(cache_routes(&cache_dir));
 
         let pull_store = open_test_store(&tmp.path().join("pull")).await;
@@ -2907,9 +4751,11 @@ mod tests {
         let push_store = open_test_store(&tmp.path().join("push")).await;
         let pi = make_signed_pathinfo(&push_store, "http-404", b"missing narinfo").await;
         let cache_dir = tmp.path().join("cache");
-        export_paths_to_cache_dir(&push_store, &[pi.clone()], &cache_dir, &PushOptions { trust_unsigned: false })
-            .await
-            .unwrap();
+        export_paths_to_cache_dir(&push_store, std::slice::from_ref(&pi), &cache_dir, &PushOptions {
+            trust_unsigned: false,
+        })
+        .await
+        .unwrap();
         let mut routes = cache_routes(&cache_dir);
         routes.remove(&format!("/{}", narinfo_file_name(&pi.store_path)));
         let server = HttpTestServer::spawn(routes);
@@ -2934,9 +4780,11 @@ mod tests {
         let push_store = open_test_store(&tmp.path().join("push")).await;
         let pi = make_signed_pathinfo(&push_store, "http-narinfo-500", b"narinfo 500").await;
         let cache_dir = tmp.path().join("cache");
-        export_paths_to_cache_dir(&push_store, &[pi.clone()], &cache_dir, &PushOptions { trust_unsigned: false })
-            .await
-            .unwrap();
+        export_paths_to_cache_dir(&push_store, std::slice::from_ref(&pi), &cache_dir, &PushOptions {
+            trust_unsigned: false,
+        })
+        .await
+        .unwrap();
         let mut routes = cache_routes(&cache_dir);
         routes.insert(format!("/{}", narinfo_file_name(&pi.store_path)), HttpResponse::Fixed {
             status_line: "HTTP/1.1 500 Internal Server Error".to_string(),
@@ -2964,9 +4812,11 @@ mod tests {
         let push_store = open_test_store(&tmp.path().join("push")).await;
         let pi = make_signed_pathinfo(&push_store, "http-narinfo-403", b"narinfo 403").await;
         let cache_dir = tmp.path().join("cache");
-        export_paths_to_cache_dir(&push_store, &[pi.clone()], &cache_dir, &PushOptions { trust_unsigned: false })
-            .await
-            .unwrap();
+        export_paths_to_cache_dir(&push_store, std::slice::from_ref(&pi), &cache_dir, &PushOptions {
+            trust_unsigned: false,
+        })
+        .await
+        .unwrap();
         let mut routes = cache_routes(&cache_dir);
         routes.insert(format!("/{}", narinfo_file_name(&pi.store_path)), HttpResponse::Fixed {
             status_line: "HTTP/1.1 403 Forbidden".to_string(),
@@ -2994,9 +4844,11 @@ mod tests {
         let push_store = open_test_store(&tmp.path().join("push")).await;
         let pi = make_signed_pathinfo(&push_store, "http-narinfo-status", b"narinfo status").await;
         let cache_dir = tmp.path().join("cache");
-        export_paths_to_cache_dir(&push_store, &[pi.clone()], &cache_dir, &PushOptions { trust_unsigned: false })
-            .await
-            .unwrap();
+        export_paths_to_cache_dir(&push_store, std::slice::from_ref(&pi), &cache_dir, &PushOptions {
+            trust_unsigned: false,
+        })
+        .await
+        .unwrap();
         let cases = [
             ("400", "HTTP/1.1 400 Bad Request"),
             ("401", "HTTP/1.1 401 Unauthorized"),
@@ -3032,9 +4884,11 @@ mod tests {
         let push_store = open_test_store(&tmp.path().join("push")).await;
         let pi = make_signed_pathinfo(&push_store, "http-bad-narinfo", b"bad narinfo").await;
         let cache_dir = tmp.path().join("cache");
-        export_paths_to_cache_dir(&push_store, &[pi.clone()], &cache_dir, &PushOptions { trust_unsigned: false })
-            .await
-            .unwrap();
+        export_paths_to_cache_dir(&push_store, std::slice::from_ref(&pi), &cache_dir, &PushOptions {
+            trust_unsigned: false,
+        })
+        .await
+        .unwrap();
         let mut routes = cache_routes(&cache_dir);
         routes.insert(
             format!("/{}", narinfo_file_name(&pi.store_path)),
@@ -3061,9 +4915,11 @@ mod tests {
         let push_store = open_test_store(&tmp.path().join("push")).await;
         let pi = make_signed_pathinfo(&push_store, "http-untrusted", b"signed").await;
         let cache_dir = tmp.path().join("cache");
-        export_paths_to_cache_dir(&push_store, &[pi.clone()], &cache_dir, &PushOptions { trust_unsigned: false })
-            .await
-            .unwrap();
+        export_paths_to_cache_dir(&push_store, std::slice::from_ref(&pi), &cache_dir, &PushOptions {
+            trust_unsigned: false,
+        })
+        .await
+        .unwrap();
         let server = HttpTestServer::spawn(cache_routes(&cache_dir));
 
         let other_secret = ed25519_dalek::SigningKey::from_bytes(&[99u8; 32]);
@@ -3093,9 +4949,11 @@ mod tests {
         let push_store = open_test_store(&tmp.path().join("push")).await;
         let pi = make_signed_pathinfo(&push_store, "http-absolute-url", b"ssrf").await;
         let cache_dir = tmp.path().join("cache");
-        export_paths_to_cache_dir(&push_store, &[pi.clone()], &cache_dir, &PushOptions { trust_unsigned: false })
-            .await
-            .unwrap();
+        export_paths_to_cache_dir(&push_store, std::slice::from_ref(&pi), &cache_dir, &PushOptions {
+            trust_unsigned: false,
+        })
+        .await
+        .unwrap();
         let mut routes = cache_routes(&cache_dir);
         let narinfo_path = format!("/{}", narinfo_file_name(&pi.store_path));
         let narinfo_text = read_narinfo_text(&cache_dir, &pi.store_path);
@@ -3126,9 +4984,11 @@ mod tests {
         let push_store = open_test_store(&tmp.path().join("push")).await;
         let pi = make_signed_pathinfo(&push_store, "http-unknown-key-ok", b"unknown key").await;
         let cache_dir = tmp.path().join("cache");
-        export_paths_to_cache_dir(&push_store, &[pi.clone()], &cache_dir, &PushOptions { trust_unsigned: false })
-            .await
-            .unwrap();
+        export_paths_to_cache_dir(&push_store, std::slice::from_ref(&pi), &cache_dir, &PushOptions {
+            trust_unsigned: false,
+        })
+        .await
+        .unwrap();
         let server = HttpTestServer::spawn(cache_routes(&cache_dir));
 
         let pull_store = open_test_store(&tmp.path().join("pull")).await;
@@ -3154,9 +5014,11 @@ mod tests {
         let mut pi = make_signed_pathinfo(&push_store, "http-unsigned-reject", b"unsigned reject").await;
         pi.signatures.clear();
         let cache_dir = tmp.path().join("cache");
-        export_paths_to_cache_dir(&push_store, &[pi.clone()], &cache_dir, &PushOptions { trust_unsigned: true })
-            .await
-            .unwrap();
+        export_paths_to_cache_dir(&push_store, std::slice::from_ref(&pi), &cache_dir, &PushOptions {
+            trust_unsigned: true,
+        })
+        .await
+        .unwrap();
         let server = HttpTestServer::spawn(cache_routes(&cache_dir));
 
         let pull_store = open_test_store(&tmp.path().join("pull-reject-unsigned")).await;
@@ -3181,9 +5043,11 @@ mod tests {
         let mut pi = make_signed_pathinfo(&push_store, "http-unsigned", b"unsigned").await;
         pi.signatures.clear();
         let cache_dir = tmp.path().join("cache");
-        export_paths_to_cache_dir(&push_store, &[pi.clone()], &cache_dir, &PushOptions { trust_unsigned: true })
-            .await
-            .unwrap();
+        export_paths_to_cache_dir(&push_store, std::slice::from_ref(&pi), &cache_dir, &PushOptions {
+            trust_unsigned: true,
+        })
+        .await
+        .unwrap();
         let server = HttpTestServer::spawn(cache_routes(&cache_dir));
 
         let pull_store = open_test_store(&tmp.path().join("pull")).await;
@@ -3208,9 +5072,11 @@ mod tests {
         let push_store = open_test_store(&tmp.path().join("push")).await;
         let pi = make_signed_pathinfo(&push_store, "http-cache-info", b"cache-info").await;
         let cache_dir = tmp.path().join("cache");
-        export_paths_to_cache_dir(&push_store, &[pi.clone()], &cache_dir, &PushOptions { trust_unsigned: false })
-            .await
-            .unwrap();
+        export_paths_to_cache_dir(&push_store, std::slice::from_ref(&pi), &cache_dir, &PushOptions {
+            trust_unsigned: false,
+        })
+        .await
+        .unwrap();
 
         let mut missing_routes = cache_routes(&cache_dir);
         missing_routes.remove(&format!("/{NIX_CACHE_INFO_FILE_NAME}"));
@@ -3250,9 +5116,11 @@ mod tests {
         let push_store = open_test_store(&tmp.path().join("push")).await;
         let pi = make_signed_pathinfo(&push_store, "http-store-dir", b"dir mismatch").await;
         let cache_dir = tmp.path().join("cache");
-        export_paths_to_cache_dir(&push_store, &[pi.clone()], &cache_dir, &PushOptions { trust_unsigned: false })
-            .await
-            .unwrap();
+        export_paths_to_cache_dir(&push_store, std::slice::from_ref(&pi), &cache_dir, &PushOptions {
+            trust_unsigned: false,
+        })
+        .await
+        .unwrap();
         let mut routes = cache_routes(&cache_dir);
         routes.insert(
             format!("/{NIX_CACHE_INFO_FILE_NAME}"),
@@ -3297,9 +5165,11 @@ mod tests {
         let push_store = open_test_store(&tmp.path().join("push")).await;
         let pi = make_signed_pathinfo(&push_store, "http-xz", b"compressed nar").await;
         let cache_dir = tmp.path().join("cache");
-        export_paths_to_cache_dir(&push_store, &[pi.clone()], &cache_dir, &PushOptions { trust_unsigned: false })
-            .await
-            .unwrap();
+        export_paths_to_cache_dir(&push_store, std::slice::from_ref(&pi), &cache_dir, &PushOptions {
+            trust_unsigned: false,
+        })
+        .await
+        .unwrap();
 
         let nar_hash_b32 = nixbase32::encode(&pi.nar_sha256);
         let original_nar_path = cache_dir.join("nar").join(format!("{nar_hash_b32}.nar"));
@@ -3339,9 +5209,11 @@ mod tests {
         ])
         .await;
         let cache_dir = tmp.path().join("cache");
-        export_paths_to_cache_dir(&push_store, &[root.clone()], &cache_dir, &PushOptions { trust_unsigned: false })
-            .await
-            .unwrap();
+        export_paths_to_cache_dir(&push_store, std::slice::from_ref(&root), &cache_dir, &PushOptions {
+            trust_unsigned: false,
+        })
+        .await
+        .unwrap();
         let server = HttpTestServer::spawn(cache_routes(&cache_dir));
 
         let pull_store = open_test_store(&tmp.path().join("pull")).await;
@@ -3355,7 +5227,7 @@ mod tests {
         .unwrap();
         let imported_pi = pull_store
             .pathinfo_service()
-            .get((*root.store_path.digest()).into())
+            .get(*root.store_path.digest())
             .await
             .unwrap()
             .expect("imported root must exist");
@@ -3376,9 +5248,11 @@ mod tests {
         ])
         .await;
         let cache_dir = tmp.path().join("cache");
-        export_paths_to_cache_dir(&push_store, &[root.clone()], &cache_dir, &PushOptions { trust_unsigned: false })
-            .await
-            .unwrap();
+        export_paths_to_cache_dir(&push_store, std::slice::from_ref(&root), &cache_dir, &PushOptions {
+            trust_unsigned: false,
+        })
+        .await
+        .unwrap();
         let server = HttpTestServer::spawn(cache_routes(&cache_dir));
 
         let pull_store = open_test_store_with_store_dir(&tmp.path().join("pull"), store_dir).await;
@@ -3392,7 +5266,7 @@ mod tests {
         .unwrap();
         let imported_pi = pull_store
             .pathinfo_service()
-            .get((*root.store_path.digest()).into())
+            .get(*root.store_path.digest())
             .await
             .unwrap()
             .expect("imported root must exist");
@@ -3416,9 +5290,11 @@ mod tests {
         ])
         .await;
         let cache_dir = tmp.path().join("cache");
-        export_paths_to_cache_dir(&push_store, &[root.clone()], &cache_dir, &PushOptions { trust_unsigned: false })
-            .await
-            .unwrap();
+        export_paths_to_cache_dir(&push_store, std::slice::from_ref(&root), &cache_dir, &PushOptions {
+            trust_unsigned: false,
+        })
+        .await
+        .unwrap();
         let narinfo_text = read_narinfo_text(&cache_dir, &root.store_path);
         let cases = [
             ("malformed", "not-a-store-path".to_string()),
@@ -3446,7 +5322,7 @@ mod tests {
             )
             .await
             .unwrap();
-            let imported_pi = pull_store.pathinfo_service().get((*root.store_path.digest()).into()).await.unwrap();
+            let imported_pi = pull_store.pathinfo_service().get(*root.store_path.digest()).await.unwrap();
 
             assert_eq!(report.imported_count, 0, "case={case_name}");
             assert_eq!(report.skipped_parse_error_count, 1, "case={case_name}");
@@ -3489,9 +5365,11 @@ mod tests {
         let push_store = open_test_store(&tmp.path().join("push")).await;
         let pi = make_signed_pathinfo(&push_store, "http-cache-info-client-error", b"client error").await;
         let cache_dir = tmp.path().join("cache");
-        export_paths_to_cache_dir(&push_store, &[pi.clone()], &cache_dir, &PushOptions { trust_unsigned: false })
-            .await
-            .unwrap();
+        export_paths_to_cache_dir(&push_store, std::slice::from_ref(&pi), &cache_dir, &PushOptions {
+            trust_unsigned: false,
+        })
+        .await
+        .unwrap();
         let cases = [("401", "HTTP/1.1 401 Unauthorized"), ("410", "HTTP/1.1 410 Gone")];
 
         for (case_name, status_line) in cases {
@@ -3522,9 +5400,11 @@ mod tests {
         let push_store = open_test_store(&tmp.path().join("push")).await;
         let pi = make_signed_pathinfo(&push_store, "http-cache-info-redirect", b"redirected cache info").await;
         let cache_dir = tmp.path().join("cache");
-        export_paths_to_cache_dir(&push_store, &[pi.clone()], &cache_dir, &PushOptions { trust_unsigned: false })
-            .await
-            .unwrap();
+        export_paths_to_cache_dir(&push_store, std::slice::from_ref(&pi), &cache_dir, &PushOptions {
+            trust_unsigned: false,
+        })
+        .await
+        .unwrap();
         let mut routes = cache_routes(&cache_dir);
         routes.insert(format!("/{NIX_CACHE_INFO_FILE_NAME}"), HttpResponse::redirect("/elsewhere"));
         let server = HttpTestServer::spawn(routes);
@@ -3547,9 +5427,11 @@ mod tests {
         let push_store = open_test_store(&tmp.path().join("push")).await;
         let pi = make_signed_pathinfo(&push_store, "http-nar-500", b"nar 500").await;
         let cache_dir = tmp.path().join("cache");
-        export_paths_to_cache_dir(&push_store, &[pi.clone()], &cache_dir, &PushOptions { trust_unsigned: false })
-            .await
-            .unwrap();
+        export_paths_to_cache_dir(&push_store, std::slice::from_ref(&pi), &cache_dir, &PushOptions {
+            trust_unsigned: false,
+        })
+        .await
+        .unwrap();
         let nar_route = format!("/nar/{}.nar", nixbase32::encode(&pi.nar_sha256));
         let mut routes = cache_routes(&cache_dir);
         routes.insert(nar_route, HttpResponse::Fixed {
@@ -3579,9 +5461,11 @@ mod tests {
         let push_store = open_test_store(&tmp.path().join("push")).await;
         let pi = make_signed_pathinfo(&push_store, "http-nar-status", b"nar status").await;
         let cache_dir = tmp.path().join("cache");
-        export_paths_to_cache_dir(&push_store, &[pi.clone()], &cache_dir, &PushOptions { trust_unsigned: false })
-            .await
-            .unwrap();
+        export_paths_to_cache_dir(&push_store, std::slice::from_ref(&pi), &cache_dir, &PushOptions {
+            trust_unsigned: false,
+        })
+        .await
+        .unwrap();
         let nar_route = format!("/nar/{}.nar", nixbase32::encode(&pi.nar_sha256));
         let cases = [
             ("401", "HTTP/1.1 401 Unauthorized"),
@@ -3618,9 +5502,11 @@ mod tests {
         let push_store = open_test_store(&tmp.path().join("push")).await;
         let pi = make_signed_pathinfo(&push_store, "http-redirect", b"redirect").await;
         let cache_dir = tmp.path().join("cache");
-        export_paths_to_cache_dir(&push_store, &[pi.clone()], &cache_dir, &PushOptions { trust_unsigned: false })
-            .await
-            .unwrap();
+        export_paths_to_cache_dir(&push_store, std::slice::from_ref(&pi), &cache_dir, &PushOptions {
+            trust_unsigned: false,
+        })
+        .await
+        .unwrap();
         let nar_route = format!("/nar/{}.nar", nixbase32::encode(&pi.nar_sha256));
         let mut routes = cache_routes(&cache_dir);
         routes.insert(nar_route, HttpResponse::redirect("file:///tmp/evil.nar"));
@@ -3646,13 +5532,16 @@ mod tests {
         let push_store = open_test_store(&tmp.path().join("push")).await;
         let pi = make_signed_pathinfo(&push_store, "http-multi-codec", b"multi codec").await;
         let cache_dir = tmp.path().join("cache");
-        export_paths_to_cache_dir(&push_store, &[pi.clone()], &cache_dir, &PushOptions { trust_unsigned: false })
-            .await
-            .unwrap();
+        export_paths_to_cache_dir(&push_store, std::slice::from_ref(&pi), &cache_dir, &PushOptions {
+            trust_unsigned: false,
+        })
+        .await
+        .unwrap();
         let nar_hash_b32 = nixbase32::encode(&pi.nar_sha256);
         let original_nar_path = cache_dir.join("nar").join(format!("{nar_hash_b32}.nar"));
         let original_nar = std::fs::read(&original_nar_path).unwrap();
-        let cases: [(&str, fn(&[u8]) -> Vec<u8>); 3] = [
+        type CodecCase = (&'static str, fn(&[u8]) -> Vec<u8>);
+        let cases: [CodecCase; 3] = [
             ("gzip", compress_gzip),
             ("bzip2", compress_bzip2),
             ("zstd", compress_zstd),
@@ -3696,9 +5585,11 @@ mod tests {
         let push_store = open_test_store(&tmp.path().join("push-zstd-frames")).await;
         let pi = make_signed_pathinfo(&push_store, "http-zstd-frames", b"zstd frames").await;
         let cache_dir = tmp.path().join("cache-zstd-frames");
-        export_paths_to_cache_dir(&push_store, &[pi.clone()], &cache_dir, &PushOptions { trust_unsigned: false })
-            .await
-            .unwrap();
+        export_paths_to_cache_dir(&push_store, std::slice::from_ref(&pi), &cache_dir, &PushOptions {
+            trust_unsigned: false,
+        })
+        .await
+        .unwrap();
         let nar_hash_b32 = nixbase32::encode(&pi.nar_sha256);
         let original_nar = std::fs::read(cache_dir.join("nar").join(format!("{nar_hash_b32}.nar"))).unwrap();
         let split_index = original_nar.len().checked_div(ZSTD_FRAME_COUNT).unwrap();
@@ -3739,9 +5630,11 @@ mod tests {
         let push_store = open_test_store(&tmp.path().join("push-zstd-truncated")).await;
         let pi = make_signed_pathinfo(&push_store, "http-zstd-truncated", b"zstd truncated").await;
         let cache_dir = tmp.path().join("cache-zstd-truncated");
-        export_paths_to_cache_dir(&push_store, &[pi.clone()], &cache_dir, &PushOptions { trust_unsigned: false })
-            .await
-            .unwrap();
+        export_paths_to_cache_dir(&push_store, std::slice::from_ref(&pi), &cache_dir, &PushOptions {
+            trust_unsigned: false,
+        })
+        .await
+        .unwrap();
         let nar_hash_b32 = nixbase32::encode(&pi.nar_sha256);
         let original_nar = std::fs::read(cache_dir.join("nar").join(format!("{nar_hash_b32}.nar"))).unwrap();
         let split_index = original_nar.len().checked_div(ZSTD_FRAME_COUNT).unwrap();
@@ -3783,9 +5676,11 @@ mod tests {
         let push_store = open_test_store(&tmp.path().join("push-zstd-malformed")).await;
         let pi = make_signed_pathinfo(&push_store, "http-zstd-malformed", b"zstd malformed").await;
         let cache_dir = tmp.path().join("cache-zstd-malformed");
-        export_paths_to_cache_dir(&push_store, &[pi.clone()], &cache_dir, &PushOptions { trust_unsigned: false })
-            .await
-            .unwrap();
+        export_paths_to_cache_dir(&push_store, std::slice::from_ref(&pi), &cache_dir, &PushOptions {
+            trust_unsigned: false,
+        })
+        .await
+        .unwrap();
         let nar_hash_b32 = nixbase32::encode(&pi.nar_sha256);
         let malformed_nar = b"not-a-zstd-frame".to_vec();
         let compressed_name = format!("{nar_hash_b32}.nar.zstd");
@@ -3822,9 +5717,11 @@ mod tests {
         let push_store = open_test_store(&tmp.path().join("push-zstd-over-limit")).await;
         let pi = make_signed_pathinfo(&push_store, "http-zstd-over-limit", b"zstd over limit").await;
         let cache_dir = tmp.path().join("cache-zstd-over-limit");
-        export_paths_to_cache_dir(&push_store, &[pi.clone()], &cache_dir, &PushOptions { trust_unsigned: false })
-            .await
-            .unwrap();
+        export_paths_to_cache_dir(&push_store, std::slice::from_ref(&pi), &cache_dir, &PushOptions {
+            trust_unsigned: false,
+        })
+        .await
+        .unwrap();
         let nar_hash_b32 = nixbase32::encode(&pi.nar_sha256);
         let original_nar = std::fs::read(cache_dir.join("nar").join(format!("{nar_hash_b32}.nar"))).unwrap();
         let mut compressed_nar = compress_zstd(&original_nar);
@@ -3889,9 +5786,11 @@ mod tests {
         let push_store = open_test_store(&tmp.path().join("push")).await;
         let pi = make_signed_pathinfo(&push_store, "http-prefixed-base", b"prefixed").await;
         let cache_dir = tmp.path().join("cache");
-        export_paths_to_cache_dir(&push_store, &[pi.clone()], &cache_dir, &PushOptions { trust_unsigned: false })
-            .await
-            .unwrap();
+        export_paths_to_cache_dir(&push_store, std::slice::from_ref(&pi), &cache_dir, &PushOptions {
+            trust_unsigned: false,
+        })
+        .await
+        .unwrap();
         let mut prefixed_routes = BTreeMap::new();
         for (route, response) in cache_routes(&cache_dir) {
             prefixed_routes.insert(format!("/cache{}", route), response);
@@ -3926,9 +5825,11 @@ mod tests {
         let push_store = open_test_store_with_store_dir(&tmp.path().join("push"), store_dir).await;
         let pi = make_signed_pathinfo(&push_store, "http-prefix-mismatch", b"prefix mismatch").await;
         let cache_dir = tmp.path().join("cache");
-        export_paths_to_cache_dir(&push_store, &[pi.clone()], &cache_dir, &PushOptions { trust_unsigned: false })
-            .await
-            .unwrap();
+        export_paths_to_cache_dir(&push_store, std::slice::from_ref(&pi), &cache_dir, &PushOptions {
+            trust_unsigned: false,
+        })
+        .await
+        .unwrap();
         let mut routes = cache_routes(&cache_dir);
         let narinfo_text = read_narinfo_text(&cache_dir, &pi.store_path);
         routes.insert(
@@ -3973,15 +5874,48 @@ mod tests {
         assert!(error.to_string().contains("must not include URL credentials"));
     }
 
+    #[test]
+    fn validate_http_cache_url_allows_https_and_private_lan_http_and_rejects_public_or_wildcard_http() {
+        for allowed in [
+            "https://cache.nixos.org",
+            "https://cache.nixos.org/",
+            "http://192.168.1.239:5000",
+            "http://192.168.1.239:5000/",
+            "http://10.0.0.5:5000/",
+            "http://172.16.0.5:5000/",
+            "http://100.64.0.10:5000/",
+            "http://127.0.0.1:5000/",
+            "http://[::1]:5000/",
+        ] {
+            let url = Url::parse(allowed).unwrap();
+            assert!(validate_http_cache_url(&url).is_ok(), "unexpectedly rejected {allowed}");
+        }
+        for rejected in [
+            "http://0.0.0.0:5000/",
+            "https://0.0.0.0/",
+            "http://[::]:5000/",
+            "https://[::]/",
+            "http://cache.nixos.org/",
+            "http://8.8.8.8:5000/",
+            "http://169.254.1.1:5000/",
+            "ftp://cache.nixos.org/",
+        ] {
+            let url = Url::parse(rejected).unwrap();
+            assert!(validate_http_cache_url(&url).is_err(), "unexpectedly accepted {rejected}");
+        }
+    }
+
     #[tokio::test]
     async fn http_pull_detects_store_path_mismatch_and_client_metadata() {
         let tmp = tempfile::tempdir().unwrap();
         let push_store = open_test_store(&tmp.path().join("push")).await;
         let pi = make_signed_pathinfo(&push_store, "http-mismatch", b"mismatch").await;
         let cache_dir = tmp.path().join("cache");
-        export_paths_to_cache_dir(&push_store, &[pi.clone()], &cache_dir, &PushOptions { trust_unsigned: false })
-            .await
-            .unwrap();
+        export_paths_to_cache_dir(&push_store, std::slice::from_ref(&pi), &cache_dir, &PushOptions {
+            trust_unsigned: false,
+        })
+        .await
+        .unwrap();
         let digest_text = nixbase32::encode(pi.store_path.digest());
         let mismatched_store_path = format!("/nix/store/{digest_text}-other-name");
         let mut routes = cache_routes(&cache_dir);
@@ -4020,9 +5954,11 @@ mod tests {
         let push_store = open_test_store(&tmp.path().join("push")).await;
         let pi = make_signed_pathinfo(&push_store, "http-put-fail", b"put fail").await;
         let cache_dir = tmp.path().join("cache");
-        export_paths_to_cache_dir(&push_store, &[pi.clone()], &cache_dir, &PushOptions { trust_unsigned: false })
-            .await
-            .unwrap();
+        export_paths_to_cache_dir(&push_store, std::slice::from_ref(&pi), &cache_dir, &PushOptions {
+            trust_unsigned: false,
+        })
+        .await
+        .unwrap();
         let server = HttpTestServer::spawn(cache_routes(&cache_dir));
         let state_dir = tmp.path().join("pull-state");
         let output_dir = tmp.path().join("pull-output");
@@ -4058,9 +5994,11 @@ mod tests {
         let push_store = open_test_store(&tmp.path().join("push")).await;
         let pi = make_signed_pathinfo(&push_store, "http-export-fail", b"export fail").await;
         let cache_dir = tmp.path().join("cache");
-        export_paths_to_cache_dir(&push_store, &[pi.clone()], &cache_dir, &PushOptions { trust_unsigned: false })
-            .await
-            .unwrap();
+        export_paths_to_cache_dir(&push_store, std::slice::from_ref(&pi), &cache_dir, &PushOptions {
+            trust_unsigned: false,
+        })
+        .await
+        .unwrap();
         let server = HttpTestServer::spawn(cache_routes(&cache_dir));
         let state_dir = tmp.path().join("pull-state");
         let output_root = tmp.path().join("not-a-directory");
@@ -4082,7 +6020,7 @@ mod tests {
         .unwrap_err();
         let imported_pi = pull_store
             .pathinfo_service()
-            .get((*pi.store_path.digest()).into())
+            .get(*pi.store_path.digest())
             .await
             .unwrap()
             .expect("PathInfo must persist before export fails");
@@ -4104,5 +6042,646 @@ mod tests {
         assert!(result.is_err());
         let err = result.unwrap_err().to_string();
         assert!(err.contains("does not exist"), "error: {err}");
+    }
+
+    async fn build_directory_nar_bytes(handle: &StoreHandle, files: &[(&str, &[u8], bool)]) -> (Vec<u8>, [u8; 32]) {
+        let mut dir = Directory::new();
+        for (name, content, executable) in files {
+            let mut writer = handle.blob_service().open_write().await;
+            writer.write_all(content).await.unwrap();
+            let digest = writer.close().await.unwrap();
+            dir.add(snix_castore::PathComponent::try_from(*name).unwrap(), Node::File {
+                digest,
+                size: content.len() as u64,
+                executable: *executable,
+            })
+            .unwrap();
+        }
+        let dir_size = dir.size();
+        let dir_digest = handle.directory_service().put(dir).await.unwrap();
+        let root_node = Node::Directory {
+            digest: dir_digest,
+            size: dir_size,
+        };
+        let nar_bytes = render_nar_bytes(handle, &root_node).await;
+        let nar_sha256: [u8; 32] = {
+            use sha2::Digest;
+            sha2::Sha256::digest(&nar_bytes).into()
+        };
+        (nar_bytes, nar_sha256)
+    }
+
+    #[tokio::test]
+    async fn import_verified_catalog_nars_ingests_scans_references_materializes_and_skips_repeat() {
+        let tmp = tempfile::tempdir().unwrap();
+        let builder_store = open_test_store(&tmp.path().join("builder")).await;
+        let target_store = open_test_store(&tmp.path().join("target")).await;
+
+        // Pre-populate an existing path in target_store so reference scanning discovers existing store
+        // paths.
+        let existing_pi = make_signed_pathinfo(&target_store, "existing-dep-1.0", b"existing dep payload").await;
+        target_store.pathinfo_service().put(existing_pi.clone()).await.unwrap();
+        let existing_abs = existing_pi.store_path.to_absolute_path_with_prefix(target_store.output_dir_str());
+        assert!(!Path::new(&existing_abs).exists());
+        let existing_logical = existing_pi.store_path.to_absolute_path_with_prefix(target_store.store_dir());
+
+        let lib_sp = StorePath::<String>::from_name_and_digest_fixed("catalog-lib-1.0", [0x11; 20]).unwrap();
+        let app_sp = StorePath::<String>::from_name_and_digest_fixed("catalog-app-1.0", [0x22; 20]).unwrap();
+        let unknown_sp = StorePath::<String>::from_name_and_digest_fixed("unknown-ghost-9.9", [0x33; 20]).unwrap();
+        let lib_logical = lib_sp.to_absolute_path_with_prefix(target_store.store_dir());
+        let app_logical = app_sp.to_absolute_path_with_prefix(target_store.store_dir());
+        let unknown_logical = unknown_sp.to_absolute_path_with_prefix(target_store.store_dir());
+
+        let (lib_nar, lib_sha256) =
+            build_directory_nar_bytes(&builder_store, &[("lib.txt", b"hello lib\n", false)]).await;
+        let app_script = format!(
+            "#!/bin/sh\necho {lib_logical}/lib.txt\necho {existing_logical}\necho {app_logical}/run\necho {unknown_logical}\n"
+        );
+        let (app_nar, app_sha256) =
+            build_directory_nar_bytes(&builder_store, &[("run", app_script.as_bytes(), true)]).await;
+
+        let nar_dir = tmp.path().join("nars");
+        std::fs::create_dir_all(&nar_dir).unwrap();
+        let lib_nar_file = nar_dir.join(lib_sp.to_string());
+        let app_nar_file = nar_dir.join(app_sp.to_string());
+        std::fs::write(&lib_nar_file, &lib_nar).unwrap();
+        std::fs::write(&app_nar_file, &app_nar).unwrap();
+
+        let lib_b3 = blake3::hash(&lib_nar).to_hex().to_string();
+        let app_b3 = blake3::hash(&app_nar).to_hex().to_string();
+        let lib_sri = NixHash::Sha256(lib_sha256).to_sri_string();
+        let app_sri = NixHash::Sha256(app_sha256).to_sri_string();
+
+        let items = vec![
+            CatalogNarImportItem {
+                store_path: app_logical.clone(),
+                nar_file: app_nar_file.clone(),
+                expected_blake3_hex: app_b3.clone(),
+                expected_nar_hash_sri: Some(app_sri.clone()),
+                candidate_store_paths: vec![],
+            },
+            CatalogNarImportItem {
+                store_path: lib_logical.clone(),
+                nar_file: lib_nar_file.clone(),
+                expected_blake3_hex: lib_b3.clone(),
+                expected_nar_hash_sri: Some(lib_sri.clone()),
+                candidate_store_paths: vec![],
+            },
+        ];
+
+        let report = import_verified_catalog_nars(&target_store, &items).await.unwrap();
+        assert_eq!(report.imported_count, 2);
+        assert_eq!(report.skipped_already_present_count, 0);
+        assert_eq!(report.total_nar_bytes, (lib_nar.len() + app_nar.len()) as u64);
+        let mut expected_paths = vec![lib_logical.clone(), app_logical.clone()];
+        expected_paths.sort();
+        assert_eq!(report.imported_store_paths, expected_paths);
+
+        // Verify PathInfo persisted in redb with verified SHA-256, size, and scanned references.
+        let lib_pi = target_store.pathinfo_service().get(*lib_sp.digest()).await.unwrap().expect("lib PathInfo");
+        assert_eq!(lib_pi.nar_sha256, lib_sha256);
+        assert_eq!(lib_pi.nar_size, lib_nar.len() as u64);
+        assert!(lib_pi.references.is_empty(), "leaf lib has no references");
+
+        let app_pi = target_store.pathinfo_service().get(*app_sp.digest()).await.unwrap().expect("app PathInfo");
+        assert_eq!(app_pi.nar_sha256, app_sha256);
+        assert_eq!(app_pi.nar_size, app_nar.len() as u64);
+        let app_ref_strings: Vec<String> = app_pi.references.iter().map(ToString::to_string).collect();
+        let mut expected_refs = vec![
+            existing_pi.store_path.to_string(),
+            lib_sp.to_string(),
+            app_sp.to_string(),
+        ];
+        expected_refs.sort();
+        assert_eq!(app_ref_strings, expected_refs, "must capture existing + catalog + self refs and ignore unknown");
+
+        // Verify files materialized on disk with exact contents.
+        let lib_disk = Path::new(target_store.output_dir_str()).join(lib_sp.to_string()).join("lib.txt");
+        let app_disk = Path::new(target_store.output_dir_str()).join(app_sp.to_string()).join("run");
+        assert_eq!(std::fs::read(&lib_disk).unwrap(), b"hello lib\n");
+        assert_eq!(std::fs::read(&app_disk).unwrap(), app_script.as_bytes());
+
+        // Second run must report skipped_already_present_count without re-importing.
+        let second = import_verified_catalog_nars(&target_store, &items).await.unwrap();
+        assert_eq!(second.imported_count, 0);
+        assert_eq!(second.skipped_already_present_count, 2);
+        assert_eq!(second.total_nar_bytes, 0);
+        assert!(second.imported_store_paths.is_empty());
+    }
+
+    #[tokio::test]
+    async fn import_verified_catalog_nars_fails_closed_on_wrong_sri_and_corrupt_nar() {
+        let tmp = tempfile::tempdir().unwrap();
+        let builder_store = open_test_store(&tmp.path().join("builder")).await;
+        let target_store = open_test_store(&tmp.path().join("target")).await;
+
+        let good_sp = StorePath::<String>::from_name_and_digest_fixed("good-pkg-1.0", [0x44; 20]).unwrap();
+        let bad_sp = StorePath::<String>::from_name_and_digest_fixed("bad-pkg-1.0", [0x55; 20]).unwrap();
+        let good_logical = good_sp.to_absolute_path_with_prefix(target_store.store_dir());
+        let bad_logical = bad_sp.to_absolute_path_with_prefix(target_store.store_dir());
+
+        let (good_nar, good_sha256) = build_directory_nar_bytes(&builder_store, &[("ok.txt", b"ok", false)]).await;
+        let (bad_nar, _) = build_directory_nar_bytes(&builder_store, &[("bad.txt", b"bad", false)]).await;
+
+        let nar_dir = tmp.path().join("nars");
+        std::fs::create_dir_all(&nar_dir).unwrap();
+        let good_file = nar_dir.join("good.nar");
+        let bad_file = nar_dir.join("bad.nar");
+        let corrupt_file = nar_dir.join("corrupt.nar");
+        std::fs::write(&good_file, &good_nar).unwrap();
+        std::fs::write(&bad_file, &bad_nar).unwrap();
+        let corrupt_bytes = b"this is definitely not a nix-archive-1 stream";
+        std::fs::write(&corrupt_file, corrupt_bytes).unwrap();
+
+        let wrong_sri = NixHash::Sha256([0xAA; 32]).to_sri_string();
+        let good_item = CatalogNarImportItem {
+            store_path: good_logical.clone(),
+            nar_file: good_file.clone(),
+            expected_blake3_hex: blake3::hash(&good_nar).to_hex().to_string(),
+            expected_nar_hash_sri: Some(NixHash::Sha256(good_sha256).to_sri_string()),
+            candidate_store_paths: vec![],
+        };
+
+        // Case 1: wrong SRI sha256 on item 2 must abort entire batch before persisting item 1.
+        let wrong_sri_item = CatalogNarImportItem {
+            store_path: bad_logical.clone(),
+            nar_file: bad_file.clone(),
+            expected_blake3_hex: blake3::hash(&bad_nar).to_hex().to_string(),
+            expected_nar_hash_sri: Some(wrong_sri),
+            candidate_store_paths: vec![],
+        };
+        let err = import_verified_catalog_nars(&target_store, &[good_item.clone(), wrong_sri_item]).await.unwrap_err();
+        assert!(err.to_string().contains("SHA-256 mismatch"), "unexpected error: {err}");
+        assert!(target_store.pathinfo_service().get(*good_sp.digest()).await.unwrap().is_none());
+        assert!(target_store.pathinfo_service().get(*bad_sp.digest()).await.unwrap().is_none());
+        assert!(!Path::new(target_store.output_dir_str()).join(good_sp.to_string()).exists());
+        assert!(!Path::new(target_store.output_dir_str()).join(bad_sp.to_string()).exists());
+
+        // Case 2: corrupted non-NAR bytes (even with matching BLAKE3) must fail closed, persisting nothing.
+        let corrupt_item = CatalogNarImportItem {
+            store_path: bad_logical.clone(),
+            nar_file: corrupt_file.clone(),
+            expected_blake3_hex: blake3::hash(corrupt_bytes).to_hex().to_string(),
+            expected_nar_hash_sri: None,
+            candidate_store_paths: vec![],
+        };
+        let err = import_verified_catalog_nars(&target_store, &[good_item.clone(), corrupt_item]).await.unwrap_err();
+        assert!(err.to_string().contains("ingesting catalog NAR"), "unexpected error: {err}");
+        assert!(target_store.pathinfo_service().get(*good_sp.digest()).await.unwrap().is_none());
+        assert!(!Path::new(target_store.output_dir_str()).join(good_sp.to_string()).exists());
+
+        // Case 3: non-sha256 SRI (e.g. sha512) and malformed SRI must fail closed.
+        let non_sha256_item = CatalogNarImportItem {
+            store_path: good_logical.clone(),
+            nar_file: good_file.clone(),
+            expected_blake3_hex: blake3::hash(&good_nar).to_hex().to_string(),
+            expected_nar_hash_sri: Some(NixHash::Sha512(Box::new([0xBB; 64])).to_sri_string()),
+            candidate_store_paths: vec![],
+        };
+        let err = import_verified_catalog_nars(&target_store, &[non_sha256_item]).await.unwrap_err();
+        assert!(err.to_string().contains("expected sha256"), "unexpected error: {err}");
+
+        // Case 4: wrong store_dir prefix must fail closed.
+        let wrong_prefix_item = CatalogNarImportItem {
+            store_path: format!("/mantle/store/{}", good_sp),
+            nar_file: good_file.clone(),
+            expected_blake3_hex: blake3::hash(&good_nar).to_hex().to_string(),
+            expected_nar_hash_sri: None,
+            candidate_store_paths: vec![],
+        };
+        let err = import_verified_catalog_nars(&target_store, &[wrong_prefix_item]).await.unwrap_err();
+        assert!(err.to_string().contains("invalid for store_dir"), "unexpected error: {err}");
+
+        // Case 5: BLAKE3 mismatch must fail closed.
+        let wrong_b3_item = CatalogNarImportItem {
+            store_path: good_logical,
+            nar_file: good_file,
+            expected_blake3_hex: "0".repeat(64),
+            expected_nar_hash_sri: None,
+            candidate_store_paths: vec![],
+        };
+        let err = import_verified_catalog_nars(&target_store, &[wrong_b3_item]).await.unwrap_err();
+        assert!(err.to_string().contains("BLAKE3 verification"), "unexpected error: {err}");
+    }
+
+    #[tokio::test]
+    async fn http_closure_rejects_tampered_file_hash_and_file_size_on_compressed_zstd_and_xz_nars() {
+        for (label, compression, ext) in [("zstd", "zstd", "zst"), ("xz", "xz", "xz")] {
+            let tmp = tempfile::tempdir().unwrap();
+            let push_store = open_test_store(&tmp.path().join("push")).await;
+            let pi =
+                make_signed_pathinfo(&push_store, &format!("tamper-{label}"), b"compressed integrity payload").await;
+            let cache_dir = tmp.path().join("cache");
+            export_paths_to_cache_dir(&push_store, std::slice::from_ref(&pi), &cache_dir, &PushOptions {
+                trust_unsigned: false,
+            })
+            .await
+            .unwrap();
+
+            let raw_nar =
+                std::fs::read(cache_dir.join("nar").join(format!("{}.nar", nixbase32::encode(&pi.nar_sha256))))
+                    .unwrap();
+            let compressed = match compression {
+                "zstd" => compress_zstd(&raw_nar),
+                "xz" => {
+                    let mut enc = XzEncoder::new(Vec::new(), 6);
+                    enc.write_all(&raw_nar).unwrap();
+                    enc.finish().unwrap()
+                }
+                _ => unreachable!(),
+            };
+
+            let nar_rel_url = format!("nar/compressed-{label}.nar.{ext}");
+            let narinfo_path = cache_dir.join(narinfo_file_name(&pi.store_path));
+            let base_narinfo = std::fs::read_to_string(&narinfo_path).unwrap();
+            let updated = replace_narinfo_field(&base_narinfo, "URL", &nar_rel_url);
+            let updated = replace_narinfo_field(&updated, "Compression", compression);
+            let updated =
+                replace_narinfo_field(&updated, "FileHash", &format!("sha256:{}", nix_base32_sha256(&compressed)));
+            let updated = replace_narinfo_field(&updated, "FileSize", &compressed.len().to_string());
+
+            // Case 1: Same FileSize, 1 bit flipped -> must fail with typed file-hash-mismatch!
+            let mut tampered_hash_bytes = compressed.clone();
+            tampered_hash_bytes[0] ^= 0xff;
+            let mut routes_hash = BTreeMap::new();
+            routes_hash.insert(
+                format!("/{NIX_CACHE_INFO_FILE_NAME}"),
+                HttpResponse::ok_text("StoreDir: /nix/store\nWantMassQuery: 1\nPriority: 30\n".to_string()),
+            );
+            routes_hash
+                .insert(format!("/{}", narinfo_file_name(&pi.store_path)), HttpResponse::ok_text(updated.clone()));
+            routes_hash.insert(format!("/{nar_rel_url}"), HttpResponse::ok_bytes(tampered_hash_bytes));
+            let server_hash = HttpTestServer::spawn(routes_hash);
+            let pull_store_hash = open_test_store(&tmp.path().join("pull-hash")).await;
+
+            let err_hash = import_http_cache_closure(
+                &pull_store_hash,
+                &server_hash.base_url,
+                &pi.store_path,
+                &default_pull_options(),
+                HttpClosureLimits::default(),
+            )
+            .await
+            .unwrap_err();
+            let msg_hash = err_hash.to_string();
+            assert!(
+                msg_hash.contains("file-hash-mismatch"),
+                "[{label}] expected file-hash-mismatch error, got: {msg_hash}"
+            );
+            assert!(pull_store_hash.pathinfo_service().get(*pi.store_path.digest()).await.unwrap().is_none());
+
+            // Case 2: Extra trailing byte -> must fail before decompression with typed file-size-mismatch!
+            let mut tampered_size_bytes = compressed.clone();
+            tampered_size_bytes.push(0x00);
+            let mut routes_size = BTreeMap::new();
+            routes_size.insert(
+                format!("/{NIX_CACHE_INFO_FILE_NAME}"),
+                HttpResponse::ok_text("StoreDir: /nix/store\nWantMassQuery: 1\nPriority: 30\n".to_string()),
+            );
+            routes_size.insert(format!("/{}", narinfo_file_name(&pi.store_path)), HttpResponse::ok_text(updated));
+            routes_size.insert(format!("/{nar_rel_url}"), HttpResponse::ok_bytes(tampered_size_bytes));
+            let server_size = HttpTestServer::spawn(routes_size);
+            let pull_store_size = open_test_store(&tmp.path().join("pull-size")).await;
+
+            let err_size = import_http_cache_closure(
+                &pull_store_size,
+                &server_size.base_url,
+                &pi.store_path,
+                &default_pull_options(),
+                HttpClosureLimits::default(),
+            )
+            .await
+            .unwrap_err();
+            let msg_size = err_size.to_string();
+            assert!(
+                msg_size.contains("file-size-mismatch"),
+                "[{label}] expected file-size-mismatch error, got: {msg_size}"
+            );
+            assert!(pull_store_size.pathinfo_service().get(*pi.store_path.digest()).await.unwrap().is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn http_pull_store_dir_nix_into_mantle_suggests_nix_compat() {
+        let tmp = tempfile::tempdir().unwrap();
+        let push_store = open_test_store(&tmp.path().join("push")).await;
+        let pi = make_signed_pathinfo(&push_store, "nix-compat-hint", b"payload").await;
+        let cache_dir = tmp.path().join("cache");
+        export_paths_to_cache_dir(&push_store, std::slice::from_ref(&pi), &cache_dir, &PushOptions {
+            trust_unsigned: false,
+        })
+        .await
+        .unwrap();
+        let routes = cache_routes(&cache_dir);
+        let server = HttpTestServer::spawn(routes);
+
+        let pull_store = open_test_store_with_store_dir(&tmp.path().join("pull"), "/mantle/store").await;
+        let error = import_paths_from_http_cache(
+            &pull_store,
+            &server.base_url,
+            std::slice::from_ref(&pi.store_path),
+            &default_pull_options(),
+        )
+        .await
+        .unwrap_err();
+        let msg = error.to_string();
+        assert!(msg.contains("uses StoreDir /nix/store"), "msg: {msg}");
+        assert!(msg.contains("/mantle/store"), "msg: {msg}");
+        assert!(msg.contains("--nix-compat"), "msg: {msg}");
+        assert_eq!(server.stats().narinfo_requests, 0);
+    }
+
+    #[tokio::test]
+    async fn http_pull_preserves_deriver_ca_and_extracts_system_metadata() {
+        let tmp = tempfile::tempdir().unwrap();
+        let push_store = open_test_store(&tmp.path().join("push")).await;
+        let mut pi = make_signed_pathinfo(&push_store, "metadata-fidelity", b"metadata body").await;
+        let deriver = StorePath::from_name_and_digest_fixed("metadata-fidelity", [5u8; 20]).unwrap();
+        let ca = CAHash::Text([0x44u8; 32]);
+        pi.deriver = Some(deriver.clone());
+        pi.ca = Some(ca.clone());
+
+        let cache_dir = tmp.path().join("cache");
+        export_paths_to_cache_dir(&push_store, std::slice::from_ref(&pi), &cache_dir, &PushOptions {
+            trust_unsigned: false,
+        })
+        .await
+        .unwrap();
+        let narinfo_path = cache_dir.join(narinfo_file_name(&pi.store_path));
+        let mut narinfo_text = std::fs::read_to_string(&narinfo_path).unwrap();
+        narinfo_text.push_str("System: aarch64-linux\n");
+        std::fs::write(&narinfo_path, &narinfo_text).unwrap();
+
+        let parsed = NarInfo::parse_with_store_dir(&narinfo_text, "/nix/store").unwrap();
+        let extracted = extract_narinfo_metadata(&parsed);
+        assert_eq!(extracted.deriver, Some(deriver.clone()));
+        assert_eq!(extracted.ca, Some(ca.clone()));
+        assert_eq!(extracted.system.as_deref(), Some("aarch64-linux"));
+
+        let server = HttpTestServer::spawn(cache_routes(&cache_dir));
+        let pull_store = open_test_store(&tmp.path().join("pull")).await;
+        let report = import_paths_from_http_cache(
+            &pull_store,
+            &server.base_url,
+            std::slice::from_ref(&pi.store_path),
+            &default_pull_options(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(report.imported_count, 1);
+
+        let persisted = pull_store.pathinfo_service().get(*pi.store_path.digest()).await.unwrap().unwrap();
+        assert_eq!(persisted.deriver, Some(deriver));
+        assert_eq!(persisted.ca, Some(ca));
+    }
+
+    #[tokio::test]
+    async fn http_closure_rejects_brotli_compression_cleanly() {
+        let tmp = tempfile::tempdir().unwrap();
+        let push_store = open_test_store(&tmp.path().join("push")).await;
+        let pi = make_signed_pathinfo(&push_store, "brotli-check", b"brotli").await;
+        let cache_dir = tmp.path().join("cache");
+        export_paths_to_cache_dir(&push_store, std::slice::from_ref(&pi), &cache_dir, &PushOptions {
+            trust_unsigned: false,
+        })
+        .await
+        .unwrap();
+        let narinfo_path = cache_dir.join(narinfo_file_name(&pi.store_path));
+        let narinfo_text = std::fs::read_to_string(&narinfo_path).unwrap();
+        let updated = replace_narinfo_field(&narinfo_text, "Compression", "br");
+        std::fs::write(&narinfo_path, updated).unwrap();
+
+        let server = HttpTestServer::spawn(cache_routes(&cache_dir));
+        let pull_store = open_test_store(&tmp.path().join("pull")).await;
+        let err = import_http_cache_closure(
+            &pull_store,
+            &server.base_url,
+            &pi.store_path,
+            &default_pull_options(),
+            HttpClosureLimits::default(),
+        )
+        .await
+        .unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("nar-compression-unsupported"), "msg: {msg}");
+        assert!(msg.contains("\"br\""), "msg: {msg}");
+    }
+
+    #[tokio::test]
+    async fn http_pull_with_auth_injects_bearer_token_on_authenticated_cache() {
+        let tmp = tempfile::tempdir().unwrap();
+        let push_store = open_test_store(&tmp.path().join("push")).await;
+        let pi = make_signed_pathinfo(&push_store, "auth-pkg", b"protected payload").await;
+        let cache_dir = tmp.path().join("cache");
+        export_paths_to_cache_dir(&push_store, std::slice::from_ref(&pi), &cache_dir, &PushOptions {
+            trust_unsigned: false,
+        })
+        .await
+        .unwrap();
+
+        // Spawn a minimal auth-enforcing HTTP server (401 without token, 200 with Bearer).
+        let routes = cache_routes(&cache_dir);
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_thread = Arc::clone(&stop);
+        let server_handle = thread::spawn(move || {
+            while !stop_thread.load(Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let mut buf = [0u8; 4096];
+                        let n = stream.read(&mut buf).unwrap_or(0);
+                        let req = String::from_utf8_lossy(&buf[..n]);
+                        let path = req.lines().next().and_then(|l| l.split_whitespace().nth(1)).unwrap_or("/");
+                        let has_token = req
+                            .lines()
+                            .any(|line| line.eq_ignore_ascii_case("Authorization: Bearer secret-cache-token"));
+                        if !has_token {
+                            let _ = stream.write_all(
+                                b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 12\r\nConnection: close\r\n\r\nunauthorized",
+                            );
+                            let _ = stream.flush();
+                            continue;
+                        }
+                        if let Some(HttpResponse::Fixed {
+                            status_line,
+                            headers,
+                            body,
+                        }) = routes.get(path)
+                        {
+                            let mut out =
+                                format!("{status_line}\r\nContent-Length: {}\r\nConnection: close\r\n", body.len())
+                                    .into_bytes();
+                            for (k, v) in headers {
+                                out.extend_from_slice(format!("{k}: {v}\r\n").as_bytes());
+                            }
+                            out.extend_from_slice(b"\r\n");
+                            out.extend_from_slice(body);
+                            let _ = stream.write_all(&out);
+                            let _ = stream.flush();
+                        } else {
+                            let _ = stream.write_all(
+                                b"HTTP/1.1 404 Not Found\r\nContent-Length: 9\r\nConnection: close\r\n\r\nnot found",
+                            );
+                            let _ = stream.flush();
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => thread::sleep(Duration::from_millis(5)),
+                    Err(e) => panic!("accept failed: {e}"),
+                }
+            }
+        });
+
+        let base_url = Url::parse(&format!("http://{addr}/")).unwrap();
+
+        // 1. Without auth -> fails (401 on narinfo).
+        let unauth_store = open_test_store(&tmp.path().join("pull-unauth")).await;
+        let unauth_report = import_paths_from_http_cache(
+            &unauth_store,
+            &base_url,
+            std::slice::from_ref(&pi.store_path),
+            &default_pull_options(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(unauth_report.imported_count, 0);
+
+        // 2. With Bearer token -> succeeds!
+        let auth_store = open_test_store(&tmp.path().join("pull-auth")).await;
+        let auth = CacheAuthConfig::new().with_bearer_token(base_url.as_str(), "secret-cache-token");
+        let auth_report = import_paths_from_http_cache_with_auth(
+            &auth_store,
+            &base_url,
+            std::slice::from_ref(&pi.store_path),
+            &default_pull_options(),
+            &auth,
+        )
+        .await
+        .unwrap();
+        assert_eq!(auth_report.imported_count, 1);
+
+        stop.store(true, Ordering::SeqCst);
+        let _ = TcpStream::connect(addr);
+        server_handle.join().unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn http_pull_blocks_zstd_skippable_frame_bomb_when_file_size_omitted() {
+        let tmp = tempfile::tempdir().unwrap();
+        let push_store = open_test_store(&tmp.path().join("push")).await;
+        let pi = make_signed_pathinfo(&push_store, "skippable-bomb", b"tiny-legit-payload").await;
+        let hash_prefix = nixbase32::encode(pi.store_path.digest());
+        let nar_url_path = format!("/nar/{hash_prefix}.nar.zst");
+
+        // Build a valid signed .narinfo with Compression: zstd and NO FileSize / FileHash!
+        let narinfo_body = format!(
+            "StorePath: /nix/store/{}\nURL: nar/{hash_prefix}.nar.zst\nCompression: zstd\nNarHash: sha256:{}\nNarSize: {}\nReferences: \nSig: {}\n",
+            pi.store_path,
+            nixbase32::encode(&pi.nar_sha256),
+            pi.nar_size,
+            pi.signatures[0],
+        );
+        let narinfo_path = format!("/{hash_prefix}.narinfo");
+
+        // Build a zstd skippable-frame bomb (magic 0x184D2A50, 32 KiB payload per frame, 8 frames = 256
+        // KiB, yielding 0 decompressed bytes and far exceeding max_compressed for this tiny
+        // NarSize!).
+        let mut skippable_frame = Vec::with_capacity(8 + 32 * 1024);
+        skippable_frame.extend_from_slice(&0x184D_2A50u32.to_le_bytes());
+        skippable_frame.extend_from_slice(&(32 * 1024u32).to_le_bytes());
+        skippable_frame.resize(8 + 32 * 1024, 0u8);
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_thread = Arc::clone(&stop);
+        let bytes_written = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let bytes_written_thread = Arc::clone(&bytes_written);
+
+        let server_handle = thread::spawn(move || {
+            while !stop_thread.load(Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let mut buf = [0u8; 4096];
+                        let n = stream.read(&mut buf).unwrap_or(0);
+                        let req = String::from_utf8_lossy(&buf[..n]);
+                        let path = req.lines().next().and_then(|l| l.split_whitespace().nth(1)).unwrap_or("/");
+                        if path == "/nix-cache-info" {
+                            let body = b"StoreDir: /nix/store\nWantMassQuery: 1\nPriority: 40\n";
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                body.len()
+                            );
+                            let _ = stream.write_all(resp.as_bytes());
+                            let _ = stream.write_all(body);
+                        } else if path == narinfo_path {
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                narinfo_body.len()
+                            );
+                            let _ = stream.write_all(resp.as_bytes());
+                            let _ = stream.write_all(narinfo_body.as_bytes());
+                        } else if path == nar_url_path {
+                            // Stream chunked zstd skippable frames without Content-Length until client disconnects.
+                            let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+                            let _ = stream.write_all(
+                                b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n",
+                            );
+                            for _ in 0..512 {
+                                if stop_thread.load(Ordering::SeqCst) {
+                                    break;
+                                }
+                                let header = format!("{:x}\r\n", skippable_frame.len());
+                                if stream.write_all(header.as_bytes()).is_err()
+                                    || stream.write_all(&skippable_frame).is_err()
+                                    || stream.write_all(b"\r\n").is_err()
+                                    || stream.flush().is_err()
+                                {
+                                    break;
+                                }
+                                bytes_written_thread.fetch_add(skippable_frame.len(), Ordering::SeqCst);
+                            }
+                            let _ = stream.write_all(b"0\r\n\r\n");
+                        } else {
+                            let _ = stream.write_all(
+                                b"HTTP/1.1 404 Not Found\r\nContent-Length: 9\r\nConnection: close\r\n\r\nnot found",
+                            );
+                        }
+                        let _ = stream.flush();
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => thread::sleep(Duration::from_millis(5)),
+                    Err(e) => panic!("accept failed: {e}"),
+                }
+            }
+        });
+
+        let pull_store = open_test_store(&tmp.path().join("pull-bomb")).await;
+        let base_url = Url::parse(&format!("http://{addr}/")).unwrap();
+        let report = import_paths_from_http_cache(
+            &pull_store,
+            &base_url,
+            std::slice::from_ref(&pi.store_path),
+            &default_pull_options(),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(report.imported_count, 0, "zstd skippable-frame bomb must not be imported");
+        assert!(
+            report.skipped_hash_mismatch_count >= 1,
+            "zstd skippable-frame bomb must be refused cleanly: {report:?}"
+        );
+        // Verify we did not consume all 512 * 32 KiB = 16 MiB of skippable frames
+        // (exceeding Linux loopback TCP send+recv kernel buffers).
+        assert!(
+            bytes_written.load(Ordering::SeqCst) < 512 * 32 * 1024,
+            "pull must abort early before draining unbounded skippable frames"
+        );
+
+        stop.store(true, Ordering::SeqCst);
+        let _ = TcpStream::connect(addr);
+        server_handle.join().unwrap();
     }
 }

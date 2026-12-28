@@ -221,6 +221,7 @@ impl Fixture {
                     .to_string(),
             )
             .expect("native profile digest"),
+            runtime_validation: Default::default(),
             stage_receipts,
             wizer: None,
             aot: None,

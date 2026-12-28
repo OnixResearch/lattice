@@ -12,6 +12,7 @@ const REPORT_FORMAT: &str = "mantle-stagex-tcc-musl-selfhost-inventory-v1";
 const NON_CLAIM: &str = "this inventory binds TinyCC 0.9.27 rebuilt from separate compiler objects by the protected TinyCC musl-v2 predecessor and linked by the declared TinyCC 0.9.26 path only; it does not prove native-runtime replacement, the later GNU/GCC/binutils chain, or provider admission";
 const BUILD_COMMAND_COUNT: u32 = 13;
 const SMOKE_COMMAND_COUNT: u32 = 1;
+#[cfg(test)]
 const COMPILER_SOURCE_COUNT: u32 = 10;
 const OUTPUT_COUNT: usize = 7;
 const FILE_BYTES_MAX: u64 = 64 * 1_024 * 1_024;
@@ -22,7 +23,7 @@ const PATCHED_SOURCE_BLAKE3: &str = "5e918d19d4d7151f17a5a81bd07d25fd8a55e57037b
 const OBJECT_TREE_BLAKE3: &str = "e5c7d2d26adf9230fa6c713ae526d666089c31d9bca4a32c3bdc4a876a01ae39";
 const SMOKE_OBJECT_BLAKE3: &str = "cc40480286f053fc69e7d17431b4cf5de82b477b0f84e646717cd6c3c71cecb1";
 const SMOKE_SOURCE: &[u8] = b"#include <stdarg.h>\nstruct item { int first; int second; };\nstatic const struct item item = { .second = 2, .first = 1 };\nstatic int first_variadic(int ignored, ...) { va_list arguments; int value; va_start(arguments, ignored); value = va_arg(arguments, int); va_end(arguments); return value; }\nint smoke(void) { return item.first == 1 && item.second == 2 && first_variadic(0, 1) == 1 ? 0 : 1; }\n";
-const COMPILER_SOURCES: [&str; COMPILER_SOURCE_COUNT as usize] = [
+const COMPILER_SOURCES: [&str; 10] = [
     "tcc.c",
     "libtcc.c",
     "tccpp.c",
@@ -35,11 +36,7 @@ const COMPILER_SOURCES: [&str; COMPILER_SOURCE_COUNT as usize] = [
     "i386-asm.c",
 ];
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct ExpectedOutput {
-    pub artifact_id: &'static str,
-    pub digest_blake3: &'static str,
-}
+pub(crate) type ExpectedOutput = crate::stagex_common::StagexExpectedOutput;
 
 pub(crate) const EXPECTED_OUTPUTS: [ExpectedOutput; OUTPUT_COUNT] = [
     ExpectedOutput {
@@ -72,13 +69,7 @@ pub(crate) const EXPECTED_OUTPUTS: [ExpectedOutput; OUTPUT_COUNT] = [
     },
 ];
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub(crate) struct OutputReport {
-    pub artifact_id: String,
-    pub path: PathBuf,
-    pub bytes_len: u64,
-    pub digest_blake3: String,
-}
+pub(crate) type OutputReport = crate::stagex_common::StagexOutputReport;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub(crate) struct InventoryReport {
@@ -100,34 +91,7 @@ pub(crate) struct InventoryRequest<'a> {
     pub protected_exec_enforced: bool,
 }
 
-#[derive(Debug)]
-pub(crate) enum Error {
-    Materialization(String),
-    Runtime(crate::stagex_mes_lib::MesLibraryPlanError),
-}
-
-impl std::fmt::Display for Error {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Materialization(message) => write!(formatter, "TinyCC self-host materialization failed: {message}"),
-            Self::Runtime(error) => write!(formatter, "TinyCC self-host runtime failed: {error}"),
-        }
-    }
-}
-
-impl std::error::Error for Error {}
-
-impl From<crate::stagex_mes_lib::MesLibraryPlanError> for Error {
-    fn from(error: crate::stagex_mes_lib::MesLibraryPlanError) -> Self {
-        Self::Runtime(error)
-    }
-}
-
-impl From<crate::stagex_tinycc::TinyccError> for Error {
-    fn from(error: crate::stagex_tinycc::TinyccError) -> Self {
-        Self::Materialization(error.to_string())
-    }
-}
+pub(crate) type Error = crate::stagex_common::StagexRuntimeError;
 
 pub(crate) fn source_artifact_digests() -> [(&'static str, &'static str); 1] {
     [(RECIPE_ARTIFACT_ID, RECIPE_BLAKE3)]
@@ -477,7 +441,7 @@ fn archive_args(object_root: &Path, archive: &Path) -> Result<Vec<String>, Error
     for source in COMPILER_SOURCES.iter().skip(1) {
         args.push(absolute_utf8(&object_root.join(source.replace(".c", ".o")), "TinyCC self-host library object")?);
     }
-    assert_eq!(args.len(), COMPILER_SOURCE_COUNT as usize + 2);
+    assert_eq!(args.len(), COMPILER_SOURCES.len() + 2);
     assert!(args.iter().all(|argument| !argument.is_empty()));
     Ok(args)
 }
@@ -588,26 +552,16 @@ fn output_identity(path: &Path, tree: bool) -> Result<(u64, String), Error> {
 }
 
 fn validate_expected_outputs(outputs: &[OutputReport]) -> Result<(), Error> {
-    let observed = outputs
-        .iter()
-        .map(|output| (output.artifact_id.as_str(), output.digest_blake3.as_str()))
-        .collect::<BTreeMap<_, _>>();
-    let mismatches = EXPECTED_OUTPUTS
-        .iter()
-        .filter_map(|expected| {
-            let actual = observed.get(expected.artifact_id).copied().unwrap_or("missing");
-            (actual != expected.digest_blake3).then(|| format!("{}={actual}", expected.artifact_id))
-        })
-        .collect::<Vec<_>>();
-    if !mismatches.is_empty() {
-        return Err(Error::Materialization(format!(
-            "TinyCC self-host output BLAKE3 mismatches: {}",
-            mismatches.join(",")
-        )));
-    }
-    assert_eq!(observed.len(), OUTPUT_COUNT);
-    assert!(mismatches.is_empty());
-    Ok(())
+    crate::stagex_common::validate_expected_outputs(
+        outputs,
+        &EXPECTED_OUTPUTS,
+        crate::stagex_common::ExpectedOutputsValidationSpec::collect_map_mismatches(
+            "TinyCC self-host",
+            crate::stagex_common::OutputCountCheck::None,
+            ",",
+            crate::stagex_common::OutputPostCheck::ObservedCountOnly,
+        ),
+    )
 }
 
 fn absolute_utf8(path: &Path, label: &str) -> Result<String, Error> {

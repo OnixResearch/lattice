@@ -115,6 +115,7 @@ rat-table = { path = "vendor-cargo-deps/rats/source/subwayrat/crates/rat-table" 
 rat-editor = { path = "vendor-cargo-deps/rats/source/subwayrat/crates/rat-editor" }
 home = "0.5.12"
 cap-std = "4.0.2"
+cap-fs-ext = "4.0.2"
 bounded-exec = { path = "vendor-cargo-deps/bounded-exec/crates/bounded-exec" }
 which = "8.0.0"
 animus-adapters = { path = "vendor-cargo-deps/animus/crates/animus-adapters" }
@@ -156,13 +157,15 @@ animus-secretspec = ["dep:animus-std-secretspec"]
 
 # Upstream manifests still name these public repositories over SSH. Patch the
 # exact revisions to their anonymous HTTPS sources so the public build closure
-# does not require an SSH key or a writable GitHub account.
+# does not require an SSH key or a writable GitHub account. The transitive
+# verified-logic source is patched to the tracked public Terrane (formerly
+# Trellis) revision.
 [patch."ssh://git@github.com/OnixResearch/onix-artifact.git"]
 artifact-auth-core = { git = "https://github.com/OnixResearch/onix-artifact.git", rev = "5f3962d7471d1547e044f57daeda72f56621fd52" }
 artifact-auth-ed25519 = { git = "https://github.com/OnixResearch/onix-artifact.git", rev = "5f3962d7471d1547e044f57daeda72f56621fd52" }
 
 [patch."ssh://git@github.com/OnixResearch/trellis.git"]
-verified-logic = { git = "https://github.com/OnixResearch/trellis.git", rev = "d65974b14978e1a44b0f5067beb9ef6d83317dc8" }
+verified-logic = { git = "https://github.com/brittonr/terrane.git", rev = "65058ec60d69e405ffd324c44cf9fcba5177d453" }
 
 # The vendored snapshot is the single public source for both the direct and
 # transitive Bounded Exec dependency.

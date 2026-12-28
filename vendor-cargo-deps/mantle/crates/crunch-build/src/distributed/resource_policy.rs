@@ -1,9 +1,3 @@
-// HARDENING-BACKLOG 2026-10-22: pre-existing tigerstyle findings in this file are
-// recorded in .cairn/archive/2026-10-22-schedule-tigerstyle-hardening-backlog/evidence/
-// tigerstyle-backlog-2026-10-22.log and scheduled for the standalone hardening
-// pass. Scoped to the lint categories present at recording time.
-#![allow(tigerstyle::ambiguous_params, tigerstyle::too_many_parameters)]
-
 //! Resource-policy adapter. Class inventory is rechecked through the existing
 //! named-resource/lease admission path. This does not register or authenticate
 //! workers, consume UCAN grants, or publish/reuse a result by itself.
@@ -142,10 +136,6 @@ fn replay_payload(facts: ReplayFacts<'_>) -> Result<(String, Vec<u8>), core::Rea
 /// output index refers to `PolicyEvaluation.classes`, not caller input order.
 // r[impl remote_builds.replayable_resource_selection]
 // r[impl remote_builds.resource_policy_rollout]
-#[allow(
-    clippy::too_many_arguments,
-    reason = "Explicit replay and authority inputs match the resource policy boundary"
-)]
 pub fn evaluate_resource_policy(
     requirements: &RemoteResourceRequirements,
     features: &core::Features,

@@ -881,5 +881,17 @@ let Example = {
       validation_rails = ["cargo-example", "non-claim-doc"],
       skip_reason = "",
     },
+    {
+      id = "resource-evidence-check",
+      path = "examples/resource_evidence_check.rs",
+      title = "Resource evidence linkage check",
+      summary = "Checks a supplied canonical gateway bundle against an independently retained BLAKE3 identity with pinned Valence linkage, role, privacy and non-claim validation; grants no worker or lifecycle authority.",
+      lane = "diagnostics",
+      kind = "rust-example",
+      support_tier = "fast",
+      requirements = { network = false, generated_seed = false, linux_bwrap = false, heavyweight = false, benchmark = false },
+      validation_rails = ["cargo-example", "inspect-output", "non-claim-doc"],
+      skip_reason = "",
+    },
   ],
 }

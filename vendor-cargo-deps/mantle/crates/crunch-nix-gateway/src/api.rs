@@ -13,26 +13,18 @@ use crunch_nix_gateway_core::Authority;
 use crunch_nix_gateway_core::{self as core};
 use ed25519_dalek::SigningKey;
 use ed25519_dalek::VerifyingKey;
+use serde::Deserialize;
+use serde::Serialize;
 
 #[path = "api/crypto.rs"]
 mod crypto;
 #[path = "api/journal.rs"]
 mod journal;
 
+pub use crypto::Completion;
 pub use crypto::verify_completion;
 use journal::Journal;
 use journal::Record;
-pub use mantle_build_contract::async_api::Completion;
-pub use mantle_build_contract::async_api::Event;
-pub use mantle_build_contract::async_api::LogWindow;
-pub use mantle_build_contract::async_api::Observation;
-pub use mantle_build_contract::async_api::Page;
-pub use mantle_build_contract::async_api::Phase;
-pub use mantle_build_contract::async_api::Response;
-pub use mantle_build_contract::async_api::Status;
-pub use mantle_build_contract::async_api::Usage;
-pub use mantle_build_contract::async_api::UsageAccounting;
-pub use mantle_build_contract::async_api::UsageReasonCounts;
 
 pub const API_VERSION: u32 = 1;
 pub const MAX_REQUEST_BYTES: usize = 4096;
@@ -102,6 +94,105 @@ impl From<core::Reject> for Error {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Phase {
+    Queued,
+    Running,
+    Succeeded,
+    Failed,
+    Cancelled,
+}
+
+impl Phase {
+    pub const fn terminal(self) -> bool {
+        matches!(self, Self::Succeeded | Self::Failed | Self::Cancelled)
+    }
+}
+
+/// Only public, content-addressed evidence references cross this boundary.
+/// A completion signature does not establish action-result usability.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Observation {
+    pub phase: Phase,
+    pub fence: u64,
+    pub result_evidence: Option<[u8; 32]>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Event {
+    pub sequence: u64,
+    pub phase: Phase,
+    pub completion: Option<Completion>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Status {
+    pub attempt_id: String,
+    pub request_digest: [u8; 32],
+    pub observation: Observation,
+    pub cancel_requested: bool,
+    pub sequence: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Page<T> {
+    pub values: Vec<T>,
+    pub next_cursor: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct LogWindow {
+    pub bytes: Vec<u8>,
+    pub next_cursor: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Usage {
+    pub admitted: u64,
+    pub active: u64,
+    pub completed: u64,
+    pub cpu_millis: u64,
+    pub output_bytes: u64,
+    pub accounting: Option<UsageAccounting>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct UsageAccounting {
+    pub schedule_version: u32,
+    pub cpu_ms_per_unit: u64,
+    pub memory_byte_ms_per_unit: u64,
+    pub executor_output_bytes_per_unit: u64,
+    pub project_limit_units: u64,
+    pub account_limit_units: u64,
+    pub project_reason_counts: UsageReasonCounts,
+    pub account_reason_counts: UsageReasonCounts,
+    pub unit: String,
+    pub window_id: String,
+    pub window_start_s: u64,
+    pub window_end_s: u64,
+    pub project_reserved_units: u64,
+    pub project_charged_units: u64,
+    pub account_reserved_units: u64,
+    pub account_charged_units: u64,
+    pub memory_measurement: String,
+    pub output_measurement: String,
+}
+
+/// Fixed public reason codes; counts cover the accounting window, not the
+/// caller's bounded attempt sample. Pending reasons retain their reservation.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct UsageReasonCounts {
+    pub reserved: u64,
+    pub settled: u64,
+    pub cancelled_without_final_usage: u64,
+    pub worker_lost: u64,
+    pub partial_observation: u64,
+    pub untrusted_observation: u64,
+    pub usage_exceeds_reservation: u64,
+}
+
 #[derive(Clone, Copy)]
 pub enum Request<'a> {
     Submit {
@@ -133,87 +224,15 @@ pub enum Request<'a> {
     },
 }
 
-impl<'a> From<&'a mantle_build_contract::async_api::Request> for Request<'a> {
-    fn from(request: &'a mantle_build_contract::async_api::Request) -> Self {
-        use mantle_build_contract::async_api::Request as Wire;
-        match request {
-            Wire::Submit {
-                drv_path,
-                idempotency_key,
-            } => Self::Submit {
-                drv_path,
-                idempotency_key,
-            },
-            Wire::Status { attempt_id } => Self::Status { attempt_id },
-            Wire::Logs {
-                attempt_id,
-                cursor,
-                bytes,
-            } => Self::Logs {
-                attempt_id,
-                cursor: cursor.as_deref(),
-                bytes: *bytes,
-            },
-            Wire::Events {
-                attempt_id,
-                cursor,
-                items,
-            } => Self::Events {
-                attempt_id,
-                cursor: cursor.as_deref(),
-                items: *items,
-            },
-            Wire::Cancel { attempt_id, fence } => Self::Cancel {
-                attempt_id,
-                fence: *fence,
-            },
-            Wire::Result { attempt_id } => Self::Result { attempt_id },
-            Wire::Usage { items } => Self::Usage { items: *items },
-        }
-    }
-}
-
-impl From<Request<'_>> for mantle_build_contract::async_api::Request {
-    fn from(request: Request<'_>) -> Self {
-        match request {
-            Request::Submit {
-                drv_path,
-                idempotency_key,
-            } => Self::Submit {
-                drv_path: drv_path.into(),
-                idempotency_key: idempotency_key.into(),
-            },
-            Request::Status { attempt_id } => Self::Status {
-                attempt_id: attempt_id.into(),
-            },
-            Request::Logs {
-                attempt_id,
-                cursor,
-                bytes,
-            } => Self::Logs {
-                attempt_id: attempt_id.into(),
-                cursor: cursor.map(Into::into),
-                bytes,
-            },
-            Request::Events {
-                attempt_id,
-                cursor,
-                items,
-            } => Self::Events {
-                attempt_id: attempt_id.into(),
-                cursor: cursor.map(Into::into),
-                items,
-            },
-            Request::Cancel { attempt_id, fence } => Self::Cancel {
-                attempt_id: attempt_id.into(),
-                fence,
-            },
-            Request::Result { attempt_id } => Self::Result {
-                attempt_id: attempt_id.into(),
-            },
-            Request::Usage { items } => Self::Usage { items },
-        }
-    }
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub enum Response {
+    Submitted { attempt_id: String, recovered: bool },
+    Status(Status),
+    Logs(LogWindow),
+    Events(Page<Event>),
+    CancelRequested { attempt_id: String, terminal: bool },
+    Result(Option<Completion>),
+    Usage(Usage),
 }
 
 /// A verified invocation retained for the entire admitted operation. Implementors
@@ -243,8 +262,6 @@ pub trait Authorization: Sync {
 pub trait Services: Sync {
     type Session: Sync;
     type Authorization: Authorization;
-    /// Actual admitted receiver binding, never a caller-supplied request field.
-    fn endpoint_generation(&self) -> u64;
     /// Revalidate a transport-authenticated, host-owned session on EVERY call.
     /// Never accept permissions or credential kind supplied in an API request.
     fn authenticate<'a>(
@@ -350,85 +367,20 @@ impl<S: Services> Api<S> {
         }
         let _operation = Operation::enter(&self.operations)?;
         let authority = self.services.authenticate(session, now_unix_s, request).await?;
-        self.dispatch(session, &authority, now_unix_s, request).await
-    }
-
-    /// Dispatch with the exact authorization admitted for this operation. The
-    /// caller retains its operation guard through dispatch and response signing.
-    async fn dispatch(
-        &self,
-        session: &S::Session,
-        authority: &S::Authorization,
-        now_unix_s: u64,
-        request: Request<'_>,
-    ) -> Result<Response, Error> {
         match request {
             Request::Submit {
                 drv_path,
                 idempotency_key,
-            } => self.submit(session, authority, now_unix_s, drv_path, idempotency_key).await,
+            } => self.submit(session, &authority, now_unix_s, drv_path, idempotency_key).await,
             Request::Usage { items } => {
                 if items == 0 || items > MAX_USAGE_ITEMS {
                     return Err(core::Reject::Bound.into());
                 }
                 self.admit(core::Request::Usage { items }, authority.facts(), now_unix_s)?;
-                Ok(Response::Usage(self.services.usage(session, authority, items).await?))
+                Ok(Response::Usage(self.services.usage(session, &authority, items).await?))
             }
-            request => self.attempt_request(session, authority, now_unix_s, request).await,
+            request => self.attempt_request(session, &authority, now_unix_s, request).await,
         }
-    }
-
-    /// Sign only a response obtained through the actual native authorization,
-    /// journal and host paths. Callers cannot inject a response to be signed.
-    pub async fn handle_signed(
-        &self,
-        version: u32,
-        session: &S::Session,
-        now_unix_s: u64,
-        request: &mantle_build_contract::async_api::Request,
-    ) -> Result<mantle_build_contract::async_api::SignedResponse, Error> {
-        use ed25519_dalek::Signer as _;
-        use mantle_build_contract::async_api as wire;
-        if version != API_VERSION {
-            return Err(core::Reject::Version.into());
-        }
-        let _operation = Operation::enter(&self.operations)?;
-        let endpoint_generation = self.services.endpoint_generation();
-        if endpoint_generation == 0 {
-            return Err(core::Reject::Identity.into());
-        }
-        let authorization = self.services.authenticate(session, now_unix_s, request.into()).await?;
-        let facts = authorization.facts();
-        let response = self.dispatch(session, &authorization, now_unix_s, request.into()).await?;
-        let id = match &response {
-            Response::Submitted { attempt_id, .. } => Some(attempt_id.as_str()),
-            _ => request.attempt(),
-        };
-        let status = match &response {
-            Response::Status(status) => Some(status.clone()),
-            _ => id.map(|id| self.journal.find(id).map(|record| record.status())).transpose()?,
-        };
-        if let Response::Events(page) = &response
-            && page.values.iter().any(|event| event.observation.is_none())
-        {
-            return Err(Error::Integrity);
-        }
-        let mut signed = wire::SignedResponse {
-            schema: wire::SIGNED_RESPONSE_SCHEMA.into(),
-            service: self.audience.clone(),
-            project: facts.scope.into(),
-            owner: facts.subject.into(),
-            request_digest: wire::request_digest(request, facts.scope, endpoint_generation)
-                .map_err(|_| Error::Integrity)?,
-            created_seconds: now_unix_s,
-            producer: self.signer.verifying_key().to_bytes(),
-            response,
-            status,
-            signature: Vec::new(),
-        };
-        let digest = wire::response_digest(&signed).map_err(|_| Error::Integrity)?;
-        signed.signature = self.signer.sign(&digest).to_bytes().to_vec();
-        Ok(signed)
     }
 
     fn admit(&self, request: core::Request<'_>, authority: Authority<'_>, now: u64) -> Result<(), Error> {

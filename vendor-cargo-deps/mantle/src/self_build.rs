@@ -88,6 +88,11 @@ const MAX_STAGEX_BOOTSTRAP_TOOL_DIGESTS: usize = 256;
 const MAX_STAGEX_ELIGIBILITY_FAILURES: usize = 400_005;
 
 /// Top-level repo entries included in the staged source tree.
+///
+/// Every declared Cargo target must have its source inside this set: the
+/// root package declares bins under `tools`, explicitly listed examples, and
+/// auto-discovered integration tests. Omitting one makes Cargo-free planning
+/// reject a declared target instead of planning the workspace.
 pub(crate) const STAGED_SOURCE_TOP_LEVEL_ENTRIES: &[&str] = &[
     ".cargo",
     "Cargo.lock",
@@ -96,9 +101,12 @@ pub(crate) const STAGED_SOURCE_TOP_LEVEL_ENTRIES: &[&str] = &[
     "builders",
     "config",
     "crates",
+    "examples",
     "lib",
     "rust-toolchain.toml",
     "src",
+    "tests",
+    "tools",
     "vendor",
     "vendor-deps",
 ];
@@ -954,7 +962,7 @@ target = "x86_64-unknown-linux-musl"
 
 [target.x86_64-unknown-linux-musl]
 linker = "__SELF_BUILD_BOOTSTRAP_ALIAS_ROOT__/gcc/bin/gcc"
-rustflags = ["-C", "link-arg=-Wl,--allow-multiple-definition", "-C", "link-arg=-L${GCC_LINK_LIB}"]
+rustflags = ["-C", "link-arg=-L${GCC_LINK_LIB}"]
 CARGOEOF
 
       export CARGO_HOME="$CARGO_HOME_DIR"
@@ -2666,6 +2674,7 @@ fn self_build_pipeline_config(
         scheduling_policy: self_build_scheduling_policy(),
         substituter_urls: Vec::new(),
         hermeticity_mode: pipeline.hermeticity_mode,
+        build_cores: 1,
         keypair: pipeline.keypair.clone(),
         trusted_keys: pipeline.trusted_keys.to_vec(),
         trust_unsigned: pipeline.trust_unsigned,
@@ -2676,6 +2685,7 @@ fn self_build_pipeline_config(
         compile_driver_runtime: None,
         rust_wait_runtime: None,
         interchange_dir: None,
+        pool_executor_factory: None,
     }
 }
 
@@ -3109,8 +3119,8 @@ fn prepare_self_build_shared(
     })
 }
 
-fn verify_self_build_output(output_binary: &Path, no_verify: bool) -> Result<Option<i32>, RunError> {
-    if no_verify {
+fn verify_self_build_output(output_binary: &Path, is_verify_skipped: bool) -> Result<Option<i32>, RunError> {
+    if is_verify_skipped {
         eprintln!("\n[4/{SELF_BUILD_STEP_COUNT}] Verification skipped (--no-verify).");
         return Ok(None);
     }
@@ -3245,7 +3255,7 @@ pub struct SelfBuildCommandOptions<'a> {
 fn execute_self_build(options: SelfBuildCommandOptions<'_>) -> Result<SelfBuildReport, RunError> {
     use mantle_application_contract::rust_operations::RustEvidence;
     use mantle_application_contract::rust_operations::RustOperation;
-    let smoke_required = !options.no_verify;
+    let is_smoke_required = !options.no_verify;
     let (report, _, _) = crate::rust_plan_execution::through_rust_port(
         RustOperation::SelfBuild,
         || execute_self_build_port(options),
@@ -3253,10 +3263,10 @@ fn execute_self_build(options: SelfBuildCommandOptions<'_>) -> Result<SelfBuildR
             path: report.output_binary.as_os_str().as_encoded_bytes(),
             digest,
             smoke_exit: *smoke_exit,
-            smoke_required,
+            smoke_required: is_smoke_required,
         },
     )?;
-    if smoke_required {
+    if is_smoke_required {
         eprintln!("  binary OK");
     }
     emit_self_build_completion(&report);
@@ -3568,8 +3578,11 @@ mod tests {
         std::fs::create_dir_all(dir.join("builders")).unwrap();
         std::fs::create_dir_all(dir.join("config").join("action-result-policy").join("generated")).unwrap();
         std::fs::create_dir_all(dir.join("crates").join("crate-a")).unwrap();
+        std::fs::create_dir_all(dir.join("examples")).unwrap();
         std::fs::create_dir_all(dir.join("lib")).unwrap();
         std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::create_dir_all(dir.join("tests")).unwrap();
+        std::fs::create_dir_all(dir.join("tools")).unwrap();
         std::fs::create_dir_all(dir.join("vendor").join("patched")).unwrap();
         let vendor_dep = dir.join("vendor-deps").join("dep-a");
         std::fs::create_dir_all(&vendor_dep).unwrap();
@@ -3597,6 +3610,9 @@ mod tests {
         )
         .unwrap();
         std::fs::write(dir.join("crates").join("crate-a").join("lib.rs"), "pub fn x() {}\n").unwrap();
+        std::fs::write(dir.join("examples").join("demo.rs"), "fn main() {}\n").unwrap();
+        std::fs::write(dir.join("tests").join("smoke.rs"), "fn smoke() {}\n").unwrap();
+        std::fs::write(dir.join("tools").join("tool.rs"), "fn main() {}\n").unwrap();
         std::fs::write(dir.join("lib").join("lib.ncl"), "{}").unwrap();
         std::fs::write(dir.join("src").join("main.rs"), "fn main() {}\n").unwrap();
         std::fs::write(dir.join("vendor").join("patched").join("README"), "vendor patch\n").unwrap();
@@ -3736,6 +3752,28 @@ mod tests {
         assert!(!ncl.contains("/tmp/build/crunch"));
         assert!(!ncl.contains("linker = \"gcc\""));
         assert!(!ncl.contains("$RUST/bin:$GCC/bin:$BINUTILS/bin"));
+    }
+
+    #[test]
+    fn generate_ncl_enforces_strict_duplicate_symbol_policy() {
+        const BOOTSTRAP_CRUNCH_NCL: &str = include_str!("../bootstrap/crunch.ncl");
+        let ncl = test_self_build_ncl();
+        for (label, text) in [
+            ("self_build.rs", ncl.as_str()),
+            ("bootstrap/crunch.ncl", BOOTSTRAP_CRUNCH_NCL),
+        ] {
+            for forbidden in [
+                "--allow-multiple-definition",
+                "multiply_defined",
+                "muldefs",
+                "--allow-shlib-undefined",
+                "--unresolved-symbols",
+            ] {
+                assert!(!text.contains(forbidden), "{label} must not emit {forbidden}");
+            }
+        }
+        assert!(ncl.contains("rustflags = [\"-C\", \"link-arg=-L${GCC_LINK_LIB}\"]"));
+        assert!(BOOTSTRAP_CRUNCH_NCL.contains("rustflags = [\"-C\", \"link-arg=-L${GCC_LIB}\"]"));
     }
 
     #[test]
@@ -3903,6 +3941,7 @@ mod tests {
                 substitutions: std::collections::BTreeMap::new(),
                 cached: false,
                 log: None,
+                sandbox_timing: None,
             }],
             failed: vec![],
             fod_mismatches: vec![],
@@ -3920,6 +3959,7 @@ mod tests {
             native_dynamic_plans: Vec::new(),
             plan_output_bindings: Vec::new(),
             priority_decisions: Vec::new(),
+            pool_goal_observations: Vec::new(),
             overlay_report: None,
             store_layer_selections: Vec::new(),
         };
@@ -3942,6 +3982,7 @@ mod tests {
                     substitutions: std::collections::BTreeMap::new(),
                     cached: false,
                     log: None,
+                    sandbox_timing: None,
                 },
                 crunch_build::BuildOutcome {
                     drv_path: drv_b.clone(),
@@ -3949,6 +3990,7 @@ mod tests {
                     substitutions: std::collections::BTreeMap::new(),
                     cached: false,
                     log: None,
+                    sandbox_timing: None,
                 },
             ],
             failed: vec![],
@@ -3967,6 +4009,7 @@ mod tests {
             native_dynamic_plans: Vec::new(),
             plan_output_bindings: Vec::new(),
             priority_decisions: Vec::new(),
+            pool_goal_observations: Vec::new(),
             overlay_report: None,
             store_layer_selections: Vec::new(),
         };
@@ -4008,6 +4051,11 @@ mod tests {
         assert!(stage.path().join("vendor").join("patched").join("README").is_file());
         assert!(stage.path().join("vendor-deps").join("dep-a").join("Cargo.toml").is_file());
         assert!(stage.path().join(".cargo").join("vendor-config.toml").is_file());
+        // Declared Cargo targets must keep their sources; planning rejects a
+        // target whose source the staged tree omits.
+        assert!(stage.path().join("examples").join("demo.rs").is_file());
+        assert!(stage.path().join("tests").join("smoke.rs").is_file());
+        assert!(stage.path().join("tools").join("tool.rs").is_file());
         assert!(!stage.path().join("target").exists());
         assert!(!stage.path().join("scratch.txt").exists());
         assert!(!stage.path().join("vendor").join(".pi").exists());

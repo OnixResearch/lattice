@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 #![feature(register_tool)]
 #![register_tool(tigerstyle)]
 #![no_std]
@@ -13,7 +14,7 @@ use serde::Serialize;
 
 pub const PORTABLE_CLIENT_PLAN_SCHEMA: &str = "mantle-portable-client-plan-v1";
 pub const PLATFORM_PROFILE_SCHEMA: &str = "mantle-platform-support-profile-v1";
-pub const ROOT_COMMAND_COUNT: usize = 44;
+pub const ROOT_COMMAND_COUNT: usize = 45;
 pub const PAYLOAD_KIND_COUNT_MAX: usize = 8;
 pub const STORE_PREFIX_BYTES_MAX: usize = 256;
 pub const PLATFORM_LABEL_BYTES_MAX: usize = 64;
@@ -29,6 +30,7 @@ pub const FRONTEND_PAYLOAD_KINDS: [&str; 4] = [
 pub enum PlatformFamily {
     Linux,
     Darwin,
+    Windows,
     Other,
 }
 
@@ -64,6 +66,13 @@ pub struct CommandProfile {
 const READ_ONLY: CommandEffects = CommandEffects {
     reads_files: true,
     writes_files: false,
+    uses_network: false,
+    starts_processes: false,
+    requires_trust_material: false,
+};
+const LOCAL_FILE_IO: CommandEffects = CommandEffects {
+    reads_files: true,
+    writes_files: true,
     uses_network: false,
     starts_processes: false,
     requires_trust_material: false,
@@ -142,6 +151,7 @@ pub const COMMAND_PROFILES: [CommandProfile; ROOT_COMMAND_COUNT] = [
     profile("shell", CommandRole::LinuxLocalExecutor, LOCAL_EXECUTION),
     profile("develop", CommandRole::LinuxLocalExecutor, LOCAL_EXECUTION),
     profile("run", CommandRole::LinuxLocalExecutor, LOCAL_EXECUTION),
+    profile("sbom", CommandRole::PortableClient, LOCAL_FILE_IO),
 ];
 
 const fn profile(root: &'static str, role: CommandRole, effects: CommandEffects) -> CommandProfile {
@@ -174,71 +184,86 @@ pub fn find_command_profile(root: &str) -> Option<CommandProfile> {
     COMMAND_PROFILES.iter().copied().find(|profile| profile.root == root)
 }
 
-#[allow(tigerstyle::assertion_density)] // pre-existing validation logic; dedicated assertions tracked for the hardening pass
 pub fn admit_command(
     client_platform: PlatformFamily,
     root: &str,
     facts: AdmissionFacts,
 ) -> Result<CommandAdmission, AdmissionBlocker> {
+    debug_assert!(!COMMAND_PROFILES.is_empty());
+    debug_assert!(!PORTABLE_CLIENT_PLAN_SCHEMA.is_empty());
     let Some(profile) = find_command_profile(root) else {
-        return Err(blocker("portable-command-unclassified", root, "command has no reviewed platform profile"));
+        return Err(blocker(BlockerSpec {
+            code: "portable-command-unclassified",
+            root,
+            detail: "command has no reviewed platform profile",
+        }));
     };
     if client_platform == PlatformFamily::Linux {
-        return Ok(admission(root, true, false, client_platform));
+        return Ok(admission(root, ExecutionRoute::Local, client_platform));
     }
     if client_platform == PlatformFamily::Other {
-        return Err(blocker(
-            "portable-client-platform-unsupported",
+        return Err(blocker(BlockerSpec {
+            code: "portable-client-platform-unsupported",
             root,
-            "the client platform is outside the reviewed Linux and Darwin matrix",
-        ));
+            detail: "the client platform is outside the reviewed Linux, Darwin, and Windows matrix",
+        }));
     }
     match profile.role {
-        CommandRole::PortableClient | CommandRole::Internal => Ok(admission(root, false, false, client_platform)),
+        CommandRole::PortableClient | CommandRole::Internal => {
+            Ok(admission(root, ExecutionRoute::ClientOnly, client_platform))
+        }
         CommandRole::PortableRemoteBuild if facts.remote_route_selected => {
-            Ok(admission(root, false, true, client_platform))
+            Ok(admission(root, ExecutionRoute::RemoteRequired, client_platform))
         }
-        CommandRole::PortableRemoteBuild => Err(blocker(
-            "portable-remote-route-required",
+        CommandRole::PortableRemoteBuild => Err(blocker(BlockerSpec {
+            code: "portable-remote-route-required",
             root,
-            "select an admitted remote builder; local execution is unavailable on this client platform",
-        )),
+            detail: "select an admitted remote builder; local execution is unavailable on this client platform",
+        })),
         CommandRole::RemoteMixed if facts.remote_operation_is_client => {
-            Ok(admission(root, false, false, client_platform))
+            Ok(admission(root, ExecutionRoute::ClientOnly, client_platform))
         }
-        CommandRole::RemoteMixed => Err(blocker(
-            "portable-worker-server-unsupported",
+        CommandRole::RemoteMixed => Err(blocker(BlockerSpec {
+            code: "portable-worker-server-unsupported",
             root,
-            "the selected remote operation requires a Linux worker or server",
-        )),
-        CommandRole::LinuxLocalExecutor => Err(blocker(
-            "portable-local-executor-unsupported",
+            detail: "the selected remote operation requires a Linux worker or server",
+        })),
+        CommandRole::LinuxLocalExecutor => Err(blocker(BlockerSpec {
+            code: "portable-local-executor-unsupported",
             root,
-            "the command requires the Linux local executor",
-        )),
-        CommandRole::LinuxWorkerServer => {
-            Err(blocker("portable-worker-server-unsupported", root, "the command requires a Linux worker or server"))
-        }
-        CommandRole::Bootstrap => Err(blocker(
-            "portable-bootstrap-unsupported",
+            detail: "the command requires the Linux local executor",
+        })),
+        CommandRole::LinuxWorkerServer => Err(blocker(BlockerSpec {
+            code: "portable-worker-server-unsupported",
             root,
-            "bootstrap execution is outside the portable client boundary",
-        )),
-        CommandRole::Proof => Err(blocker(
-            "portable-proof-unsupported",
+            detail: "the command requires a Linux worker or server",
+        })),
+        CommandRole::Bootstrap => Err(blocker(BlockerSpec {
+            code: "portable-bootstrap-unsupported",
             root,
-            "proof execution is outside the portable client boundary",
-        )),
+            detail: "bootstrap execution is outside the portable client boundary",
+        })),
+        CommandRole::Proof => Err(blocker(BlockerSpec {
+            code: "portable-proof-unsupported",
+            root,
+            detail: "proof execution is outside the portable client boundary",
+        })),
     }
 }
 
-#[allow(tigerstyle::ambiguous_params)] // parameter order fixed by wire format and call history
-fn admission(
-    root: &str,
-    local_executor_allowed: bool,
-    remote_route_required: bool,
-    client_platform: PlatformFamily,
-) -> CommandAdmission {
+#[derive(Clone, Copy)]
+enum ExecutionRoute {
+    Local,
+    ClientOnly,
+    RemoteRequired,
+}
+
+fn admission(root: &str, route: ExecutionRoute, client_platform: PlatformFamily) -> CommandAdmission {
+    let (local_executor_allowed, remote_route_required) = match route {
+        ExecutionRoute::Local => (true, false),
+        ExecutionRoute::ClientOnly => (false, false),
+        ExecutionRoute::RemoteRequired => (false, true),
+    };
     CommandAdmission {
         schema: PORTABLE_CLIENT_PLAN_SCHEMA,
         command_root: root.to_string(),
@@ -248,12 +273,17 @@ fn admission(
     }
 }
 
-#[allow(tigerstyle::ambiguous_params)] // parameter order fixed by wire format and call history
-fn blocker(code: &'static str, root: &str, detail: &'static str) -> AdmissionBlocker {
+struct BlockerSpec<'a> {
+    code: &'static str,
+    root: &'a str,
+    detail: &'static str,
+}
+
+fn blocker(spec: BlockerSpec<'_>) -> AdmissionBlocker {
     AdmissionBlocker {
-        code,
-        command_root: root.to_string(),
-        detail,
+        code: spec.code,
+        command_root: spec.root.to_string(),
+        detail: spec.detail,
     }
 }
 
@@ -278,46 +308,49 @@ pub struct PortableBuildPlan {
     pub materialize_output: bool,
 }
 
-#[allow(tigerstyle::assertion_density)] // pre-existing validation logic; dedicated assertions tracked for the hardening pass
 pub fn plan_portable_build(facts: PortableBuildFacts<'_>) -> Result<PortableBuildPlan, AdmissionBlocker> {
-    validate_label("client", facts.client_platform)?;
-    validate_label("target", facts.target_platform)?;
+    const {
+        assert!(STORE_PREFIX_BYTES_MAX > 0);
+        assert!(PAYLOAD_KIND_COUNT_MAX > 0);
+    }
+    validate_label(PlatformLabelKind::Client, facts.client_platform)?;
+    validate_label(PlatformLabelKind::Target, facts.target_platform)?;
     if !facts.store_prefix.starts_with('/') || facts.store_prefix.len() > STORE_PREFIX_BYTES_MAX {
-        return Err(blocker(
-            "portable-store-prefix-invalid",
-            "build",
-            "the logical store prefix must be absolute and within its size bound",
-        ));
+        return Err(blocker(BlockerSpec {
+            code: "portable-store-prefix-invalid",
+            root: "build",
+            detail: "the logical store prefix must be absolute and within its size bound",
+        }));
     }
     let Some(capability_id) = facts.remote_capability_id.filter(|value| !value.is_empty()) else {
-        return Err(blocker(
-            "portable-remote-capability-required",
-            "build",
-            "the remote route must bind one admitted capability identity",
-        ));
+        return Err(blocker(BlockerSpec {
+            code: "portable-remote-capability-required",
+            root: "build",
+            detail: "the remote route must bind one admitted capability identity",
+        }));
     };
     if facts.trusted_builder_key_count == 0 {
-        return Err(blocker(
-            "portable-builder-trust-required",
-            "build",
-            "at least one trusted remote builder key is required",
-        ));
+        return Err(blocker(BlockerSpec {
+            code: "portable-builder-trust-required",
+            root: "build",
+            detail: "at least one trusted remote builder key is required",
+        }));
     }
     if facts.payload_kinds.is_empty() || facts.payload_kinds.len() > PAYLOAD_KIND_COUNT_MAX {
-        return Err(blocker(
-            "portable-payload-count-invalid",
-            "build",
-            "frontend-neutral payload kinds must be nonempty and within the bounded count",
-        ));
+        return Err(blocker(BlockerSpec {
+            code: "portable-payload-count-invalid",
+            root: "build",
+            detail: "frontend-neutral payload kinds must be nonempty and within the bounded count",
+        }));
     }
     let mut payload_kinds = Vec::with_capacity(facts.payload_kinds.len());
     for kind in facts.payload_kinds {
         if !FRONTEND_PAYLOAD_KINDS.contains(kind) {
-            return Err(blocker(
-                "portable-raw-frontend-payload-rejected",
-                "build",
-                "only concrete frontend-neutral payload kinds can cross the remote boundary",
-            ));
+            return Err(blocker(BlockerSpec {
+                code: "portable-raw-frontend-payload-rejected",
+                root: "build",
+                detail: "only concrete frontend-neutral payload kinds can cross the remote boundary",
+            }));
         }
         payload_kinds.push((*kind).to_string());
     }
@@ -334,12 +367,21 @@ pub fn plan_portable_build(facts: PortableBuildFacts<'_>) -> Result<PortableBuil
     })
 }
 
-#[allow(tigerstyle::ambiguous_params)] // parameter order fixed by wire format and call history
-fn validate_label(field: &'static str, value: &str) -> Result<(), AdmissionBlocker> {
+#[derive(Clone, Copy)]
+enum PlatformLabelKind {
+    Client,
+    Target,
+}
+
+fn validate_label(kind: PlatformLabelKind, value: &str) -> Result<(), AdmissionBlocker> {
     if value.is_empty() || value.len() > PLATFORM_LABEL_BYTES_MAX {
-        return Err(blocker("portable-platform-label-invalid", "build", match field {
-            "client" => "the client platform label is invalid",
-            _ => "the target platform label is invalid",
+        return Err(blocker(BlockerSpec {
+            code: "portable-platform-label-invalid",
+            root: "build",
+            detail: match kind {
+                PlatformLabelKind::Client => "the client platform label is invalid",
+                PlatformLabelKind::Target => "the target platform label is invalid",
+            },
         }));
     }
     Ok(())
@@ -386,7 +428,7 @@ mod tests {
         assert_eq!(profile.role, CommandRole::LinuxWorkerServer);
         assert!(profile.effects.requires_trust_material);
 
-        for platform in [PlatformFamily::Darwin, PlatformFamily::Other] {
+        for platform in [PlatformFamily::Darwin, PlatformFamily::Windows, PlatformFamily::Other] {
             let blocker = admit_command(platform, "nix-gateway", AdmissionFacts {
                 remote_route_selected: true,
                 remote_operation_is_client: true,
@@ -489,5 +531,130 @@ mod tests {
         .expect("custom store prefix must be accepted");
         assert_eq!(plan.store_prefix, "/custom/store");
         assert!(plan.store_prefix.starts_with('/'));
+    }
+
+    #[test]
+    fn windows_remote_build_is_admitted_without_local_execution() {
+        let admission = admit_command(PlatformFamily::Windows, "build", AdmissionFacts {
+            remote_route_selected: true,
+            remote_operation_is_client: false,
+        })
+        .expect("Windows remote build must be admitted");
+        assert_eq!(admission.client_platform, PlatformFamily::Windows);
+        assert!(!admission.local_executor_allowed);
+        assert!(admission.remote_route_required);
+    }
+
+    #[test]
+    fn windows_local_build_and_linux_only_commands_are_gated_cleanly() {
+        let local_build = admit_command(PlatformFamily::Windows, "build", AdmissionFacts {
+            remote_route_selected: false,
+            remote_operation_is_client: false,
+        })
+        .expect_err("Windows local build must require a remote builder");
+        assert_eq!(local_build.code, "portable-remote-route-required");
+        assert_eq!(local_build.command_root, "build");
+        assert!(local_build.detail.contains("remote builder"));
+
+        for local_cmd in ["shell", "develop", "run", "test", "mantlepkgs", "rust-plan"] {
+            let blocker = admit_command(PlatformFamily::Windows, local_cmd, AdmissionFacts {
+                remote_route_selected: true,
+                remote_operation_is_client: true,
+            })
+            .expect_err("Linux local executor command must be gated on Windows");
+            assert_eq!(blocker.code, "portable-local-executor-unsupported");
+            assert_eq!(blocker.command_root, local_cmd);
+            assert!(blocker.detail.contains("Linux local executor"));
+        }
+
+        let worker_remote = admit_command(PlatformFamily::Windows, "remote", AdmissionFacts {
+            remote_route_selected: true,
+            remote_operation_is_client: false,
+        })
+        .expect_err("remote worker operation must be gated on Windows");
+        assert_eq!(worker_remote.code, "portable-worker-server-unsupported");
+
+        let bootstrap = admit_command(PlatformFamily::Windows, "bootstrap", AdmissionFacts {
+            remote_route_selected: true,
+            remote_operation_is_client: true,
+        })
+        .expect_err("bootstrap must be gated on Windows");
+        assert_eq!(bootstrap.code, "portable-bootstrap-unsupported");
+
+        let proof = admit_command(PlatformFamily::Windows, "release", AdmissionFacts {
+            remote_route_selected: true,
+            remote_operation_is_client: true,
+        })
+        .expect_err("proof command must be gated on Windows");
+        assert_eq!(proof.code, "portable-proof-unsupported");
+    }
+
+    #[test]
+    fn windows_portable_client_commands_and_remote_eval_plan_are_admitted() {
+        for client_cmd in ["eval", "doctor", "check", "show", "store", "attest", "graph"] {
+            let admission = admit_command(PlatformFamily::Windows, client_cmd, AdmissionFacts {
+                remote_route_selected: false,
+                remote_operation_is_client: false,
+            })
+            .expect("portable client command must be admitted on Windows");
+            assert_eq!(admission.client_platform, PlatformFamily::Windows);
+            assert!(!admission.local_executor_allowed);
+            assert!(!admission.remote_route_required);
+        }
+
+        let remote_client = admit_command(PlatformFamily::Windows, "remote", AdmissionFacts {
+            remote_route_selected: false,
+            remote_operation_is_client: true,
+        })
+        .expect("remote client subcommand must be admitted on Windows");
+        assert_eq!(remote_client.client_platform, PlatformFamily::Windows);
+        assert!(!remote_client.local_executor_allowed);
+
+        let plan = plan_portable_build(PortableBuildFacts {
+            client_platform: "x86_64-windows",
+            target_platform: "x86_64-linux",
+            store_prefix: "/mantle/store",
+            remote_capability_id: Some("builder-linux-v1"),
+            trusted_builder_key_count: TRUSTED_KEY_COUNT,
+            payload_kinds: &FRONTEND_PAYLOAD_KINDS,
+        })
+        .expect("Windows client targeting Linux remote builder must produce a valid plan");
+        assert_eq!(plan.client_platform, "x86_64-windows");
+        assert_eq!(plan.target_platform, "x86_64-linux");
+        assert_eq!(plan.store_prefix, "/mantle/store");
+    }
+
+    #[test]
+    fn sbom_is_admitted_on_linux_darwin_and_windows() {
+        let profile = find_command_profile("sbom").expect("sbom must be registered in COMMAND_PROFILES");
+        assert_eq!(profile.role, CommandRole::PortableClient);
+        assert!(profile.effects.reads_files);
+        assert!(profile.effects.writes_files);
+        assert!(!profile.effects.uses_network);
+        assert!(!profile.effects.starts_processes);
+
+        let facts = AdmissionFacts {
+            remote_route_selected: false,
+            remote_operation_is_client: false,
+        };
+        let linux = admit_command(PlatformFamily::Linux, "sbom", facts).expect("sbom must be admitted on Linux");
+        assert_eq!(linux.command_root, "sbom");
+        assert_eq!(linux.client_platform, PlatformFamily::Linux);
+        assert!(linux.local_executor_allowed);
+        assert!(!linux.remote_route_required);
+
+        for platform in [PlatformFamily::Darwin, PlatformFamily::Windows] {
+            let admitted = admit_command(platform, "sbom", facts)
+                .expect("sbom must be admitted as a portable client command on Darwin and Windows");
+            assert_eq!(admitted.command_root, "sbom");
+            assert_eq!(admitted.client_platform, platform);
+            assert!(!admitted.local_executor_allowed);
+            assert!(!admitted.remote_route_required);
+        }
+
+        let unsupported = admit_command(PlatformFamily::Other, "sbom", facts)
+            .expect_err("unreviewed platforms must still be rejected for sbom");
+        assert_eq!(unsupported.code, "portable-client-platform-unsupported");
+        assert_eq!(unsupported.command_root, "sbom");
     }
 }

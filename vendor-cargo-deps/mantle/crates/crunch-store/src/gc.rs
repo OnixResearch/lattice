@@ -1,14 +1,3 @@
-// HARDENING-BACKLOG 2026-09-09: pre-existing tigerstyle findings in this file are
-// recorded in .cairn/archive/1970-01-01-complete-store-capability-migration/evidence/
-// tigerstyle-remaining-2026-09-09.log and scheduled for the standalone store-shell
-// hardening pass. Scoped to the lint categories present at recording time.
-#![allow(
-    tigerstyle::assertion_density,
-    tigerstyle::function_length,
-    tigerstyle::numeric_units,
-    tigerstyle::unbounded_collection_growth
-)]
-
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::collections::HashMap;
@@ -907,10 +896,11 @@ async fn execute_casita_gc(
     };
     persist_casita_fence(ctx.state_dir, &fence)?;
     for index in 0..fence.entries.len() {
-        let (_, name, target) = fence_entry_identity(&fence.entries[index], ctx.store_dir)?;
+        let (path, name, target) = fence_entry_identity(&fence.entries[index], ctx.store_dir)?;
         match store.repository.remove_root_if_matches(&name, &target).await {
             Ok(Some(_)) => {
                 fence.entries[index].removed = true;
+                store.forget_gc_removed_root(path.as_ref(), &name)?;
                 #[cfg(test)]
                 if index == 0 && ctx.state_dir.join(".casita-test-interrupt-after-root-removal").exists() {
                     return Err(Error::Gc("casita-test-interrupted-after-root-removal".to_string()));
@@ -1090,7 +1080,11 @@ pub(crate) async fn recover_casita_gc(
         .try_collect()
         .await
         .map_err(|error| Error::Gc(format!("Casita GC reclaim-incomplete: {error}")))?;
-    finish_casita_fence(state_dir)
+    finish_casita_fence(state_dir)?;
+    for (path, name, _, _) in root_observations.iter().filter(|(_, _, _, was_removed)| *was_removed) {
+        store.forget_gc_removed_root(path.as_ref(), name)?;
+    }
+    Ok(())
 }
 
 fn record_gc_operation(report: &mut GcReport, kind: GcOperationKind, result: Result<(), Error>) -> bool {
@@ -2040,7 +2034,11 @@ async fn rewrite_pathinfo_db(state_dir: &Path, live_pathinfos: &[PathInfo]) -> R
     use snix_store::pathinfoservice::RedbPathInfoServiceConfig;
 
     assert!(state_dir.is_dir(), "rewrite_pathinfo_db: state_dir must exist");
-    assert!(live_pathinfos.iter().all(|pi| !pi.signatures.is_empty()), "all retained PathInfos must be signed");
+    // Retained PathInfo may be unsigned when the operator admitted it through
+    // an explicit `--trust-unsigned` import. GC preserves the stored trust
+    // status verbatim: it must not sign remote content, drop a live path, or
+    // require every stored record to satisfy the build-output signing
+    // invariant. See `StoreHandle::persist_and_export_signed_output`.
 
     let final_path = state_dir.join("pathinfo.redb");
     let tmp_path = state_dir.join("pathinfo.redb.gc-tmp");
@@ -2116,7 +2114,6 @@ fn symlink_exists(path: &Path) -> Result<bool, Error> {
     }
 }
 
-#[allow(tigerstyle::sentinel_fallback)]
 pub(crate) fn saturating_u32(len: usize) -> u32 {
     // Intentional saturation: signature/scan counts above u32::MAX are clamped.
     u32::try_from(len).unwrap_or(u32::MAX)
@@ -2378,6 +2375,39 @@ mod tests {
         let listed = crate::store_list(reopened.pathinfo_service().as_ref()).await.unwrap();
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0].0, keep_path.to_string());
+    }
+
+    #[tokio::test]
+    async fn unsigned_retained_pathinfo_survives_real_gc() {
+        let state_dir = tempfile::tempdir().unwrap();
+        let output_dir = tempfile::tempdir().unwrap();
+        let mut store = open_store(state_dir.path(), output_dir.path()).await;
+        let retained_path = store_path("unsigned-retained", 21);
+        let dropped_path = store_path("unsigned-dropped", 22);
+        let retained_node = write_blob(&store, b"unsigned-retained").await;
+        let dropped_node = write_blob(&store, b"unsigned-dropped").await;
+
+        let mut retained_info = signed_pathinfo(retained_path.clone(), retained_node, vec![]);
+        retained_info.signatures.clear();
+        store.pathinfo_service().put(retained_info.clone()).await.unwrap();
+        let mut dropped_info = signed_pathinfo(dropped_path.clone(), dropped_node, vec![]);
+        dropped_info.signatures.clear();
+        store.pathinfo_service().put(dropped_info).await.unwrap();
+        store.register_retained_root(&retained_path, GcRootSource::Build).await.unwrap();
+
+        let plan = store.garbage_collect(None).await.unwrap();
+        assert_eq!(plan.candidate_paths, vec![dropped_path.to_absolute_path()]);
+        assert!(plan.retention_explanations.iter().any(|item| item.path == retained_path.to_absolute_path()));
+
+        let report = store.garbage_collect(Some(&plan.plan_id)).await.unwrap();
+        assert!(report.execution_complete);
+
+        let reopened = reopen_store(state_dir.path(), output_dir.path()).await;
+        let listed = crate::store_list(reopened.pathinfo_service().as_ref()).await.unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].0, retained_path.to_string());
+        let stored = reopened.pathinfo_service().get(*retained_path.digest()).await.unwrap().unwrap();
+        assert!(stored.signatures.is_empty(), "GC must not sign or otherwise change an unsigned retained PathInfo");
     }
 
     #[test]
@@ -4554,5 +4584,330 @@ mod tests {
         let snapshot = repository.metadata().snapshot().await.unwrap();
         assert_eq!(snapshot.root(&first_name).await.unwrap(), None);
         assert_eq!(snapshot.root(&later_name).await.unwrap(), Some(replacement_target));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn casita_generated_fence_interruption_recovery_histories() {
+        use crate::ActionResultStore;
+        const CHILD_STATE: &str = "MANTLE_CASITA_HIST_CHILD_STATE";
+        const CHILD_EXPORTS: &str = "MANTLE_CASITA_HIST_CHILD_EXPORTS";
+        const CHILD_PATH: &str = "MANTLE_CASITA_HIST_CHILD_PATH";
+        if let Some(state) = std::env::var_os(CHILD_STATE) {
+            let state = PathBuf::from(state);
+            let exports = PathBuf::from(std::env::var_os(CHILD_EXPORTS).unwrap());
+            let logical = std::env::var(CHILD_PATH).unwrap();
+            let path = StorePath::from_absolute_path_with_prefix(logical.as_bytes(), "/nix/store").unwrap();
+            let store = StoreHandle::open(StoreConfig::new(
+                crate::StoreBackend::Casita,
+                state.clone(),
+                exports,
+                "/nix/store".to_string(),
+            ))
+            .await
+            .unwrap();
+            assert!(casita_gc_fence_pending(&state).unwrap());
+            let err = store.pathinfo_service().get(*path.digest()).await.unwrap_err().to_string();
+            assert!(err.contains("gc-recovery-required"), "{err}");
+            let reg_err = store.register_retained_root(&path, GcRootSource::Build).await.unwrap_err().to_string();
+            assert!(reg_err.contains("gc-recovery-required"), "{reg_err}");
+            println!("casita-history-fenced-child-blocked");
+            return;
+        }
+
+        let state = tempfile::tempdir().unwrap();
+        let exports = tempfile::tempdir().unwrap();
+        let signing = casita_gc_trusted_signer(state.path());
+        let guard = crate::StoreMutationGuard::acquire_wait(state.path()).unwrap();
+        let config = || {
+            StoreConfig::new(
+                crate::StoreBackend::Casita,
+                state.path().to_path_buf(),
+                exports.path().to_path_buf(),
+                "/nix/store".to_string(),
+            )
+        };
+        let mut store = StoreHandle::open(config()).await.unwrap();
+
+        let survivor = casita_gc_signed_symlink_output(&store, "hist-survivor", "survive-bytes", &signing).await;
+        let dead_a = casita_gc_signed_symlink_output(&store, "hist-dead-a", "dead-a-bytes", &signing).await;
+        let dead_b = casita_gc_signed_symlink_output(&store, "hist-dead-b", "dead-b-bytes", &signing).await;
+        for info in [&survivor, &dead_a, &dead_b] {
+            store.pathinfo_service().put(info.clone()).await.unwrap();
+        }
+        store.register_retained_root(&survivor.store_path, GcRootSource::Pin).await.unwrap();
+
+        let action_store = crate::LocalActionResultStore::new(state.path());
+        let survivor_rec = casita_gc_action_result("hist-survivor-act", &survivor.store_path);
+        let dead_rec = casita_gc_action_result("hist-dead-act", &dead_a.store_path);
+        action_store.publish(&survivor_rec).await.unwrap();
+        action_store.publish(&dead_rec).await.unwrap();
+
+        let surv_drv = store_path("hist-surv.drv", 71).to_absolute_path();
+        let dead_drv = store_path("hist-dead.drv", 72).to_absolute_path();
+        store.ca_mappings.insert(&surv_drv, "out", &survivor.store_path.to_absolute_path());
+        store.ca_mappings.insert(&dead_drv, "out", &dead_a.store_path.to_absolute_path());
+        store.ca_mappings.save_checked(state.path()).unwrap();
+
+        let plan = store.garbage_collect_under_guard(&guard, None).await.unwrap();
+        assert_eq!(plan.candidate_paths.len(), 2);
+
+        // Arm test interruption after the first root removal.
+        let interrupt_marker = state.path().join(".casita-test-interrupt-after-root-removal");
+        std::fs::write(&interrupt_marker, b"interrupt").unwrap();
+        let interrupted_err =
+            store.garbage_collect_under_guard(&guard, Some(&plan.plan_id)).await.unwrap_err().to_string();
+        assert!(interrupted_err.contains("casita-test-interrupted-after-root-removal"), "{interrupted_err}");
+        assert!(casita_gc_fence_pending(state.path()).unwrap());
+        drop(store);
+
+        // Fresh child process must fail closed on reads and root mutations while fence is pending.
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .arg("gc::tests::casita_generated_fence_interruption_recovery_histories")
+            .arg("--exact")
+            .arg("--nocapture")
+            .env(CHILD_STATE, state.path())
+            .env(CHILD_EXPORTS, exports.path())
+            .env(CHILD_PATH, survivor.store_path.to_absolute_path())
+            .output()
+            .unwrap();
+        assert!(
+            child.status.success()
+                && String::from_utf8_lossy(&child.stdout).contains("casita-history-fenced-child-blocked"),
+            "child status={} stdout={} stderr={}",
+            child.status,
+            String::from_utf8_lossy(&child.stdout),
+            String::from_utf8_lossy(&child.stderr),
+        );
+
+        // Remove interrupt marker, recover under guard, and verify recovery
+        // cleans the interrupted root removal while leaving unremoved candidate[1]
+        // intact until a fresh GC plan runs.
+        std::fs::remove_file(&interrupt_marker).unwrap();
+        let mut reopened = StoreHandle::open(config()).await.unwrap();
+        reopened.recover_casita_gc_under_guard(&guard).await.unwrap();
+        assert!(!casita_gc_fence_pending(state.path()).unwrap());
+
+        let first_removed_path =
+            StorePath::<String>::from_absolute_path_with_prefix(plan.candidate_paths[0].as_bytes(), "/nix/store")
+                .unwrap();
+        let second_unremoved_path =
+            StorePath::<String>::from_absolute_path_with_prefix(plan.candidate_paths[1].as_bytes(), "/nix/store")
+                .unwrap();
+        assert_eq!(reopened.pathinfo_service().get(*first_removed_path.digest()).await.unwrap(), None);
+        assert!(reopened.pathinfo_service().get(*second_unremoved_path.digest()).await.unwrap().is_some());
+
+        // Now plan and execute a fresh GC to reclaim the remaining unrooted candidate.
+        let followup_plan = reopened.garbage_collect_under_guard(&guard, None).await.unwrap();
+        assert_eq!(followup_plan.candidate_paths, vec![plan.candidate_paths[1].clone()]);
+        reopened.garbage_collect_under_guard(&guard, Some(&followup_plan.plan_id)).await.unwrap();
+        drop(reopened);
+
+        let verified_store = StoreHandle::open(config()).await.unwrap();
+        assert_eq!(
+            verified_store.pathinfo_service().get(*survivor.store_path.digest()).await.unwrap(),
+            Some(survivor.clone())
+        );
+        assert_eq!(verified_store.pathinfo_service().get(*dead_a.store_path.digest()).await.unwrap(), None);
+        assert_eq!(verified_store.pathinfo_service().get(*dead_b.store_path.digest()).await.unwrap(), None);
+        assert_eq!(action_store.lookup(&survivor_rec.record.action_ref).await.unwrap().records, vec![survivor_rec]);
+        assert!(action_store.lookup(&dead_rec.record.action_ref).await.unwrap().records.is_empty());
+        assert_eq!(
+            verified_store.ca_mappings.get(&surv_drv, "out"),
+            Some(survivor.store_path.to_absolute_path().as_str())
+        );
+        assert_eq!(verified_store.ca_mappings.get(&dead_drv, "out"), None);
+    }
+
+    #[tokio::test]
+    async fn casita_single_handle_reimport_and_reput_succeed_after_gc_while_stale_handle_still_conflicts() {
+        let stage = tempfile::tempdir().unwrap();
+        let stage_state = stage.path().join("state");
+        let stage_exports = stage.path().join("exports");
+        let cache_dir = stage.path().join("cache");
+        let stage_store = open_store(&stage_state, &stage_exports).await;
+
+        let state = tempfile::tempdir().unwrap();
+        let exports = tempfile::tempdir().unwrap();
+        let signing = casita_gc_trusted_signer(state.path());
+        let verifying = nix_compat::narinfo::VerifyingKey::new(
+            "casita-gc-output-fixture".to_string(),
+            ed25519_dalek::SigningKey::from_bytes(&[23_u8; 32]).verifying_key(),
+        );
+        let guard = crate::StoreMutationGuard::acquire_wait(state.path()).unwrap();
+        let config = || {
+            StoreConfig::new(
+                crate::StoreBackend::Casita,
+                state.path().to_path_buf(),
+                exports.path().to_path_buf(),
+                "/nix/store".to_string(),
+            )
+        };
+        let mut primary = StoreHandle::open(config()).await.unwrap();
+        let stale = StoreHandle::open(config()).await.unwrap();
+
+        let reimportable =
+            casita_gc_signed_symlink_output(&stage_store, "reimportable", "reimport-bytes", &signing).await;
+        stage_store.pathinfo_service().put(reimportable.clone()).await.unwrap();
+        crate::export_paths_to_cache_dir(
+            &stage_store,
+            std::slice::from_ref(&reimportable),
+            &cache_dir,
+            &crate::PushOptions { trust_unsigned: false },
+        )
+        .await
+        .unwrap();
+
+        let pull_opts = crate::PullOptions {
+            trust_unsigned: false,
+            trusted_public_keys: vec![verifying],
+        };
+        let imported = crate::import_paths_from_cache_dir(&primary, &cache_dir, None, &pull_opts).await.unwrap();
+        assert_eq!(imported.imported_count, 1);
+
+        let stale_only = casita_gc_signed_symlink_output(&primary, "stale-only", "stale-only-bytes", &signing).await;
+        primary.pathinfo_service().put(stale_only.clone()).await.unwrap();
+        assert_eq!(
+            stale.pathinfo_service().get(*reimportable.store_path.digest()).await.unwrap(),
+            Some(reimportable.clone())
+        );
+        assert_eq!(
+            stale.pathinfo_service().get(*stale_only.store_path.digest()).await.unwrap(),
+            Some(stale_only.clone())
+        );
+
+        let plan = primary.garbage_collect_under_guard(&guard, None).await.unwrap();
+        assert_eq!(plan.candidate_paths.len(), 2);
+        let report = primary.garbage_collect_under_guard(&guard, Some(&plan.plan_id)).await.unwrap();
+        assert!(report.execution_complete);
+        assert_eq!(primary.pathinfo_service().get(*reimportable.store_path.digest()).await.unwrap(), None);
+
+        let reimported = crate::import_paths_from_cache_dir(&primary, &cache_dir, None, &pull_opts).await.unwrap();
+        assert_eq!(reimported.imported_count, 1);
+        assert_eq!(
+            primary.pathinfo_service().get(*reimportable.store_path.digest()).await.unwrap(),
+            Some(reimportable.clone())
+        );
+
+        primary.pathinfo_service().put(stale_only.clone()).await.unwrap();
+        let plan2 = primary.garbage_collect_under_guard(&guard, None).await.unwrap();
+        let report2 = primary.garbage_collect_under_guard(&guard, Some(&plan2.plan_id)).await.unwrap();
+        assert!(report2.execution_complete);
+        primary.pathinfo_service().put(reimportable.clone()).await.unwrap();
+        assert_eq!(
+            primary.pathinfo_service().get(*reimportable.store_path.digest()).await.unwrap(),
+            Some(reimportable)
+        );
+
+        let stale_err = stale.pathinfo_service().put(stale_only).await.unwrap_err().to_string();
+        assert!(stale_err.contains("casita-root-conflict"), "{stale_err}");
+    }
+
+    #[tokio::test]
+    async fn casita_external_deletion_still_conflicts_after_unrelated_gc_and_recovery() {
+        use casita::experimental::MetadataStore;
+        let state = tempfile::tempdir().unwrap();
+        let exports = tempfile::tempdir().unwrap();
+        let signing = casita_gc_trusted_signer(state.path());
+        let guard = crate::StoreMutationGuard::acquire_wait(state.path()).unwrap();
+        let mut primary = StoreHandle::open(StoreConfig::new(
+            crate::StoreBackend::Casita,
+            state.path().to_path_buf(),
+            exports.path().to_path_buf(),
+            "/nix/store".to_string(),
+        ))
+        .await
+        .unwrap();
+
+        let external_removed = casita_gc_signed_symlink_output(&primary, "ext-removed", "ext-bytes", &signing).await;
+        let unrelated = casita_gc_signed_symlink_output(&primary, "unrelated-dead", "unrelated-bytes", &signing).await;
+        primary.pathinfo_service().put(external_removed.clone()).await.unwrap();
+        primary.pathinfo_service().put(unrelated.clone()).await.unwrap();
+
+        let outsider = crate::casita::LocalRepository::local(state.path().join("casita")).await.unwrap();
+        let ext_name = CasitaStore::root_name(&external_removed.store_path).unwrap();
+        let snapshot = outsider.metadata().snapshot().await.unwrap();
+        let ext_target = snapshot.root(&ext_name).await.unwrap().unwrap();
+        assert!(outsider.remove_root_if_matches(&ext_name, &ext_target).await.unwrap().is_some());
+
+        primary.recover_casita_gc_under_guard(&guard).await.unwrap();
+        let plan = primary.garbage_collect_under_guard(&guard, None).await.unwrap();
+        assert_eq!(plan.candidate_paths, vec![unrelated.store_path.to_absolute_path()]);
+        let report = primary.garbage_collect_under_guard(&guard, Some(&plan.plan_id)).await.unwrap();
+        assert!(report.execution_complete);
+
+        let conflict = primary.pathinfo_service().put(external_removed).await.unwrap_err().to_string();
+        assert!(conflict.contains("casita-root-conflict"), "{conflict}");
+    }
+
+    #[tokio::test]
+    async fn casita_single_handle_castore_root_readmit_succeeds_after_gc_while_stale_handle_conflicts() {
+        let state = tempfile::tempdir().unwrap();
+        let exports = tempfile::tempdir().unwrap();
+        let guard = crate::StoreMutationGuard::acquire_wait(state.path()).unwrap();
+        let config = || {
+            StoreConfig::new(
+                crate::StoreBackend::Casita,
+                state.path().to_path_buf(),
+                exports.path().to_path_buf(),
+                "/nix/store".to_string(),
+            )
+        };
+        let mut primary = StoreHandle::open(config()).await.unwrap();
+        let stale = StoreHandle::open(config()).await.unwrap();
+
+        let dead_a = Node::Symlink {
+            target: SymlinkTarget::try_from("castore-dead-a").unwrap(),
+        };
+        let dead_b = Node::Symlink {
+            target: SymlinkTarget::try_from("castore-dead-b").unwrap(),
+        };
+        primary.admit_castore_payload_root(&dead_a).await.unwrap();
+        primary.admit_castore_payload_root(&dead_b).await.unwrap();
+        stale.rehydrate_castore_payload_root(&dead_b).await.unwrap();
+
+        let plan = primary.garbage_collect_with_castore_roots_under_guard(&guard, None, &[]).await.unwrap();
+        assert_eq!(plan.candidate_paths.len(), 2);
+        let report = primary
+            .garbage_collect_with_castore_roots_under_guard(&guard, Some(&plan.plan_id), &[])
+            .await
+            .unwrap();
+        assert!(report.execution_complete);
+
+        primary.admit_castore_payload_root(&dead_a).await.unwrap();
+        let stale_err = stale.admit_castore_payload_root(&dead_b).await.unwrap_err().to_string();
+        assert!(stale_err.contains("casita-root-conflict"), "{stale_err}");
+    }
+
+    #[tokio::test]
+    async fn casita_same_handle_interrupted_gc_recovery_allows_reput() {
+        let state = tempfile::tempdir().unwrap();
+        let exports = tempfile::tempdir().unwrap();
+        let signing = casita_gc_trusted_signer(state.path());
+        let guard = crate::StoreMutationGuard::acquire_wait(state.path()).unwrap();
+        let mut primary = StoreHandle::open(StoreConfig::new(
+            crate::StoreBackend::Casita,
+            state.path().to_path_buf(),
+            exports.path().to_path_buf(),
+            "/nix/store".to_string(),
+        ))
+        .await
+        .unwrap();
+
+        let dead = casita_gc_signed_symlink_output(&primary, "interrupted-dead", "dead-bytes", &signing).await;
+        primary.pathinfo_service().put(dead.clone()).await.unwrap();
+        let plan = primary.garbage_collect_under_guard(&guard, None).await.unwrap();
+        assert_eq!(plan.candidate_paths, vec![dead.store_path.to_absolute_path()]);
+
+        let marker = state.path().join(".casita-test-interrupt-after-root-removal");
+        std::fs::write(&marker, b"interrupt").unwrap();
+        let err = primary.garbage_collect_under_guard(&guard, Some(&plan.plan_id)).await.unwrap_err().to_string();
+        assert!(err.contains("casita-test-interrupted-after-root-removal"), "{err}");
+        std::fs::remove_file(&marker).unwrap();
+
+        primary.recover_casita_gc_under_guard(&guard).await.unwrap();
+        assert!(!casita_gc_fence_pending(state.path()).unwrap());
+        primary.pathinfo_service().put(dead.clone()).await.unwrap();
+        assert_eq!(primary.pathinfo_service().get(*dead.store_path.digest()).await.unwrap(), Some(dead));
     }
 }

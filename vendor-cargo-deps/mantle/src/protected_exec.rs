@@ -1,8 +1,3 @@
-// HARDENING-BACKLOG 2026-09-09: pre-existing tigerstyle findings in this file are
-// recorded in the store-capability-migration change evidence and scheduled for the
-// standalone hardening pass. Scoped to the lint categories present at recording time.
-#![allow(tigerstyle::assertion_density, tigerstyle::sentinel_fallback)]
-
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::ffi::OsStr;
@@ -447,7 +442,7 @@ impl ProtectedExecPolicy {
 
     fn executable_entry_count(&self) -> usize {
         let count = self.executables_by_path.values().map(BTreeMap::len).sum::<usize>();
-        assert!(count <= usize::try_from(MAX_SEED_EXECUTABLES).unwrap_or(usize::MAX));
+        assert!(u32::try_from(count).is_ok_and(|value| value <= MAX_SEED_EXECUTABLES));
         assert!(count >= self.executables_by_path.len());
         count
     }
@@ -817,8 +812,12 @@ fn validate_extraction_rules(entry_id: &str, rules: &[String]) -> Result<(), Pro
 
 fn parse_extraction_rule(input: ExtractionRuleInput<'_>) -> Result<(&str, &str), ProtectedExecError> {
     let mut parts = input.rule.split(EXTRACTION_RULE_SEPARATOR);
-    let key = parts.next().unwrap_or_default();
-    let value = parts.next().unwrap_or_default();
+    let Some(key) = parts.next() else {
+        return invalid_extraction_rule(input, "empty key".to_string());
+    };
+    let Some(value) = parts.next() else {
+        return invalid_extraction_rule(input, "empty value".to_string());
+    };
     if parts.next().is_some() {
         return invalid_extraction_rule(input, "multiple separators".to_string());
     }
@@ -1152,6 +1151,47 @@ pub struct ProtectedSeccompAuditEvent {
     pub policy_decision: String,
 }
 
+/// Schema for a protected-exec audit receipt.
+pub const PROTECTED_EXEC_AUDIT_SCHEMA: &str = "mantle-protected-exec-audit-v2";
+
+/// Non-claims carried by every protected-exec audit receipt.
+pub const PROTECTED_EXEC_AUDIT_NON_CLAIMS: &[&str] =
+    &["seccomp-continue-audit-observes-inspected-paths-not-executed-bytes"];
+
+/// Audit receipt wrapper that binds the continue-based observation limit.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProtectedExecAuditReceipt {
+    pub schema_version: String,
+    pub non_claims: Vec<String>,
+    pub events: Vec<ProtectedSeccompAuditEvent>,
+}
+
+impl ProtectedExecAuditReceipt {
+    pub fn new(events: Vec<ProtectedSeccompAuditEvent>) -> Self {
+        assert!(!PROTECTED_EXEC_AUDIT_SCHEMA.is_empty(), "audit schema must be named");
+        Self {
+            schema_version: PROTECTED_EXEC_AUDIT_SCHEMA.to_string(),
+            non_claims: PROTECTED_EXEC_AUDIT_NON_CLAIMS.iter().map(|claim| (*claim).to_string()).collect(),
+            events,
+        }
+    }
+
+    pub fn validate_non_claims(&self) -> Result<(), String> {
+        if self.schema_version != PROTECTED_EXEC_AUDIT_SCHEMA {
+            return Err(format!(
+                "protected-exec audit schema mismatch: expected {PROTECTED_EXEC_AUDIT_SCHEMA}, got {}",
+                self.schema_version
+            ));
+        }
+        let expected: Vec<String> = PROTECTED_EXEC_AUDIT_NON_CLAIMS.iter().map(|claim| (*claim).to_string()).collect();
+        if self.non_claims != expected {
+            return Err("protected-exec audit receipt lacks the required check-to-use non-claim".to_string());
+        }
+        Ok(())
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ProtectedLaunchAuditEvent {
     pub executable_path: PathBuf,
@@ -1208,7 +1248,12 @@ pub fn plan_protected_launch(
         path: executable_path.to_path_buf(),
         digest_hex: digest_hex.clone(),
     })?;
-    let entry_id = decision.entry_id.unwrap_or_default();
+    let Some(entry_id) = decision.entry_id else {
+        return Err(Stage0InventoryGenerationError::Policy(ProtectedExecError::EmptyField {
+            entry_id: executable_path.display().to_string(),
+            field: "entry_id",
+        }));
+    };
     assert!(!entry_id.is_empty(), "allowed protected launch must name inventory entry");
     Ok(ProtectedLaunchPlan {
         executable_path: executable_path.to_path_buf(),
@@ -1721,10 +1766,15 @@ fn is_executable_metadata(_metadata: &fs::Metadata) -> bool {
     false
 }
 
+/// Hash one file selected by path using the bounded open-file reader.
+pub fn blake3_file_hex(path: &Path) -> Result<String, Stage0InventoryGenerationError> {
+    let file = fs::File::open(path).map_err(|err| io_error(path, err))?;
+    blake3_open_file_hex(path, file)
+}
+
 /// Hash the bytes observed through one open file, rejecting a size change during
 /// the read. The digest is not signature, provenance, or stable-path authority.
-pub fn blake3_file_hex(path: &Path) -> Result<String, Stage0InventoryGenerationError> {
-    let mut file = fs::File::open(path).map_err(|err| io_error(path, err))?;
+pub(crate) fn blake3_open_file_hex(path: &Path, mut file: fs::File) -> Result<String, Stage0InventoryGenerationError> {
     let expected_bytes = file.metadata().map_err(|err| io_error(path, err))?.len();
     let mut hasher = blake3::Hasher::new();
     let mut buffer = [0_u8; HASH_BUFFER_BYTES];
@@ -1765,7 +1815,10 @@ fn changed_file_error(path: &Path, message: &'static str) -> Stage0InventoryGene
 }
 
 fn seed_id_for_path(prefix: &str, root: &Path, path: &Path) -> String {
-    let relative = path.strip_prefix(root).unwrap_or(path);
+    let relative = match path.strip_prefix(root) {
+        Ok(stripped) => stripped,
+        Err(_) => path,
+    };
     let normalized = normalized_path_id(relative);
     let safe = normalized
         .chars()
@@ -2876,5 +2929,28 @@ mod tests {
         };
         let err = policy.decide_exec(&unpromoted_request).unwrap_err();
         assert!(matches!(err, ProtectedExecError::UndeclaredExecutable { .. }));
+    }
+
+    #[test]
+    fn protected_exec_audit_receipt_requires_check_to_use_non_claim() {
+        let receipt = ProtectedExecAuditReceipt::new(Vec::new());
+        receipt.validate_non_claims().expect("canonical receipt is valid");
+
+        let mut missing = serde_json::to_value(&receipt).unwrap();
+        missing.as_object_mut().unwrap().remove("non_claims");
+        let missing_result = serde_json::from_value::<ProtectedExecAuditReceipt>(missing);
+        assert!(
+            missing_result.is_err()
+                || missing_result.as_ref().is_ok_and(|receipt| receipt.validate_non_claims().is_err()),
+            "missing non-claims must be rejected"
+        );
+
+        let mut wrong = receipt.clone();
+        wrong.non_claims = vec!["something-else".to_string()];
+        assert!(wrong.validate_non_claims().is_err(), "wrong non-claims must be rejected");
+
+        let mut wrong_schema = receipt;
+        wrong_schema.schema_version = "legacy-array".to_string();
+        assert!(wrong_schema.validate_non_claims().is_err(), "legacy schema must be rejected");
     }
 }

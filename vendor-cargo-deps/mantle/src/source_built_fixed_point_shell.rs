@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 #[cfg(test)]
 use std::ffi::OsString;
 use std::fs;
@@ -10,7 +11,6 @@ use std::path::PathBuf;
 use std::process::Command;
 use std::process::Output;
 use std::time::Duration;
-use std::time::Instant;
 
 use serde::Deserialize;
 use serde::Serialize;
@@ -18,10 +18,18 @@ use serde::Serialize;
 use crate::cargo_free_self_build::CargoFreeSelfBuildOptions;
 use crate::errors::RunError;
 use crate::full_source_rust_binding_shell::FullSourceRustHostToolMaterializationRequest;
+use crate::host_environment::MonotonicInstant as Instant;
 use crate::native_toolchain_closure::NativeToolchainClosureOptions;
 use crate::source_built_fixed_point::ProofHermeticityMode;
 use crate::source_built_fixed_point::ProofStageKind;
 use crate::source_built_fixed_point::SOURCE_BUILT_FIXED_POINT_OPEN_FILE_DESCRIPTORS_MAX;
+use crate::source_built_fixed_point::STAGEX_PROVIDER_LOGICAL_PATH;
+use crate::source_built_fixed_point::STAGEX_PROVIDER_STORE_BASENAME;
+use crate::source_built_fixed_point::STAGEX_TRANSITION_HANDOFF_DIRECTORIES;
+use crate::source_built_fixed_point::STAGEX_TRANSITION_HANDOFF_DIRECTORY_COUNT;
+use crate::source_built_fixed_point::STAGEX_TRANSITION_HANDOFF_REQUIRED_FILES;
+use crate::source_built_fixed_point::STAGEX_TRANSITION_LOGICAL_PATH;
+use crate::source_built_fixed_point::STAGEX_TRANSITION_STORE_BASENAME;
 use crate::source_built_fixed_point::SourceAuthorityInput;
 use crate::source_built_fixed_point::SourceAuthorityRole;
 use crate::source_built_fixed_point::SourceBuiltFixedPointPlan;
@@ -54,6 +62,7 @@ use crate::source_built_fixed_point_resume::ResumePlan;
 use crate::source_built_fixed_point_resume::plan_stage_resume;
 use crate::source_built_fixed_point_resume_bundle::BLAKE3_DIGEST_HEX_LEN;
 use crate::source_built_fixed_point_resume_bundle::RESUME_BUNDLES_SUBDIR;
+use crate::source_built_fixed_point_resume_bundle::StageBundlePublishInput;
 use crate::source_built_fixed_point_resume_bundle::publish_stage_bundle;
 use crate::source_built_fixed_point_resume_bundle::read_stage_bundles;
 use crate::source_built_fixed_point_resume_bundle::restore_stage_bundle;
@@ -65,7 +74,6 @@ use crate::source_built_fixed_point_trust_report::FINAL_RECEIPT_FILE;
 use crate::source_bundle::SourceBuiltFixedPointProfileRecords;
 use crate::source_bundle::SourceRecord;
 use crate::source_bundle::assemble_source_bundle;
-use crate::source_bundle::materialize_source_record_payload;
 use crate::source_bundle::source_built_fixed_point_profile_records;
 use crate::stagex_provider::StagexProviderRequest;
 use crate::stagex_transition::StagexTransitionRequest;
@@ -96,35 +104,6 @@ pub(crate) const STAGEX_TRANSITION_AUDIT_FILE: &str = "protected-exec-audit.json
 const STAGEX_TRANSITION_HANDOFF_REPORT_FILE: &str = "stagex-transition-handoff.json";
 const STAGEX_TRANSITION_HANDOFF_REPORT_FORMAT: &str = "mantle-stagex-transition-handoff-v1";
 const STAGEX_TRANSITION_HANDOFF_NON_CLAIM: &str = "this projection exposes only declared StageX runtime outputs; the preserved execution tree owns transition evidence";
-const STAGEX_TRANSITION_HANDOFF_DIRECTORY_COUNT: usize = 8;
-const STAGEX_TRANSITION_HANDOFF_DIRECTORIES: [&str; STAGEX_TRANSITION_HANDOFF_DIRECTORY_COUNT] = [
-    "bash-full-stage/runtime/output",
-    "coreutils-stage/runtime/output",
-    "diffutils-stage/runtime/output",
-    "gawk-stage/runtime/output",
-    "grep-stage/runtime/output",
-    "m4-stage/runtime/output",
-    "make-stage/runtime/output",
-    "sed-stage/runtime/output",
-];
-const STAGEX_TRANSITION_HANDOFF_REQUIRED_FILE_COUNT: usize = 9;
-const STAGEX_TRANSITION_HANDOFF_REQUIRED_FILES: [&str; STAGEX_TRANSITION_HANDOFF_REQUIRED_FILE_COUNT] = [
-    "bash-full-stage/runtime/output/bin/bash-full",
-    "coreutils-stage/runtime/output/bin/cp",
-    "diffutils-stage/runtime/output/bin/cmp",
-    "diffutils-stage/runtime/output/bin/diff",
-    "gawk-stage/runtime/output/bin/gawk",
-    "grep-stage/runtime/output/bin/grep",
-    "m4-stage/runtime/output/bin/m4",
-    "make-stage/runtime/output/bin/make",
-    "sed-stage/runtime/output/bin/sed",
-];
-pub(crate) const STAGEX_TRANSITION_STORE_BASENAME: &str = "ki5gkg5d6si77dl5k4mav4s6x9s8l25r-mantle-stagex-transition";
-const STAGEX_TRANSITION_LOGICAL_PATH: &str = "/mantle/store/ki5gkg5d6si77dl5k4mav4s6x9s8l25r-mantle-stagex-transition";
-pub(crate) const STAGEX_PROVIDER_STORE_BASENAME: &str =
-    "snzd91n8dv6l21xa89vml67229n9svkg-mantle-stagex-intermediate-provider";
-const STAGEX_PROVIDER_LOGICAL_PATH: &str =
-    "/mantle/store/snzd91n8dv6l21xa89vml67229n9svkg-mantle-stagex-intermediate-provider";
 const STAGEX_PROVIDER_EXPECTED_NORMALIZED_DIGEST: &str =
     "e1039a3c844d709f51586f7afa2aacdbbe92aa224f1e20a778ea80573603ada3";
 const NATIVE_PROVIDER_ID: &str = "full-source-native-provider";
@@ -134,8 +113,6 @@ const NATIVE_SOURCE_AUTHORITY_DIR: &str = "native-source-authority";
 const TOOLCHAIN_CLOSURE_FILE: &str = "source-built-toolchain-closure.json";
 const PLAN_FILE: &str = "source-built-fixed-point-plan.json";
 const ATTEMPT_STATUS_FILE: &str = "attempt-status.json";
-pub(crate) const PROVIDER_KIND_LINKAGE_FILE: &str = "provider-kind-linkage.json";
-pub(crate) const RELEASE_INPUTS_FILE: &str = "release-evidence-inputs.json";
 const LATEST_ALIAS: &str = "latest";
 const LATEST_SOURCE_BUILT_ALIAS: &str = "latest-source-built-fixed-point";
 const SUCCESS_PUBLICATION_POINTER: &str = ".source-built-fixed-point-current";
@@ -227,6 +204,29 @@ struct OpenFileDescriptorLimitPlan {
     update_required: bool,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub(super) struct AttemptStorageMetrics {
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub(super) estimated_bytes: u64,
+    #[serde(default = "BTreeMap::new", skip_serializing_if = "BTreeMap::is_empty")]
+    pub(super) bytes_written_by_stage: BTreeMap<String, u64>,
+    #[serde(default = "BTreeMap::new", skip_serializing_if = "BTreeMap::is_empty")]
+    pub(super) bytes_shared_by_stage: BTreeMap<String, u64>,
+}
+
+fn is_zero_u64(value: &u64) -> bool {
+    *value == 0
+}
+
+impl AttemptStorageMetrics {
+    pub(super) fn record_stage(&mut self, stage: &str, stats: crate::source_bundle::SharedStoreWriteStats) {
+        let written = self.bytes_written_by_stage.entry(stage.to_string()).or_insert(0);
+        *written = written.saturating_add(stats.bytes_written);
+        let shared = self.bytes_shared_by_stage.entry(stage.to_string()).or_insert(0);
+        *shared = shared.saturating_add(stats.bytes_shared);
+    }
+}
+
 #[derive(Debug)]
 struct PreparedAttempt {
     final_dir: PathBuf,
@@ -243,6 +243,7 @@ struct PreparedAttempt {
     disk_available_bytes_before: u64,
     started_at: Instant,
     plan: SourceBuiltFixedPointPlan,
+    pub(super) storage_metrics: AttemptStorageMetrics,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -252,6 +253,8 @@ struct AttemptStatus {
     #[serde(skip_serializing_if = "Option::is_none")]
     plan_digest_blake3: Option<String>,
     blocker: Option<String>,
+    #[serde(flatten)]
+    storage_metrics: AttemptStorageMetrics,
 }
 
 #[derive(Debug, Deserialize)]
@@ -354,7 +357,7 @@ impl<'plan> ActionObservationRecorder<'plan> {
     }
 
     pub(crate) fn record(&mut self, event: ActionExecutionEvent) -> Result<(), RunError> {
-        let previously_failed = self.failed;
+        let has_previously_failed = self.failed;
         self.failed = true;
         serde_json::to_writer(&mut self.journal, &event)
             .map_err(|error| proof_error(format!("writing action observation: {error}")))?;
@@ -363,12 +366,14 @@ impl<'plan> ActionObservationRecorder<'plan> {
             .and_then(|()| self.journal.flush())
             .and_then(|()| self.journal.get_ref().sync_data())
             .map_err(|error| proof_error(format!("syncing action observation: {error}")))?;
-        if previously_failed {
+        if has_previously_failed {
             return Err(proof_error("action observation capture already failed".into()));
         }
         // Preserve the first violating record too, without admitting it or
         // allocating beyond the proof's bounded in-memory event set.
-        if self.events.len() >= self.event_limit as usize {
+        let event_limit = usize::try_from(self.event_limit)
+            .map_err(|_| proof_error("action observation event limit exceeds usize".into()))?;
+        if self.events.len() >= event_limit {
             return Err(proof_error("action observation event count exceeds proof bound".into()));
         }
         self.admission.record_planned(self.proof, self.plan, &event).map_err(proof_error)?;
@@ -397,7 +402,7 @@ impl<'plan> ActionObservationRecorder<'plan> {
 
 pub(crate) fn cmd_source_built_fixed_point(options: SourceBuiltFixedPointOptions<'_>) -> Result<(), RunError> {
     validate_options(&options)?;
-    let started_at = Instant::now();
+    let started_at = crate::host_environment::monotonic_now();
     let expected_staging_dir = staging_path(options.output_dir)?;
     let prepared = match prepare_attempt(&options, started_at) {
         Ok(prepared) => prepared,
@@ -414,30 +419,38 @@ pub(crate) fn cmd_source_built_fixed_point(options: SourceBuiltFixedPointOptions
             )));
         }
     };
-    write_attempt_status(&prepared.staging_dir, Some(&prepared.plan.plan_digest_blake3), PROOF_STATUS_RUNNING, None)?;
+    write_attempt_status_with_metrics(
+        &prepared.staging_dir,
+        Some(&prepared.plan.plan_digest_blake3),
+        PROOF_STATUS_RUNNING,
+        None,
+        &prepared.storage_metrics,
+    )?;
     if options.dev_fast_fail
         && matches!(dev_fast_fail_check(&options, &prepared)?, FastFailDecision::ReportPriorSuccess { .. })
     {
         // Fast-fail: do not launch a fresh rebuild. Report the exact prior digest.
         let prior = last_published_source_digest(&options)?;
-        write_attempt_status(
+        write_attempt_status_with_metrics(
             &prepared.staging_dir,
             Some(&prepared.plan.plan_digest_blake3),
             PROOF_STATUS_COMPLETE,
             None,
+            &prepared.storage_metrics,
         )?;
         emit_fast_fail_notice(&options, &prepared, prior.as_deref());
         return Ok(());
     }
-    let development_only = match run_attempt(&options, &prepared) {
-        Ok(development_only) => development_only,
+    let is_development_only = match run_attempt(&options, &prepared) {
+        Ok(is_development_only) => is_development_only,
         Err(error) => {
             let blocker = error.to_string();
-            write_attempt_status(
+            write_attempt_status_with_metrics(
                 &prepared.staging_dir,
                 Some(&prepared.plan.plan_digest_blake3),
                 PROOF_STATUS_FAILED,
                 Some(&blocker),
+                &prepared.storage_metrics,
             )?;
             return Err(RunError::Build(format!(
                 "source-built fixed-point proof failed closed: {blocker}; preserved_attempt={}",
@@ -445,31 +458,20 @@ pub(crate) fn cmd_source_built_fixed_point(options: SourceBuiltFixedPointOptions
             )));
         }
     };
-    write_attempt_status(&prepared.staging_dir, Some(&prepared.plan.plan_digest_blake3), PROOF_STATUS_COMPLETE, None)?;
-    if development_only {
+    write_attempt_status_with_metrics(
+        &prepared.staging_dir,
+        Some(&prepared.plan.plan_digest_blake3),
+        PROOF_STATUS_COMPLETE,
+        None,
+        &prepared.storage_metrics,
+    )?;
+    if is_development_only {
         // Any development mode, including stage resume, is ineligible
         // for promoted cold receipts and both successful-proof aliases.
         print_dev_completion(&options, &prepared)?;
         return Ok(());
     }
-    if let Err(error) = publish_attempt(&prepared) {
-        let blocker = error.to_string();
-        let status_root = if prepared.staging_dir.is_dir() {
-            &prepared.staging_dir
-        } else {
-            &prepared.final_dir
-        };
-        write_attempt_status(
-            status_root,
-            Some(&prepared.plan.plan_digest_blake3),
-            PROOF_STATUS_FAILED,
-            Some(&blocker),
-        )?;
-        return Err(RunError::Build(format!(
-            "source-built fixed-point publication failed closed: {blocker}; preserved_attempt={}",
-            status_root.display()
-        )));
-    }
+    publish_attempt(&prepared, fs::File::sync_all)?;
     print_completion(&options, &prepared)
 }
 
@@ -582,6 +584,46 @@ fn validate_disk_capacity(available_bytes: u64, required_bytes: u64) -> Result<(
     Ok(())
 }
 
+pub(super) fn shared_source_records_dir(output_dir: &Path) -> PathBuf {
+    let parent = output_dir.parent().filter(|candidate| !candidate.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    parent.join(crate::source_bundle::SHARED_SOURCE_RECORDS_DIR_NAME)
+}
+
+pub(crate) fn estimate_attempt_bytes(
+    profile: &crate::source_bundle::SourceBundleManifest,
+    shared_records_dir: &Path,
+) -> u64 {
+    let shared_trees_dir = shared_records_dir.join(crate::source_bundle::SHARED_TREES_DIR_NAME);
+    let mut seen_records = BTreeSet::new();
+    let mut estimate = 16_384u64;
+    for record in &profile.records {
+        if !seen_records.insert(record.content_blake3.as_str()) {
+            continue;
+        }
+        let record_file = shared_records_dir.join(format!("{}.json", record.content_blake3));
+        if !record_file.exists() {
+            let approx_json = record.payload_bytes.saturating_mul(4) / 3 + 512;
+            estimate = estimate.saturating_add(approx_json);
+        }
+        let tree_dir = shared_trees_dir.join(&record.content_blake3);
+        if !tree_dir.exists() {
+            estimate = estimate.saturating_add(record.payload_bytes);
+        }
+        estimate = estimate.saturating_add(512);
+    }
+    estimate
+}
+
+fn validate_estimated_attempt_preflight(
+    available_bytes: u64,
+    profile: &crate::source_bundle::SourceBundleManifest,
+    shared_records_dir: &Path,
+) -> Result<u64, RunError> {
+    let estimated_bytes = estimate_attempt_bytes(profile, shared_records_dir);
+    validate_disk_capacity(available_bytes, estimated_bytes)?;
+    Ok(estimated_bytes)
+}
+
 fn plan_open_file_descriptor_limit(
     current_soft_limit: u64,
     current_hard_limit: u64,
@@ -678,12 +720,264 @@ fn prepare_attempt(
     prepare_profile_attempt(options, started_at, &profile, false)
 }
 
-fn prepare_profile_attempt(
+struct MaterializedAttemptInputs {
+    source_root: PathBuf,
+    stagex_seed: PathBuf,
+    stagex_lineage: PathBuf,
+    stagex_source_bundle: PathBuf,
+    native_source_authority_manifest: PathBuf,
+    native_source_manifest: PathBuf,
+    rust_source_archive_dir: PathBuf,
+    source_digests: MaterializedSourceDigests,
+}
+
+struct PrimaryMaterializedSources {
+    source_root: PathBuf,
+    stagex_seed: PathBuf,
+    stagex_lineage: PathBuf,
+    stagex_source_bundle: PathBuf,
+    bound_stagex_manifest: crate::source_bundle::SourceBundleManifest,
+    rust_source_archive_dir: PathBuf,
+    mantle_source_digest: String,
+    vendor_inputs_digest: String,
+    stagex_seed_digest: String,
+    stagex_source_bundle_digest: String,
+    rust_source_archive_set_digest: String,
+}
+
+fn materialize_record_with_metrics(
+    record: &SourceRecord,
+    target_dir: &Path,
+    shared_records_dir: &Path,
+    storage_metrics: &mut AttemptStorageMetrics,
+) -> Result<(), RunError> {
+    let stats =
+        crate::source_bundle::materialize_source_record_payload_shared(record, target_dir, Some(shared_records_dir))?;
+    storage_metrics.record_stage("source-materialization", stats);
+    Ok(())
+}
+
+fn materialize_primary_sources(
     options: &SourceBuiltFixedPointOptions<'_>,
-    started_at: Instant,
+    records: &SourceBuiltFixedPointProfileRecords<'_>,
+    inputs_dir: &Path,
+    shared_records_dir: &Path,
+    storage_metrics: &mut AttemptStorageMetrics,
+) -> Result<PrimaryMaterializedSources, RunError> {
+    let source_root = inputs_dir.join(SOURCE_ROOT_DIR);
+    materialize_record_with_metrics(records.mantle_source, &source_root, shared_records_dir, storage_metrics)?;
+    let mantle_source_digest = hash_materialized_source(&source_root)?;
+    // Cold authority roots must remain disjoint: inserting vendors into the
+    // already-hashed Mantle source would invalidate its admitted tree identity.
+    // The legacy development builder still needs its unclaimable local overlay.
+    let vendor_root = if is_development_run(options) {
+        source_root.join(VENDOR_RELATIVE_PATH)
+    } else {
+        inputs_dir.join(VENDOR_RELATIVE_PATH)
+    };
+    materialize_record_with_metrics(records.vendor_inputs, &vendor_root, shared_records_dir, storage_metrics)?;
+    let vendor_inputs_digest = hash_materialized_source(&vendor_root)?;
+    let stagex_seed_root = inputs_dir.join(STAGEX_SEED_DIR);
+    materialize_record_with_metrics(records.stagex_seed, &stagex_seed_root, shared_records_dir, storage_metrics)?;
+    let stagex_seed = sole_materialized_file(records.stagex_seed, &stagex_seed_root)?;
+    let stagex_seed_digest = hash_materialized_source(&stagex_seed)?;
+    let stagex_lineage_root = inputs_dir.join(STAGEX_LINEAGE_DIR);
+    materialize_record_with_metrics(records.stagex_lineage, &stagex_lineage_root, shared_records_dir, storage_metrics)?;
+    let stagex_lineage = sole_materialized_file(records.stagex_lineage, &stagex_lineage_root)?;
+    let observed_stagex_lineage_blake3 = crate::protected_exec::blake3_file_hex(&stagex_lineage)
+        .map_err(|error| proof_error(format!("hashing StageX lineage {}: {error}", stagex_lineage.display())))?;
+    if observed_stagex_lineage_blake3 != options.expected_stagex_lineage_blake3 {
+        return Err(proof_error(format!(
+            "StageX lineage digest mismatch: expected {}, observed {}",
+            options.expected_stagex_lineage_blake3, observed_stagex_lineage_blake3
+        )));
+    }
+    let stagex_source_bundle_root = inputs_dir.join(STAGEX_SOURCE_BUNDLE_DIR);
+    materialize_record_with_metrics(
+        records.stagex_source_bundle,
+        &stagex_source_bundle_root,
+        shared_records_dir,
+        storage_metrics,
+    )?;
+    let stagex_source_bundle = sole_materialized_file(records.stagex_source_bundle, &stagex_source_bundle_root)?;
+    let stagex_source_bundle_digest = hash_materialized_source(&stagex_source_bundle)?;
+    let bound_stagex_manifest = crate::source_bundle::read_source_bundle(&stagex_source_bundle)
+        .map_err(|error| proof_error(format!("validating StageX source bundle: {error}")))?;
+    let rust_source_archive_dir = inputs_dir.join(RUST_SOURCE_DIR);
+    materialize_record_with_metrics(
+        records.rust_source_archive_set,
+        &rust_source_archive_dir,
+        shared_records_dir,
+        storage_metrics,
+    )?;
+    let rust_source_archive_set_digest = hash_materialized_source(&rust_source_archive_dir)?;
+    Ok(PrimaryMaterializedSources {
+        source_root,
+        stagex_seed,
+        stagex_lineage,
+        stagex_source_bundle,
+        bound_stagex_manifest,
+        rust_source_archive_dir,
+        mantle_source_digest,
+        vendor_inputs_digest,
+        stagex_seed_digest,
+        stagex_source_bundle_digest,
+        rust_source_archive_set_digest,
+    })
+}
+
+fn materialize_native_authority_manifest(
+    records: &SourceBuiltFixedPointProfileRecords<'_>,
+    primary: &PrimaryMaterializedSources,
+    staging_dir: &Path,
+    shared_records_dir: &Path,
+    storage_metrics: &mut AttemptStorageMetrics,
+) -> Result<(PathBuf, PathBuf, String), RunError> {
+    let inputs_dir = staging_dir.join(INPUTS_DIR);
+    let native_source_authority_root = inputs_dir.join(NATIVE_SOURCE_AUTHORITY_DIR);
+    materialize_record_with_metrics(
+        records.native_source_manifest,
+        &native_source_authority_root,
+        shared_records_dir,
+        storage_metrics,
+    )?;
+    let native_source_authority_manifest =
+        sole_materialized_file(records.native_source_manifest, &native_source_authority_root)?;
+    let bound_native_manifest = crate::source_bundle::read_source_bundle(&native_source_authority_manifest)?;
+    validate_materialized_source_records(
+        &bound_native_manifest,
+        &primary.bound_stagex_manifest,
+        &records.native_source_records,
+    )?;
+    let native_source_manifest = staging_dir.join(NATIVE_SOURCE_MANIFEST_FILE);
+    let combined_native_manifest = assemble_source_bundle(
+        records.native_source_records.iter().map(|record| (*record).clone()).collect(),
+        LOGICAL_STORE_PREFIX,
+    )?;
+    // Bind the materialized union as the native source root. The profile's
+    // included bundles carry authenticated host-tool source records that the
+    // declared native authority manifest alone does not contain; authoring must
+    // see them without regenerating the retained profile.
+    let manifest_stats = crate::source_bundle::write_referenced_source_bundle(
+        &native_source_authority_manifest,
+        shared_records_dir,
+        &combined_native_manifest,
+        true,
+    )?;
+    storage_metrics.record_stage("native-closure-manifest", manifest_stats);
+    let native_source_manifest_digest = hash_materialized_source(&native_source_authority_manifest)?;
+    if fs::hard_link(&native_source_authority_manifest, &native_source_manifest).is_err() {
+        let fallback_stats = crate::source_bundle::write_referenced_source_bundle(
+            &native_source_manifest,
+            shared_records_dir,
+            &combined_native_manifest,
+            false,
+        )?;
+        storage_metrics.record_stage("native-closure-manifest", fallback_stats);
+    } else {
+        let linked_len = fs::metadata(&native_source_manifest).map(|m| m.len()).unwrap_or(0);
+        storage_metrics.record_stage("native-closure-manifest", crate::source_bundle::SharedStoreWriteStats {
+            bytes_written: 0,
+            bytes_shared: linked_len,
+        });
+    }
+    Ok((native_source_authority_manifest, native_source_manifest, native_source_manifest_digest))
+}
+
+fn materialize_attempt_inputs(
+    options: &SourceBuiltFixedPointOptions<'_>,
+    records: &SourceBuiltFixedPointProfileRecords<'_>,
+    staging_dir: &Path,
+    shared_records_dir: &Path,
+    storage_metrics: &mut AttemptStorageMetrics,
+) -> Result<MaterializedAttemptInputs, RunError> {
+    let inputs_dir = staging_dir.join(INPUTS_DIR);
+    fs::create_dir(&inputs_dir)
+        .map_err(|error| proof_error(format!("creating proof inputs {}: {error}", inputs_dir.display())))?;
+    let primary = materialize_primary_sources(options, records, &inputs_dir, shared_records_dir, storage_metrics)?;
+    let (native_source_authority_manifest, native_source_manifest, native_source_manifest_digest) =
+        materialize_native_authority_manifest(records, &primary, staging_dir, shared_records_dir, storage_metrics)?;
+    let source_digests = MaterializedSourceDigests {
+        stagex_seed: primary.stagex_seed_digest,
+        stagex_source_bundle: primary.stagex_source_bundle_digest,
+        native_source_manifest: native_source_manifest_digest,
+        rust_source_archive_set: primary.rust_source_archive_set_digest,
+        mantle_source: primary.mantle_source_digest,
+        vendor_inputs: primary.vendor_inputs_digest,
+    };
+    Ok(MaterializedAttemptInputs {
+        source_root: primary.source_root,
+        stagex_seed: primary.stagex_seed,
+        stagex_lineage: primary.stagex_lineage,
+        stagex_source_bundle: primary.stagex_source_bundle,
+        native_source_authority_manifest,
+        native_source_manifest,
+        rust_source_archive_dir: primary.rust_source_archive_dir,
+        source_digests,
+    })
+}
+
+fn resolve_attempt_store_dirs(
+    options: &SourceBuiltFixedPointOptions<'_>,
+    staging_dir: &Path,
+    is_preparing_programs: bool,
+) -> Result<(PathBuf, PathBuf), RunError> {
+    if is_preparing_programs {
+        return Ok((staging_dir.join(NATIVE_STORE_DIR), staging_dir.join(NATIVE_STATE_DIR)));
+    }
+    match options.dev_provider_cache {
+        // Dev runs share a persistent content-addressed store so each
+        // successfully built package is a no-op hit on the next dev run.
+        Some(cache) => {
+            let store = cache.join("dev-store");
+            let state = cache.join("dev-state");
+            fs::create_dir_all(&store)
+                .map_err(|error| proof_error(format!("creating dev store {}: {error}", store.display())))?;
+            fs::create_dir_all(&state)
+                .map_err(|error| proof_error(format!("creating dev state {}: {error}", state.display())))?;
+            Ok((store, state))
+        }
+        // Promoted/cold runs use a fresh empty store per attempt.
+        None => {
+            let store = staging_dir.join(NATIVE_STORE_DIR);
+            let state = staging_dir.join(NATIVE_STATE_DIR);
+            fs::create_dir(&store)
+                .map_err(|error| proof_error(format!("creating native store {}: {error}", store.display())))?;
+            fs::create_dir(&state)
+                .map_err(|error| proof_error(format!("creating native state {}: {error}", state.display())))?;
+            Ok((store, state))
+        }
+    }
+}
+
+fn prepare_attempt_transcripts_and_import(
+    options: &SourceBuiltFixedPointOptions<'_>,
     profile: &crate::source_bundle::SourceBundleManifest,
-    preparing_programs: bool,
-) -> Result<PreparedAttempt, RunError> {
+    staging_dir: &Path,
+    native_state_dir: &Path,
+    storage_metrics: &mut AttemptStorageMetrics,
+) -> Result<PathBuf, RunError> {
+    let transcripts_dir = staging_dir.join(TRANSCRIPTS_DIR);
+    let shared_records_dir = shared_source_records_dir(options.output_dir);
+    fs::create_dir(&transcripts_dir)
+        .map_err(|error| proof_error(format!("creating transcripts {}: {error}", transcripts_dir.display())))?;
+    if !is_development_run(options) {
+        write_bytes_create_new(
+            &transcripts_dir.join("compiler-cache-mode.txt"),
+            b"compiler cache mode: excluded; cache receipts are not proof\n",
+        )?;
+    }
+    let (_, import_stats) =
+        crate::source_bundle::import_source_bundle_shared(profile, native_state_dir, true, Some(&shared_records_dir))?;
+    storage_metrics.record_stage("native-state-import", import_stats);
+    Ok(transcripts_dir)
+}
+
+fn validate_profile_header_and_disk_preflight<'a>(
+    options: &SourceBuiltFixedPointOptions<'_>,
+    profile: &'a crate::source_bundle::SourceBundleManifest,
+    shared_records_dir: &Path,
+) -> Result<(SourceBuiltFixedPointProfileRecords<'a>, u64, AttemptStorageMetrics), RunError> {
     if profile.format != PROFILE_SCHEMA {
         return Err(proof_error(format!("source profile schema must be {PROFILE_SCHEMA}")));
     }
@@ -695,78 +989,39 @@ fn prepare_profile_attempt(
     }
     let records = source_built_fixed_point_profile_records(profile)?;
     validate_profile_records(&records, options)?;
+    let output_parent = options
+        .output_dir
+        .parent()
+        .ok_or_else(|| proof_error(format!("output directory has no parent: {}", options.output_dir.display())))?;
+    let disk_available_bytes_before = fs2::available_space(output_parent)
+        .map_err(|error| proof_error(format!("recording proof disk baseline: {error}")))?;
+    let storage_metrics = AttemptStorageMetrics {
+        estimated_bytes: validate_estimated_attempt_preflight(
+            disk_available_bytes_before,
+            profile,
+            shared_records_dir,
+        )?,
+        ..AttemptStorageMetrics::default()
+    };
+    Ok((records, disk_available_bytes_before, storage_metrics))
+}
+
+fn prepare_profile_attempt(
+    options: &SourceBuiltFixedPointOptions<'_>,
+    started_at: Instant,
+    profile: &crate::source_bundle::SourceBundleManifest,
+    is_preparing_programs: bool,
+) -> Result<PreparedAttempt, RunError> {
     let staging_dir = staging_path(options.output_dir)?;
-    let disk_available_bytes_before =
-        fs2::available_space(options.output_dir.parent().expect("validated absolute output has an existing parent"))
-            .map_err(|error| proof_error(format!("recording proof disk baseline: {error}")))?;
+    let shared_records_dir = shared_source_records_dir(options.output_dir);
+    let (records, disk_available_bytes_before, mut storage_metrics) =
+        validate_profile_header_and_disk_preflight(options, profile, &shared_records_dir)?;
     create_private_attempt_dir(&staging_dir)?;
-    let inputs_dir = staging_dir.join(INPUTS_DIR);
-    fs::create_dir(&inputs_dir)
-        .map_err(|error| proof_error(format!("creating proof inputs {}: {error}", inputs_dir.display())))?;
-    let source_root = inputs_dir.join(SOURCE_ROOT_DIR);
-    materialize_source_record_payload(records.mantle_source, &source_root)?;
-    let mantle_source_digest = hash_materialized_source(&source_root)?;
-    // Cold authority roots must remain disjoint: inserting vendors into the
-    // already-hashed Mantle source would invalidate its admitted tree identity.
-    // The legacy development builder still needs its unclaimable local overlay.
-    let vendor_root = if is_development_run(options) {
-        source_root.join(VENDOR_RELATIVE_PATH)
-    } else {
-        inputs_dir.join(VENDOR_RELATIVE_PATH)
-    };
-    materialize_source_record_payload(records.vendor_inputs, &vendor_root)?;
-    let vendor_inputs_digest = hash_materialized_source(&vendor_root)?;
-    let stagex_seed_root = inputs_dir.join(STAGEX_SEED_DIR);
-    materialize_source_record_payload(records.stagex_seed, &stagex_seed_root)?;
-    let stagex_seed = sole_materialized_file(records.stagex_seed, &stagex_seed_root)?;
-    let stagex_seed_digest = hash_materialized_source(&stagex_seed)?;
-    let stagex_lineage_root = inputs_dir.join(STAGEX_LINEAGE_DIR);
-    materialize_source_record_payload(records.stagex_lineage, &stagex_lineage_root)?;
-    let stagex_lineage = sole_materialized_file(records.stagex_lineage, &stagex_lineage_root)?;
-    let observed_stagex_lineage_blake3 = crate::protected_exec::blake3_file_hex(&stagex_lineage)
-        .map_err(|error| proof_error(format!("hashing StageX lineage {}: {error}", stagex_lineage.display())))?;
-    if observed_stagex_lineage_blake3 != options.expected_stagex_lineage_blake3 {
-        return Err(proof_error(format!(
-            "StageX lineage digest mismatch: expected {}, observed {}",
-            options.expected_stagex_lineage_blake3, observed_stagex_lineage_blake3
-        )));
-    }
-    let stagex_source_bundle_root = inputs_dir.join(STAGEX_SOURCE_BUNDLE_DIR);
-    materialize_source_record_payload(records.stagex_source_bundle, &stagex_source_bundle_root)?;
-    let stagex_source_bundle = sole_materialized_file(records.stagex_source_bundle, &stagex_source_bundle_root)?;
-    let stagex_source_bundle_digest = hash_materialized_source(&stagex_source_bundle)?;
-    let bound_stagex_manifest = crate::source_bundle::read_source_bundle(&stagex_source_bundle)
-        .map_err(|error| proof_error(format!("validating StageX source bundle: {error}")))?;
-    let rust_source_archive_dir = inputs_dir.join(RUST_SOURCE_DIR);
-    materialize_source_record_payload(records.rust_source_archive_set, &rust_source_archive_dir)?;
-    let rust_source_archive_set_digest = hash_materialized_source(&rust_source_archive_dir)?;
-    let native_source_authority_root = inputs_dir.join(NATIVE_SOURCE_AUTHORITY_DIR);
-    materialize_source_record_payload(records.native_source_manifest, &native_source_authority_root)?;
-    let native_source_authority_manifest =
-        sole_materialized_file(records.native_source_manifest, &native_source_authority_root)?;
-    let bound_native_manifest = crate::source_bundle::read_source_bundle(&native_source_authority_manifest)?;
-    validate_materialized_source_records(
-        &bound_native_manifest,
-        &bound_stagex_manifest,
-        &records.native_source_records,
-    )?;
-    let native_source_manifest_digest = hash_materialized_source(&native_source_authority_manifest)?;
-    let native_source_manifest = staging_dir.join(NATIVE_SOURCE_MANIFEST_FILE);
-    let combined_native_manifest = assemble_source_bundle(
-        records.native_source_records.iter().map(|record| (*record).clone()).collect(),
-        LOGICAL_STORE_PREFIX,
-    )?;
-    crate::source_bundle::write_source_bundle(&native_source_manifest, &combined_native_manifest)?;
-    let source_digests = MaterializedSourceDigests {
-        stagex_seed: stagex_seed_digest,
-        stagex_source_bundle: stagex_source_bundle_digest,
-        native_source_manifest: native_source_manifest_digest,
-        rust_source_archive_set: rust_source_archive_set_digest,
-        mantle_source: mantle_source_digest,
-        vendor_inputs: vendor_inputs_digest,
-    };
-    let plan = prepare_plan(options, &records, &source_digests, &native_source_authority_manifest)?;
-    let plan_path = staging_dir.join(if preparing_programs {
+    let materialized =
+        materialize_attempt_inputs(options, &records, &staging_dir, &shared_records_dir, &mut storage_metrics)?;
+    let plan =
+        prepare_plan(options, &records, &materialized.source_digests, &materialized.native_source_authority_manifest)?;
+    let plan_path = staging_dir.join(if is_preparing_programs {
         "source-program-preparation-input-plan.json"
     } else {
         PLAN_FILE
@@ -775,57 +1030,32 @@ fn prepare_profile_attempt(
     if is_development_run(options) {
         write_development_authority(&staging_dir, options, &plan)?;
     }
-    let (native_store_dir, native_state_dir) = if preparing_programs {
-        (staging_dir.join(NATIVE_STORE_DIR), staging_dir.join(NATIVE_STATE_DIR))
+    let (native_store_dir, native_state_dir) =
+        resolve_attempt_store_dirs(options, &staging_dir, is_preparing_programs)?;
+    let transcripts_dir = if is_preparing_programs {
+        staging_dir.join(TRANSCRIPTS_DIR)
     } else {
-        match options.dev_provider_cache {
-            // Dev runs share a persistent content-addressed store so each
-            // successfully built package is a no-op hit on the next dev run.
-            Some(cache) => {
-                let store = cache.join("dev-store");
-                let state = cache.join("dev-state");
-                fs::create_dir_all(&store)
-                    .map_err(|error| proof_error(format!("creating dev store {}: {error}", store.display())))?;
-                fs::create_dir_all(&state)
-                    .map_err(|error| proof_error(format!("creating dev state {}: {error}", state.display())))?;
-                (store, state)
-            }
-            // Promoted/cold runs use a fresh empty store per attempt.
-            None => {
-                let store = staging_dir.join(NATIVE_STORE_DIR);
-                let state = staging_dir.join(NATIVE_STATE_DIR);
-                fs::create_dir(&store)
-                    .map_err(|error| proof_error(format!("creating native store {}: {error}", store.display())))?;
-                fs::create_dir(&state)
-                    .map_err(|error| proof_error(format!("creating native state {}: {error}", state.display())))?;
-                (store, state)
-            }
-        }
+        prepare_attempt_transcripts_and_import(options, profile, &staging_dir, &native_state_dir, &mut storage_metrics)?
     };
-    let transcripts_dir = staging_dir.join(TRANSCRIPTS_DIR);
-    if !preparing_programs {
-        fs::create_dir(&transcripts_dir)
-            .map_err(|error| proof_error(format!("creating transcripts {}: {error}", transcripts_dir.display())))?;
-        crate::source_bundle::import_source_bundle(profile, &native_state_dir, true)?;
-    }
     if options.dev_provider_cache.is_some() {
         seed_dev_store_snapshot(options, &plan, &native_store_dir, &native_state_dir)?;
     }
     Ok(PreparedAttempt {
         final_dir: options.output_dir.to_path_buf(),
         staging_dir,
-        source_root,
-        stagex_seed,
-        stagex_lineage,
-        stagex_source_bundle,
-        native_source_manifest,
-        rust_source_archive_dir,
+        source_root: materialized.source_root,
+        stagex_seed: materialized.stagex_seed,
+        stagex_lineage: materialized.stagex_lineage,
+        stagex_source_bundle: materialized.stagex_source_bundle,
+        native_source_manifest: materialized.native_source_manifest,
+        rust_source_archive_dir: materialized.rust_source_archive_dir,
         native_store_dir,
         native_state_dir,
         transcripts_dir,
         disk_available_bytes_before,
         started_at,
         plan,
+        storage_metrics,
     })
 }
 
@@ -863,6 +1093,7 @@ fn validate_materialized_source_records(
             )));
         }
     }
+    let expected_record_limit = native_manifest.records.len().saturating_add(stagex_manifest.records.len());
     let mut expected_by_identity = BTreeMap::new();
     for record in native_manifest
         .records
@@ -878,6 +1109,9 @@ fn validate_materialized_source_records(
                 )));
             }
             continue;
+        }
+        if expected_by_identity.len() >= expected_record_limit {
+            return Err(proof_error("bound source identity count exceeds manifest capacity".to_string()));
         }
         expected_by_identity.insert(record.identity.as_str(), record);
     }
@@ -913,14 +1147,13 @@ fn validate_materialized_source_records(
     Ok(())
 }
 
-fn prepare_plan(
+fn build_plan_source_inputs(
     options: &SourceBuiltFixedPointOptions<'_>,
     records: &SourceBuiltFixedPointProfileRecords<'_>,
     source_digests: &MaterializedSourceDigests,
-    native_source_manifest_path: &Path,
-) -> Result<SourceBuiltFixedPointPlan, RunError> {
-    let native_manifest_size = file_size(native_source_manifest_path)?;
-    let source_inputs = vec![
+    native_manifest_size: u64,
+) -> Vec<SourceAuthorityInput> {
+    vec![
         source_input_from_record(
             "stagex-seed",
             SourceAuthorityRole::StagexSeed,
@@ -965,7 +1198,34 @@ fn prepare_plan(
             records.vendor_inputs,
             &source_digests.vendor_inputs,
         ),
-    ];
+    ]
+}
+
+fn build_plan_policies(options: &SourceBuiltFixedPointOptions<'_>) -> SourceBuiltFixedPointPolicies {
+    SourceBuiltFixedPointPolicies {
+        expected_native_provider_digest_blake3: options.expected_native_provider_blake3.to_string(),
+        closure_policy_digest_blake3: policy_digest(CLOSURE_POLICY_TEXT),
+        hermeticity_policy_digest_blake3: policy_digest(HERMETICITY_POLICY_TEXT),
+        protected_execution_policy_digest_blake3: options.expected_stagex_lineage_blake3.to_string(),
+        effect_policy_digest_blake3: policy_digest(EFFECT_POLICY_TEXT),
+        normalization_policy_digest_blake3: policy_digest(NORMALIZATION_POLICY_TEXT),
+        hermeticity_mode: ProofHermeticityMode::Strict,
+        live_fetch_allowed: false,
+        cargo_invocation_allowed: false,
+        ambient_discovery_allowed: false,
+        fallback_allowed: false,
+        provider_cache_completion_allowed: false,
+    }
+}
+
+fn prepare_plan(
+    options: &SourceBuiltFixedPointOptions<'_>,
+    records: &SourceBuiltFixedPointProfileRecords<'_>,
+    source_digests: &MaterializedSourceDigests,
+    native_source_manifest_path: &Path,
+) -> Result<SourceBuiltFixedPointPlan, RunError> {
+    let native_manifest_size = file_size(native_source_manifest_path)?;
+    let source_inputs = build_plan_source_inputs(options, records, source_digests, native_manifest_size);
     let plan_input = SourceBuiltFixedPointPlanInput {
         proof_id: format!(
             "source-built-fixed-point-{}",
@@ -979,20 +1239,7 @@ fn prepare_plan(
             rust_provider_entries: 0,
             mantle_output_entries: 0,
         },
-        policies: SourceBuiltFixedPointPolicies {
-            expected_native_provider_digest_blake3: options.expected_native_provider_blake3.to_string(),
-            closure_policy_digest_blake3: policy_digest(CLOSURE_POLICY_TEXT),
-            hermeticity_policy_digest_blake3: policy_digest(HERMETICITY_POLICY_TEXT),
-            protected_execution_policy_digest_blake3: options.expected_stagex_lineage_blake3.to_string(),
-            effect_policy_digest_blake3: policy_digest(EFFECT_POLICY_TEXT),
-            normalization_policy_digest_blake3: policy_digest(NORMALIZATION_POLICY_TEXT),
-            hermeticity_mode: ProofHermeticityMode::Strict,
-            live_fetch_allowed: false,
-            cargo_invocation_allowed: false,
-            ambient_discovery_allowed: false,
-            fallback_allowed: false,
-            provider_cache_completion_allowed: false,
-        },
+        policies: build_plan_policies(options),
         resource_bounds: requested_resource_bounds(options),
     };
     let plan = plan_source_built_fixed_point(plan_input)
@@ -1017,7 +1264,7 @@ struct StageReadinessBinding<'a> {
 fn stage_readiness_bindings(plan: &SourceBuiltFixedPointPlan) -> Result<Vec<StageReadinessBinding<'_>>, String> {
     let mut bindings = Vec::with_capacity(plan.stages.len());
     for stage in &plan.stages {
-        let mut dependencies = Vec::new();
+        let mut dependencies = Vec::with_capacity(stage.inputs.len());
         for input in &stage.inputs {
             let StageAuthorityInput::Output { role } = input else {
                 continue;
@@ -1040,18 +1287,331 @@ fn stage_readiness_bindings(plan: &SourceBuiltFixedPointPlan) -> Result<Vec<Stag
     }
     Ok(bindings)
 }
+
+fn build_stage_readiness_declarations<'a>(
+    stage_bindings: &'a [StageReadinessBinding<'a>],
+) -> Vec<crunch_service_readiness_core::Component<'a>> {
+    stage_bindings
+        .iter()
+        .map(|binding| crunch_service_readiness_core::Component {
+            id: binding.id,
+            kind: crunch_service_readiness_core::ComponentKind::ProofStage,
+            depends_on: &binding.dependencies,
+            user_states: &[],
+            restart_policy: None,
+            stage_requirements: Some(crunch_service_readiness_core::StageRequirements {
+                require_action_reconciliation: true,
+                require_v2_receipt: binding.final_receipt_required,
+            }),
+        })
+        .collect()
+}
+
+fn render_stage_readiness_json(
+    stage_declarations: &[crunch_service_readiness_core::Component<'_>],
+    observations: &[crunch_service_readiness_core::Observation<'_>],
+) -> Result<String, RunError> {
+    let initial = crunch_service_readiness_core::evaluate(&crunch_service_readiness_core::Snapshot {
+        schema: crunch_service_readiness_core::READINESS_SCHEMA,
+        components: stage_declarations,
+        observations: &[],
+    })
+    .map_err(|error| proof_error(format!("admitting stage readiness graph: {error:?}")))?;
+    let report = if observations.is_empty() {
+        initial
+    } else {
+        crunch_service_readiness_core::advance(&initial, &crunch_service_readiness_core::Snapshot {
+            schema: crunch_service_readiness_core::READINESS_SCHEMA,
+            components: stage_declarations,
+            observations,
+        })
+        .map_err(|error| proof_error(format!("admitting observed stage state: {error:?}")))?
+    };
+    let components = report
+        .components
+        .iter()
+        .map(|row| {
+            serde_json::json!({
+                "id": row.id,
+                "generation": row.generation,
+                "states": row.states,
+                "restart_policy": null,
+                "restart_action": null,
+                "ready": row.ready,
+                "blocked_by": row.blocked_by,
+            })
+        })
+        .collect::<Vec<_>>();
+    Ok(serde_json::json!({
+        "schema": report.schema,
+        "classification": report.classification,
+        "evidence_eligible": report.evidence_eligible,
+        "components": components,
+    })
+    .to_string())
+}
+
+fn maybe_restore_stagex_transition(
+    options: &SourceBuiltFixedPointOptions<'_>,
+    prepared: &PreparedAttempt,
+    resume_plan: Option<&ResumePlan>,
+    execution_dir: &Path,
+    replay_digest: &str,
+) -> Result<bool, RunError> {
+    if !options.dev_resume || execution_dir.exists() {
+        return Ok(false);
+    }
+    let Some(bundle_digest_blake3) = resume_plan
+        .and_then(|plan| plan.restored_stages.iter().find(|stage| stage.stage_id == "stagex-transition"))
+        .and_then(|stage| stage.restored_bundle_digest_blake3.as_deref())
+    else {
+        return Ok(false);
+    };
+    restore_dev_stage_bundle(options, prepared, bundle_digest_blake3, execution_dir)?;
+    write_stage_marker(prepared, "stagex-transition", replay_digest)?;
+    Ok(true)
+}
+
+fn emit_transition_outcome_readiness(
+    stage_declarations: &[crunch_service_readiness_core::Component<'_>],
+    has_failed: bool,
+) -> Result<(), RunError> {
+    if !has_failed {
+        eprintln!("{}", render_stage_readiness_json(stage_declarations, &[])?);
+        return Ok(());
+    }
+    let observation = [crunch_service_readiness_core::Observation {
+        id: "stagex-transition",
+        generation: 1,
+        states: &["failed"],
+        exit: None,
+        request_acknowledged: false,
+        proof_completion: None,
+    }];
+    eprintln!("{}", render_stage_readiness_json(stage_declarations, &observation)?);
+    Ok(())
+}
+
+fn execute_fresh_stagex_transition(
+    options: &SourceBuiltFixedPointOptions<'_>,
+    prepared: &PreparedAttempt,
+    stage_declarations: &[crunch_service_readiness_core::Component<'_>],
+    execution_dir: &Path,
+    replay_digest: &str,
+) -> Result<(), RunError> {
+    let stagex_started = if options.verbose {
+        let observation = [crunch_service_readiness_core::Observation {
+            id: "stagex-transition",
+            generation: 1,
+            states: &["started"],
+            exit: None,
+            request_acknowledged: false,
+            proof_completion: None,
+        }];
+        Some(render_stage_readiness_json(stage_declarations, &observation)?)
+    } else {
+        None
+    };
+    let transition_result = run_in_isolated_exec_thread("StageX transition", || {
+        if let Some(report) = &stagex_started {
+            eprintln!("{report}");
+        }
+        crate::stagex_transition::materialize_protected_transition(StagexTransitionRequest {
+            seed_path: &prepared.stagex_seed,
+            hex0_source_path: &prepared.source_root.join("bootstrap/seeds/AMD64/hex0_AMD64.hex0"),
+            kaem_source_path: &prepared.source_root.join("bootstrap/seeds/AMD64/kaem-minimal.hex0"),
+            lineage_manifest_path: &prepared.stagex_lineage,
+            source_bundle_path: Some(&prepared.stagex_source_bundle),
+            stage0_answers_path: Some(&prepared.source_root.join("bootstrap/stage0-amd64.answers")),
+            scratch_dir: execution_dir,
+        })
+    });
+    if options.verbose {
+        let has_failed = !matches!(&transition_result, Ok(Ok(report)) if report.status == PROOF_STATUS_COMPLETE);
+        emit_transition_outcome_readiness(stage_declarations, has_failed)?;
+    }
+    let transition_report =
+        transition_result?.map_err(|error| proof_error(format!("StageX transition failed: {error}")))?;
+    if transition_report.status != PROOF_STATUS_COMPLETE {
+        return Err(proof_error(format!(
+            "StageX transition status must be complete, got {}",
+            transition_report.status
+        )));
+    }
+    let transition_event_count = u32::try_from(transition_report.protected_exec_events.len())
+        .map_err(|_| proof_error("StageX protected-exec event count exceeds u32".to_string()))?;
+    if transition_event_count > options.protected_exec_events_max {
+        return Err(proof_error(format!(
+            "StageX protected-exec event count {transition_event_count} exceeds configured bound {}",
+            options.protected_exec_events_max
+        )));
+    }
+    drop(transition_report);
+    record_fresh_stagex_transition_outputs(options, prepared, execution_dir, replay_digest)
+}
+
+fn record_fresh_stagex_transition_outputs(
+    options: &SourceBuiltFixedPointOptions<'_>,
+    prepared: &PreparedAttempt,
+    execution_dir: &Path,
+    replay_digest: &str,
+) -> Result<(), RunError> {
+    let transition_report_path = execution_dir.join(STAGEX_TRANSITION_REPORT_FILE);
+    let transition_report_digest = crate::protected_exec::blake3_file_hex(&transition_report_path)
+        .map_err(|error| proof_error(format!("hashing fresh StageX transition report: {error}")))?;
+    if options.dev_provider_cache.is_some() || options.dev_resume {
+        // Resume trust re-derives the transition from its primary inputs, so the
+        // marker binds the replay identity rather than the report digest.
+        write_stage_marker(prepared, "stagex-transition", replay_digest)?;
+    }
+    if options.dev_resume {
+        let required_outputs = [ResumeOutputReference {
+            role: String::from("transition-execution-tree"),
+            digest_blake3: transition_report_digest,
+        }];
+        publish_dev_stage_bundle(options, prepared, "stagex-transition", execution_dir, &required_outputs)?;
+    }
+    Ok(())
+}
+
+fn adopt_stagex_transition_and_provider(
+    options: &SourceBuiltFixedPointOptions<'_>,
+    prepared: &PreparedAttempt,
+    is_dev: bool,
+    execution_dir: &Path,
+) -> Result<(), RunError> {
+    let stagex_transition_root = prepared.native_store_dir.join(STAGEX_TRANSITION_STORE_BASENAME);
+    let stagex_transition_replay_root = prepared.staging_dir.join(STAGEX_TRANSITION_HANDOFF_REPLAY_DIR);
+    materialize_or_validate_stagex_transition_handoff(
+        is_dev,
+        execution_dir,
+        &stagex_transition_root,
+        &stagex_transition_replay_root,
+    )?;
+    let transition_logical_path = crate::full_source_provider::adopt_verified_local_provider_path_strict(
+        &stagex_transition_root,
+        &prepared.native_store_dir,
+        &prepared.native_state_dir,
+        LOGICAL_STORE_PREFIX,
+        options.backend,
+    )?;
+    if transition_logical_path != STAGEX_TRANSITION_LOGICAL_PATH {
+        return Err(proof_error(format!(
+            "fresh StageX transition logical path mismatch: expected {STAGEX_TRANSITION_LOGICAL_PATH}, observed {transition_logical_path}"
+        )));
+    }
+    crate::source_bundle::import_constructed_store_path_source(
+        &transition_logical_path,
+        &stagex_transition_root,
+        &prepared.native_state_dir,
+        LOGICAL_STORE_PREFIX,
+    )?;
+    publish_and_adopt_stagex_provider(options, prepared, is_dev, execution_dir)
+}
+
+fn publish_and_adopt_stagex_provider(
+    options: &SourceBuiltFixedPointOptions<'_>,
+    prepared: &PreparedAttempt,
+    is_dev: bool,
+    execution_dir: &Path,
+) -> Result<(), RunError> {
+    let stagex_provider_root = prepared.native_store_dir.join(STAGEX_PROVIDER_STORE_BASENAME);
+    let should_reuse_stagex_provider = is_dev && stagex_provider_root.exists();
+    let stagex_provider_replay_root = prepared.staging_dir.join(STAGEX_PROVIDER_REPLAY_DIR);
+    let stagex_provider_output_root = if should_reuse_stagex_provider {
+        &stagex_provider_replay_root
+    } else {
+        &stagex_provider_root
+    };
+    let stagex_provider_result = run_in_isolated_exec_thread("StageX provider publication", || {
+        crate::stagex_provider::materialize_stagex_provider(StagexProviderRequest {
+            lineage_manifest_path: &prepared.stagex_lineage,
+            transition_root: execution_dir,
+            output_path: stagex_provider_output_root,
+        })
+    })?;
+    let stagex_provider_report =
+        stagex_provider_result.map_err(|error| proof_error(format!("StageX provider publication failed: {error}")))?;
+    validate_stagex_provider_normalized_identity(&stagex_provider_report.normalized_provider_digest_blake3)?;
+    if should_reuse_stagex_provider {
+        // Provider receipts bind current-run transition evidence. Keep the replay for receipts,
+        // and compare the reusable runtime payload through its normalized identity.
+        let persistent_digest =
+            crate::stagex_provider::observe_normalized_provider_payload_digest(&stagex_provider_root)
+                .map_err(|error| proof_error(format!("observing persistent StageX provider payload: {error}")))?;
+        validate_reusable_stagex_provider_identity(
+            &stagex_provider_report.normalized_provider_digest_blake3,
+            &persistent_digest,
+        )?;
+        assert!(stagex_provider_replay_root.is_dir());
+        assert!(stagex_provider_root.is_dir());
+    }
+    validate_runtime_bounds(options, prepared)?;
+    let stagex_logical_path = crate::full_source_provider::adopt_verified_local_provider_path_strict(
+        &stagex_provider_root,
+        &prepared.native_store_dir,
+        &prepared.native_state_dir,
+        LOGICAL_STORE_PREFIX,
+        options.backend,
+    )?;
+    if stagex_logical_path != STAGEX_PROVIDER_LOGICAL_PATH {
+        return Err(proof_error(format!(
+            "fresh StageX provider logical path mismatch: expected {STAGEX_PROVIDER_LOGICAL_PATH}, observed {stagex_logical_path}"
+        )));
+    }
+    crate::source_bundle::import_constructed_store_path_source(
+        &stagex_logical_path,
+        &stagex_provider_root,
+        &prepared.native_state_dir,
+        LOGICAL_STORE_PREFIX,
+    )?;
+    Ok(())
+}
+
+fn prepare_dev_providers(
+    options: &SourceBuiltFixedPointOptions<'_>,
+    prepared: &PreparedAttempt,
+    stage_declarations: &[crunch_service_readiness_core::Component<'_>],
+    resume_plan: Option<&ResumePlan>,
+) -> Result<(ConstructedProviders, bool), RunError> {
+    let is_dev = is_development_run(options);
+    let stagex_transition_execution_dir = prepared.staging_dir.join(STAGEX_TRANSITION_EXECUTION_DIR);
+    let transition_replay_digest = transition_input_replay_digest(prepared)?;
+    let has_transition_restored = maybe_restore_stagex_transition(
+        options,
+        prepared,
+        resume_plan,
+        &stagex_transition_execution_dir,
+        &transition_replay_digest,
+    )?;
+    let should_resume_transition = options.dev_resume
+        && stagex_transition_execution_dir.is_dir()
+        && transition_marker_is_trusted(prepared, &transition_replay_digest)?;
+    if !should_resume_transition {
+        execute_fresh_stagex_transition(
+            options,
+            prepared,
+            stage_declarations,
+            &stagex_transition_execution_dir,
+            &transition_replay_digest,
+        )?;
+    }
+    adopt_stagex_transition_and_provider(options, prepared, is_dev, &stagex_transition_execution_dir)?;
+    let providers = construct_full_source_providers(options, prepared, None)?;
+    Ok((providers, has_transition_restored))
+}
+
 fn run_attempt(options: &SourceBuiltFixedPointOptions<'_>, prepared: &PreparedAttempt) -> Result<bool, RunError> {
     enforce_open_file_descriptor_limit(prepared.plan.resource_bounds.open_file_descriptors_max)?;
     validate_runtime_bounds(options, prepared)?;
     if !is_development_run(options) {
         return cold::run_cold_attempt(options, prepared);
     }
-    let adopt = dev_cache_adoption(options, &prepared.plan)?;
-    let is_dev = is_development_run(options);
-    if adopt {
+    let should_adopt = dev_cache_adoption(options, &prepared.plan)?;
+    if should_adopt {
         record_dev_cache_hit(prepared)?;
     }
-    let resume_plan = if options.dev_resume && !adopt {
+    let resume_plan = if options.dev_resume && !should_adopt {
         let plan = plan_dev_resume(prepared, options)?;
         write_json_create_new(&prepared.staging_dir.join("dev-resume-authority.json"), &plan)?;
         emit_resume_plan_notice(options, prepared, &plan);
@@ -1068,259 +1628,26 @@ fn run_attempt(options: &SourceBuiltFixedPointOptions<'_>, prepared: &PreparedAt
     } else {
         Vec::new()
     };
-    let stage_declarations = stage_bindings
-        .iter()
-        .map(|binding| crunch_service_readiness_core::Component {
-            id: binding.id,
-            kind: crunch_service_readiness_core::ComponentKind::ProofStage,
-            depends_on: &binding.dependencies,
-            user_states: &[],
-            restart_policy: None,
-            stage_requirements: Some(crunch_service_readiness_core::StageRequirements {
-                require_action_reconciliation: true,
-                require_v2_receipt: binding.final_receipt_required,
-            }),
-        })
-        .collect::<Vec<_>>();
-    let render_stage_readiness =
-        |observations: &[crunch_service_readiness_core::Observation<'_>]| -> Result<String, RunError> {
-            let initial = crunch_service_readiness_core::evaluate(&crunch_service_readiness_core::Snapshot {
-                schema: crunch_service_readiness_core::READINESS_SCHEMA,
-                components: &stage_declarations,
-                observations: &[],
-            })
-            .map_err(|error| proof_error(format!("admitting stage readiness graph: {error:?}")))?;
-            let report = if observations.is_empty() {
-                initial
-            } else {
-                crunch_service_readiness_core::advance(&initial, &crunch_service_readiness_core::Snapshot {
-                    schema: crunch_service_readiness_core::READINESS_SCHEMA,
-                    components: &stage_declarations,
-                    observations,
-                })
-                .map_err(|error| proof_error(format!("admitting observed stage state: {error:?}")))?
-            };
-            let components = report
-                .components
-                .iter()
-                .map(|row| {
-                    serde_json::json!({
-                        "id": row.id,
-                        "generation": row.generation,
-                        "states": row.states,
-                        "restart_policy": null,
-                        "restart_action": null,
-                        "ready": row.ready,
-                        "blocked_by": row.blocked_by,
-                    })
-                })
-                .collect::<Vec<_>>();
-            Ok(serde_json::json!({
-                "schema": report.schema,
-                "classification": report.classification,
-                "evidence_eligible": report.evidence_eligible,
-                "components": components,
-            })
-            .to_string())
-        };
+    let stage_declarations = build_stage_readiness_declarations(&stage_bindings);
     if options.verbose {
-        eprintln!("{}", render_stage_readiness(&[])?);
+        eprintln!("{}", render_stage_readiness_json(&stage_declarations, &[])?);
     }
-    let mut transition_restored = false;
-    let providers = if adopt {
+    let (providers, has_transition_restored) = if should_adopt {
         let adopted = adopt_cached_provider_subtrees(options, prepared, &prepared.plan)?;
         read_adopted_stagex_report(prepared)?;
-        construct_full_source_providers(options, prepared, Some(adopted))?
+        (construct_full_source_providers(options, prepared, Some(adopted))?, false)
     } else {
-        let stagex_transition_execution_dir = prepared.staging_dir.join(STAGEX_TRANSITION_EXECUTION_DIR);
-        let transition_replay_digest = transition_input_replay_digest(prepared)?;
-        if options.dev_resume && !stagex_transition_execution_dir.exists() {
-            let restored = resume_plan
-                .as_ref()
-                .and_then(|plan| plan.restored_stages.iter().find(|stage| stage.stage_id == "stagex-transition"))
-                .and_then(|stage| stage.restored_bundle_digest_blake3.clone());
-            if let Some(bundle_digest_blake3) = restored {
-                restore_dev_stage_bundle(options, prepared, &bundle_digest_blake3, &stagex_transition_execution_dir)?;
-                write_stage_marker(prepared, "stagex-transition", &transition_replay_digest)?;
-                transition_restored = true;
-            }
-        }
-        let transition_resume = options.dev_resume
-            && stagex_transition_execution_dir.is_dir()
-            && transition_marker_is_trusted(prepared, &transition_replay_digest)?;
-        if !transition_resume {
-            let stagex_started = if options.verbose {
-                let observation = [crunch_service_readiness_core::Observation {
-                    id: "stagex-transition",
-                    generation: 1,
-                    states: &["started"],
-                    exit: None,
-                    request_acknowledged: false,
-                    proof_completion: None,
-                }];
-                Some(render_stage_readiness(&observation)?)
-            } else {
-                None
-            };
-            let transition_result = run_in_isolated_exec_thread("StageX transition", || {
-                if let Some(report) = &stagex_started {
-                    eprintln!("{report}");
-                }
-                crate::stagex_transition::materialize_protected_transition(StagexTransitionRequest {
-                    seed_path: &prepared.stagex_seed,
-                    hex0_source_path: &prepared.source_root.join("bootstrap/seeds/AMD64/hex0_AMD64.hex0"),
-                    kaem_source_path: &prepared.source_root.join("bootstrap/seeds/AMD64/kaem-minimal.hex0"),
-                    lineage_manifest_path: &prepared.stagex_lineage,
-                    source_bundle_path: Some(&prepared.stagex_source_bundle),
-                    stage0_answers_path: Some(&prepared.source_root.join("bootstrap/stage0-amd64.answers")),
-                    scratch_dir: &stagex_transition_execution_dir,
-                })
-            });
-            if options.verbose {
-                let failed = !matches!(&transition_result, Ok(Ok(report)) if report.status == PROOF_STATUS_COMPLETE);
-                if failed {
-                    let observation = [crunch_service_readiness_core::Observation {
-                        id: "stagex-transition",
-                        generation: 1,
-                        states: &["failed"],
-                        exit: None,
-                        request_acknowledged: false,
-                        proof_completion: None,
-                    }];
-                    eprintln!("{}", render_stage_readiness(&observation)?);
-                } else {
-                    eprintln!("{}", render_stage_readiness(&[])?);
-                }
-            }
-            let transition_result = transition_result?;
-            let transition_report =
-                transition_result.map_err(|error| proof_error(format!("StageX transition failed: {error}")))?;
-            if transition_report.status != PROOF_STATUS_COMPLETE {
-                return Err(proof_error(format!(
-                    "StageX transition status must be complete, got {}",
-                    transition_report.status
-                )));
-            }
-            let transition_event_count = u32::try_from(transition_report.protected_exec_events.len())
-                .map_err(|_| proof_error("StageX protected-exec event count exceeds u32".to_string()))?;
-            if transition_event_count > options.protected_exec_events_max {
-                return Err(proof_error(format!(
-                    "StageX protected-exec event count {transition_event_count} exceeds configured bound {}",
-                    options.protected_exec_events_max
-                )));
-            }
-            drop(transition_report);
-            let transition_report_path = stagex_transition_execution_dir.join(STAGEX_TRANSITION_REPORT_FILE);
-            let transition_report_digest = crate::protected_exec::blake3_file_hex(&transition_report_path)
-                .map_err(|error| proof_error(format!("hashing fresh StageX transition report: {error}")))?;
-            if options.dev_provider_cache.is_some() || options.dev_resume {
-                // Resume trust re-derives the transition from its primary inputs, so the
-                // marker binds the replay identity rather than the report digest.
-                write_stage_marker(prepared, "stagex-transition", &transition_replay_digest)?;
-            }
-            if options.dev_resume {
-                let required_outputs = [ResumeOutputReference {
-                    role: String::from("transition-execution-tree"),
-                    digest_blake3: transition_report_digest.clone(),
-                }];
-                publish_dev_stage_bundle(
-                    options,
-                    prepared,
-                    "stagex-transition",
-                    &stagex_transition_execution_dir,
-                    &required_outputs,
-                )?;
-            }
-        }
-
-        let stagex_transition_root = prepared.native_store_dir.join(STAGEX_TRANSITION_STORE_BASENAME);
-        let stagex_transition_replay_root = prepared.staging_dir.join(STAGEX_TRANSITION_HANDOFF_REPLAY_DIR);
-        materialize_or_validate_stagex_transition_handoff(
-            is_dev,
-            &stagex_transition_execution_dir,
-            &stagex_transition_root,
-            &stagex_transition_replay_root,
-        )?;
-        let transition_logical_path = crate::full_source_provider::adopt_verified_local_provider_path_strict(
-            &stagex_transition_root,
-            &prepared.native_store_dir,
-            &prepared.native_state_dir,
-            LOGICAL_STORE_PREFIX,
-            options.backend,
-        )?;
-        if transition_logical_path != STAGEX_TRANSITION_LOGICAL_PATH {
-            return Err(proof_error(format!(
-                "fresh StageX transition logical path mismatch: expected {STAGEX_TRANSITION_LOGICAL_PATH}, observed {transition_logical_path}"
-            )));
-        }
-        crate::source_bundle::import_constructed_store_path_source(
-            &transition_logical_path,
-            &stagex_transition_root,
-            &prepared.native_state_dir,
-            LOGICAL_STORE_PREFIX,
-        )?;
-
-        let stagex_provider_root = prepared.native_store_dir.join(STAGEX_PROVIDER_STORE_BASENAME);
-        let reuse_stagex_provider = is_dev && stagex_provider_root.exists();
-        let stagex_provider_replay_root = prepared.staging_dir.join(STAGEX_PROVIDER_REPLAY_DIR);
-        let stagex_provider_output_root = if reuse_stagex_provider {
-            &stagex_provider_replay_root
-        } else {
-            &stagex_provider_root
-        };
-        let stagex_provider_result = run_in_isolated_exec_thread("StageX provider publication", || {
-            crate::stagex_provider::materialize_stagex_provider(StagexProviderRequest {
-                lineage_manifest_path: &prepared.stagex_lineage,
-                transition_root: &stagex_transition_execution_dir,
-                output_path: stagex_provider_output_root,
-            })
-        })?;
-        let stagex_provider_report = stagex_provider_result
-            .map_err(|error| proof_error(format!("StageX provider publication failed: {error}")))?;
-        validate_stagex_provider_normalized_identity(&stagex_provider_report.normalized_provider_digest_blake3)?;
-        if reuse_stagex_provider {
-            // Provider receipts bind current-run transition evidence. Keep the replay for receipts,
-            // and compare the reusable runtime payload through its normalized identity.
-            let persistent_digest =
-                crate::stagex_provider::observe_normalized_provider_payload_digest(&stagex_provider_root)
-                    .map_err(|error| proof_error(format!("observing persistent StageX provider payload: {error}")))?;
-            validate_reusable_stagex_provider_identity(
-                &stagex_provider_report.normalized_provider_digest_blake3,
-                &persistent_digest,
-            )?;
-            assert!(stagex_provider_replay_root.is_dir());
-            assert!(stagex_provider_root.is_dir());
-        }
-        validate_runtime_bounds(options, prepared)?;
-        let stagex_logical_path = crate::full_source_provider::adopt_verified_local_provider_path_strict(
-            &stagex_provider_root,
-            &prepared.native_store_dir,
-            &prepared.native_state_dir,
-            LOGICAL_STORE_PREFIX,
-            options.backend,
-        )?;
-        if stagex_logical_path != STAGEX_PROVIDER_LOGICAL_PATH {
-            return Err(proof_error(format!(
-                "fresh StageX provider logical path mismatch: expected {STAGEX_PROVIDER_LOGICAL_PATH}, observed {stagex_logical_path}"
-            )));
-        }
-        crate::source_bundle::import_constructed_store_path_source(
-            &stagex_logical_path,
-            &stagex_provider_root,
-            &prepared.native_state_dir,
-            LOGICAL_STORE_PREFIX,
-        )?;
-        construct_full_source_providers(options, prepared, None)?
+        prepare_dev_providers(options, prepared, &stage_declarations, resume_plan.as_ref())?
     };
     validate_runtime_bounds(options, prepared)?;
     run_cargo_free_fixed_point(options, prepared, &providers)?;
     validate_runtime_bounds(options, prepared)?;
     // The retained legacy construction path is development-only. Its complete
     // non-proof behavior remains available, but it cannot publish a v2 receipt.
-    if options.dev_provider_cache.is_some() && !adopt {
+    if options.dev_provider_cache.is_some() && !should_adopt {
         write_dev_provider_cache(options, prepared, &providers)?;
     }
-    write_dev_execution_report(prepared, adopt, transition_restored)?;
+    write_dev_execution_report(prepared, should_adopt, has_transition_restored)?;
     Ok(true)
 }
 
@@ -1562,14 +1889,13 @@ fn plan_dev_resume(
     let bundles = read_stage_bundles(&bundles_root)?;
     let stage_ids: Vec<String> = prepared.plan.stages.iter().map(|stage| stage.stage_id.clone()).collect();
     let policies = DevCachePolicies::from_plan(&prepared.plan);
-    let plan = plan_stage_resume(
-        &prepared.plan.plan_digest_blake3,
-        &prepared.plan.source_authority_digest_blake3,
-        &stage_ids,
-        &prepared.plan.policies.expected_native_provider_digest_blake3,
-        &policies,
-        &bundles,
-    );
+    let context = crate::source_built_fixed_point_resume::StageResumeContext {
+        plan_digest_blake3: &prepared.plan.plan_digest_blake3,
+        source_authority_digest_blake3: &prepared.plan.source_authority_digest_blake3,
+        expected_producer_identity_digest_blake3: &prepared.plan.policies.expected_native_provider_digest_blake3,
+        policies: &policies,
+    };
+    let plan = plan_stage_resume(&context, &stage_ids, &bundles);
     debug_assert!(plan.restored_stages.len() + plan.executed_stages.len() == stage_ids.len());
     debug_assert!(!prepared.plan.source_authority_digest_blake3.is_empty());
     Ok(plan)
@@ -1612,16 +1938,14 @@ fn publish_dev_stage_bundle(
         RunError::Internal(format!("creating resume bundles root {}: {error}", bundles_root.display()))
     })?;
     let policies = DevCachePolicies::from_plan(&prepared.plan);
-    let reference = publish_stage_bundle(
-        &bundles_root,
-        &prepared.plan.plan_digest_blake3,
+    let reference = publish_stage_bundle(&bundles_root, payload_dir, &StageBundlePublishInput {
+        plan_digest_blake3: &prepared.plan.plan_digest_blake3,
         stage_id,
-        &prepared.plan.source_authority_digest_blake3,
-        &prepared.plan.policies.expected_native_provider_digest_blake3,
-        &policies,
-        payload_dir,
+        source_authority_digest_blake3: &prepared.plan.source_authority_digest_blake3,
+        producer_identity_digest_blake3: &prepared.plan.policies.expected_native_provider_digest_blake3,
+        policies: &policies,
         required_outputs,
-    )?;
+    })?;
     debug_assert_eq!(reference.bundle_digest_blake3.len(), BLAKE3_DIGEST_HEX_LEN);
     debug_assert!(bundles_root.is_dir());
     Ok(())
@@ -1747,12 +2071,13 @@ pub(crate) fn dev_cache_adoption(
         return Ok(false);
     };
     let policies = DevCachePolicies::from_plan(plan);
-    let entry = read_provider_cache_entry(options, plan, &policies)?;
-    let hit = evaluate_provider_cache_lookup(entry.as_ref(), plan, &policies) == DevProviderCacheLookup::Hit;
-    if !hit {
+    let Some(entry) = read_provider_cache_entry(options, plan, &policies)? else {
+        return Ok(false);
+    };
+    let is_hit = evaluate_provider_cache_lookup(Some(&entry), plan, &policies) == DevProviderCacheLookup::Hit;
+    if !is_hit {
         return Ok(false);
     }
-    let entry = entry.expect("hit implies a present entry");
     let stagex_root = cache
         .join(DEV_CACHE_PROVIDERS_SUBDIR)
         .join(&plan.plan_digest_blake3)
@@ -1957,10 +2282,10 @@ fn materialize_stagex_transition_handoff(execution_root: &Path, handoff_root: &P
 fn validate_stagex_transition_handoff_layout() -> Result<(), RunError> {
     let directories = STAGEX_TRANSITION_HANDOFF_DIRECTORIES.iter().copied().map(Path::new).collect::<Vec<_>>();
     let unique_directories = directories.iter().copied().collect::<std::collections::BTreeSet<_>>();
-    let files_are_covered = STAGEX_TRANSITION_HANDOFF_REQUIRED_FILES
+    let has_covered_files = STAGEX_TRANSITION_HANDOFF_REQUIRED_FILES
         .iter()
         .all(|file| directories.iter().any(|directory| Path::new(file).starts_with(directory)));
-    let paths_are_relative = directories
+    let has_only_relative_paths = directories
         .iter()
         .copied()
         .chain(STAGEX_TRANSITION_HANDOFF_REQUIRED_FILES.iter().copied().map(Path::new))
@@ -1968,11 +2293,11 @@ fn validate_stagex_transition_handoff_layout() -> Result<(), RunError> {
             path.is_relative()
                 && !path.components().any(|component| matches!(component, std::path::Component::ParentDir))
         });
-    if unique_directories.len() != directories.len() || !files_are_covered || !paths_are_relative {
+    if unique_directories.len() != directories.len() || !has_covered_files || !has_only_relative_paths {
         return Err(proof_error("StageX transition handoff layout is invalid".to_string()));
     }
     assert_eq!(unique_directories.len(), STAGEX_TRANSITION_HANDOFF_DIRECTORY_COUNT);
-    assert!(files_are_covered);
+    assert!(has_covered_files);
     Ok(())
 }
 
@@ -2024,7 +2349,7 @@ fn validate_runtime_bounds(
     prepared: &PreparedAttempt,
 ) -> Result<(), RunError> {
     let elapsed_max = Duration::from_secs(options.elapsed_seconds_max);
-    let elapsed = prepared.started_at.elapsed();
+    let elapsed = crate::host_environment::monotonic_now().saturating_duration_since(prepared.started_at);
     if elapsed > elapsed_max {
         return Err(proof_error(format!(
             "proof elapsed time {:?} exceeds configured bound {:?}",
@@ -2068,6 +2393,60 @@ fn validate_reusable_stagex_provider_identity(
     Ok(())
 }
 
+fn admit_full_source_native_provider(
+    options: &SourceBuiltFixedPointOptions<'_>,
+    prepared: &PreparedAttempt,
+    native_provider: &BuildObservation,
+    native_admission_report_path: &Path,
+) -> Result<crate::full_source_provider::FullSourceProviderAdmissionReport, RunError> {
+    let expected_source_closure_manifest_blake3 =
+        crate::source_bundle::read_source_bundle(&prepared.native_source_manifest)?.manifest_blake3;
+    let native_admission = crate::full_source_provider::cmd_admit_full_source_provider(
+        crate::full_source_provider::FullSourceProviderAdmissionRequest {
+            provider_dir: &native_provider.output.path,
+            expected_output_digest_blake3: options.expected_native_provider_blake3,
+            source_closure_path: &prepared.native_source_manifest,
+            expected_source_closure_manifest_blake3: &expected_source_closure_manifest_blake3,
+            report_path: native_admission_report_path,
+            is_json: false,
+        },
+    )?;
+    if native_admission.status != "admitted" {
+        return Err(proof_error(format!(
+            "native provider admission status must be admitted, got {}",
+            native_admission.status
+        )));
+    }
+    Ok(native_admission)
+}
+
+fn materialize_full_source_rust_provider(
+    options: &SourceBuiltFixedPointOptions<'_>,
+    prepared: &PreparedAttempt,
+    native_admission_report_path: &Path,
+    host_tool_manifest: &Path,
+) -> Result<crate::rust_source_provider::RustSourceProviderMaterialization, RunError> {
+    let rust_provider_root = prepared.staging_dir.join(RUST_PROVIDER_DIR);
+    let rust_scratch = prepared.staging_dir.join(RUST_PROVIDER_SCRATCH_DIR);
+    fs::create_dir(&rust_scratch)
+        .map_err(|error| proof_error(format!("creating Rust provider scratch {}: {error}", rust_scratch.display())))?;
+    let recipe_path = prepared.source_root.join(RUST_RECIPE_NCL);
+    let route_plan_path = prepared.source_root.join(RUST_ROUTE_PLAN_NCL);
+    crate::rust_source_provider::materialize_full_source_bound_rust_provider_with_route_plan(
+        crate::rust_source_provider::FullSourceBoundRustProviderRequest {
+            recipe_path: &recipe_path,
+            route_plan_path: Some(&route_plan_path),
+            admission_report_path: native_admission_report_path,
+            host_tool_manifest_path: host_tool_manifest,
+            rust_source_archive_dir: &prepared.rust_source_archive_dir,
+            output_dir: &rust_provider_root,
+            scratch_dir: &rust_scratch,
+            verbose: options.verbose,
+        },
+    )
+    .map_err(|error| proof_error(format!("constructing full-source Rust provider: {error}")))
+}
+
 fn construct_full_source_providers(
     options: &SourceBuiltFixedPointOptions<'_>,
     prepared: &PreparedAttempt,
@@ -2078,20 +2457,8 @@ fn construct_full_source_providers(
         None => run_native_build(options, prepared, NATIVE_PROVIDER_ID, NATIVE_PROVIDER_NCL)?,
     };
     let native_admission_report_path = prepared.staging_dir.join(NATIVE_ADMISSION_REPORT_FILE);
-    let native_admission = crate::full_source_provider::cmd_admit_full_source_provider(
-        &native_provider.output.path,
-        options.expected_native_provider_blake3,
-        &prepared.native_source_manifest,
-        &crate::source_bundle::read_source_bundle(&prepared.native_source_manifest)?.manifest_blake3,
-        &native_admission_report_path,
-        false,
-    )?;
-    if native_admission.status != "admitted" {
-        return Err(proof_error(format!(
-            "native provider admission status must be admitted, got {}",
-            native_admission.status
-        )));
-    }
+    let native_admission =
+        admit_full_source_native_provider(options, prepared, &native_provider, &native_admission_report_path)?;
     let host_tools = build_full_source_host_tools(options, prepared)?;
     let host_tool_manifest_dir = prepared.staging_dir.join(HOST_TOOLS_EVIDENCE_DIR);
     let host_tool_manifest = crate::full_source_rust_binding_shell::materialize_full_source_rust_host_tools(
@@ -2113,21 +2480,8 @@ fn construct_full_source_providers(
         },
     )
     .map_err(|error| proof_error(format!("constructing full-source Rust host-tool evidence: {error}")))?;
-    let rust_provider_root = prepared.staging_dir.join(RUST_PROVIDER_DIR);
-    let rust_scratch = prepared.staging_dir.join(RUST_PROVIDER_SCRATCH_DIR);
-    fs::create_dir(&rust_scratch)
-        .map_err(|error| proof_error(format!("creating Rust provider scratch {}: {error}", rust_scratch.display())))?;
-    let rust_provider = crate::rust_source_provider::materialize_full_source_bound_rust_provider_with_route_plan(
-        &prepared.source_root.join(RUST_RECIPE_NCL),
-        Some(&prepared.source_root.join(RUST_ROUTE_PLAN_NCL)),
-        &native_admission_report_path,
-        &host_tool_manifest,
-        &prepared.rust_source_archive_dir,
-        &rust_provider_root,
-        &rust_scratch,
-        options.verbose,
-    )
-    .map_err(|error| proof_error(format!("constructing full-source Rust provider: {error}")))?;
+    let rust_provider =
+        materialize_full_source_rust_provider(options, prepared, &native_admission_report_path, &host_tool_manifest)?;
     let toolchain_closure_path = prepared.staging_dir.join(TOOLCHAIN_CLOSURE_FILE);
     crate::native_toolchain_closure::cmd_materialize_native_toolchain_closure(NativeToolchainClosureOptions {
         rust_source_provider: &rust_provider.output_path,
@@ -2180,9 +2534,9 @@ fn run_native_build(
     let stderr_path = prepared.transcripts_dir.join(format!("{label}.stderr.txt"));
     write_bytes_create_new(&stdout_path, &output.stdout)?;
     write_bytes_create_new(&stderr_path, &output.stderr)?;
-    let allow_cached = options.dev_provider_cache.is_some();
-    let report = parse_build_report(label, &output, allow_cached)?;
-    let build_output = require_single_build_output(label, report, allow_cached)?;
+    let is_cache_allowed = options.dev_provider_cache.is_some();
+    let report = parse_build_report(label, &output, is_cache_allowed)?;
+    let build_output = require_single_build_output(label, report, is_cache_allowed)?;
     Ok(BuildObservation { output: build_output })
 }
 
@@ -2239,7 +2593,7 @@ fn native_build_command(
     Ok(command)
 }
 
-fn parse_build_report(label: &str, output: &Output, allow_cached: bool) -> Result<BuildJsonReport, RunError> {
+fn parse_build_report(label: &str, output: &Output, is_cache_allowed: bool) -> Result<BuildJsonReport, RunError> {
     let stdout = std::str::from_utf8(&output.stdout)
         .map_err(|error| proof_error(format!("native build {label} stdout is not UTF-8: {error}")))?;
     if !output.status.success() {
@@ -2263,7 +2617,7 @@ fn parse_build_report(label: &str, output: &Output, allow_cached: bool) -> Resul
             build_failures_summary(&report.failed)
         )));
     }
-    if !allow_cached && report.outcomes.iter().any(|outcome| outcome.cached) {
+    if !is_cache_allowed && report.outcomes.iter().any(|outcome| outcome.cached) {
         return Err(proof_error(format!("native build {label} report contains a cache-hit outcome")));
     }
     debug_assert!(report.failed.is_empty());
@@ -2273,7 +2627,7 @@ fn parse_build_report(label: &str, output: &Output, allow_cached: bool) -> Resul
 fn require_single_build_output(
     label: &str,
     report: BuildJsonReport,
-    allow_cached: bool,
+    is_cache_allowed: bool,
 ) -> Result<BuildJsonOutput, RunError> {
     if report.outcomes.len() != EXPECTED_SINGLE_OUTPUT_COUNT {
         return Err(proof_error(format!(
@@ -2282,14 +2636,18 @@ fn require_single_build_output(
         )));
     }
     let mut outcomes = report.outcomes.into_iter();
-    let outcome = outcomes.next().expect("validated one outcome");
-    if outcome.cached && !allow_cached {
+    let outcome = outcomes.next().ok_or_else(|| proof_error(format!("native build {label} missing root outcome")))?;
+    if outcome.cached && !is_cache_allowed {
         return Err(proof_error(format!("native build {label} was satisfied from cache")));
     }
     if outcome.outputs.len() != EXPECTED_SINGLE_OUTPUT_COUNT {
         return Err(proof_error(format!("native build {label} must have one output, got {}", outcome.outputs.len())));
     }
-    let output = outcome.outputs.into_iter().next().expect("validated one output");
+    let output = outcome
+        .outputs
+        .into_iter()
+        .next()
+        .ok_or_else(|| proof_error(format!("native build {label} missing build output")))?;
     if output.name != BUILD_OUTPUT_NAME || !output.path.is_absolute() || !output.artifact_attestation.path.is_absolute()
     {
         return Err(proof_error(format!("native build {label} returned malformed output authority")));
@@ -2343,34 +2701,61 @@ fn run_cargo_free_fixed_point(
     Ok(())
 }
 
-fn publish_attempt(prepared: &PreparedAttempt) -> Result<(), RunError> {
+fn publish_attempt(
+    prepared: &PreparedAttempt,
+    mut sync_directory: impl FnMut(&fs::File) -> std::io::Result<()>,
+) -> Result<(), RunError> {
     use mantle_application_contract::bootstrap_effects::BootstrapEffect::VerifyOutput;
     use mantle_application_contract::bootstrap_effects::BootstrapEffect::WriteOutput;
 
-    let mut port = crate::bootstrap_effect_port::BootstrapPort::new(&[(WriteOutput, 2), (VerifyOutput, 1)])?;
-    let parent = prepared.final_dir.parent().ok_or_else(|| proof_error("proof output has no parent".to_string()))?;
-    let target_name = prepared
-        .final_dir
-        .file_name()
-        .ok_or_else(|| proof_error("proof output has no basename".to_string()))?;
-    let aliases = [LATEST_ALIAS, LATEST_SOURCE_BUILT_ALIAS];
-    // Alias commit may have reached its single atomic pointer rename even if
-    // a later directory sync fails. Never remove its complete target bundle;
-    // the caller records durable failure at this preserved final root.
-    let result = (|| {
-        port.call(WriteOutput, || {
-            crate::linux_rename::rename_path_no_replace(&prepared.staging_dir, &prepared.final_dir).map_err(|error| {
-                proof_error(format!(
-                    "publishing proof bundle {} -> {}: {error}",
-                    prepared.staging_dir.display(),
-                    prepared.final_dir.display()
-                ))
-            })
-        })?;
-        port.call(WriteOutput, || update_success_aliases(parent, &aliases, target_name))?;
-        port.call(VerifyOutput, || verify_success_selection(parent, &aliases, target_name))
+    let commit_result = (|| {
+        let mut port = crate::bootstrap_effect_port::BootstrapPort::new(&[(WriteOutput, 2), (VerifyOutput, 1)])?;
+        let parent =
+            prepared.final_dir.parent().ok_or_else(|| proof_error("proof output has no parent".to_string()))?;
+        let target_name = prepared
+            .final_dir
+            .file_name()
+            .ok_or_else(|| proof_error("proof output has no basename".to_string()))?;
+        let aliases = [LATEST_ALIAS, LATEST_SOURCE_BUILT_ALIAS];
+        // A failed commit sync may follow the atomic pointer rename. Retain the
+        // candidate bundle even when publication cannot report success.
+        let effect_result = (|| {
+            port.call(WriteOutput, || {
+                crate::linux_rename::rename_path_no_replace(&prepared.staging_dir, &prepared.final_dir).map_err(
+                    |error| {
+                        proof_error(format!(
+                            "publishing proof bundle {} -> {}: {error}",
+                            prepared.staging_dir.display(),
+                            prepared.final_dir.display()
+                        ))
+                    },
+                )
+            })?;
+            port.call(WriteOutput, || update_success_aliases(parent, &aliases, target_name, &mut sync_directory))?;
+            port.call(VerifyOutput, || verify_success_selection(parent, &aliases, target_name))
+        })();
+        port.finish(effect_result)
     })();
-    port.finish(result)
+    if let Err(error) = commit_result {
+        let blocker = error.to_string();
+        let status_root = if prepared.staging_dir.is_dir() {
+            &prepared.staging_dir
+        } else {
+            &prepared.final_dir
+        };
+        write_attempt_status_with_metrics(
+            status_root,
+            Some(&prepared.plan.plan_digest_blake3),
+            PROOF_STATUS_FAILED,
+            Some(&blocker),
+            &prepared.storage_metrics,
+        )?;
+        return Err(RunError::Build(format!(
+            "source-built fixed-point publication failed closed: {blocker}; preserved_attempt={}",
+            status_root.display()
+        )));
+    }
+    Ok(())
 }
 
 fn verify_success_selection(parent: &Path, aliases: &[&str], target: &std::ffi::OsStr) -> Result<(), RunError> {
@@ -2421,28 +2806,17 @@ fn verify_success_selection(parent: &Path, aliases: &[&str], target: &std::ffi::
     }
 }
 
-fn update_success_aliases(parent: &Path, alias_names: &[&str], target_name: &std::ffi::OsStr) -> Result<(), RunError> {
+fn update_success_aliases(
+    parent: &Path,
+    alias_names: &[&str],
+    target_name: &std::ffi::OsStr,
+    mut sync_directory: impl FnMut(&fs::File) -> std::io::Result<()>,
+) -> Result<(), RunError> {
     if alias_names != [LATEST_ALIAS, LATEST_SOURCE_BUILT_ALIAS].as_slice() {
         return Err(proof_error("success publication requires both canonical aliases exactly once".into()));
     }
     validate_local_alias_target(Path::new(target_name))?;
-    let lock = fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-        .open(parent.join(SUCCESS_PUBLICATION_LOCK))
-        .map_err(|error| proof_error(format!("opening success publication lock: {error}")))?;
-    if !lock
-        .metadata()
-        .map_err(|error| proof_error(format!("inspecting publication lock: {error}")))?
-        .is_file()
-    {
-        return Err(proof_error("success publication lock must be a regular file".into()));
-    }
-    fs2::FileExt::try_lock_exclusive(&lock)
-        .map_err(|error| proof_error(format!("another success publication owns the alias lock: {error}")))?;
+    let _publication_lock = lock_success_publication(parent)?;
     let pointer = parent.join(SUCCESS_PUBLICATION_POINTER);
     let previous = existing_success_target(parent, alias_names, &pointer)?;
     // Retain a root-local rollback target before touching either public name.
@@ -2466,14 +2840,12 @@ fn update_success_aliases(parent: &Path, alias_names: &[&str], target_name: &std
         .map_err(|error| proof_error(format!("staging success publication pointer: {error}")))?;
     let directory = fs::File::open(parent)
         .map_err(|error| proof_error(format!("opening success publication directory: {error}")))?;
-    directory
-        .sync_all()
-        .map_err(|error| proof_error(format!("syncing prepared success aliases: {error}")))?;
+    sync_directory(&directory).map_err(|error| proof_error(format!("syncing prepared success aliases: {error}")))?;
     // Both public names already refer to this one entry. This is the only
     // operation that can change either alias from the old proof to the new one.
     fs::rename(&temporary, &pointer)
         .map_err(|error| proof_error(format!("committing success publication pointer: {error}")))?;
-    if let Err(commit_sync_error) = directory.sync_all() {
+    if let Err(commit_sync_error) = sync_directory(&directory) {
         let rollback = if previous.is_some() {
             fs::rename(&recovery, &pointer)
         } else {
@@ -2484,7 +2856,7 @@ fn update_success_aliases(parent: &Path, alias_names: &[&str], target_name: &std
                 "success publication sync failed ({commit_sync_error}); restoring prior selection also failed: {error}"
             ))
         })?;
-        directory.sync_all().map_err(|error| proof_error(format!(
+        sync_directory(&directory).map_err(|error| proof_error(format!(
             "success publication sync failed ({commit_sync_error}); prior selection restored but rollback sync failed: {error}"
         )))?;
         return Err(proof_error(format!(
@@ -2492,6 +2864,29 @@ fn update_success_aliases(parent: &Path, alias_names: &[&str], target_name: &std
         )));
     }
     Ok(())
+}
+
+fn lock_success_publication(parent: &Path) -> Result<fs::File, RunError> {
+    debug_assert!(parent.is_absolute());
+    debug_assert!(!parent.as_os_str().is_empty());
+    let lock = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(parent.join(SUCCESS_PUBLICATION_LOCK))
+        .map_err(|error| proof_error(format!("opening success publication lock: {error}")))?;
+    if !lock
+        .metadata()
+        .map_err(|error| proof_error(format!("inspecting publication lock: {error}")))?
+        .is_file()
+    {
+        return Err(proof_error("success publication lock must be a regular file".into()));
+    }
+    fs2::FileExt::try_lock_exclusive(&lock)
+        .map_err(|error| proof_error(format!("another success publication owns the alias lock: {error}")))?;
+    Ok(lock)
 }
 
 fn existing_success_target(parent: &Path, aliases: &[&str], pointer: &Path) -> Result<Option<PathBuf>, RunError> {
@@ -2591,12 +2986,16 @@ fn print_dev_completion(
             "status": "development-only",
             "output": prepared.staging_dir,
             "plan_digest_blake3": prepared.plan.plan_digest_blake3,
+            "estimated_bytes": prepared.storage_metrics.estimated_bytes,
+            "bytes_written_by_stage": prepared.storage_metrics.bytes_written_by_stage,
+            "bytes_shared_by_stage": prepared.storage_metrics.bytes_shared_by_stage,
             "notice": "development execution cannot authorize a promoted cold receipt or release alias",
         });
         println!("{}", serde_json::to_string_pretty(&value).map_err(|error| proof_error(error.to_string()))?);
     } else {
         eprintln!("Completed development run at {}", prepared.staging_dir.display());
         eprintln!("  plan_digest_blake3: {}", prepared.plan.plan_digest_blake3);
+        eprintln!("  estimated_bytes: {}", prepared.storage_metrics.estimated_bytes);
         eprintln!("  development-only: no promoted cold receipt, no release alias");
     }
     Ok(())
@@ -2610,12 +3009,16 @@ fn print_completion(options: &SourceBuiltFixedPointOptions<'_>, prepared: &Prepa
             "output": prepared.final_dir,
             "plan_digest_blake3": prepared.plan.plan_digest_blake3,
             "receipt": prepared.final_dir.join(FINAL_RECEIPT_FILE),
+            "estimated_bytes": prepared.storage_metrics.estimated_bytes,
+            "bytes_written_by_stage": prepared.storage_metrics.bytes_written_by_stage,
+            "bytes_shared_by_stage": prepared.storage_metrics.bytes_shared_by_stage,
         });
         println!("{}", serde_json::to_string_pretty(&value).map_err(|error| proof_error(error.to_string()))?);
     } else {
         eprintln!("Completed source-built Mantle fixed-point proof {}", prepared.final_dir.display());
         eprintln!("  plan_digest_blake3: {}", prepared.plan.plan_digest_blake3);
         eprintln!("  receipt: {}", prepared.final_dir.join(FINAL_RECEIPT_FILE).display());
+        eprintln!("  estimated_bytes: {}", prepared.storage_metrics.estimated_bytes);
     }
     Ok(())
 }
@@ -2715,12 +3118,29 @@ fn write_attempt_status(
     status: &'static str,
     blocker: Option<&str>,
 ) -> Result<(), RunError> {
+    write_attempt_status_with_metrics(
+        staging_dir,
+        plan_digest_blake3,
+        status,
+        blocker,
+        &AttemptStorageMetrics::default(),
+    )
+}
+
+fn write_attempt_status_with_metrics(
+    staging_dir: &Path,
+    plan_digest_blake3: Option<&str>,
+    status: &'static str,
+    blocker: Option<&str>,
+    storage_metrics: &AttemptStorageMetrics,
+) -> Result<(), RunError> {
     let path = staging_dir.join(ATTEMPT_STATUS_FILE);
     let value = AttemptStatus {
         schema: PROOF_STATUS_SCHEMA,
         status,
         plan_digest_blake3: plan_digest_blake3.map(ToString::to_string),
         blocker: blocker.map(ToString::to_string),
+        storage_metrics: storage_metrics.clone(),
     };
     let bytes = serde_json::to_vec_pretty(&value)
         .map_err(|error| proof_error(format!("serializing attempt status: {error}")))?;
@@ -2771,15 +3191,15 @@ fn write_bytes_create_new(path: &Path, bytes: &[u8]) -> Result<(), RunError> {
 }
 
 fn validate_expected_digest(label: &str, digest: &str) -> Result<(), RunError> {
-    let valid = digest.len() == BLAKE3_HEX_LENGTH
+    let is_valid = digest.len() == BLAKE3_HEX_LENGTH
         && digest.bytes().all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte));
-    if !valid {
+    if !is_valid {
         return Err(proof_error(format!(
             "expected {label} BLAKE3 must be {BLAKE3_HEX_LENGTH} lowercase hexadecimal characters"
         )));
     }
     assert!(!label.is_empty());
-    debug_assert!(valid);
+    debug_assert!(is_valid);
     Ok(())
 }
 
@@ -2869,6 +3289,334 @@ fn build_failures_summary(failures: &[BuildJsonFailure]) -> String {
 
 fn proof_error(message: String) -> RunError {
     RunError::Build(format!("source-built fixed-point blocked: {message}"))
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub(crate) struct ReclaimAttemptsReport {
+    schema: &'static str,
+    run_root: PathBuf,
+    keep_cohorts: usize,
+    kept_cohorts: Vec<PathBuf>,
+    kept_proofs: Vec<PathBuf>,
+    deleted_cohorts: Vec<PathBuf>,
+    deleted_staging: Vec<PathBuf>,
+    pruned_shared_records: usize,
+    pruned_shared_trees: usize,
+    reclaimed_bytes: u64,
+    non_claim: &'static str,
+}
+
+pub(crate) fn cmd_reclaim_attempts(run_root: &Path, keep_cohorts: usize, json: bool) -> Result<(), RunError> {
+    if !run_root.is_dir() {
+        return Err(proof_error(format!(
+            "reclaim run root does not exist or is not a directory: {}",
+            run_root.display()
+        )));
+    }
+    if keep_cohorts == 0 {
+        return Err(proof_error("--keep-cohorts must be at least 1".to_string()));
+    }
+    ensure_no_running_attempts(run_root)?;
+    let classified = classify_run_root_entries(run_root)?;
+    let staging_dirs = classified.staging_dirs;
+    let mut cohorts = classified.cohorts;
+    let kept_proofs = classified.proofs;
+    cohorts.sort_by(|left, right| left.modified.cmp(&right.modified).then_with(|| left.name.cmp(&right.name)));
+    let delete_count = cohorts.len().saturating_sub(keep_cohorts);
+    let mut kept_cohorts: Vec<PathBuf> = cohorts.iter().skip(delete_count).map(|item| item.path.clone()).collect();
+    kept_cohorts.sort();
+    let mut reclaimed_bytes = 0u64;
+    let mut deleted_cohorts = Vec::with_capacity(delete_count);
+    for cohort in cohorts.into_iter().take(delete_count) {
+        reclaimed_bytes = reclaimed_bytes.saturating_add(remove_dir_reclaiming_bytes(&cohort.path)?);
+        deleted_cohorts.push(cohort.path);
+    }
+    deleted_cohorts.sort();
+    let mut deleted_staging = Vec::with_capacity(staging_dirs.len());
+    for staging in staging_dirs {
+        reclaimed_bytes = reclaimed_bytes.saturating_add(remove_dir_reclaiming_bytes(&staging)?);
+        deleted_staging.push(staging);
+    }
+    deleted_staging.sort();
+    let (pruned_shared_records, pruned_shared_trees, shared_bytes) = prune_unreferenced_shared_store(run_root)?;
+    reclaimed_bytes = reclaimed_bytes.saturating_add(shared_bytes);
+    let report = ReclaimAttemptsReport {
+        schema: "mantle-source-built-reclaim-v1",
+        run_root: run_root.to_path_buf(),
+        keep_cohorts,
+        kept_cohorts,
+        kept_proofs,
+        deleted_cohorts,
+        deleted_staging,
+        pruned_shared_records,
+        pruned_shared_trees,
+        reclaimed_bytes,
+        non_claim: "reclaim output reports storage reclamation only; it certifies no build proof",
+    };
+    emit_reclaim_report(&report, json)
+}
+
+fn emit_reclaim_report(report: &ReclaimAttemptsReport, json: bool) -> Result<(), RunError> {
+    if json {
+        println!("{}", serde_json::to_string_pretty(report).map_err(|error| proof_error(error.to_string()))?);
+        return Ok(());
+    }
+    println!(
+        "reclaimed_bytes={} deleted_cohorts={} deleted_staging={} pruned_shared_records={} pruned_shared_trees={}",
+        report.reclaimed_bytes,
+        report.deleted_cohorts.len(),
+        report.deleted_staging.len(),
+        report.pruned_shared_records,
+        report.pruned_shared_trees
+    );
+    Ok(())
+}
+
+struct CohortCandidate {
+    modified: std::time::SystemTime,
+    name: String,
+    path: PathBuf,
+}
+
+fn ensure_no_running_attempts(run_root: &Path) -> Result<(), RunError> {
+    for entry in read_dir_sorted_entries(run_root)? {
+        if entry.file_name() == Some(std::ffi::OsStr::new(crate::source_bundle::SHARED_SOURCE_RECORDS_DIR_NAME))
+            || !entry.is_dir()
+        {
+            continue;
+        }
+        check_attempt_not_running(&entry)?;
+        for child in read_dir_sorted_entries(&entry)? {
+            if child.is_dir() {
+                check_attempt_not_running(&child)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn check_attempt_not_running(dir: &Path) -> Result<(), RunError> {
+    let status_path = dir.join(ATTEMPT_STATUS_FILE);
+    if !status_path.is_file() {
+        return Ok(());
+    }
+    let bytes = fs::read(&status_path)
+        .map_err(|error| proof_error(format!("reading attempt status {}: {error}", status_path.display())))?;
+    let parsed: serde_json::Value = serde_json::from_slice(&bytes)
+        .map_err(|error| proof_error(format!("parsing attempt status {}: {error}", status_path.display())))?;
+    if parsed.get("status").and_then(serde_json::Value::as_str) == Some(PROOF_STATUS_RUNNING) {
+        return Err(proof_error(format!("refusing to reclaim while running attempt exists at {}", dir.display())));
+    }
+    Ok(())
+}
+
+struct ClassifiedRunRootEntries {
+    staging_dirs: Vec<PathBuf>,
+    cohorts: Vec<CohortCandidate>,
+    proofs: Vec<PathBuf>,
+}
+
+const RECLAIM_DIR_ENTRIES_MAX: usize = 65_536;
+const MEASURE_PATH_NODES_MAX: usize = 1_000_000;
+
+fn classify_run_root_entries(run_root: &Path) -> Result<ClassifiedRunRootEntries, RunError> {
+    let entries = read_dir_sorted_entries(run_root)?;
+    let mut staging_dirs = Vec::with_capacity(entries.len());
+    let mut cohorts = Vec::with_capacity(entries.len());
+    let mut proofs = Vec::with_capacity(entries.len());
+    for path in entries {
+        let Some(name) = path.file_name().and_then(|value| value.to_str()).map(ToString::to_string) else {
+            continue;
+        };
+        if name == crate::source_bundle::SHARED_SOURCE_RECORDS_DIR_NAME || !path.is_dir() {
+            continue;
+        }
+        if name.contains(STAGING_SUFFIX) && !directory_contains_published_proof(&path)? {
+            staging_dirs.push(path);
+            continue;
+        }
+        if name.starts_with('.') {
+            continue;
+        }
+        if directory_contains_published_proof(&path)? {
+            proofs.push(path);
+            continue;
+        }
+        if path.join("source-program-preparation.json").is_file() || path.join("source-profile.json").is_file() {
+            let modified = fs::metadata(&path).and_then(|meta| meta.modified()).unwrap_or(std::time::UNIX_EPOCH);
+            cohorts.push(CohortCandidate { modified, name, path });
+        }
+    }
+    proofs.sort();
+    Ok(ClassifiedRunRootEntries {
+        staging_dirs,
+        cohorts,
+        proofs,
+    })
+}
+
+fn directory_contains_published_proof(dir: &Path) -> Result<bool, RunError> {
+    if dir.join(FINAL_RECEIPT_FILE).is_file() {
+        return Ok(true);
+    }
+    for child in read_dir_sorted_entries(dir)? {
+        if child.is_dir() && child.join(FINAL_RECEIPT_FILE).is_file() {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn read_dir_sorted_entries(dir: &Path) -> Result<Vec<PathBuf>, RunError> {
+    let mut paths = Vec::with_capacity(64);
+    let entries =
+        fs::read_dir(dir).map_err(|error| proof_error(format!("reading directory {}: {error}", dir.display())))?;
+    for entry in entries {
+        let entry = entry.map_err(|error| proof_error(format!("reading entry in {}: {error}", dir.display())))?;
+        let path = entry.path();
+        if fs::symlink_metadata(&path).map(|meta| !meta.file_type().is_symlink()).unwrap_or(false) {
+            if paths.len() >= RECLAIM_DIR_ENTRIES_MAX {
+                return Err(proof_error(format!(
+                    "directory {} exceeds reclaim entry limit {RECLAIM_DIR_ENTRIES_MAX}",
+                    dir.display()
+                )));
+            }
+            paths.push(path);
+        }
+    }
+    paths.sort();
+    Ok(paths)
+}
+
+fn measure_path_bytes(path: &Path) -> Result<u64, RunError> {
+    let mut stack = Vec::with_capacity(64);
+    stack.push(path.to_path_buf());
+    let mut total = 0u64;
+    for _ in 0..MEASURE_PATH_NODES_MAX {
+        let Some(current) = stack.pop() else {
+            return Ok(total);
+        };
+        let meta = fs::symlink_metadata(&current)
+            .map_err(|error| proof_error(format!("reading metadata {}: {error}", current.display())))?;
+        if !meta.file_type().is_dir() {
+            total = total.saturating_add(meta.len());
+            continue;
+        }
+        for child in read_dir_sorted_entries(&current)? {
+            if stack.len() >= MEASURE_PATH_NODES_MAX {
+                return Err(proof_error(format!(
+                    "reclaim directory measurement exceeded node bound {MEASURE_PATH_NODES_MAX} under {}",
+                    path.display()
+                )));
+            }
+            stack.push(child);
+        }
+    }
+    Err(proof_error(format!(
+        "reclaim directory measurement exceeded traversal bound {MEASURE_PATH_NODES_MAX} under {}",
+        path.display()
+    )))
+}
+
+fn remove_dir_reclaiming_bytes(dir: &Path) -> Result<u64, RunError> {
+    let bytes = measure_path_bytes(dir)?;
+    fs::remove_dir_all(dir)
+        .map_err(|error| proof_error(format!("removing reclaimed directory {}: {error}", dir.display())))?;
+    Ok(bytes)
+}
+
+fn prune_unreferenced_shared_store(run_root: &Path) -> Result<(usize, usize, u64), RunError> {
+    let shared_dir = run_root.join(crate::source_bundle::SHARED_SOURCE_RECORDS_DIR_NAME);
+    if !shared_dir.is_dir() {
+        return Ok((0, 0, 0));
+    }
+    let retained = collect_retained_record_digests(run_root)?;
+    let mut pruned_records = 0usize;
+    let mut pruned_trees = 0usize;
+    let mut reclaimed_bytes = 0u64;
+    for entry in read_dir_sorted_entries(&shared_dir)? {
+        let Some(name) = entry.file_name().and_then(|value| value.to_str()) else {
+            continue;
+        };
+        if name == crate::source_bundle::SHARED_TREES_DIR_NAME && entry.is_dir() {
+            for tree in read_dir_sorted_entries(&entry)? {
+                let Some(digest) = tree.file_name().and_then(|value| value.to_str()) else {
+                    continue;
+                };
+                if digest.starts_with('.') || retained.contains(digest) {
+                    continue;
+                }
+                if tree.is_dir() {
+                    reclaimed_bytes = reclaimed_bytes.saturating_add(remove_dir_reclaiming_bytes(&tree)?);
+                    pruned_trees += 1;
+                }
+            }
+            continue;
+        }
+        if let Some(digest) = name.strip_suffix(".json")
+            && !retained.contains(digest)
+            && entry.is_file()
+        {
+            reclaimed_bytes = reclaimed_bytes.saturating_add(measure_path_bytes(&entry)?);
+            fs::remove_file(&entry)
+                .map_err(|error| proof_error(format!("pruning shared source record {}: {error}", entry.display())))?;
+            pruned_records += 1;
+        }
+    }
+    Ok((pruned_records, pruned_trees, reclaimed_bytes))
+}
+
+fn collect_retained_record_digests(run_root: &Path) -> Result<BTreeSet<String>, RunError> {
+    let mut digests = BTreeSet::new();
+    let mut stack = vec![(run_root.to_path_buf(), 0usize)];
+    while let Some((dir, depth)) = stack.pop() {
+        if depth > 6 {
+            continue;
+        }
+        for entry in read_dir_sorted_entries(&dir)? {
+            let Some(name) = entry.file_name().and_then(|value| value.to_str()) else {
+                continue;
+            };
+            if name == crate::source_bundle::SHARED_SOURCE_RECORDS_DIR_NAME {
+                continue;
+            }
+            if entry.is_dir() {
+                stack.push((entry, depth + 1));
+                continue;
+            }
+            if name.ends_with(".json") && entry.is_file() {
+                extract_manifest_record_digests(&entry, &mut digests);
+            }
+        }
+    }
+    Ok(digests)
+}
+
+fn extract_manifest_record_digests(path: &Path, digests: &mut BTreeSet<String>) {
+    #[derive(Deserialize)]
+    struct BundleDigestScan {
+        format: Option<String>,
+        #[serde(default = "Vec::new")]
+        records: Vec<RecordDigestScan>,
+    }
+    #[derive(Deserialize)]
+    struct RecordDigestScan {
+        content_blake3: String,
+    }
+    let Ok(file) = fs::File::open(path) else {
+        return;
+    };
+    let Ok(parsed) = serde_json::from_reader::<_, BundleDigestScan>(std::io::BufReader::new(file)) else {
+        return;
+    };
+    if matches!(
+        parsed.format.as_deref(),
+        Some("mantle-source-bundle-v1") | Some(crate::source_bundle::SOURCE_BUNDLE_REF_FORMAT)
+    ) {
+        for record in parsed.records {
+            digests.insert(record.content_blake3);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -3107,8 +3855,9 @@ mod tests {
             native_state_dir: output.join("state"),
             transcripts_dir: output.join("transcripts"),
             disk_available_bytes_before: options.disk_bytes_max,
-            started_at: Instant::now(),
+            started_at: crate::host_environment::monotonic_now(),
             plan: test_plan(),
+            storage_metrics: AttemptStorageMetrics::default(),
         };
         let runtime = tokio::runtime::Runtime::new().unwrap();
         runtime
@@ -3317,52 +4066,6 @@ mod tests {
     }
 
     #[test]
-    fn stagex_native_handoff_uses_only_the_fresh_reserved_provider_path() {
-        const INPUT: &str = include_str!("../bootstrap/stagex-provider-proof-input.ncl");
-        const HANDOFF: &str = include_str!("../bootstrap/tcc-musl-native.ncl");
-
-        assert!(INPUT.contains(STAGEX_PROVIDER_LOGICAL_PATH));
-        assert!(HANDOFF.contains("stagex-provider-proof-input.ncl"));
-        assert!(HANDOFF.contains("inputs = [stagex_provider]"));
-        assert!(!HANDOFF.contains("seed-full-admitted.ncl"));
-        assert!(!HANDOFF.contains("tinycc-mes.ncl"));
-        assert!(!HANDOFF.contains("tcc-musl-selfhost.ncl"));
-    }
-
-    #[test]
-    fn conventional_native_chain_is_cut_over_to_fresh_stagex_authority() {
-        const TRANSITION_INPUT: &str = include_str!("../bootstrap/stagex-transition-proof-input.ncl");
-        const GCC40: &str = include_str!("../bootstrap/gcc-4.0-native.ncl");
-        const STAGE0: &str = include_str!("../bootstrap/stage0-posix.ncl");
-        const MAKE: &str = include_str!("../bootstrap/make-tcc.ncl");
-        const BASH: &str = include_str!("../bootstrap/bash-2.05b-tcc.ncl");
-        const TCC_SELFHOST: &str = include_str!("../bootstrap/tcc-musl-selfhost.ncl");
-        const TCC_V2: &str = include_str!("../bootstrap/tcc-musl-v2.ncl");
-        const MUSL: &str = include_str!("../bootstrap/musl-1.1.24-native.ncl");
-        const BINUTILS: &str = include_str!("../bootstrap/binutils-tcc.ncl");
-
-        assert!(TRANSITION_INPUT.contains(STAGEX_TRANSITION_LOGICAL_PATH));
-        assert!(GCC40.contains("stagex-provider-proof-input.ncl"));
-        assert!(GCC40.contains("stagex-transition-proof-input.ncl"));
-        assert!(!GCC40.contains("derivationFile \"tcc-musl-selfhost.ncl\""));
-        assert!(!GCC40.contains("derivationFile \"tcc-musl-v2.ncl\""));
-        assert!(!GCC40.contains("derivationFile \"musl-1.1.24-native.ncl\""));
-        assert!(!GCC40.contains("derivationFile \"binutils-tcc.ncl\""));
-        for adapter in [STAGE0, MAKE] {
-            assert!(adapter.contains("stagex-transition-proof-input.ncl"));
-            assert!(!adapter.contains("seed-legacy.ncl"));
-        }
-        assert!(BASH.contains("Build bash 2.05b using tinycc 0.9.27"));
-        assert!(TCC_SELFHOST.contains("tcc-0.9.27-musl-selfhost"));
-        assert!(TCC_V2.contains("Final tcc 0.9.27 rebuilt"));
-        assert!(MUSL.contains("musl-1.1.24-native-candidate"));
-        assert!(BINUTILS.contains("source-built TCC-era binutils matrix passed"));
-        for transition_recipe in [BASH, TCC_SELFHOST, TCC_V2, MUSL, BINUTILS] {
-            assert!(!transition_recipe.contains("stagex-provider-proof-input.ncl"));
-        }
-    }
-
-    #[test]
     fn disk_capacity_accepts_sufficient_space_and_rejects_shortfall() {
         const AVAILABLE_BYTES: u64 = 2;
         const REQUIRED_BYTES: u64 = 1;
@@ -3371,6 +4074,28 @@ mod tests {
 
         assert!(error.to_string().contains("disk preflight"));
         assert!(error.to_string().contains("only 1 bytes are available"));
+    }
+
+    #[test]
+    fn expired_runtime_bound_rejects_an_otherwise_admitted_attempt() {
+        let temp = tempfile::tempdir().unwrap();
+        let staging = temp.path().join("proof.staging");
+        let mut prepared = prepared_fixture(&temp, staging);
+        let profile = temp.path().join("profile.json");
+        let executable = temp.path().join("bwrap");
+        let mut options = options_fixture(&profile, &prepared.final_dir, &executable, None, false, false);
+        options.elapsed_seconds_max = 86_400;
+        prepared.disk_available_bytes_before = 0;
+        validate_runtime_bounds(&options, &prepared).unwrap();
+
+        options.elapsed_seconds_max = 1;
+        prepared.started_at = crate::host_environment::monotonic_now().checked_sub(Duration::from_secs(2)).unwrap();
+        assert!(matches!(validate_runtime_bounds(&options, &prepared), Err(RunError::Build(_))));
+        assert!(!prepared.final_dir.exists());
+        assert!(!prepared.staging_dir.join(FINAL_RECEIPT_FILE).exists());
+        for alias in [LATEST_ALIAS, LATEST_SOURCE_BUILT_ALIAS, SUCCESS_PUBLICATION_POINTER] {
+            assert!(fs::symlink_metadata(temp.path().join(alias)).is_err());
+        }
     }
 
     #[test]
@@ -3415,7 +4140,7 @@ mod tests {
             fs::create_dir(temp.path().join(generation)).unwrap();
         }
         let aliases = [LATEST_ALIAS, LATEST_SOURCE_BUILT_ALIAS];
-        update_success_aliases(temp.path(), &aliases, std::ffi::OsStr::new("new-proof")).unwrap();
+        update_success_aliases(temp.path(), &aliases, std::ffi::OsStr::new("new-proof"), fs::File::sync_all).unwrap();
         let pointer = temp.path().join(SUCCESS_PUBLICATION_POINTER);
         fs::remove_file(&pointer).unwrap();
         std::os::unix::fs::symlink("old-proof", &pointer).unwrap();
@@ -3441,10 +4166,56 @@ mod tests {
         std::os::unix::fs::symlink("old-proof", temp.path().join(LATEST_ALIAS)).unwrap();
         fs::create_dir(temp.path().join(LATEST_SOURCE_BUILT_ALIAS)).unwrap();
 
-        assert!(publish_attempt(&prepared).is_err());
+        assert!(publish_attempt(&prepared, fs::File::sync_all).is_err());
         assert_eq!(fs::read(prepared.final_dir.join("retained-evidence.txt")).unwrap(), b"candidate artifacts");
         assert_eq!(fs::canonicalize(temp.path().join(LATEST_ALIAS)).unwrap(), old);
         assert!(temp.path().join(LATEST_SOURCE_BUILT_ALIAS).is_dir());
+    }
+
+    #[test]
+    fn post_commit_sync_failure_restores_both_aliases_and_preserves_failed_candidate() {
+        for fail_rollback_sync in [false, true] {
+            let temp = tempfile::tempdir().unwrap();
+            let staging = temp.path().join("proof.staging");
+            let mut prepared = prepared_fixture(&temp, staging.clone());
+            prepared.final_dir = temp.path().join("new-proof");
+            fs::write(staging.join("retained-evidence.txt"), b"candidate artifacts").unwrap();
+            let old = temp.path().join("old-proof");
+            fs::create_dir(&old).unwrap();
+            fs::write(old.join("generation"), b"prior verified selection").unwrap();
+            for alias in [LATEST_ALIAS, LATEST_SOURCE_BUILT_ALIAS] {
+                std::os::unix::fs::symlink("old-proof", temp.path().join(alias)).unwrap();
+            }
+            let pointer = temp.path().join(SUCCESS_PUBLICATION_POINTER);
+            let mut committed = false;
+            let mut rollback_sync_reached = false;
+            let result = publish_attempt(&prepared, |directory| {
+                if fs::read_link(&pointer)? == Path::new("new-proof") {
+                    committed = true;
+                    return Err(std::io::Error::from_raw_os_error(libc::EIO));
+                }
+                if committed {
+                    rollback_sync_reached = true;
+                    if fail_rollback_sync {
+                        return Err(std::io::Error::from_raw_os_error(libc::EIO));
+                    }
+                }
+                directory.sync_all()
+            });
+
+            assert!(committed && rollback_sync_reached);
+            assert!(matches!(result, Err(RunError::Build(_))));
+            assert!(!staging.exists());
+            assert_eq!(fs::read(prepared.final_dir.join("retained-evidence.txt")).unwrap(), b"candidate artifacts");
+            let status: serde_json::Value =
+                serde_json::from_slice(&fs::read(prepared.final_dir.join(ATTEMPT_STATUS_FILE)).unwrap()).unwrap();
+            assert_eq!(status["status"], PROOF_STATUS_FAILED);
+            assert_eq!(status["plan_digest_blake3"], prepared.plan.plan_digest_blake3);
+            for alias in [LATEST_ALIAS, LATEST_SOURCE_BUILT_ALIAS] {
+                assert_eq!(fs::canonicalize(temp.path().join(alias)).unwrap(), old);
+                assert_eq!(fs::read(temp.path().join(alias).join("generation")).unwrap(), b"prior verified selection");
+            }
+        }
     }
 
     #[test]
@@ -3466,7 +4237,8 @@ mod tests {
             update_success_aliases(
                 parent,
                 &[LATEST_ALIAS, LATEST_SOURCE_BUILT_ALIAS],
-                std::ffi::OsStr::new("new-proof")
+                std::ffi::OsStr::new("new-proof"),
+                fs::File::sync_all,
             )
             .is_err()
         );
@@ -3474,8 +4246,13 @@ mod tests {
             assert_eq!(fs::read_to_string(parent.join(alias).join("generation")).unwrap(), "old");
         }
         fs::remove_dir(temporary).unwrap();
-        update_success_aliases(parent, &[LATEST_ALIAS, LATEST_SOURCE_BUILT_ALIAS], std::ffi::OsStr::new("new-proof"))
-            .unwrap();
+        update_success_aliases(
+            parent,
+            &[LATEST_ALIAS, LATEST_SOURCE_BUILT_ALIAS],
+            std::ffi::OsStr::new("new-proof"),
+            fs::File::sync_all,
+        )
+        .unwrap();
         for alias in [LATEST_ALIAS, LATEST_SOURCE_BUILT_ALIAS] {
             assert_eq!(fs::read_to_string(parent.join(alias).join("generation")).unwrap(), "new");
         }
@@ -3490,7 +4267,8 @@ mod tests {
             update_success_aliases(
                 temp.path(),
                 &[LATEST_ALIAS, LATEST_SOURCE_BUILT_ALIAS],
-                std::ffi::OsStr::new("new-proof")
+                std::ffi::OsStr::new("new-proof"),
+                fs::File::sync_all,
             )
             .is_err()
         );
@@ -3506,7 +4284,8 @@ mod tests {
             update_success_aliases(
                 temp.path(),
                 &[LATEST_ALIAS, LATEST_SOURCE_BUILT_ALIAS],
-                std::ffi::OsStr::new("new-proof")
+                std::ffi::OsStr::new("new-proof"),
+                fs::File::sync_all,
             )
             .is_err()
         );
@@ -3531,7 +4310,8 @@ mod tests {
                 update_success_aliases(
                     temp.path(),
                     &[LATEST_ALIAS, LATEST_SOURCE_BUILT_ALIAS],
-                    std::ffi::OsStr::new(rejected)
+                    std::ffi::OsStr::new(rejected),
+                    fs::File::sync_all,
                 )
                 .is_err()
             );
@@ -3848,8 +4628,9 @@ mod tests {
             native_state_dir: staging.join(NATIVE_STATE_DIR),
             transcripts_dir: staging.join(TRANSCRIPTS_DIR),
             disk_available_bytes_before: 1,
-            started_at: Instant::now(),
+            started_at: crate::host_environment::monotonic_now(),
             plan: test_plan(),
+            storage_metrics: AttemptStorageMetrics::default(),
         }
     }
 
@@ -3935,6 +4716,171 @@ mod tests {
         std::fs::remove_file(temp.path().join(LATEST_SOURCE_BUILT_ALIAS)).unwrap();
         let absent = last_published_source_digest(&no_alias).unwrap();
         assert_eq!(absent, None);
+    }
+
+    #[test]
+    fn estimate_attempt_bytes_drops_when_shared_and_preflight_rejects_low_space() {
+        let temp = tempfile::tempdir().unwrap();
+        let payload = temp.path().join("fixture.txt");
+        fs::write(&payload, vec![b'a'; 8192]).unwrap();
+        let manifest = crate::source_bundle::plan_source_bundle(
+            &[crate::source_bundle::SourceSpec {
+                kind: crate::source_bundle::SourceRecordKind::LocalPath,
+                identity: "alpha".to_string(),
+                path: payload,
+                adapter: None,
+            }],
+            LOGICAL_STORE_PREFIX,
+        )
+        .unwrap();
+        let shared_dir = temp.path().join(crate::source_bundle::SHARED_SOURCE_RECORDS_DIR_NAME);
+        let cold_estimate = estimate_attempt_bytes(&manifest, &shared_dir);
+        assert!(cold_estimate > 8192);
+
+        let err = validate_estimated_attempt_preflight(cold_estimate - 1, &manifest, &shared_dir).unwrap_err();
+        assert!(err.to_string().contains("proof disk preflight requires"), "{err}");
+
+        crate::source_bundle::write_referenced_source_bundle(
+            &temp.path().join("bundle.json"),
+            &shared_dir,
+            &manifest,
+            false,
+        )
+        .unwrap();
+        crate::source_bundle::materialize_source_record_payload_shared(
+            &manifest.records[0],
+            &temp.path().join("mat"),
+            Some(&shared_dir),
+        )
+        .unwrap();
+
+        let warm_estimate = estimate_attempt_bytes(&manifest, &shared_dir);
+        assert!(warm_estimate < cold_estimate);
+        validate_estimated_attempt_preflight(warm_estimate, &manifest, &shared_dir).unwrap();
+    }
+
+    #[test]
+    fn attempt_status_records_per_stage_written_and_shared_bytes() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut metrics = AttemptStorageMetrics {
+            estimated_bytes: 40_960,
+            ..AttemptStorageMetrics::default()
+        };
+        metrics.record_stage("source-materialization", crate::source_bundle::SharedStoreWriteStats {
+            bytes_written: 1024,
+            bytes_shared: 8192,
+        });
+        metrics.record_stage("native-state-import", crate::source_bundle::SharedStoreWriteStats {
+            bytes_written: 256,
+            bytes_shared: 4096,
+        });
+        write_attempt_status_with_metrics(temp.path(), Some(DIGEST), PROOF_STATUS_COMPLETE, None, &metrics).unwrap();
+
+        let status: serde_json::Value =
+            serde_json::from_slice(&fs::read(temp.path().join(ATTEMPT_STATUS_FILE)).unwrap()).unwrap();
+        assert_eq!(status["estimated_bytes"], 40_960);
+        assert_eq!(status["bytes_written_by_stage"]["source-materialization"], 1024);
+        assert_eq!(status["bytes_shared_by_stage"]["source-materialization"], 8192);
+        assert_eq!(status["bytes_written_by_stage"]["native-state-import"], 256);
+        assert_eq!(status["bytes_shared_by_stage"]["native-state-import"], 4096);
+    }
+
+    #[test]
+    fn reclaim_attempts_deletes_superseded_and_staging_preserves_proofs_and_refuses_running() {
+        let temp = tempfile::tempdir().unwrap();
+        let run_root = temp.path();
+
+        let orphan_file = run_root.join("src-orphan.txt");
+        let live_file = run_root.join("src-live.txt");
+        fs::write(&orphan_file, b"orphan-source-payload").unwrap();
+        fs::write(&live_file, b"live-source-payload").unwrap();
+        let orphan_bundle = crate::source_bundle::plan_source_bundle(
+            &[crate::source_bundle::SourceSpec {
+                kind: crate::source_bundle::SourceRecordKind::LocalPath,
+                identity: "orphan".to_string(),
+                path: orphan_file,
+                adapter: None,
+            }],
+            LOGICAL_STORE_PREFIX,
+        )
+        .unwrap();
+        let live_bundle = crate::source_bundle::plan_source_bundle(
+            &[crate::source_bundle::SourceSpec {
+                kind: crate::source_bundle::SourceRecordKind::LocalPath,
+                identity: "live".to_string(),
+                path: live_file,
+                adapter: None,
+            }],
+            LOGICAL_STORE_PREFIX,
+        )
+        .unwrap();
+
+        let shared_dir = run_root.join(crate::source_bundle::SHARED_SOURCE_RECORDS_DIR_NAME);
+        let cohort_old = run_root.join("cohort-1");
+        let cohort_new = run_root.join("cohort-2");
+        fs::create_dir_all(&cohort_old).unwrap();
+        fs::create_dir_all(&cohort_new).unwrap();
+        crate::source_bundle::write_referenced_source_bundle(
+            &cohort_old.join("source-profile.json"),
+            &shared_dir,
+            &orphan_bundle,
+            false,
+        )
+        .unwrap();
+        crate::source_bundle::write_referenced_source_bundle(
+            &cohort_new.join("source-profile.json"),
+            &shared_dir,
+            &live_bundle,
+            false,
+        )
+        .unwrap();
+        crate::source_bundle::materialize_source_record_payload_shared(
+            &orphan_bundle.records[0],
+            &cohort_old.join("inputs/orphan"),
+            Some(&shared_dir),
+        )
+        .unwrap();
+        crate::source_bundle::materialize_source_record_payload_shared(
+            &live_bundle.records[0],
+            &cohort_new.join("inputs/live"),
+            Some(&shared_dir),
+        )
+        .unwrap();
+
+        let failed_staging = run_root.join(".proof-old.source-built-fixed-point-staging-101");
+        fs::create_dir_all(&failed_staging).unwrap();
+        write_attempt_status(&failed_staging, Some(DIGEST), PROOF_STATUS_FAILED, Some("failed")).unwrap();
+
+        let published_proof = run_root.join("proof-published");
+        fs::create_dir_all(&published_proof).unwrap();
+        fs::write(published_proof.join(FINAL_RECEIPT_FILE), b"{}\n").unwrap();
+        write_attempt_status(&published_proof, Some(DIGEST), PROOF_STATUS_COMPLETE, None).unwrap();
+
+        let running_staging = run_root.join(".proof-active.source-built-fixed-point-staging-202");
+        fs::create_dir_all(&running_staging).unwrap();
+        write_attempt_status(&running_staging, Some(DIGEST), PROOF_STATUS_RUNNING, None).unwrap();
+
+        let err = cmd_reclaim_attempts(run_root, 1, false).unwrap_err();
+        assert!(err.to_string().contains("running attempt"), "{err}");
+        assert!(cohort_old.exists());
+        assert!(failed_staging.exists());
+
+        write_attempt_status(&running_staging, Some(DIGEST), PROOF_STATUS_FAILED, Some("aborted")).unwrap();
+        cmd_reclaim_attempts(run_root, 1, false).unwrap();
+
+        assert!(!cohort_old.exists());
+        assert!(!failed_staging.exists());
+        assert!(!running_staging.exists());
+        assert!(cohort_new.is_dir());
+        assert!(published_proof.join(FINAL_RECEIPT_FILE).is_file());
+        assert!(published_proof.join(ATTEMPT_STATUS_FILE).is_file());
+
+        let orphan_digest = &orphan_bundle.records[0].content_blake3;
+        let live_digest = &live_bundle.records[0].content_blake3;
+        assert!(!shared_dir.join(format!("{orphan_digest}.json")).exists());
+        assert!(!shared_dir.join(crate::source_bundle::SHARED_TREES_DIR_NAME).join(orphan_digest).exists());
+        assert!(shared_dir.join(format!("{live_digest}.json")).is_file());
+        assert!(shared_dir.join(crate::source_bundle::SHARED_TREES_DIR_NAME).join(live_digest).is_dir());
     }
 
     fn write_executable(path: &Path) -> PathBuf {

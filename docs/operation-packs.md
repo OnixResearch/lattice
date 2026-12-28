@@ -113,9 +113,16 @@ The admitted implementation uses the shared runtime's named byte-method carrier,
 not a parallel Lattice Wasmtime executor. The exact runtime and Mantle verifier
 revisions are declared in `operation_pack::wasm` and match the imported `SOURCE`
 records. Mantle's native verifier remeasures regular files and bounded source
-trees through its typed member contract. A source-tree observation is never a
-file-digest substitute. Post-return runs after guest bytes are copied; failure
-and cleanup observations remain typed and never trigger a process fallback.
+trees through its typed member contract; Lattice additionally requires every
+observed source-tree file to match the admitted manifest path, byte length, and
+BLAKE3 identity exactly. A source-tree observation is never a file-digest
+substitute. Post-return runs after guest bytes are copied; failure and cleanup
+observations remain typed and never trigger a process fallback.
+
+Because the verifier revision is immutable and bound into descriptor validation,
+packs authored against an earlier verifier revision must regenerate their
+`wasm.verifier_revision` declaration and re-admit and re-lock the pack; editing
+an admitted pack in place would change its pack identity.
 
 Guest output is one closed JSON value: `pure_result` carries `result`, while
 `effect_intents` carries `result` and `intents`. An intent names an exact admitted

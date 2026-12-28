@@ -73,9 +73,9 @@ pub(crate) fn selected_run_output_path(request: SelectedRunOutputRequest<'_>) ->
         .ok_or_else(|| RunError::Internal(format!("run target {} produced no outputs", request.target_label)))?;
     let effects = build_observation::plan(RealizationEffect::OutputSelection)?;
     let host_path = output_host_path(info, request.output_dir);
-    let present = host_path.exists();
-    build_observation::classify(&effects, "realization-output", EffectKind::ReadFiles, present)?;
-    if !present {
+    let is_present = host_path.exists();
+    build_observation::classify(&effects, "realization-output", EffectKind::ReadFiles, is_present)?;
+    if !is_present {
         return Err(RunError::Internal(format!("selected run output is missing on disk: {}", host_path.display())));
     }
     Ok(host_path)
@@ -83,7 +83,7 @@ pub(crate) fn selected_run_output_path(request: SelectedRunOutputRequest<'_>) ->
 
 pub(crate) fn watch_time() -> Result<std::time::Duration, RunError> {
     let effects = build_observation::plan(RealizationEffect::Clock)?;
-    let observed = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+    let observed = crate::host_environment::unix_time_now();
     build_observation::classify(&effects, "realization-clock", EffectKind::ReadClock, observed.is_ok())?;
     observed.map_err(|error| RunError::Internal(format!("watch run clock: {error}")))
 }
@@ -280,6 +280,7 @@ mod tests {
                 substitutions: Default::default(),
                 cached: true,
                 log: None,
+                sandbox_timing: None,
             }],
             failed: Vec::new(),
             fod_mismatches: Vec::new(),
@@ -294,6 +295,7 @@ mod tests {
             native_dynamic_plans: Vec::new(),
             plan_output_bindings: Vec::new(),
             priority_decisions: Vec::new(),
+            pool_goal_observations: Vec::new(),
             overlay_report: None,
             store_layer_selections: Vec::new(),
         };
@@ -310,6 +312,9 @@ mod tests {
         result.failed.push(crunch_build::FailedGoal {
             drv_key: "/mantle/store/failed.drv".to_string(),
             origin_drv_key: "/mantle/store/failed.drv".to_string(),
+            phase: crunch_build::BuildFailurePhase::Build,
+            error_class: crunch_build::BuildFailureClass::Builder,
+            fod_mismatch: None,
             error: "dependency build failed".to_string(),
             origin_error: "dependency build failed".to_string(),
             build_log: None,

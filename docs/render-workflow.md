@@ -4,7 +4,7 @@ Lattice consumes Aspen's canonical `molten-render-pilot` manifest, `prepare`,
 `content_id`, `assemble` validation and **`verify_final`**, plus the actual
 `molten-batch-core` observation/fence types. It does not define a second render
 protocol, tile scheduler or renderer. The exact producer cohort is
-`afc8308bff9a8c50b2315cb4a17c9454252d7c45` from anonymous public HTTPS.
+`830486cbb46db9f74644b91ff1a4746790e963a2` from anonymous public HTTPS.
 
 ## Acquisition and build boundary
 
@@ -127,7 +127,7 @@ the consumer does not invent it or equate local deadline expiry with remote stop
 Receipts distinguish `new_computation_requested`, `restored_workflow_state` and
 `reused_committed_artifacts`. Budget values are reserved ceilings. Local adapter
 wall time is measured independently. Remote CPU/fuel/memory/cost remain null with
-an explicit reason: producer `execution-result.v1` has no usage telemetry. Neither
+an explicit reason: producer `execution-result.v2` has no usage telemetry. Neither
 elapsed client time nor reserved fuel is substituted for measured remote usage.
 
 ## Retained qualification and explicit non-claims

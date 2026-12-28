@@ -73,15 +73,15 @@ nix develop
 cargo run --locked -- --help
 ```
 
-The flake and Cargo lock pin exact revisions from anonymous HTTPS sources,
-including Cairn `63e503aefc05a225650a8e842ca5bebfdc0260f1`, its Artifact input
-`e41340bec587b6d049b5cc518ec7db925dde84be`, and Trellis
-`d65974b14978e1a44b0f5067beb9ef6d83317dc8`. The root manifest patches the
-transitive SSH-only Artifact and Trellis references to those exact public
-revisions. Other dependencies still require their locked network sources or
-existing caches. Exact sources live in [Cargo.toml](Cargo.toml),
-[flake.nix](flake.nix), and their lockfiles; do not substitute sibling checkouts
-or floating revisions.
+The flake locks exact Cairn `63e503aefc05a225650a8e842ca5bebfdc0260f1`
+and Artifact `e41340bec587b6d049b5cc518ec7db925dde84be` revisions from anonymous
+HTTPS sources. `Cargo.lock` pins Terrane (`verified-logic`, formerly Trellis)
+at `65058ec60d69e405ffd324c44cf9fcba5177d453`; the root manifest patches the
+transitive SSH-only Artifact reference to its exact public revision and maps
+the transitive Trellis dependency to the public Terrane revision. Other
+dependencies still require their locked network sources or existing caches.
+Exact sources live in [Cargo.toml](Cargo.toml), [flake.nix](flake.nix), and
+their lockfiles; do not substitute sibling checkouts or floating revisions.
 
 The component and asynchronous CI adapters also consume exact native Basalt,
 Mantle, hardened-runtime, and Bounded Exec snapshots under

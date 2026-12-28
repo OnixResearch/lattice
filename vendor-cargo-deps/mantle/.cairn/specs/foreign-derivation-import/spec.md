@@ -801,7 +801,7 @@ AND temporary paths, service iteration order, and wall-clock values MUST not aff
 
 ### Requirement: Cache-only preserved foreign paths
 
-r[foreign_derivation_import.cache_only_preserved_paths] Mantle MUST preserve exact foreign output paths only under an explicit cache-only policy with one unchanged logical store prefix. The route MUST remain distinct from executable local-build plans.
+r[foreign_derivation_import.cache_only_preserved_paths] Mantle MUST preserve exact foreign output paths only under an explicit cache-only policy with one unchanged logical store prefix. The route MUST remain distinct from executable local-build plans. Only the separate `cache-inputs-build-roots-v1` route may execute a root whose preserved paths are admitted; a plan may carry at most one such route, and execution authority MUST NOT be inferred from preserved path identity.
 
 #### Scenario: Exact Nix cache paths are admitted
 
@@ -821,9 +821,9 @@ AND it MUST NOT emit a partial executable plan.
 #### Scenario: Cache-only path cannot authorize execution
 
 GIVEN one preserved output path is referenced under different builder or profile facts
-WHEN Mantle admits the plan
+WHEN Mantle admits a plan under the cache-only route
 THEN the route MUST remain cache-only and reject local build fallback
-AND preserved path identity MUST NOT authorize execution under either profile.
+AND preserved path identity under that route MUST NOT authorize execution under either profile.
 
 ### Requirement: Signed cache-only runtime closure
 
@@ -1129,3 +1129,447 @@ r[foreign_derivation_import.nix_derivation_adapter_rollback] Mantle MUST record 
 - WHEN rollback validation runs
 - THEN validation MUST reject the incomplete rollback
 - AND production code MUST NOT retain an adapter and dependency mismatch
+
+### Requirement: Producer graph admission follows the producer tool-graph contract
+
+r[foreign_derivation_import.producer_graph_bounds] Foreign-import admission MUST
+bound producer graphs by the producer tool-graph contract rather than by
+fixture-sized limits. The derivation bound MUST equal the verification bridge
+producer bound (`crunch_verification_bridge_core::producer::MAX_TOOL_DERIVATIONS`,
+32,768), the source-payload bound MUST admit the producer export contract's
+16,384 source objects, the hash-domain record bound MUST be derived from the
+node bound (one Nix-identity record per node), the `prepare-sources` read budget
+MUST cover the source-payload bound plus the command's fixed reads, the per-node
+input-edge and foreign-import field-byte bounds MUST admit the measured producer
+surface, and the scheduler goal and derivation-registry bounds MUST admit every
+node of an admitted plan (one goal and one registration per planned unit).
+
+#### Scenario: A real nixpkgs closure is admitted
+
+GIVEN a producer export declares a reachable closure of 32,768 derivations
+AND at most 16,384 source payloads
+WHEN `produce-nix` lowering, graph validation, and executable planning run
+THEN they MUST accept the graph
+AND the emitted hash-domain records MUST fit the derived record bound
+AND compilation MUST complete without quadratic per-node rebuilds of the exact
+path maps.
+
+#### Scenario: One node past a bound fails closed
+
+GIVEN an export declares 32,769 derivations, or a graph declares 16,385 source
+payloads
+WHEN admission runs
+THEN it MUST reject the input with `nix-derivation-count-out-of-range` or
+`source-payload-limit-exceeded` respectively
+AND it MUST NOT truncate the closure or approximate the surplus records.
+
+#### Scenario: An admitted plan is schedulable end to end
+
+GIVEN an admitted plan with up to 32,768 native units
+WHEN foreign realization registers derivations and creates scheduling goals
+THEN the goal and registry bounds MUST admit every planned unit
+AND neither MUST reject a plan that admission accepted.
+
+#### Scenario: The bound tie is test-visible
+
+GIVEN either the bridge producer bound or the foreign-import node bound changes
+WHEN the `mantle` unit tests run
+THEN a test comparing the two constants MUST fail
+AND the mismatch MUST NOT be resolved by editing generated artifacts.
+
+### Requirement: Cache-inputs build roots
+
+r[foreign_derivation_import.cache_inputs_build_roots] Mantle MUST offer a
+distinct preserved-path route `cache-inputs-build-roots-v1` that hydrates a
+selected root's build inputs from the plan-bound signed Nix cache and executes
+the selected root derivations without substituting them. The route MUST be
+recorded in the existing executable-plan `realization_route` field and MUST be
+selectable only when the translation policy preserves `/nix/store` output and
+source paths exactly. Realization MUST require online substitution, one
+receipt-bound cache URL with at least one trusted public key, and a
+cache-closure policy, and MUST use the same narinfo discovery, signature
+verification, bounded closure limits, exact-path-map admission and
+post-import PathInfo re-verification as the cache-only route.
+
+The hydrated seed set MUST contain every output of each direct input
+derivation named by the selected roots' input-derivation edges, the selected
+roots' own input sources, and the runtime reference closure of those paths as
+declared by the signed cache; a missing output MUST fail closed before any
+store mutation or builder execution; Mantle MUST NOT walk the transitive derivation closure to collect
+build-only dependency outputs. Every hydrated path MUST be inside the plan's
+exact output/source path map, and a missing, unsigned, wrongly signed,
+hash-mismatched, reference-incomplete or out-of-map input MUST fail closed
+before any builder executes.
+
+A selected root output present in the cache MUST be refused before store
+mutation, and a selected root output already present in the local store MUST be
+refused after hydration. A selected root whose builtin is a fixed-output fetch
+MUST be refused at plan admission. The build store MUST be reopened without
+substituters, the sandbox network MUST remain denied, and a declared source
+input MUST NOT be supplied from the host logical store when it is absent from
+the admitted store. Non-root units outside the hydrated closure MUST remain
+`not-required-cache-only`; the scheduler MUST NOT build or hydrate them.
+
+The realization receipt MUST keep the `mantle-foreign-realization-receipt-v1`
+field set. Selected roots MUST report `execution_class: built`, hydrated
+inputs MUST report `substituted` or `already-present`, the receipt MUST record
+every hydrated closure fact, and the strongest state MUST remain `realized`
+without claiming reproducibility, package correctness, evaluator equivalence,
+provenance audit or proof admission.
+
+#### Scenario: Root inputs hydrate and the root is built
+
+GIVEN a preserve-cache plan selects one input-addressed root with `/nix/store`
+paths
+AND every direct input output and input source, and every runtime reference
+the cache declares for them, is present with a trusted signed narinfo inside
+the plan's exact path map
+AND the cache does not offer any selected root output
+WHEN real `cache-inputs-build-roots-v1` realization runs
+THEN Mantle MUST hydrate and verify the input closure and record its facts
+AND the selected root unit MUST execute in the sandbox and report `built`
+AND every hydrated input unit MUST report `substituted` or `already-present`
+AND the root output MUST be recorded from the realized PathInfo
+AND the receipt MUST be `complete` with `strongest_state: realized`.
+
+#### Scenario: A root offered by the cache is refused
+
+GIVEN the plan-bound cache offers a narinfo for a selected root output, or the
+root output is already present in the local store
+WHEN realization starts
+THEN Mantle MUST fail closed naming the selected root
+AND it MUST NOT import input content, execute a builder, or publish a receipt.
+
+#### Scenario: A missing or untrusted input stops the route
+
+GIVEN a required input path has no narinfo, an untrusted signature, a
+NAR-hash or path mismatch, a missing reference, an out-of-map member, an
+exhausted closure limit, or exists only in the host logical store
+WHEN hydration or build input resolution reaches it
+THEN realization MUST fail closed with a stable bounded failure
+AND no builder MAY execute as a fallback and no partial success MAY be
+reported.
+
+#### Scenario: The route is refused outside a preserved plan
+
+GIVEN a plan with a recomputed target prefix or rewritten output/source paths
+WHEN an operator requests `cache-inputs-build-roots-v1` at plan time or a plan
+carrying the route is admitted
+THEN Mantle MUST reject it before realization
+AND a fixed-output selected root MUST be rejected with
+`foreign-plan-cache-inputs-fod-root`.
+
+#### Scenario: Unrelated units are not required
+
+GIVEN a graph contains build-only units that are not requested by the selected
+roots' direct input edges
+WHEN the roots are realized
+THEN Mantle MUST NOT hydrate or build those units
+AND they MUST report `not-required-cache-only`.
+
+### Requirement: Cache-inputs build or reuse roots
+
+r[foreign_derivation_import.cache_inputs_build_or_reuse] Mantle MUST offer a
+preserved-path route `cache-inputs-build-roots-v2` that either builds a selected
+root from hydrated signed inputs, as `cache-inputs-build-roots-v1` does, or
+reuses a selected root that Mantle itself built earlier and signed with its
+builder key. The route MUST be selectable only with
+`preserve-cache-paths-v1`, MUST keep the v1 structural invariants (a
+fixed-output selected root is refused at plan admission), and MUST NOT be
+selected by any existing route. A reused root is not re-executed and MUST NOT be
+treated as fresh work.
+
+Builder key identity MUST be a fingerprint, not a key name: lowercase hex BLAKE3
+of `b"mantle-builder-public-key-v1\0"` concatenated with the 32-byte ed25519
+public key. The local realization signing key has role `builder`; a repeatable
+`realize --trusted-builder-public-key <nix-name:base64>` admits further
+verify-only builder keys with role `builder`; cache keys bound into the plan
+MUST NOT get role `builder`. The trust-policy digest MUST be BLAKE3 of
+`b"mantle-realization-trust-policy-v1\0"` concatenated with canonical JSON
+`{"builder_keys":[sorted fingerprints],"cache_keys":[sorted fingerprints of the
+plan's cache keys]}`.
+
+Realization on this route MUST take a per-root exclusive lock keyed by the root
+derivation basename under `<state-dir>/foreign-realization/locks/`, held until
+the receipt is published, and MUST check local presence before any hydration.
+A present root MUST be classified by a pure decision function given the plan
+root, the local PathInfo, the NAR SHA-256 recomputed from the present bytes, the
+builder keys, and the write-once original receipt at
+`<state-dir>/foreign-realization/built-roots/<root derivation basename>.json`.
+Reuse MUST require all of: the index holds a receipt v2 whose recomputed digest
+matches its `receipt_blake3`, with route `cache-inputs-build-roots-v2` and a
+root entry with disposition `built` for the same derivation, output name and
+path; the recomputed NAR SHA-256 equals that entry's and the PathInfo's; and a
+PathInfo signature verifies over the Nix fingerprint with a trusted builder key
+whose fingerprint equals the original entry's signer fingerprint. Otherwise
+realization MUST fail closed with one typed refusal reason from
+`no-built-receipt`, `receipt-invalid`, `route-mismatch`, `not-built`,
+`derivation-mismatch`, `nar-hash-mismatch`, `no-valid-builder-signature`,
+`signer-mismatch`, `builder-key-not-trusted`, without rebuilding, deleting store
+content, hydrating, or minting a signature.
+
+An absent root MUST follow the v1 path: probe the plan-bound cache and refuse a
+cache-offered root, hydrate the admitted input closure, reopen the store without
+substituters, assert the root is still absent, build it, and sign it with the
+builder key. Non-root units MUST keep their v1 dispositions, and the reused root
+unit MUST report `already-present`.
+
+Realization on this route MUST publish `mantle-foreign-realization-receipt-v2`
+(digest domain `b"mantle-foreign-realization-receipt-v2\0"`, same
+canonicalization as v1, closed-world parse). Receipt v2 MUST keep every v1 field
+and add a required `roots` array with one entry per selected root output:
+`node_id`, `target_derivation`, `output_name`, `path`, `nar_sha256`,
+`nar_size`, sorted `references`, `disposition`, `signer {key_name,
+public_key_blake3, role}`, `trust_policy_blake3`, `built`, and `reused`.
+Exactly one of `built` and `reused` MUST be non-null and MUST match
+`disposition`. A `built` entry records `mantle_version`,
+`execution_profile_digest_blake3`, and `input_closure_blake3`. A `reused` entry
+records `original_receipt_blake3` of the original `built` receipt (never a
+reused receipt), `source: "local"`, and zero `builds` and `downloads`. For built
+roots the same receipt bytes MUST also be published write-once to the
+built-root index; identical existing bytes are acceptable and different bytes
+MUST fail. Every route other than this one MUST keep emitting receipt v1
+byte-for-byte.
+
+#### Scenario: An unchanged root is reused without work
+
+- GIVEN a first `cache-inputs-build-roots-v2` realization built and indexed a selected root
+- AND the root is still present with an intact NAR and a valid builder signature from the indexed receipt
+- WHEN realization runs again for the same job
+- THEN Mantle MUST reuse the root, report disposition `reused`, and link the first receipt's digest
+- AND it MUST NOT hydrate, download a NAR, execute a builder, or mint a signature
+- AND the root unit MUST report `already-present`.
+
+#### Scenario: A changed input builds
+
+- GIVEN the selected root's derivation changed since the indexed receipt
+- WHEN realization runs on route v2
+- THEN Mantle MUST follow the absent-root path and build the root
+- AND the receipt MUST report disposition `built` and index the new receipt.
+
+#### Scenario: Untrusted or mismatched evidence cannot authorize reuse
+
+- GIVEN a present root signed only by a cache key, or with a tampered NAR, a missing or tampered index entry, an entry from another route, a different derivation, a builder signature from an untrusted or different public key, or no valid builder signature at all
+- WHEN realization classifies the root
+- THEN it MUST fail closed with the corresponding typed refusal
+- AND it MUST NOT delete or rebuild the root and MUST NOT mint a builder signature.
+
+#### Scenario: Concurrent realizations agree on one build
+
+- GIVEN two concurrent realizations of the same selected root
+- WHEN both reach the per-root lock
+- THEN exactly one MUST build and index the root
+- AND the other MUST reuse it with zero builds.
+
+#### Scenario: Receipt v1 routes are unchanged
+
+- GIVEN `cache-only-preserve-v1` or `cache-inputs-build-roots-v1`
+- WHEN realization publishes a receipt
+- THEN the receipt MUST keep the v1 schema and field set
+- AND `cache-inputs-build-roots-v1` MUST keep refusing a present root.
+
+### Requirement: Realize selects and records the build core count
+
+r[foreign_derivation_import.realize_build_cores] `foreign-import realize` MUST accept
+`--build-cores <N>` with an integer `N` in the inclusive range `1..=64` and a default of `1`. For
+`N` above the default it MUST write `N` as `NIX_BUILD_CORES` into the environment of every build the
+realization runs, unless the derivation declares its own value. At the default every build MUST see
+exactly the environment Mantle gave it before the option existed: sandbox profiles export `1` and
+Nix-protocol profiles leave `NIX_BUILD_CORES` unset. The value MUST NOT participate in derivation or
+action identity.
+
+A value other than the default MUST be accepted only when the plan carries the route
+`cache-inputs-build-roots-v2`, and MUST otherwise be refused with a typed error before any store
+mutation, because receipt v1 has no field to record it.
+
+Receipt v2 MUST record a value above the default for every `built` root as
+`roots[].built.build_cores` and MUST omit the field at the default. The field MUST be optional, so a
+receipt written before the field existed still parses and still recomputes to its recorded
+`receipt_blake3`, and a default run's receipt is unchanged. Reuse classification MUST ignore the
+value: a root built with any core count is reusable.
+
+#### Scenario: Explicit core count
+
+- GIVEN a plan on `cache-inputs-build-roots-v2` whose selected root is absent locally
+- WHEN `realize --build-cores 4` runs
+- THEN the root's builder observes `NIX_BUILD_CORES=4`
+- AND the published receipt records `roots[].built.build_cores = 4`
+
+#### Scenario: Default core count
+
+- GIVEN a plan on `cache-inputs-build-roots-v2` whose selected root is absent locally
+- WHEN `realize` runs without `--build-cores`
+- THEN a Nix-protocol builder observes no `NIX_BUILD_CORES`, as before the option existed
+- AND the published receipt has no `roots[].built.build_cores`
+
+#### Scenario: Other routes refuse a non-default value
+
+- GIVEN a plan on `cache-inputs-build-roots-v1` or any other route than `cache-inputs-build-roots-v2`
+- WHEN `realize --build-cores 4` runs
+- THEN the command fails before opening the store for mutation
+- AND no receipt or store change is produced
+
+#### Scenario: Out-of-range value
+
+- GIVEN any plan
+- WHEN `realize --build-cores 0` or `--build-cores 65` is parsed
+- THEN the command is refused and no receipt is produced
+
+#### Scenario: Reuse ignores the recorded core count
+
+- GIVEN the built-root index holds a receipt whose `built` object has no `build_cores`
+- WHEN realization finds that root present with an intact NAR and a valid builder signature
+- THEN the root still classifies as reusable
+
+### Requirement: Content-admission refusals name their cause
+
+r[foreign_derivation_import.content_admission_diagnostics] The HTTP NAR ingestion shared by the
+binary-cache pull paths MUST return every refusal as a value carrying a stable refusal class and a
+bounded detail string, not only a missing ingestion and a tracing line. The strict seeded closure
+import MUST report a refused member as
+`http-closure-content-admission-failed: <path>: <class>: <detail>`. The class MUST be a stable
+kebab-case token that distinguishes at least a rejected NAR URL, a rejected redirect, a non-success
+HTTP status, a request error, unsupported compression, and a NAR ingestion failure. The detail MUST
+include the HTTP status when a status caused the refusal, and MUST be truncated on a UTF-8 boundary
+to a named `MAX_*` byte limit. The detail MUST name the NAR by its narinfo-relative locator, not by
+the resolved absolute URL, and MUST NOT contain the cache URL's userinfo, query tokens, or another
+absolute URL, because the detail reaches JSON errors and receipts; HTTP client errors MUST be
+rendered without their URL. Existing tracing warnings MUST remain.
+
+The flat HTTP pull path MUST keep its skip-and-count behavior and counters, including for a refusal
+that now carries a class and detail. A successful ingestion MUST produce the same PathInfo,
+report, and counters as before.
+
+#### Scenario: A status refusal names its class and detail
+
+- GIVEN a seeded closure member whose NAR route answers with HTTP 503
+- WHEN the strict closure import pulls that member
+- THEN it MUST fail with `http-closure-content-admission-failed`
+- AND the message MUST name the member path, the `nar-http-status` class, and the HTTP status.
+
+#### Scenario: An ingestion refusal names its class and detail
+
+- GIVEN a seeded closure member whose NAR bytes are not the signed NAR
+- WHEN the strict closure import ingests that member
+- THEN it MUST fail with `http-closure-content-admission-failed`
+- AND the message MUST name the candidate path, the `nar-ingestion-failed` class, and a non-empty
+  bounded detail.
+
+#### Scenario: A refusal never echoes cache credentials
+
+- GIVEN a cache URL carrying userinfo and a query token, and a member whose NAR route fails
+- WHEN the strict closure import refuses that member
+- THEN the message MUST name the refusal class and the narinfo-relative NAR locator
+- AND it MUST NOT contain the userinfo, the query token, or an absolute cache URL.
+
+#### Scenario: The flat pull still skips and counts
+
+- GIVEN a flat HTTP pull request whose NAR response has a non-success status
+- WHEN the pull runs
+- THEN the path MUST be skipped and counted exactly as before
+- AND the pull MUST NOT return an error for the refusal.
+
+#### Scenario: A successful import is unchanged
+
+- GIVEN a seeded closure whose members are served intact
+- WHEN the strict closure import runs
+- THEN every member MUST be admitted with its declared counters and PathInfo as before.
+
+### Requirement: Successful realizations keep their build logs
+
+r[foreign_derivation_import.realization_build_logs] `foreign-import realize` MUST persist the
+captured build log of every executed unit outcome that has one, and for every failed selected root
+MUST persist `<state-dir>/logs/<drv>.log` using the same file name, header format, and writer as
+`mantle build`. A failed root whose build-service log was retained MUST use that log. A failed root
+without one MUST use the failure detail `mantle build` would write for that root, under the same
+gate: the failure MUST be persisted exactly when `mantle build`'s failure-log gate accepts it, and
+MUST carry the `origin …` detail for a dependency failure. A failure the gate rejects, and an
+outcome served from cache or reuse without a log, MUST write nothing and MUST NOT overwrite an
+existing log.
+
+A log-write failure MUST NOT change the realization result, the receipt, the published receipt
+bytes, or the built-root index. It MUST be reported as a diagnostic persistence failure: in human
+mode as the warning `mantle build` prints, and under `--json` as one JSON object line
+`{"diagnostic_persistence_failure": {...}}` per failure on stderr, with stdout remaining the receipt
+alone and no prose on stderr. No receipt field or schema version MUST change.
+
+#### Scenario: A built root keeps its log
+
+- GIVEN a `cache-inputs-build-roots-v2` plan whose selected root is absent locally
+- WHEN realization builds the root successfully
+- THEN `<state-dir>/logs/<root derivation basename>.log` MUST exist
+- AND it MUST contain the builder's captured output
+- AND `mantle --state-dir <state-dir> log <drv>` MUST show that output.
+
+#### Scenario: A failed root keeps its builder failure detail
+
+- GIVEN a realization whose selected root build fails inside the builder, so no build-service log
+  was retained for the root
+- WHEN realization persists diagnostics
+- THEN `<state-dir>/logs/<root derivation basename>.log` MUST exist
+- AND it MUST contain the failure detail `mantle build` would write for that root, including the
+  `origin …` line for a dependency failure
+- AND `mantle --state-dir <state-dir> log <drv>` MUST show that detail.
+
+#### Scenario: A failure `mantle build` does not log writes no log
+
+- GIVEN a realization whose selected root fails in preflight, a failure the `mantle build`
+  failure-log gate rejects
+- WHEN realization persists diagnostics
+- THEN it MUST write no log for that root.
+
+#### Scenario: A reuse run writes no log
+
+- GIVEN a first realization built and indexed a selected root, leaving its log
+- WHEN realization reuses that root unchanged
+- THEN it MUST NOT create or rewrite the root's log file.
+
+#### Scenario: A log write failure leaves the realization intact
+
+- GIVEN the logs directory cannot be created or written
+- WHEN realization otherwise succeeds
+- THEN the receipt MUST still be published and the realization MUST still succeed
+- AND the failure MUST be reported as a diagnostic persistence failure without changing the
+  receipt
+- AND under `--json` it MUST appear as one `diagnostic_persistence_failure` JSON line on stderr.
+
+### Requirement: Hydrated inputs are verified once per realization
+
+r[foreign_derivation_import.hydrated_input_verification_once] The cache-inputs build routes MUST
+verify each hydrated input against the signed cache in one pass and MUST NOT re-ingest physical
+input exports after hydration. A store lookup used for hydrated inputs and for the presence check of
+non-root unit outputs MUST return the complete local `PathInfo` with the same castore-completeness
+and `PathInfo` identity checks as the exporting lookup, MUST NOT materialize the path, and MUST NOT
+record a built output. Selected-root classification, the cache-only route, and route v1 MUST keep
+the exporting lookup.
+
+Consequence: on a reuse run the route MUST NOT re-verify or repair the physical exports of inputs.
+Builds read inputs from castore, and the selected root keeps its own NAR check in
+`classify_present_root`.
+
+#### Scenario: Hydration verifies members once
+
+- GIVEN a signed cache closure whose members were exported and NAR-checked by the closure import
+- WHEN `hydrate_signed_cache_closure` walks the members
+- THEN every member MUST yield its complete local `PathInfo` without an additional physical export
+- AND the resulting hydration facts MUST be unchanged.
+
+#### Scenario: A reuse run does no input re-ingest
+
+- GIVEN a route-v2 realization that reuses a previously built selected root
+- WHEN `locally_present_input_paths` checks non-root unit outputs
+- THEN it MUST use the lookup-only store access
+- AND it MUST NOT ingest or repair any input export.
+
+#### Scenario: Selected roots keep the exporting lookup
+
+- GIVEN a selected root that is present locally on route v2
+- WHEN realization classifies it
+- THEN the root MUST still be checked and exported through the exporting lookup
+- AND the reuse decision MUST be unchanged.
+
+#### Scenario: An unknown path is absent
+
+- GIVEN a store path with no complete local content
+- WHEN the lookup-only access is called
+- THEN it MUST return `None`.

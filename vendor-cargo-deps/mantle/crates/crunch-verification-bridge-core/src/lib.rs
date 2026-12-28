@@ -1,14 +1,7 @@
+#![forbid(unsafe_code)]
 #![no_std]
 #![feature(register_tool)]
 #![register_tool(tigerstyle)]
-// HARDENING-BACKLOG 2026-10-22: pre-existing tigerstyle findings in this file are
-// recorded in .cairn/archive/2026-10-22-schedule-tigerstyle-hardening-backlog/evidence/
-// tigerstyle-backlog-2026-10-22.log and scheduled for the standalone hardening
-// pass. Scoped to the lint categories present at recording time.
-#![allow(
-    tigerstyle::explicit_defaults,
-    reason = "the published observation DTO keeps its serde default option fields so absent identities stay readable"
-)]
 //! Identity-only consumers of externally authored contracts. No theorem admission.
 extern crate alloc;
 
@@ -29,6 +22,7 @@ pub use producer::BoundProducerHandoff;
 pub use producer::MAX_TOOL_GRAPH_BYTES;
 pub use producer::ProducerBinding;
 pub use producer::bind_octet_job;
+pub use producer::bind_trellis_job;
 
 pub const MAX_DOCUMENT_BYTES: usize = 1_048_576;
 pub const MAX_MATERIAL_BYTES: usize = 8_388_608;
@@ -37,9 +31,6 @@ pub const MAX_TOTAL_BYTES: usize = 33_554_432;
 
 /// The relative path of the Octet artifact-verification report.
 const VERIFICATION_REPORT_PATH: &str = "producer-artifact-verification.json";
-
-/// The relative path of the Octet producer provider profile.
-const PROVIDER_PROFILE_PATH: &str = "proofs/aeneas/provider-profile.json";
 
 /// The value one observed external field is required to carry.
 ///
@@ -91,11 +82,11 @@ pub struct Observation {
     pub externally_reported_outcome: String,
     pub checked_materials: Vec<String>,
     pub proof_acceptance: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub external_report_identity: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub producer_job_identity: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub tool_graph_identity: Option<String>,
     pub boundary: String,
 }
@@ -182,18 +173,17 @@ fn validate_packaging_identities(inputs: &PackagingInputs) -> Result<(), BridgeE
         &inputs.tool_contract_identity,
         &inputs.options_identity,
     ] {
-        if !is_canonical_digest(packaging_identity) {
+        if parse_canonical_digest(packaging_identity).is_none() {
             return Err(BridgeError::InvalidPackagingIdentity);
         }
     }
     Ok(())
 }
 
-/// True when one packaging identity is a canonical `b3:` digest.
-fn is_canonical_digest(packaging_identity: &str) -> bool {
-    packaging_identity.strip_prefix("b3:").is_some_and(|hex| {
-        hex.len() == 64 && hex.bytes().all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-    })
+/// Parse one packaging identity as a canonical `b3:` digest.
+fn parse_canonical_digest(packaging_identity: &str) -> Option<blake3::Hash> {
+    let hex = packaging_identity.strip_prefix("b3:")?;
+    blake3::Hash::from_hex(hex.as_bytes()).ok().filter(|hash| hash.to_hex().as_str() == hex)
 }
 
 /// Materials must be bounded in count and in aggregate byte size, and unique.
@@ -406,10 +396,11 @@ fn observe_octet_inner(
     check_octet_consumer_binding(inputs, &profile, consumer)?;
     let source_path = check_octet_source_material(inputs, consumer, materials)?;
     let source = find_octet_profile_source(&profile, source_path)?;
-    check_octet_provider_profile(inputs, materials)?;
+    let provider_path = provider_profile_locator(&receipt)?;
+    check_octet_provider_profile(inputs, provider_path, materials)?;
     check_octet_options_contract(inputs, &profile)?;
     check_octet_outcome_binding(inputs, source, &receipt, consumer)?;
-    let mut checked = alloc::vec![source_path.to_string(), PROVIDER_PROFILE_PATH.to_string()];
+    let mut checked = alloc::vec![source_path.to_string(), provider_path.to_string()];
     check_octet_stage_artifacts(materials, &receipt, consumer, &mut checked)?;
     debug_assert!(!source_path.is_empty());
     debug_assert!(checked.iter().all(|path| is_relative_path(path)));
@@ -480,10 +471,69 @@ fn find_octet_profile_source<'a>(profile: &'a Value, source_path: &str) -> Resul
     Ok(source)
 }
 
+/// Selects the receipt row that locates the provider profile.
+///
+/// The row is the one `artifact_identities` entry whose digest equals the
+/// consumer's provider-profile identity and whose locator names
+/// `provider-profile.json`. The locator is derived from the receipt, never from
+/// a fixture layout, so any rail-named proof directory is admissible.
+///
+/// The no-std core API-shape rule bans references in public boundary types, so
+/// this entry point takes and returns owned values.
+// r[impl verification_bridge.octet_producer_layout]
+pub fn octet_provider_profile_locator(receipt: Value) -> Result<String, BridgeError> {
+    let locator = provider_profile_locator(&receipt)?;
+    debug_assert!(!locator.is_empty());
+    debug_assert!(is_relative_path(locator));
+    Ok(locator.to_string())
+}
+
+/// Borrowed form of [`octet_provider_profile_locator`] for in-crate callers.
+fn provider_profile_locator(receipt: &Value) -> Result<&str, BridgeError> {
+    let expected = text(receipt, "/consumer/provider_profile_identity")?;
+    let rows = receipt
+        .get("artifact_identities")
+        .and_then(Value::as_array)
+        .ok_or(BridgeError::MissingArtifactIdentities)?;
+    if rows.is_empty() || rows.len() > MAX_MATERIALS {
+        return Err(BridgeError::ArtifactIdentityCountBound);
+    }
+    let mut selected: Option<&str> = None;
+    let mut matches: u32 = 0;
+    for row in rows {
+        let locator = text(row, "/locator")?;
+        if locator.rsplit('/').next() != Some("provider-profile.json") {
+            continue;
+        }
+        if digest_equal(text(row, "/blake3")?, Expected(expected), "provider profile").is_err() {
+            continue;
+        }
+        if !is_relative_path(locator) {
+            return Err(BridgeError::UnsafeArtifactPath(locator.to_string()));
+        }
+        matches = matches.saturating_add(1);
+        if matches == 1 {
+            selected = Some(locator);
+        }
+    }
+    let locator = match matches {
+        0 => return Err(BridgeError::MissingProviderProfileLocator),
+        1 => selected.ok_or(BridgeError::MissingProviderProfileLocator)?,
+        _ => return Err(BridgeError::AmbiguousProviderProfileLocator),
+    };
+    debug_assert_eq!(locator.rsplit('/').next(), Some("provider-profile.json"));
+    debug_assert!(is_relative_path(locator));
+    Ok(locator)
+}
+
 /// The provider profile must be a material, and the tool contract must equal the
 /// provider identity.
-fn check_octet_provider_profile(inputs: &PackagingInputs, materials: &[Material]) -> Result<(), BridgeError> {
-    material(materials, PROVIDER_PROFILE_PATH, Expected(&inputs.provider_identity))?;
+fn check_octet_provider_profile(
+    inputs: &PackagingInputs,
+    provider_path: &str,
+    materials: &[Material],
+) -> Result<(), BridgeError> {
+    material(materials, provider_path, Expected(&inputs.provider_identity))?;
     equal(&inputs.tool_contract_identity, Expected(&inputs.provider_identity), "provider tool contract")?;
     Ok(())
 }
@@ -676,6 +726,334 @@ fn check_trellis_artifacts(
     Ok(())
 }
 
+/// The relative path of Terrane's own producer report.
+const TRELLIS_JOB_REPORT_PATH: &str = "producer-report.json";
+/// The paths of the producer's uninterpreted proof-card and evidence documents.
+const TRELLIS_JOB_PROOF_CARDS_PATH: &str = "proof-cards.json";
+const TRELLIS_JOB_EVIDENCE_PATH: &str = "evidence.json";
+/// The Trellis producer-job profile schema version.
+const TRELLIS_JOB_PROFILE_SCHEMA: &str = "trellis-verus-producer-profile/v1";
+/// Octet's Verus proof receipt schema version.
+const VERUS_PROOF_RECEIPT_SCHEMA: &str = "octet-verus-proof-receipt/v1";
+/// Terrane's producer report schema version.
+const TRELLIS_JOB_REPORT_SCHEMA: &str = "trellis-verus-producer-report/v1";
+
+/// Consume Terrane/Trellis's Verus producer job: Trellis's producer-job
+/// profile, Octet's Verus proof receipt, every payload the profile and receipt
+/// name, and Terrane's own producer report.
+///
+/// Mantle links exact bytes and identities only. It never runs Verus, judges
+/// the bounds theorem, or admits a proof; the report identity is recorded, not
+/// interpreted.
+// r[impl verification_bridge.trellis_job_mode]
+pub fn observe_trellis_job(request: ObservationRequest) -> Result<ObservedHandoff, BridgeError> {
+    let mut checked =
+        observe_trellis_job_inner(&request.inputs, &request.profile, &request.receipt, &request.materials)?;
+    let trellis_bytes = trellis_job_report_bytes(&request.materials)?;
+    let trellis_doc = document(trellis_bytes)?;
+    if text(&trellis_doc, "/schema_version")? != TRELLIS_JOB_REPORT_SCHEMA {
+        return Err(BridgeError::UnsupportedTrellisProducerReport);
+    }
+    let receipt_identity = digest(&request.receipt);
+    let trellis_digest = digest(trellis_bytes);
+    checked.push(TRELLIS_JOB_REPORT_PATH.to_string());
+    for path in [TRELLIS_JOB_PROOF_CARDS_PATH, TRELLIS_JOB_EVIDENCE_PATH] {
+        if !request.materials.iter().any(|row| row.path == path) {
+            return Err(BridgeError::MissingPayload(path.to_string()));
+        }
+        checked.push(path.to_string());
+    }
+    let mut observation = finish(request.inputs, &request.receipt, "Trellis", checked)?;
+    observation.association_identity = trellis_job_association_identity(TrellisJobAssociation {
+        observation_identity: &observation.association_identity,
+        report_identity: &trellis_digest,
+    })?;
+    observation.external_report_identity = Some(trellis_digest);
+    debug_assert!(!receipt_identity.is_empty());
+    debug_assert!(observation.proof_acceptance == "not-evaluated-by-mantle");
+    Ok(ObservedHandoff {
+        observation,
+        profile: request.profile,
+        receipt: request.receipt,
+        materials: request.materials,
+    })
+}
+
+/// The bytes of Terrane's own producer report.
+fn trellis_job_report_bytes(materials: &[Material]) -> Result<&[u8], BridgeError> {
+    materials
+        .iter()
+        .find(|row| row.path == TRELLIS_JOB_REPORT_PATH)
+        .map(|row| row.bytes.as_slice())
+        .ok_or(BridgeError::MissingTrellisProducerReport)
+}
+
+/// The two identities one Trellis producer-job association binds.
+struct TrellisJobAssociation<'a> {
+    observation_identity: &'a str,
+    report_identity: &'a str,
+}
+
+/// The job association binds the observation to the exact producer report.
+fn trellis_job_association_identity(association: TrellisJobAssociation<'_>) -> Result<String, BridgeError> {
+    let bytes = serde_json::to_vec(&(
+        "mantle.external-producer-report-association.v1",
+        association.observation_identity,
+        association.report_identity,
+    ))
+    .map_err(BridgeError::Serialization)?;
+    Ok(digest(&bytes))
+}
+
+fn observe_trellis_job_inner(
+    inputs: &PackagingInputs,
+    profile_bytes: &[u8],
+    receipt_bytes: &[u8],
+    materials: &[Material],
+) -> Result<Vec<String>, BridgeError> {
+    validate_inputs(inputs, materials)?;
+    let profile = document(profile_bytes)?;
+    let receipt = document(receipt_bytes)?;
+    check_trellis_job_schemas(&profile, &receipt)?;
+    equal(&digest(profile_bytes), Expected(&inputs.profile_identity), "profile bytes")?;
+    equal(
+        text(&profile, "/consumer/provider/profile_identity")?,
+        Expected(&inputs.provider_identity),
+        "provider",
+    )?;
+    equal(text(&receipt, "/status")?, Expected("passed"), "externally reported status")?;
+    text(&receipt, "/checked_scope")?;
+    let source_path = check_trellis_job_source(inputs, &profile, materials)?;
+    check_trellis_options_contract(inputs, &profile)?;
+    let mut checked = alloc::vec![source_path.to_string()];
+    check_trellis_job_source_bindings(
+        TrellisJobSourceBindingCheck {
+            materials,
+            profile: &profile,
+            receipt: &receipt,
+            source_path,
+            inputs,
+        },
+        &mut checked,
+    )?;
+    check_trellis_job_artifacts(materials, &profile, &receipt, receipt_bytes, &mut checked)?;
+    debug_assert!(!source_path.is_empty());
+    debug_assert!(checked.iter().all(|path| is_relative_path(path)));
+    Ok(checked)
+}
+
+/// The Trellis producer-job profile and Verus proof receipt must carry their
+/// published schema versions.
+fn check_trellis_job_schemas(profile: &Value, receipt: &Value) -> Result<(), BridgeError> {
+    if text(profile, "/schema_version")? != TRELLIS_JOB_PROFILE_SCHEMA {
+        return Err(BridgeError::UnsupportedTrellisJobProfile);
+    }
+    if text(receipt, "/schema_version")? != VERUS_PROOF_RECEIPT_SCHEMA {
+        return Err(BridgeError::UnsupportedVerusProofReceipt);
+    }
+    debug_assert!(TRELLIS_JOB_PROFILE_SCHEMA.contains("trellis-"));
+    debug_assert!(VERUS_PROOF_RECEIPT_SCHEMA.contains("verus"));
+    Ok(())
+}
+
+/// The profile's first source path must be the selected source material.
+fn check_trellis_job_source<'a>(
+    inputs: &PackagingInputs,
+    profile: &'a Value,
+    materials: &[Material],
+) -> Result<&'a str, BridgeError> {
+    let paths = profile
+        .get("consumer")
+        .and_then(|consumer| consumer.get("source"))
+        .and_then(|source| source.get("paths"))
+        .and_then(Value::as_array)
+        .ok_or(BridgeError::MissingSourcePaths)?;
+    if paths.is_empty() || paths.len() > MAX_MATERIALS {
+        return Err(BridgeError::MissingSourcePaths);
+    }
+    equal(text(&paths[0], "/identity")?, Expected(&inputs.source_identity), "profile source")?;
+    let source_path = text(&paths[0], "/path")?;
+    material(materials, source_path, Expected(&inputs.source_identity))?;
+    debug_assert!(paths.len() <= MAX_MATERIALS);
+    Ok(source_path)
+}
+
+struct TrellisJobSourceBindingCheck<'a> {
+    materials: &'a [Material],
+    profile: &'a Value,
+    receipt: &'a Value,
+    source_path: &'a str,
+    inputs: &'a PackagingInputs,
+}
+
+struct ReceiptSourceBinding<'a> {
+    path: &'a str,
+    identity: &'a str,
+}
+
+/// Every profile source path must be an exact material, every receipt source
+/// binding must match a profile source path by digest and path suffix, and the
+/// selected source path must be bound with the packaging source identity.
+fn check_trellis_job_source_bindings(
+    check: TrellisJobSourceBindingCheck<'_>,
+    checked: &mut Vec<String>,
+) -> Result<(), BridgeError> {
+    let paths = check
+        .profile
+        .get("consumer")
+        .and_then(|consumer| consumer.get("source"))
+        .and_then(|source| source.get("paths"))
+        .and_then(Value::as_array)
+        .ok_or(BridgeError::MissingSourcePaths)?;
+    if paths.is_empty() || paths.len() > MAX_MATERIALS {
+        return Err(BridgeError::MissingSourcePaths);
+    }
+    for row in paths {
+        let path = text(row, "/path")?;
+        material(check.materials, path, Expected(text(row, "/identity")?))?;
+        checked.push(path.to_string());
+    }
+    let rows = check
+        .receipt
+        .get("source_bindings")
+        .and_then(Value::as_array)
+        .ok_or(BridgeError::MissingTrellisSourceBindings)?;
+    if rows.is_empty() || rows.len() > MAX_MATERIALS {
+        return Err(BridgeError::TrellisSourceBindingCountBound);
+    }
+    let mut has_bound_source = false;
+    for row in rows {
+        let path = text(row, "/path")?;
+        let identity = text(row, "/blake3")?;
+        let profile_source = find_bound_profile_source(paths, ReceiptSourceBinding { path, identity })?;
+        if text(profile_source, "/path")? == check.source_path {
+            equal(identity, Expected(&check.inputs.source_identity), "receipt source binding")?;
+            has_bound_source = true;
+        }
+    }
+    if !has_bound_source {
+        return Err(BridgeError::MissingProfileSource);
+    }
+    debug_assert!(rows.len() <= MAX_MATERIALS);
+    debug_assert!(checked.iter().all(|path| is_relative_path(path)));
+    Ok(())
+}
+
+/// Finds the profile source path one receipt binding names: the digest is the
+/// binding's authority and the path must be the same file (the receipt binds
+/// the repository-relative path, the profile the output-relative copy).
+fn find_bound_profile_source<'a>(
+    paths: &'a [Value],
+    binding: ReceiptSourceBinding<'_>,
+) -> Result<&'a Value, BridgeError> {
+    let suffix = format!("/{}", binding.path);
+    for row in paths {
+        let profile_path = text(row, "/path")?;
+        if profile_path != binding.path && !profile_path.ends_with(&suffix) {
+            continue;
+        }
+        if digest_equal(text(row, "/identity")?, Expected(binding.identity), "receipt source binding").is_ok() {
+            return Ok(row);
+        }
+    }
+    Err(BridgeError::MissingProfileSource)
+}
+
+/// One artifact row the selected Verus proof receipt binds.
+struct ReceiptArtifact<'a> {
+    locator: &'a str,
+    digest: &'a str,
+    bytes: Option<u64>,
+}
+
+/// The artifacts the selected Verus proof receipt binds: its verifier stream
+/// rows and the `<locator>#<digest>` proof artifact identity.
+fn trellis_job_receipt_artifacts(receipt: &Value) -> Result<Vec<ReceiptArtifact<'_>>, BridgeError> {
+    let mut artifacts = Vec::with_capacity(3);
+    for pointer in ["/stdout_artifact", "/stderr_artifact"] {
+        let row = receipt
+            .pointer(pointer)
+            .filter(|value| value.is_object())
+            .ok_or(BridgeError::MissingTrellisArtifacts)?;
+        artifacts.push(ReceiptArtifact {
+            locator: text(row, "/locator")?,
+            digest: text(row, "/blake3")?,
+            bytes: row.get("bytes").and_then(Value::as_u64),
+        });
+    }
+    let proof = text(receipt, "/proof_artifact_identity")?;
+    let (locator, digest) = proof.split_once('#').ok_or(BridgeError::InvalidTrellisArtifactIdentity)?;
+    if locator.is_empty() || digest.is_empty() {
+        return Err(BridgeError::InvalidTrellisArtifactIdentity);
+    }
+    artifacts.push(ReceiptArtifact {
+        locator,
+        digest,
+        bytes: None,
+    });
+    debug_assert!(artifacts.len() == 3);
+    Ok(artifacts)
+}
+
+/// The profile artifacts must name exactly the artifacts the receipt binds,
+/// every artifact must be an exact material with its recorded byte count, any
+/// profile digest or byte count it declares must agree, and the profile's
+/// receipt path (and optional identity) must name the selected receipt bytes.
+fn check_trellis_job_artifacts(
+    materials: &[Material],
+    profile: &Value,
+    receipt: &Value,
+    receipt_bytes: &[u8],
+    checked: &mut Vec<String>,
+) -> Result<(), BridgeError> {
+    let rows = profile.get("artifacts").and_then(Value::as_array).ok_or(BridgeError::MissingProfileArtifacts)?;
+    if rows.is_empty() || rows.len() > MAX_MATERIALS {
+        return Err(BridgeError::ProfileArtifactMismatch);
+    }
+    let mut declared = alloc::collections::BTreeSet::new();
+    for row in rows {
+        text(row, "/role")?;
+        if !declared.insert(text(row, "/locator")?) {
+            return Err(BridgeError::ProfileArtifactMismatch);
+        }
+    }
+    let receipt_rows = trellis_job_receipt_artifacts(receipt)?;
+    if receipt_rows.len() != declared.len() {
+        return Err(BridgeError::ProfileArtifactMismatch);
+    }
+    for artifact in &receipt_rows {
+        let profile_row = rows
+            .iter()
+            .find(|row| row.pointer("/locator").and_then(Value::as_str) == Some(artifact.locator))
+            .ok_or(BridgeError::ProfileArtifactMismatch)?;
+        if let Some(profile_digest) = profile_row.get("blake3").and_then(Value::as_str) {
+            digest_equal(profile_digest, Expected(artifact.digest), "profile artifact")?;
+        }
+        let bytes = material(materials, artifact.locator, Expected(artifact.digest))?;
+        if let Some(declared_bytes) = profile_row.get("bytes").and_then(Value::as_u64)
+            && declared_bytes != bytes.len() as u64
+        {
+            return Err(BridgeError::ArtifactByteCountMismatch(artifact.locator.to_string()));
+        }
+        if let Some(receipt_bytes) = artifact.bytes
+            && receipt_bytes != bytes.len() as u64
+        {
+            return Err(BridgeError::ArtifactByteCountMismatch(artifact.locator.to_string()));
+        }
+        checked.push(artifact.locator.to_string());
+    }
+    let receipt_identity = digest(receipt_bytes);
+    if let Some(declared_identity) = profile.pointer("/verus/receipt_identity").and_then(Value::as_str) {
+        equal(declared_identity, Expected(&receipt_identity), "verifier receipt identity")?;
+    }
+    let verus_path = text(profile, "/verus/receipt_path")?;
+    material(materials, verus_path, Expected(&receipt_identity))?;
+    checked.push(verus_path.to_string());
+    debug_assert!(rows.len() <= MAX_MATERIALS);
+    debug_assert!(checked.iter().all(|path| is_relative_path(path)));
+    Ok(())
+}
+
 fn finish(
     inputs: PackagingInputs,
     receipt: &[u8],
@@ -706,4 +1084,69 @@ fn finish(
         tool_graph_identity: None,
         boundary: "Mantle checks selected exact-byte links only; producer receipts remain opaque external evidence, not build success, theorem admission, or release eligibility".to_string(),
     })
+}
+
+// r[verify verification_bridge.octet_producer_layout]
+#[cfg(test)]
+mod provider_profile_tests {
+    use serde_json::Value;
+
+    use super::octet_provider_profile_locator;
+    use crate::BridgeError;
+
+    const PROVIDER: &str = "b3:cd11b49d1acede2c6a91fa26f0b7a6b4b28db4007b4601a65b3269706a0ce625";
+    const RAIL: &str = "proofs/octet.aeneas_consumer_contract.external-fixture-rail-0.aeneas";
+
+    fn receipt(rows: Value) -> Value {
+        serde_json::json!({
+            "consumer": {"provider_profile_identity": PROVIDER},
+            "artifact_identities": rows
+        })
+    }
+
+    fn provider_row(locator: &str, digest: &str) -> Value {
+        serde_json::json!({"locator": locator, "blake3": digest})
+    }
+
+    #[test]
+    fn rail_named_provider_profile_locator_is_selected() {
+        let locator = alloc::format!("{RAIL}/provider-profile.json");
+        let receipt = receipt(serde_json::json!([
+            provider_row(&locator, PROVIDER.trim_start_matches("b3:")),
+            provider_row(&alloc::format!("{RAIL}/package-lock.json"), "00")
+        ]));
+        assert_eq!(octet_provider_profile_locator(receipt).unwrap(), locator);
+    }
+
+    #[test]
+    fn absent_provider_profile_row_fails_closed() {
+        let receipt = receipt(serde_json::json!([provider_row(&alloc::format!("{RAIL}/package-lock.json"), "00")]));
+        assert!(matches!(octet_provider_profile_locator(receipt), Err(BridgeError::MissingProviderProfileLocator)));
+    }
+
+    #[test]
+    fn duplicate_provider_profile_rows_fail_closed() {
+        let locator = alloc::format!("{RAIL}/provider-profile.json");
+        let receipt = receipt(serde_json::json!([
+            provider_row(&locator, PROVIDER.trim_start_matches("b3:")),
+            provider_row(&locator, PROVIDER.trim_start_matches("b3:"))
+        ]));
+        assert!(matches!(octet_provider_profile_locator(receipt), Err(BridgeError::AmbiguousProviderProfileLocator)));
+    }
+
+    #[test]
+    fn provider_profile_digest_mismatch_fails_closed() {
+        let locator = alloc::format!("{RAIL}/provider-profile.json");
+        let receipt = receipt(serde_json::json!([provider_row(&locator, "00")]));
+        assert!(matches!(octet_provider_profile_locator(receipt), Err(BridgeError::MissingProviderProfileLocator)));
+    }
+
+    #[test]
+    fn escaping_provider_profile_locator_fails_closed() {
+        let receipt = receipt(serde_json::json!([provider_row(
+            "../provider-profile.json",
+            PROVIDER.trim_start_matches("b3:")
+        )]));
+        assert!(matches!(octet_provider_profile_locator(receipt), Err(BridgeError::UnsafeArtifactPath(_))));
+    }
 }

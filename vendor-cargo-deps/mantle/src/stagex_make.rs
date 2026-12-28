@@ -35,11 +35,7 @@ pub(crate) const MAKE_FINAL_BLAKE3: &str = "8a5aa115eab6069a8f69cf1b2c63c69c478d
 pub(crate) const MAKE_RECIPE_RUNNER_BLAKE3: &str = "028ececbb67a3394595027c9273a44ed2ba5b465c209767589b5a989032b93d1";
 const MAKE_PATCHED_SOURCE_BLAKE3: &str = "32f6a43a61aeb01f8f5c95739f1d67eae26c90ebf1fdf658ce7ab52bf1d147e9";
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct MakeExpectedOutput {
-    pub artifact_id: &'static str,
-    pub digest_blake3: &'static str,
-}
+pub(crate) type MakeExpectedOutput = crate::stagex_common::StagexExpectedOutput;
 
 pub(crate) const MAKE_EXPECTED_OUTPUTS: [MakeExpectedOutput; MAKE_OUTPUT_COUNT] = [
     MakeExpectedOutput {
@@ -80,7 +76,7 @@ struct MakeCompileSpec {
     flags: &'static [&'static str],
 }
 
-const MAKE_COMPILE_SPECS: [MakeCompileSpec; MAKE_SOURCE_COMPILE_COUNT as usize] = [
+const MAKE_COMPILE_SPECS: [MakeCompileSpec; 27] = [
     MakeCompileSpec {
         source: "getopt.c",
         output: "getopt.o",
@@ -282,33 +278,11 @@ const MAKE_COMPILE_SPECS: [MakeCompileSpec; MAKE_SOURCE_COMPILE_COUNT as usize] 
     },
 ];
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub(crate) struct MakeSourceMaterializationReport {
-    pub format: &'static str,
-    pub source_bundle_manifest_blake3: String,
-    pub artifact_id: &'static str,
-    pub record_name: &'static str,
-    pub record_identity: String,
-    pub record_content_blake3: String,
-    pub output_path: PathBuf,
-    pub non_claim: &'static str,
-}
+pub(crate) type MakeSourceMaterializationReport = crate::stagex_common::StagexSourceMaterializationReport;
 
-#[derive(Debug, Clone)]
-pub(crate) struct MakeInventoryRequest<'a> {
-    pub source_root: &'a Path,
-    pub tinycc27_root: &'a Path,
-    pub scratch_dir: &'a Path,
-    pub protected_exec_enforced: bool,
-}
+pub(crate) type MakeInventoryRequest<'a> = crate::stagex_common::StagexInventoryRequest<'a>;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub(crate) struct MakeOutput {
-    pub artifact_id: String,
-    pub path: PathBuf,
-    pub bytes_len: u64,
-    pub digest_blake3: String,
-}
+pub(crate) type MakeOutput = crate::stagex_common::StagexOutputReport;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub(crate) struct MakeInventoryReport {
@@ -325,44 +299,7 @@ pub(crate) struct MakeInventoryReport {
     pub non_claim: &'static str,
 }
 
-#[derive(Debug)]
-pub(crate) enum StagexMakeError {
-    Bundle(crate::RunError),
-    InvalidAuthority(String),
-    Materialization(String),
-    Runtime(crate::stagex_mes_lib::MesLibraryPlanError),
-}
-
-impl std::fmt::Display for StagexMakeError {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Bundle(error) => write!(formatter, "reading GNU Make source bundle: {error}"),
-            Self::InvalidAuthority(message) => write!(formatter, "invalid GNU Make source authority: {message}"),
-            Self::Materialization(message) => write!(formatter, "materializing GNU Make source: {message}"),
-            Self::Runtime(error) => write!(formatter, "building GNU Make 3.82: {error}"),
-        }
-    }
-}
-
-impl std::error::Error for StagexMakeError {}
-
-impl From<crate::stagex_mes_lib::MesLibraryPlanError> for StagexMakeError {
-    fn from(error: crate::stagex_mes_lib::MesLibraryPlanError) -> Self {
-        Self::Runtime(error)
-    }
-}
-
-impl From<crate::stagex_tinycc::TinyccError> for StagexMakeError {
-    fn from(error: crate::stagex_tinycc::TinyccError) -> Self {
-        Self::Materialization(error.to_string())
-    }
-}
-
-impl From<crate::RunError> for StagexMakeError {
-    fn from(error: crate::RunError) -> Self {
-        Self::Bundle(error)
-    }
-}
+pub(crate) type StagexMakeError = crate::stagex_common::StagexBundleRuntimeError;
 
 pub(crate) fn source_artifact_digests() -> [(&'static str, &'static str); MAKE_SOURCE_ARTIFACT_COUNT] {
     [
@@ -544,7 +481,7 @@ fn build_make(
     )?;
     crate::stagex_tinycc::set_owner_executable(&output)?;
     validate_nonempty_file(&output, "GNU Make 3.82")?;
-    assert_eq!(MAKE_COMPILE_SPECS.len(), usize::try_from(MAKE_SOURCE_COMPILE_COUNT).unwrap());
+    assert_eq!(u32::try_from(MAKE_COMPILE_SPECS.len()), Ok(MAKE_SOURCE_COMPILE_COUNT));
     assert!(output.is_file());
     Ok(output)
 }
@@ -619,11 +556,12 @@ fn run_make_smokes(
         &empty_env,
         &request.scratch_dir.join("make-recipe.stderr.txt"),
     )?;
-    require_expected_process_failure(
+    crate::stagex_common::require_expected_process_failure(
         make,
         &["-f", "smoke/Malformed.mk", "all"],
         make_root,
         &request.scratch_dir.join("make-malformed.stderr.txt"),
+        "GNU Make accepted malformed Makefile",
     )?;
     let observed = fs::read(smoke_root.join("out"))
         .map_err(|error| StagexMakeError::Materialization(format!("reading GNU Make smoke output: {error}")))?;
@@ -636,33 +574,6 @@ fn run_make_smokes(
     assert_eq!(observed, MAKE_POSITIVE_EXPECTED);
     assert!(smoke_root.join("out").is_file());
     Ok(())
-}
-
-fn require_expected_process_failure(
-    executable: &Path,
-    args: &[&str],
-    current_dir: &Path,
-    stderr_path: &Path,
-) -> Result<(), StagexMakeError> {
-    match crate::stagex_mes_lib::run_bounded_process(
-        executable,
-        args,
-        current_dir,
-        &BTreeMap::<String, String>::new(),
-        stderr_path,
-    ) {
-        Err(crate::stagex_mes_lib::MesLibraryPlanError::ProcessFailure {
-            exit_code: Some(exit_code),
-            stderr,
-            ..
-        }) if exit_code != 0 && !stderr.trim().is_empty() => {
-            assert_ne!(exit_code, 0);
-            assert!(!stderr.trim().is_empty());
-            Ok(())
-        }
-        Ok(()) => Err(StagexMakeError::Materialization("GNU Make accepted malformed Makefile".to_string())),
-        Err(error) => Err(StagexMakeError::Runtime(error)),
-    }
 }
 
 fn collect_make_outputs(
@@ -839,9 +750,9 @@ fn validate_make_source_record(record: &SourceRecord) -> Result<(), StagexMakeEr
 }
 
 fn valid_source_file_entry(file: &SourceFileEntry) -> bool {
-    let content_shape_valid = file.content_hex.is_some() || file.chunk_count.is_some();
-    let path_valid = !file.path.is_empty() && !file.path.starts_with('/');
-    content_shape_valid && path_valid && !file.blake3.is_empty()
+    let is_content_shape_valid = file.content_hex.is_some() || file.chunk_count.is_some();
+    let is_path_valid = !file.path.is_empty() && !file.path.starts_with('/');
+    is_content_shape_valid && is_path_valid && !file.blake3.is_empty()
 }
 
 #[cfg(test)]
@@ -869,7 +780,7 @@ mod tests {
                 symlink_target: None,
                 chunk_index: None,
                 chunk_count: None,
-                blake3: TEST_BLAKE3.to_string(),
+                blake3: crunch_store::Blake3Hex::from_bytes(&[0xaa; 32]),
             }],
             store_path_attestation: None,
         }

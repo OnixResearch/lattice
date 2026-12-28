@@ -1,13 +1,3 @@
-// HARDENING-BACKLOG 2026-09-09: pre-existing tigerstyle findings in this file are
-// recorded in the store-capability-migration change evidence and scheduled for the
-// standalone hardening pass. Scoped to the lint categories present at recording time.
-#![allow(
-    tigerstyle::ambiguous_params,
-    tigerstyle::assertion_density,
-    tigerstyle::bool_naming,
-    tigerstyle::too_many_parameters,
-    tigerstyle::unbounded_collection_growth
-)]
 #![feature(register_tool)]
 #![register_tool(tigerstyle)]
 // r[impl foreign_derivation_import.realization_adapter]
@@ -15,6 +5,7 @@
 // r[impl foreign_derivation_import.cache_only_runtime_closure]
 // r[impl foreign_derivation_import.live_nixpkgs_realization_proof]
 
+pub mod admission_gates;
 mod derivation_file;
 mod evaluation_stream;
 mod jobs_policy;
@@ -29,11 +20,27 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
 
+pub use admission_gates::BuildGateRejection;
+pub use admission_gates::CapabilityBuildMode;
+pub use admission_gates::CapabilityRejectionCode;
+pub use admission_gates::DownstreamBuildNode;
+pub use admission_gates::DownstreamInvalidationPlan;
+pub use admission_gates::QuorumCachePromotion;
+pub use admission_gates::UnitDigestTransition;
+pub use admission_gates::enforce_pre_sandbox_capabilities;
+pub use admission_gates::enforce_pre_sandbox_capabilities_json;
+pub use admission_gates::evaluate_remote_quorum_promotion;
+pub use admission_gates::plan_downstream_invalidation;
 pub use crunch_build::BUILD_ENVIRONMENT_DIGEST_ALGORITHM;
 pub use crunch_build::BuildDeterminismControl;
 pub use crunch_build::BuildDeterminismNormalizationReport;
 pub use crunch_build::BuildEnvironmentRejection;
 pub use crunch_build::BuildEnvironmentReport;
+use crunch_build::BuildFailureClass;
+pub use crunch_build::BuildFailureClass as PipelineFailureClass;
+pub use crunch_build::BuildFailureFacts;
+use crunch_build::BuildFailurePhase;
+pub use crunch_build::BuildFailurePhase as PipelineFailurePhase;
 pub use crunch_build::BuildNetworkPolicyReport;
 use crunch_build::BuildOutcome;
 pub use crunch_build::BuildOutputDivergenceDiagnostic;
@@ -63,14 +70,21 @@ use crunch_build::RemoteBuildFallbackPolicy;
 use crunch_build::RemoteFirstBuildService;
 pub use crunch_build::SEARCH_PATH_DIGEST_ALGORITHM;
 pub use crunch_build::SchedulingPolicy;
+pub use crunch_build::TypedFodMismatch;
 use crunch_build::Worker;
 use crunch_build::WorkerResult;
 use crunch_build::causal_trace::Trace;
+pub use crunch_eval::EvalCacheStats;
+pub use crunch_eval::EvalCacheStatus;
+pub use crunch_eval::IncrementalEvalCache;
 use crunch_eval::session::RootForceExecutionPolicy;
 use crunch_glue::ConversionCache;
 use crunch_glue::CrunchDerivation;
 use crunch_store::GcRootSource;
 use crunch_store::StoreMutationGuard;
+pub use derivation_file::CachedDerivationEvaluation;
+pub use derivation_file::CachedDerivationEvaluator;
+pub use derivation_file::evaluate_derivation_file_cached;
 use evaluation_stream::EvalStreamRequest;
 use evaluation_stream::EvalStreamResult;
 use evaluation_stream::EvalWorkerControl;
@@ -84,6 +98,8 @@ pub use watch::watch_build;
 pub use watch::watch_build_incremental;
 
 const EVAL_MESSAGE_CHANNEL_CAPACITY: usize = 16;
+const STORE_MUTATION_LOCK_POLL_INTERVAL_MS: u64 = 25;
+const STORE_MUTATION_LOCK_WAIT_TIMEOUT_MS: u64 = 300_000;
 /// Live observation is bounded separately from the build scheduler's goal cap.
 pub const MAX_LIVE_WORKER_GOALS: usize = 4_095;
 
@@ -113,6 +129,90 @@ impl WorkerLiveObservation {
 #[cfg(test)]
 const EVAL_POLICY_TEST_MAX_JOBS: u32 = 4;
 
+/// Default sandbox work-root directory under the store state directory.
+const PRIVATE_BUILD_WORK_ROOT_NAME: &str = "build-work";
+
+/// Explicit operator override for the sandbox work-root parent.
+const PRIVATE_BUILD_WORK_ROOT_ENV: &str = "MANTLE_BUILD_WORK_ROOT";
+
+/// Create or admit a private per-user sandbox work directory.
+///
+/// The default is `<state-dir>/build-work/<category>`; an operator may select
+/// the parent explicitly with `MANTLE_BUILD_WORK_ROOT`. New directories are
+/// created with mode 0700. Existing directories must be real directories owned
+/// by the current user with no group or other permission bits.
+pub fn private_build_work_root(state_dir: &std::path::Path, category: &str) -> std::io::Result<PathBuf> {
+    assert!(!category.is_empty(), "work-root category must not be empty");
+    assert!(!category.contains('/'), "work-root category must be one path component");
+    assert!(!category.contains('\\'), "work-root category must be one path component");
+    let path = build_work_root_path(state_dir, category);
+    let Some(parent) = path.parent() else {
+        return Err(std::io::Error::other(format!("work root has no parent: {}", path.display())));
+    };
+    let root = parent.to_path_buf();
+    match std::fs::symlink_metadata(&root) {
+        Ok(_) => admit_private_work_directory(&root, "build work root")?,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
+    create_private_work_directory(&root)?;
+    admit_private_work_directory(&root, "build work root")?;
+    create_private_work_directory(&path)?;
+    admit_private_work_directory(&path, "sandbox work root")?;
+    Ok(path)
+}
+
+/// Selected sandbox work-root path without creating or admitting it.
+pub fn build_work_root_path(state_dir: &std::path::Path, category: &str) -> PathBuf {
+    assert!(!category.is_empty(), "work-root category must not be empty");
+    assert!(!category.contains('/'), "work-root category must be one path component");
+    assert!(!category.contains('\\'), "work-root category must be one path component");
+    let root = std::env::var_os(PRIVATE_BUILD_WORK_ROOT_ENV)
+        .map(PathBuf::from)
+        .unwrap_or_else(|| state_dir.join(PRIVATE_BUILD_WORK_ROOT_NAME));
+    root.join(category)
+}
+
+fn create_private_work_directory(path: &std::path::Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        let mut builder = std::fs::DirBuilder::new();
+        builder.recursive(true).mode(0o700);
+        builder.create(path)
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::create_dir_all(path)
+    }
+}
+
+fn admit_private_work_directory(path: &std::path::Path, label: &str) -> std::io::Result<()> {
+    let metadata = std::fs::symlink_metadata(path)?;
+    if !metadata.file_type().is_dir() || metadata.file_type().is_symlink() {
+        return Err(std::io::Error::other(format!("{label} must be a real directory: {}", path.display())));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        use std::os::unix::fs::PermissionsExt;
+        let euid = unsafe { libc::geteuid() };
+        if metadata.uid() != euid {
+            return Err(std::io::Error::other(format!(
+                "{label} must be owned by the current user: {}",
+                path.display()
+            )));
+        }
+        if metadata.permissions().mode() & 0o077 != 0 {
+            return Err(std::io::Error::other(format!(
+                "{label} must not grant group or other access: {}",
+                path.display()
+            )));
+        }
+    }
+    Ok(())
+}
+
 pub struct BuildConfig {
     pub file: PathBuf,
     pub import_paths: Vec<OsString>,
@@ -127,6 +227,9 @@ pub struct BuildConfig {
     /// Ordered list of substituter URLs. Empty = no remote substitution.
     pub substituter_urls: Vec<String>,
     pub hermeticity_mode: HermeticityMode,
+    /// `NIX_BUILD_CORES` for every sandbox build in this pipeline run. Nix defaults to one core,
+    /// so one is the conservative default for every caller.
+    pub build_cores: u32,
     /// Ordered list of read-only base store state directories for overlay
     /// composition.  Empty = no overlay composition (default single-store).
     pub base_state_dirs: Vec<PathBuf>,
@@ -154,6 +257,21 @@ pub struct BuildConfig {
     pub rust_wait_runtime: Option<crunch_rustc_wrapper::waits::RuntimeOptions>,
     /// Optional directory for owner-emitted interchange records.
     pub interchange_dir: Option<PathBuf>,
+    /// Optional explicit pool executor. When present, ready goals route through
+    /// the admitted pool instead of the single build service.
+    pub pool_executor_factory: Option<std::sync::Arc<dyn PoolExecutorFactory>>,
+}
+
+/// Constructs a pool executor over the pipeline's opened store.
+///
+/// The shell owns endpoint configuration, credentials, transport, and the
+/// executor implementation; the pipeline only hands it the store capability and
+/// attaches the resulting dispatch to the ordinary lazy builder.
+pub trait PoolExecutorFactory: Send + Sync {
+    fn create(
+        &self,
+        store: &crunch_store::StoreHandle,
+    ) -> Result<std::sync::Arc<crunch_build::distributed::PoolDispatch>, String>;
 }
 
 #[derive(Debug)]
@@ -172,6 +290,9 @@ pub struct PipelineResult {
     pub native_dynamic_plans: Vec<NativeDynamicPlanReport>,
     pub plan_output_bindings: Vec<NativePlanOutputBindingReport>,
     pub priority_decisions: Vec<PriorityDecisionEvidence>,
+    /// Bounded per-goal pool placement/attempt/trust observations; empty for
+    /// ordinary local builds.
+    pub pool_goal_observations: Vec<crunch_build::distributed::PoolGoalObservation>,
     pub overlay_report: Option<crunch_store::StoreOverlayReport>,
     pub store_layer_selections: Vec<crunch_store::layer::StoreLayerSelection>,
 }
@@ -196,6 +317,8 @@ pub struct RegisteredBuildRequest<'a> {
     pub retained_outputs: &'a [StorePath<String>],
     pub source_policy: FetchSourcePolicy,
     pub cache_only: bool,
+    pub forbid_host_store_fallback: bool,
+    pub satisfied_derivations: &'a std::collections::BTreeSet<String>,
 }
 
 #[derive(Debug)]
@@ -268,12 +391,13 @@ pub fn parse_fod_mismatch_error(err: &str) -> Option<FodMismatch> {
     })
 }
 
-#[allow(tigerstyle::no_recursion)]
-fn eval_error_is_deserialize(err: &crunch_eval::Error) -> bool {
-    match err {
-        crunch_eval::Error::Eval(_) | crunch_eval::Error::Io(_) => false,
-        crunch_eval::Error::Boundary(_) | crunch_eval::Error::Serde(_) => true,
-        crunch_eval::Error::Labeled { source, .. } => eval_error_is_deserialize(source),
+fn eval_error_is_deserialize(mut err: &crunch_eval::Error) -> bool {
+    loop {
+        match err {
+            crunch_eval::Error::Eval(_) | crunch_eval::Error::Io(_) => return false,
+            crunch_eval::Error::Boundary(_) | crunch_eval::Error::Serde(_) => return true,
+            crunch_eval::Error::Labeled { source, .. } => err = source,
+        }
     }
 }
 
@@ -358,6 +482,52 @@ pub async fn build_with_owned_cancellation(
     build_with_stream_sender(config, cancellation, Some(stream_tx), worker_observation, None, true).await
 }
 
+async fn acquire_build_mutation_guard(
+    state_dir: &std::path::Path,
+    cancellation: &EvaluationCancellation,
+) -> Result<StoreMutationGuard, Error> {
+    assert!(!state_dir.as_os_str().is_empty(), "state_dir must not be empty");
+    const {
+        assert!(STORE_MUTATION_LOCK_WAIT_TIMEOUT_MS >= STORE_MUTATION_LOCK_POLL_INTERVAL_MS);
+    }
+    acquire_build_mutation_guard_with_timeout(state_dir, cancellation, STORE_MUTATION_LOCK_WAIT_TIMEOUT_MS).await
+}
+
+async fn acquire_build_mutation_guard_with_timeout(
+    state_dir: &std::path::Path,
+    cancellation: &EvaluationCancellation,
+    timeout_ms: u64,
+) -> Result<StoreMutationGuard, Error> {
+    assert!(!state_dir.as_os_str().is_empty(), "state_dir must not be empty");
+    let max_polls = timeout_ms.checked_div(STORE_MUTATION_LOCK_POLL_INTERVAL_MS).unwrap_or(0).saturating_add(1);
+    assert!(max_polls >= 1);
+    for poll_index in 0..max_polls {
+        let waited_ms = poll_index.saturating_mul(STORE_MUTATION_LOCK_POLL_INTERVAL_MS);
+        if cancellation.is_requested() {
+            let busy = StoreMutationGuard::format_busy_diagnostic(state_dir, waited_ms);
+            return Err(Error::Internal(format!("cancelled while waiting for store mutation lock: {busy}")));
+        }
+        if let Some(guard) = StoreMutationGuard::try_acquire_nonblocking(state_dir, "build")
+            .map_err(|err| Error::Internal(format!("acquiring store mutation lock: {err}")))?
+        {
+            return Ok(guard);
+        }
+        if poll_index.saturating_add(1) >= max_polls {
+            break;
+        }
+        tokio::select! {
+            biased;
+            _ = cancellation.cancelled() => {
+                let busy = StoreMutationGuard::format_busy_diagnostic(state_dir, waited_ms);
+                return Err(Error::Internal(format!("cancelled while waiting for store mutation lock: {busy}")));
+            }
+            _ = tokio::time::sleep(std::time::Duration::from_millis(STORE_MUTATION_LOCK_POLL_INTERVAL_MS)) => {}
+        }
+    }
+    let busy = StoreMutationGuard::format_busy_diagnostic(state_dir, timeout_ms);
+    Err(Error::Internal(format!("timed out waiting for store mutation lock: {busy}")))
+}
+
 async fn build_with_stream_sender(
     config: &BuildConfig,
     cancellation: EvaluationCancellation,
@@ -380,8 +550,7 @@ async fn build_with_stream_sender(
     store_config
         .preflight_backend_identity()
         .map_err(|error| Error::Internal(format!("opening store: {error}")))?;
-    let _mutation_guard = StoreMutationGuard::acquire_wait(&config.state_dir)
-        .map_err(|err| Error::Internal(format!("acquiring store mutation lock: {err}")))?;
+    let _mutation_guard = acquire_build_mutation_guard(&config.state_dir, &cancellation).await?;
 
     let mut session = crunch_eval::session::EvaluationSession::open_file(&config.file, &config.import_paths)
         .map_err(map_eval_error)?;
@@ -570,6 +739,42 @@ async fn run_worker_stream<BServ: snix_build::buildservice::BuildService + 'stat
 }
 
 #[cfg(target_os = "linux")]
+struct LinuxBuildResultContext<'a> {
+    config: &'a BuildConfig,
+    root_registry: &'a crunch_store::RootRegistry,
+    worker_result: crunch_build::WorkerResult,
+    eval_stream: EvalStreamResult,
+    pipeline_evidence: PipelineRunEvidence,
+    pool_goal_observations: Vec<crunch_build::distributed::PoolGoalObservation>,
+    source_generation_paths: Vec<StorePath<String>>,
+    is_cancelled: bool,
+}
+
+#[cfg(target_os = "linux")]
+async fn finish_linux_build_result(context: LinuxBuildResultContext<'_>) -> Result<PipelineResult, Error> {
+    let result = finish_pipeline_result(
+        &context.config.store_dir,
+        context.config.hermeticity_mode,
+        context.worker_result,
+        context.eval_stream,
+        context.pipeline_evidence,
+        context.pool_goal_observations,
+    );
+    if !context.is_cancelled {
+        register_managed_generation(
+            context.config.root_registration.as_ref(),
+            context.config.root_retention_source,
+            context.root_registry,
+            &result.outcomes,
+            &context.source_generation_paths,
+            result.failed.is_empty(),
+        )
+        .await?;
+    }
+    Ok(result)
+}
+
+#[cfg(target_os = "linux")]
 async fn build_linux(request: LinuxBuildRequest<'_>) -> Result<PipelineResult, Error> {
     let config = request.config;
     debug_assert!(!config.store_dir.is_empty());
@@ -613,34 +818,25 @@ async fn build_linux(request: LinuxBuildRequest<'_>) -> Result<PipelineResult, E
         worker_control: EvalWorkerControl::default(),
     });
     let (worker_run, eval_stream) = tokio::join!(worker_run, eval_stream);
-    let worker_result = match worker_run {
-        Ok(result) => result,
-        Err(err) => return Err(Error::Build(format!("{err}"))),
-    };
+    let worker_result = worker_run.map_err(|err| Error::Build(format!("{err}")))?;
     let eval_stream = eval_stream?;
     capture_causal_trace(&mut worker, request.causal_trace_slot)?;
     let source_generation_paths = builder.source_generation_paths();
     let pipeline_evidence =
         collect_pipeline_evidence(&mut builder, workspace_evidence_sink, request.hermeticity_audit_events)?;
-    let result = finish_pipeline_result(
-        &config.store_dir,
-        config.hermeticity_mode,
+    let pool_goal_observations = builder.pool_dispatch().map(|dispatch| dispatch.observations()).unwrap_or_default();
+    let is_cancelled = request.owned_cancellation && cancellation.is_requested();
+    finish_linux_build_result(LinuxBuildResultContext {
+        config,
+        root_registry: &root_registry,
         worker_result,
         eval_stream,
         pipeline_evidence,
-    );
-    if !request.owned_cancellation || !cancellation.is_requested() {
-        register_managed_generation(
-            config.root_registration.as_ref(),
-            config.root_retention_source,
-            &root_registry,
-            &result.outcomes,
-            &source_generation_paths,
-            result.failed.is_empty(),
-        )
-        .await?;
-    }
-    Ok(result)
+        pool_goal_observations,
+        source_generation_paths,
+        is_cancelled,
+    })
+    .await
 }
 
 pub async fn build_registered_derivations(
@@ -747,6 +943,8 @@ async fn run_registered_builder<S: snix_build::buildservice::BuildService + 'sta
     root_registry: crunch_store::RootRegistry,
     workspace_evidence_sink: crunch_build::WorkspaceReportCollector,
 ) -> Result<RegisteredBuildResult, Error> {
+    builder.set_forbid_host_store_fallback(request.forbid_host_store_fallback);
+    builder.set_satisfied_derivations(request.satisfied_derivations.clone());
     let mut worker_result = builder
         .build_all_report(request.roots, known_paths, config.max_jobs)
         .await
@@ -789,8 +987,19 @@ async fn run_registered_builder<S: snix_build::buildservice::BuildService + 'sta
             .map_err(|error| Error::Build(format!("registering selected foreign root: {error}")))?;
     }
     assert_eq!(worker_result.outcomes.len().saturating_add(worker_result.failed.len()), request.roots.len());
-    if worker_result.failed.is_empty() {
-        assert_eq!(outputs.len(), request.expected_outputs.len());
+    if request.satisfied_derivations.is_empty() {
+        if worker_result.failed.is_empty() {
+            assert_eq!(outputs.len(), request.expected_outputs.len());
+        }
+    } else if worker_result.failed.is_empty() {
+        // A pruned route satisfies non-root units without exporting them; the
+        // selected roots' retained outputs are the required result.
+        assert!(
+            request
+                .retained_outputs
+                .iter()
+                .all(|retained| { outputs.iter().any(|output| output.path_info.store_path == *retained) })
+        );
     }
     Ok(RegisteredBuildResult {
         outcomes: worker_result.all_outcomes,
@@ -810,6 +1019,10 @@ fn create_cache_only_observer(
     config: &BuildConfig,
     store: crunch_store::StoreHandle,
 ) -> Result<PipelineBuilderBundle<impl snix_build::buildservice::BuildService + use<>>, Error> {
+    let pool_dispatch = match &config.pool_executor_factory {
+        Some(factory) => Some(factory.create(&store).map_err(Error::Build)?),
+        None => None,
+    };
     let crunch_store::PipelineStoreParts {
         build_store,
         action_results,
@@ -833,6 +1046,9 @@ fn create_cache_only_observer(
         config.verbose,
     );
     builder.set_hermeticity_mode(HermeticityMode::Strict);
+    if let Some(pool_dispatch) = pool_dispatch {
+        builder = builder.with_pool_dispatch(pool_dispatch);
+    }
     Ok(PipelineBuilderBundle {
         builder,
         output_lookup,
@@ -859,75 +1075,125 @@ fn create_pipeline_builder(
 }
 
 #[cfg(target_os = "linux")]
+struct LinuxBuilderServiceConfig {
+    runtime: Option<crunch_build::compile_driver::CompileDriverRuntime>,
+    wait_runtime: Option<crunch_rustc_wrapper::waits::RuntimeOptions>,
+    is_runtime_forbidden: bool,
+    local_work_root: PathBuf,
+    remote_work_root: PathBuf,
+    max_jobs: u32,
+}
+
+#[cfg(target_os = "linux")]
+fn create_rust_wait_execution_service(
+    build_service_store: &crunch_store::BuildServiceStore,
+    service_config: LinuxBuilderServiceConfig,
+    wait_runtime: crunch_rustc_wrapper::waits::RuntimeOptions,
+) -> Result<impl snix_build::buildservice::BuildService + use<>, Error> {
+    use crunch_build::compile_driver::CompileDriverBuildService;
+    use crunch_build::rust_waits::RustWaitBuildService;
+    let runtime = service_config.runtime;
+    let max_jobs = service_config.max_jobs;
+    if let Some(runtime) = &runtime {
+        crunch_build::compile_driver::reject_inherited_runtime_environment()
+            .and_then(|()| runtime.validate())
+            .map_err(|error| Error::Build(error.to_string()))?;
+    }
+    let store = build_service_store.clone();
+    let factory = move |socket: Option<PathBuf>| {
+        let local = store.bubblewrap_build_service_with_runtime(
+            service_config.local_work_root.clone(),
+            crunch_store::LocalBuildRuntime {
+                compile_cache_socket: runtime.as_ref().map(|runtime| runtime.host_socket.clone()),
+                rust_wait_socket: socket,
+                command_factory: runtime.as_ref().and_then(|runtime| runtime.command_factory()),
+                max_concurrent_builds: Some(max_jobs),
+            },
+        )?;
+        CompileDriverBuildService::new(local, runtime.clone())
+    };
+    RustWaitBuildService::new(factory, wait_runtime).map_err(|error| Error::Build(error.to_string()))
+}
+
+#[cfg(target_os = "linux")]
+fn create_linux_execution_service(
+    build_service_store: &crunch_store::BuildServiceStore,
+    mut service_config: LinuxBuilderServiceConfig,
+) -> Result<impl snix_build::buildservice::BuildService + use<>, Error> {
+    use crunch_build::compile_driver::CompileDriverBuildService;
+    use crunch_build::compile_driver::CompileDriverExecutionService;
+    use crunch_build::rust_waits::RustWaitExecutionService;
+    let max_jobs = service_config.max_jobs;
+    if let Some(wait_runtime) = service_config.wait_runtime.take() {
+        return create_rust_wait_execution_service(build_service_store, service_config, wait_runtime)
+            .map(RustWaitExecutionService::Observed);
+    }
+    if let Some(runtime) = service_config.runtime {
+        if service_config.is_runtime_forbidden {
+            return Err(Error::Build("compile driver runtime requires non-proof local execution".into()));
+        }
+        crunch_build::compile_driver::reject_inherited_runtime_environment()
+            .map_err(|error| Error::Build(error.to_string()))?;
+        runtime.validate().map_err(|error| Error::Build(error.to_string()))?;
+        let local = build_service_store
+            .bubblewrap_build_service_with_runtime(service_config.local_work_root, crunch_store::LocalBuildRuntime {
+                compile_cache_socket: Some(runtime.host_socket.clone()),
+                rust_wait_socket: None,
+                command_factory: runtime.command_factory(),
+                max_concurrent_builds: Some(max_jobs),
+            })
+            .map_err(|error| Error::Build(format!("compile driver socket: {error}")))?;
+        return CompileDriverBuildService::new(local, Some(runtime))
+            .map(|service| RustWaitExecutionService::Ordinary(CompileDriverExecutionService::Enabled(service)))
+            .map_err(|error| Error::Build(error.to_string()));
+    }
+    let profile = crunch_build::RealizerProfileFacts {
+        name: "local-sandbox".to_string(),
+        version: 1,
+        capabilities: Vec::new(),
+        parameters: std::collections::BTreeMap::new(),
+    };
+    let local_bwrap = build_service_store
+        .bubblewrap_build_service_with_concurrency(service_config.local_work_root, None, max_jobs)
+        .map_err(|error| Error::Build(format!("local sandbox concurrency policy: {error}")))?;
+    let remote_bwrap = build_service_store
+        .bubblewrap_build_service_with_concurrency(service_config.remote_work_root, None, max_jobs)
+        .map_err(|error| Error::Build(format!("remote sandbox concurrency policy: {error}")))?;
+    let remote_realizer = LocalBuildServiceRealizer::new(remote_bwrap, profile);
+    Ok(RustWaitExecutionService::Ordinary(CompileDriverExecutionService::Default(
+        RemoteFirstBuildService::new(remote_realizer, local_bwrap, RemoteBuildFallbackPolicy::OnRemoteFailure),
+    )))
+}
+
+#[cfg(target_os = "linux")]
 fn create_pipeline_builder_with_source_policy(
     config: &BuildConfig,
     store: crunch_store::StoreHandle,
     source_policy: FetchSourcePolicy,
 ) -> Result<PipelineBuilderBundle<impl snix_build::buildservice::BuildService + use<>>, Error> {
+    if let Some(protected) = config.compile_driver_runtime.as_ref().and_then(|runtime| runtime.protected_exec.as_ref())
+    {
+        protected
+            .validate_output_directory(&config.output_dir)
+            .map_err(|error| Error::Build(error.to_string()))?;
+    }
     let runtime = config.compile_driver_runtime.clone();
     let wait_runtime = config.rust_wait_runtime.clone();
-    let runtime_forbidden = config.remote_enabled || config.hermeticity_mode == HermeticityMode::Strict;
+    let is_runtime_forbidden = config.remote_enabled || config.hermeticity_mode == HermeticityMode::Strict;
+    let local_work_root = private_build_work_root(&config.state_dir, "sandbox-local")
+        .map_err(|error| Error::Internal(format!("create local sandbox work root: {error}")))?;
+    let remote_work_root = private_build_work_root(&config.state_dir, "sandbox-remote")
+        .map_err(|error| Error::Internal(format!("create remote sandbox work root: {error}")))?;
+    let max_jobs = config.max_jobs;
     create_pipeline_builder_with_sandbox(config, store, source_policy, move |build_service_store| {
-        use crunch_build::compile_driver::CompileDriverBuildService;
-        use crunch_build::compile_driver::CompileDriverExecutionService;
-        use crunch_build::rust_waits::RustWaitBuildService;
-        use crunch_build::rust_waits::RustWaitExecutionService;
-        if let Some(wait_runtime) = wait_runtime {
-            if let Some(runtime) = &runtime {
-                crunch_build::compile_driver::reject_inherited_runtime_environment()
-                    .and_then(|()| runtime.validate())
-                    .map_err(|error| Error::Build(error.to_string()))?;
-            }
-            let store = build_service_store.clone();
-            let factory = move |socket: Option<PathBuf>| {
-                let local = store.bubblewrap_build_service_with_runtime_sockets(
-                    std::env::temp_dir().join("crunch-builds-local"),
-                    crunch_store::LocalRuntimeSockets {
-                        compile_cache: runtime.as_ref().map(|runtime| runtime.host_socket.clone()),
-                        rust_waits: socket,
-                    },
-                )?;
-                CompileDriverBuildService::new(local, runtime.clone())
-            };
-            return RustWaitBuildService::new(factory, wait_runtime)
-                .map(RustWaitExecutionService::Observed)
-                .map_err(|error| Error::Build(error.to_string()));
-        }
-        if let Some(runtime) = runtime {
-            if runtime_forbidden {
-                return Err(Error::Build("compile driver runtime requires non-proof local execution".into()));
-            }
-            crunch_build::compile_driver::reject_inherited_runtime_environment()
-                .map_err(|error| Error::Build(error.to_string()))?;
-            runtime.validate().map_err(|error| Error::Build(error.to_string()))?;
-            let local = build_service_store
-                .bubblewrap_build_service_with_compile_socket(
-                    std::env::temp_dir().join("crunch-builds-local"),
-                    runtime.host_socket.clone(),
-                )
-                .map_err(|error| Error::Build(format!("compile driver socket: {error}")))?;
-            return CompileDriverBuildService::new(local, Some(runtime))
-                .map(|service| RustWaitExecutionService::Ordinary(CompileDriverExecutionService::Enabled(service)))
-                .map_err(|error| Error::Build(error.to_string()));
-        }
-        let workdir = std::env::temp_dir().join("crunch-builds");
-        std::fs::create_dir_all(&workdir).map_err(|error| Error::Internal(format!("create workdir: {error}")))?;
-        // Keep remote dispatch inside the lazy scheduler so dedupe, waiter
-        // notification, job bounds, fallback, and terminal propagation stay shared.
-        // r[impl remote_builds.production_scheduler_realization]
-        let profile = crunch_build::RealizerProfileFacts {
-            name: "local-sandbox".to_string(),
-            version: 1,
-            capabilities: Vec::new(),
-            parameters: std::collections::BTreeMap::new(),
-        };
-        let local_bwrap =
-            build_service_store.bubblewrap_build_service(std::env::temp_dir().join("crunch-builds-local"), None);
-        let remote_bwrap = build_service_store.bubblewrap_build_service(workdir, None);
-        let remote_realizer = LocalBuildServiceRealizer::new(remote_bwrap, profile);
-        Ok(RustWaitExecutionService::Ordinary(CompileDriverExecutionService::Default(
-            RemoteFirstBuildService::new(remote_realizer, local_bwrap, RemoteBuildFallbackPolicy::OnRemoteFailure),
-        )))
+        create_linux_execution_service(build_service_store, LinuxBuilderServiceConfig {
+            runtime,
+            wait_runtime,
+            is_runtime_forbidden,
+            local_work_root,
+            remote_work_root,
+            max_jobs,
+        })
     })
 }
 
@@ -944,8 +1210,13 @@ fn create_watch_pipeline_builder(
     if config.compile_driver_runtime.is_some() {
         return Err(Error::Build("compile driver runtime is unsupported for watch execution".into()));
     }
-    create_pipeline_builder_with_sandbox(config, store, source_policy_for_config(config), |build_service_store| {
-        Ok(build_service_store.bubblewrap_build_service(std::env::temp_dir().join("crunch-builds-local"), None))
+    let watch_work_root = private_build_work_root(&config.state_dir, "sandbox-watch")
+        .map_err(|error| Error::Internal(format!("create watch sandbox work root: {error}")))?;
+    let max_jobs = config.max_jobs;
+    create_pipeline_builder_with_sandbox(config, store, source_policy_for_config(config), move |build_service_store| {
+        build_service_store
+            .bubblewrap_build_service_with_concurrency(watch_work_root.clone(), None, max_jobs)
+            .map_err(|error| Error::Build(format!("watch sandbox concurrency policy: {error}")))
     })
 }
 
@@ -963,6 +1234,10 @@ where
     debug_assert!(!config.store_dir.is_empty(), "store prefix must not be empty");
     debug_assert!(config.max_jobs >= 1, "builder requires at least one job");
 
+    let pool_dispatch = match &config.pool_executor_factory {
+        Some(factory) => Some(factory.create(&store).map_err(Error::Build)?),
+        None => None,
+    };
     let crunch_store::PipelineStoreParts {
         build_store,
         action_results,
@@ -993,6 +1268,7 @@ where
         config.verbose,
     );
     builder.set_hermeticity_mode(config.hermeticity_mode);
+    builder.set_build_cores(config.build_cores);
     builder.set_rust_wait_units(config.rust_wait_runtime.as_ref().and_then(|runtime| runtime.native_units.clone()));
     let has_managed_registration = config.root_registration.is_some();
     builder.set_root_retention_source(if has_managed_registration {
@@ -1001,6 +1277,9 @@ where
         config.root_retention_source
     });
     builder.set_root_registration(None);
+    if let Some(pool_dispatch) = pool_dispatch {
+        builder = builder.with_pool_dispatch(pool_dispatch);
+    }
     Ok(PipelineBuilderBundle {
         builder,
         output_lookup,
@@ -1041,6 +1320,7 @@ fn finish_pipeline_result(
     mut worker_result: WorkerResult,
     eval_stream: EvalStreamResult,
     evidence: PipelineRunEvidence,
+    pool_goal_observations: Vec<crunch_build::distributed::PoolGoalObservation>,
 ) -> PipelineResult {
     debug_assert!(!store_dir.is_empty(), "store prefix must not be empty");
     let eval_failures = evaluation_failures(&eval_stream.summary);
@@ -1054,6 +1334,9 @@ fn finish_pipeline_result(
         worker_result.failed.push(FailedGoal {
             drv_key: eval_failure_key(&eval_failure.label),
             origin_drv_key: eval_failure_key(&eval_failure.label),
+            phase: BuildFailurePhase::Build,
+            error_class: BuildFailureClass::Builder,
+            fod_mismatch: None,
             error: eval_failure.error.clone(),
             origin_error: eval_failure.error.clone(),
             build_log: None,
@@ -1085,6 +1368,7 @@ fn finish_pipeline_result(
         native_dynamic_plans: worker_result.native_dynamic_plans,
         plan_output_bindings: worker_result.plan_output_bindings,
         priority_decisions: worker_result.priority_decisions,
+        pool_goal_observations,
         overlay_report: evidence.overlay_report,
         store_layer_selections: evidence.store_layer_selections,
     }
@@ -1175,11 +1459,16 @@ fn validate_stream_build_config(config: &BuildConfig, owned_cancellation: bool) 
     Ok(())
 }
 
-#[allow(tigerstyle::ambiguous_params)]
-fn resolve_eval_parallelism(max_jobs: u32, requested_root_count: u32) -> u32 {
-    assert!(max_jobs >= 1, "max_jobs must be at least 1");
-    assert!(requested_root_count >= 1, "requested_root_count must be at least 1");
-    max_jobs.min(requested_root_count).max(1)
+#[derive(Clone, Copy)]
+struct EvalParallelismLimits {
+    max_jobs: u32,
+    requested_root_count: u32,
+}
+
+fn resolve_eval_parallelism(limits: EvalParallelismLimits) -> u32 {
+    assert!(limits.max_jobs >= 1, "max_jobs must be at least 1");
+    assert!(limits.requested_root_count >= 1, "requested_root_count must be at least 1");
+    limits.max_jobs.min(limits.requested_root_count).max(1)
 }
 
 fn eval_failure_key(label: &str) -> String {
@@ -1209,6 +1498,9 @@ fn build_preflight_failure(
         .map(|(_, drv_path)| FailedGoal {
             drv_key: drv_path.to_absolute_path_with_prefix(&config.store_dir),
             origin_drv_key: drv_path.to_absolute_path_with_prefix(&config.store_dir),
+            phase: BuildFailurePhase::Preflight,
+            error_class: BuildFailureClass::Preflight,
+            fod_mismatch: None,
             error: error.clone(),
             origin_error: error.clone(),
             build_log: None,
@@ -1229,6 +1521,7 @@ fn build_preflight_failure(
         native_dynamic_plans: Vec::new(),
         plan_output_bindings: Vec::new(),
         priority_decisions: Vec::new(),
+        pool_goal_observations: Vec::new(),
         overlay_report: None,
         store_layer_selections: Vec::new(),
     })
@@ -1266,17 +1559,22 @@ fn normalized_failed_drv_key(drv_key: &str, store_dir: &str) -> String {
 }
 
 fn collect_fod_mismatches(failed: &[FailedGoal]) -> Vec<FodMismatch> {
-    failed.iter().filter_map(|failed_goal| parse_fod_mismatch_error(&failed_goal.error)).collect()
+    failed
+        .iter()
+        .filter_map(|failed_goal| {
+            failed_goal.fod_mismatch.as_ref().map(|mismatch| FodMismatch {
+                name: mismatch.name.clone(),
+                expected_sri: mismatch.expected_sri.clone(),
+                actual_sri: mismatch.actual_sri.clone(),
+            })
+        })
+        .collect()
 }
 
 pub fn drv_key_for(store_dir: &str, drv_path: &StorePath<String>) -> String {
     drv_path.to_absolute_path_with_prefix(store_dir)
 }
 
-#[allow(
-    tigerstyle::ambiguous_params,
-    reason = "stable compatibility wrapper admits logical prefix and derivation key into distinct roles"
-)]
 pub fn parse_drv_key(store_dir: &str, drv_key: &str) -> Option<StorePath<String>> {
     let store_dir = crunch_build::LogicalStorePrefix::new(store_dir).ok()?;
     let drv_key = crunch_build::DerivationKey::new(drv_key).ok()?;
@@ -1310,6 +1608,45 @@ mod tests {
     const MANAGED_TEST_SOURCE_DIGEST_BYTE: u8 = 32;
     const MANAGED_TEST_DRV_DIGEST_BYTE: u8 = 33;
     const MANAGED_TEST_GENERATION: u64 = 1;
+
+    #[cfg(unix)]
+    #[test]
+    fn private_build_work_root_creates_owner_only_directories() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let state = tempfile::tempdir().expect("state");
+        let root = private_build_work_root(state.path(), "sandbox-local").expect("private work root");
+        assert!(root.is_dir());
+        let mode = std::fs::metadata(&root).expect("metadata").permissions().mode() & 0o777;
+        assert_eq!(mode, 0o700, "sandbox work root must be private");
+        let parent = root.parent().expect("work root parent");
+        let parent_mode = std::fs::metadata(parent).expect("parent metadata").permissions().mode() & 0o777;
+        assert_eq!(parent_mode, 0o700, "build work parent must be private");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn private_build_work_root_rejects_group_or_world_accessible_parent() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let state = tempfile::tempdir().expect("state");
+        let root = state.path().join(PRIVATE_BUILD_WORK_ROOT_NAME);
+        std::fs::create_dir_all(&root).expect("root");
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o755)).expect("mode");
+        let error = private_build_work_root(state.path(), "sandbox-local").expect_err("loose root rejected");
+        assert!(error.to_string().contains("group or other access"), "{error}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn private_build_work_root_rejects_symlinked_parent() {
+        let state = tempfile::tempdir().expect("state");
+        let target = tempfile::tempdir().expect("target");
+        let link = state.path().join(PRIVATE_BUILD_WORK_ROOT_NAME);
+        std::os::unix::fs::symlink(target.path(), &link).expect("symlink");
+        let error = private_build_work_root(state.path(), "sandbox-local").expect_err("symlink root rejected");
+        assert!(error.to_string().contains("real directory"), "{error}");
+    }
     const CANCELLATION_WAIT_TIMEOUT_MS: u64 = 30_000;
     const CANCELLATION_POLL_INTERVAL_MS: u64 = 1;
     const SINGLE_EVAL_JOB: u32 = 1;
@@ -1398,9 +1735,27 @@ mod tests {
 
     #[test]
     fn resolve_eval_parallelism_stays_within_requested_roots() {
-        assert_eq!(resolve_eval_parallelism(1, 4), 1);
-        assert_eq!(resolve_eval_parallelism(4, 1), 1);
-        assert_eq!(resolve_eval_parallelism(4, 3), 3);
+        assert_eq!(
+            resolve_eval_parallelism(EvalParallelismLimits {
+                max_jobs: 1,
+                requested_root_count: 4
+            }),
+            1
+        );
+        assert_eq!(
+            resolve_eval_parallelism(EvalParallelismLimits {
+                max_jobs: 4,
+                requested_root_count: 1
+            }),
+            1
+        );
+        assert_eq!(
+            resolve_eval_parallelism(EvalParallelismLimits {
+                max_jobs: 4,
+                requested_root_count: 3
+            }),
+            3
+        );
     }
 
     #[test]
@@ -1471,6 +1826,9 @@ mod tests {
         let mut failed = vec![FailedGoal {
             drv_key: drv_path.to_absolute_path(),
             origin_drv_key: drv_path.to_absolute_path(),
+            phase: BuildFailurePhase::Build,
+            error_class: BuildFailureClass::Builder,
+            fod_mismatch: None,
             error: "boom".to_string(),
             origin_error: "boom".to_string(),
             build_log: None,
@@ -1569,6 +1927,7 @@ mod tests {
             substitutions: BTreeMap::new(),
             cached: false,
             log: None,
+            sandbox_timing: None,
         };
         let registration = managed_test_registration();
 
@@ -1972,5 +2331,119 @@ mod tests {
         assert_eq!(roots[ROOT_BETA_INDEX].terminal_state(), crunch_evaluation_stream_core::TerminalState::Cancelled);
         assert_eq!(roots[ROOT_GAMMA_INDEX].terminal_state(), crunch_evaluation_stream_core::TerminalState::NotStarted);
         assert_eq!(result.summary.counts().total().unwrap(), THREE_ROOT_COUNT);
+    }
+
+    #[tokio::test]
+    async fn same_name_multi_root_derivations_stay_distinct_and_order_independent() {
+        let (_directory, root_file) = resolver_fixture_file();
+        let source_forward = r#"{
+  debug = { name = "hello", builder = "/bin/sh", args = ["-c", "echo debug > $out"] },
+  release = { name = "hello", builder = "/bin/sh", args = ["-c", "echo release > $out"] },
+}"#;
+        let source_reverse = r#"{
+  release = { name = "hello", builder = "/bin/sh", args = ["-c", "echo release > $out"] },
+  debug = { name = "hello", builder = "/bin/sh", args = ["-c", "echo debug > $out"] },
+}"#;
+
+        let collect_map = |source: &str, pause_label: Option<&str>| {
+            let root_file = root_file.clone();
+            let source = source.to_string();
+            let pause_label = pause_label.map(str::to_string);
+            async move {
+                let session = crunch_eval::session::EvaluationSession::open_str(&source, &[]).unwrap();
+                let (tx, mut rx) = mpsc::channel::<EvalMessage>(EVAL_MESSAGE_CHANNEL_CAPACITY);
+                let mut request = eval_stream_request(&session, &root_file, RootForceExecutionPolicy::Inline, tx);
+                let control_task = if let Some(label) = pause_label {
+                    let reached = Arc::new(AtomicBool::new(false));
+                    let release = Arc::new(AtomicBool::new(false));
+                    request.worker_control =
+                        EvalWorkerControl::pause_after_evaluation(label, reached.clone(), release.clone());
+                    Some((reached, release))
+                } else {
+                    None
+                };
+
+                let stream = stream_roots_into_worker(request);
+                let result = if let Some((reached, release)) = control_task {
+                    let releaser = async {
+                        while !reached.load(Ordering::Acquire) {
+                            tokio::time::sleep(Duration::from_millis(CANCELLATION_POLL_INTERVAL_MS)).await;
+                        }
+                        tokio::time::sleep(Duration::from_millis(CANCELLATION_POLL_INTERVAL_MS * 2)).await;
+                        release.store(true, Ordering::Release);
+                    };
+                    let (res, ()) = tokio::join!(stream, releaser);
+                    res.unwrap()
+                } else {
+                    stream.await.unwrap()
+                };
+
+                let mut by_label = std::collections::BTreeMap::new();
+                while let Some(msg) = rx.recv().await {
+                    let drv_args = msg
+                        .new_entries
+                        .iter()
+                        .find(|(path, ..)| path == &msg.drv_path)
+                        .map(|(_, _, drv, ..)| drv.arguments.clone());
+                    by_label.insert(msg.label, (msg.drv_path, drv_args));
+                }
+                assert_eq!(result.summary.disposition(), crunch_evaluation_stream_core::RunDisposition::Success);
+                by_label
+            }
+        };
+
+        let forward = collect_map(source_forward, None).await;
+        let reverse = collect_map(source_reverse, None).await;
+        let delayed_debug = collect_map(source_forward, Some("debug")).await;
+
+        assert_eq!(forward.len(), 2);
+        assert_ne!(forward["debug"].0, forward["release"].0);
+        assert_eq!(forward["debug"].1.as_deref(), Some(&["-c".to_string(), "echo debug > $out".to_string()][..]));
+        assert_eq!(forward["release"].1.as_deref(), Some(&["-c".to_string(), "echo release > $out".to_string()][..]));
+        assert_eq!(forward, reverse);
+        assert_eq!(forward, delayed_debug);
+    }
+
+    #[tokio::test]
+    async fn contended_build_mutation_guard_cancels_promptly_without_blocking_runtime() {
+        let dir = tempfile::tempdir().unwrap();
+        let state_dir = dir.path().join("state");
+        let _holder = StoreMutationGuard::try_acquire_for(&state_dir, "watch-holder").unwrap();
+        let cancellation = EvaluationCancellation::new();
+        let cancel_trigger = cancellation.clone();
+
+        let ticker = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            cancel_trigger.request();
+        });
+
+        let err = acquire_build_mutation_guard(&state_dir, &cancellation).await.unwrap_err();
+        ticker.await.unwrap();
+        let msg = err.to_string();
+        assert!(msg.contains("cancelled while waiting for store mutation lock"), "{msg}");
+        assert!(msg.contains("role=watch-holder"), "{msg}");
+    }
+
+    #[tokio::test]
+    async fn contended_build_mutation_guard_times_out_and_recovers_on_release() {
+        let dir = tempfile::tempdir().unwrap();
+        let state_dir = dir.path().join("state");
+        let holder = StoreMutationGuard::try_acquire_for(&state_dir, "gc-holder").unwrap();
+        let cancellation = EvaluationCancellation::new();
+
+        let timeout_err = acquire_build_mutation_guard_with_timeout(&state_dir, &cancellation, 60).await.unwrap_err();
+        let msg = timeout_err.to_string();
+        assert!(msg.contains("timed out waiting for store mutation lock"), "{msg}");
+        assert!(msg.contains("role=gc-holder"), "{msg}");
+
+        let waiter_state = state_dir.clone();
+        let waiter_cancel = cancellation.clone();
+        let waiter = tokio::spawn(async move {
+            acquire_build_mutation_guard_with_timeout(&waiter_state, &waiter_cancel, 5_000).await
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        drop(holder);
+        let acquired = waiter.await.unwrap().expect("waiter acquires after release");
+        drop(acquired);
     }
 }

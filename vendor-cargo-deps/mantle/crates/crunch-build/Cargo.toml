@@ -8,12 +8,14 @@ license.workspace = true
 unexpected_cfgs = { level = "warn", check-cfg = ["cfg(kani)"] }
 
 [dependencies]
-artifact-auth-core = { git = "ssh://git@github.com/OnixResearch/onix-artifact.git", rev = "5f3962d7471d1547e044f57daeda72f56621fd52", version = "0.1.0" }
-artifact-auth-ed25519 = { git = "ssh://git@github.com/OnixResearch/onix-artifact.git", rev = "5f3962d7471d1547e044f57daeda72f56621fd52", version = "0.1.0" }
+artifact-auth-core = { git = "https://github.com/OnixResearch/onix-artifact.git", rev = "5f3962d7471d1547e044f57daeda72f56621fd52", version = "0.1.0" }
+artifact-auth-ed25519 = { git = "https://github.com/OnixResearch/onix-artifact.git", rev = "5f3962d7471d1547e044f57daeda72f56621fd52", version = "0.1.0" }
 async-trait = "0.1"
 crunch-action-result-core = { path = "../crunch-action-result-core" }
+mantle-build-contract = { path = "../mantle-build-contract" }
 mantle-causal-trace-core = { path = "../mantle-causal-trace-core" }
 crunch-remote-core = { path = "../crunch-remote-core", features = ["serde"] }
+crunch-attestation-core = { path = "../crunch-attestation-core" }
 crunch-attestation = { path = "../crunch-attestation" }
 crunch-store = { path = "../crunch-store" }
 crunch-rustc-wrapper = { path = "../crunch-rustc-wrapper" }
@@ -32,6 +34,7 @@ data-encoding = "2.6"
 ed25519-dalek = "2.1.1"
 gethostname = "0.5"
 rand = "0.8"
+zeroize = "1"
 futures = "0.3"
 fs2 = "0.4"
 libc = "0.2"
@@ -52,6 +55,7 @@ gix = { version = "0.81.0", features = ["blocking-http-transport-reqwest-rust-tl
 
 [dev-dependencies]
 crunch-attestation = { path = "../crunch-attestation" }
+crunch-eval = { path = "../crunch-eval" }
 crunch-glue = { path = "../crunch-glue" }
 crunch-store = { path = "../crunch-store", features = ["test-support"] }
 pretty_assertions = "1.0"

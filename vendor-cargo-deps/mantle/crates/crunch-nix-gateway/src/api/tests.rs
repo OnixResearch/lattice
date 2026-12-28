@@ -18,7 +18,6 @@ struct Session {
     scope: String,
     allowed: Vec<core::Permission>,
     valid: bool,
-    one_shot_admission: Option<&'static str>,
 }
 
 fn session(allowed: &[core::Permission]) -> Session {
@@ -27,7 +26,6 @@ fn session(allowed: &[core::Permission]) -> Session {
         scope: "fixture-project".into(),
         allowed: allowed.to_vec(),
         valid: true,
-        one_shot_admission: None,
     }
 }
 
@@ -61,7 +59,6 @@ struct HostState {
     fail_submit_once: bool,
     verified_results: u32,
     oversized_log: bool,
-    consumed_admissions: BTreeSet<&'static str>,
 }
 
 #[derive(Clone, Default)]
@@ -76,9 +73,6 @@ impl Authorization for Session {
 impl Services for Host {
     type Session = Session;
     type Authorization = Session;
-    fn endpoint_generation(&self) -> u64 {
-        7
-    }
     async fn authenticate<'a>(
         &'a self,
         session: &'a Session,
@@ -86,11 +80,6 @@ impl Services for Host {
         _request: Request<'a>,
     ) -> Result<Self::Authorization, Error> {
         if !session.valid {
-            return Err(core::Reject::Authority.into());
-        }
-        if let Some(admission) = session.one_shot_admission
-            && !self.0.lock().consumed_admissions.insert(admission)
-        {
             return Err(core::Reject::Authority.into());
         }
         Ok(session.clone())
@@ -642,100 +631,4 @@ async fn status_read_permission_does_not_grant_usage_accounting() {
     let api = open(directory.path(), host);
     let reader = session(&[core::Permission::StatusRead]);
     assert_eq!(api.handle(1, &reader, 100, Request::Usage { items: 1 }).await, Err(core::Reject::Authority.into()));
-}
-
-#[tokio::test]
-async fn signed_dispatch_consumes_one_admission_and_authenticates_real_journal_observations() {
-    use std::sync::atomic::Ordering;
-
-    use mantle_build_contract::async_api as wire;
-
-    let directory = directory();
-    let host = Host::default();
-    let api = open(directory.path(), host.clone());
-    let mut owner = full_session();
-    owner.subject = "one-shot-owner".into();
-    owner.scope = "one-shot-project".into();
-    owner.one_shot_admission = Some("submit-admission");
-    let request = wire::Request::Submit {
-        drv_path: DRV.into(),
-        idempotency_key: "signed-one-shot-submission".into(),
-    };
-
-    // Version and concurrency denials must precede credential consumption: the
-    // same one-shot request must still succeed once these conditions clear.
-    assert_eq!(api.handle_signed(API_VERSION + 1, &owner, 100, &request).await, Err(core::Reject::Version.into()));
-    api.operations.store(core::MAX_CONCURRENT_OPERATIONS, Ordering::Release);
-    assert_eq!(api.handle_signed(API_VERSION, &owner, 100, &request).await, Err(Error::Busy));
-    api.operations.store(0, Ordering::Release);
-
-    let signed = api.handle_signed(API_VERSION, &owner, 100, &request).await.unwrap();
-    let signature = ed25519_dalek::Signature::from_slice(&signed.signature).unwrap();
-    api.verifying_key().verify_strict(&wire::response_digest(&signed).unwrap(), &signature).unwrap();
-    assert_eq!(signed.schema, wire::SIGNED_RESPONSE_SCHEMA);
-    assert_eq!(signed.service, "fixture-service");
-    assert_eq!(signed.owner, owner.subject);
-    assert_eq!(signed.project, owner.scope);
-    assert_eq!(signed.created_seconds, 100);
-    assert_eq!(signed.producer, api.verifying_key().to_bytes());
-    assert_eq!(signed.request_digest, wire::request_digest(&request, &owner.scope, 7).unwrap());
-    let Response::Submitted {
-        attempt_id,
-        recovered: false,
-    } = &signed.response
-    else {
-        panic!("signed request must dispatch a new native attempt");
-    };
-    let current = api.journal.find(attempt_id).unwrap().status();
-    assert_eq!(signed.status.as_ref(), Some(&current));
-    assert_eq!(current.observation, host.0.lock().attempts[attempt_id]);
-    assert_eq!(current.request_digest, *blake3::hash(DRV.as_bytes()).as_bytes());
-    assert_eq!(current.observation.phase, Phase::Queued);
-    assert_eq!(current.observation.fence, 7);
-    assert_eq!(api.handle_signed(API_VERSION, &owner, 100, &request).await, Err(core::Reject::Authority.into()));
-
-    // Each public binding and the actual observed status are authenticated,
-    // rather than merely returning a correctly shaped signed-response DTO.
-    let mut tampered = signed.clone();
-    tampered.request_digest = wire::request_digest(&request, &owner.scope, 8).unwrap();
-    assert!(api.verifying_key().verify_strict(&wire::response_digest(&tampered).unwrap(), &signature).is_err());
-    let mut tampered = signed.clone();
-    tampered.owner = "different-owner".into();
-    assert!(api.verifying_key().verify_strict(&wire::response_digest(&tampered).unwrap(), &signature).is_err());
-    let mut tampered = signed.clone();
-    tampered.status.as_mut().unwrap().observation.phase = Phase::Succeeded;
-    assert!(api.verifying_key().verify_strict(&wire::response_digest(&tampered).unwrap(), &signature).is_err());
-
-    // A new authenticated request observes real host progress through the
-    // journal, using one fresh admission for both dispatch and its signature.
-    host.0.lock().attempts.get_mut(attempt_id).unwrap().phase = Phase::Running;
-    owner.one_shot_admission = Some("status-admission");
-    let status_request = wire::Request::Status {
-        attempt_id: attempt_id.clone(),
-    };
-    let status = api.handle_signed(API_VERSION, &owner, 101, &status_request).await.unwrap();
-    let status_signature = ed25519_dalek::Signature::from_slice(&status.signature).unwrap();
-    api.verifying_key()
-        .verify_strict(&wire::response_digest(&status).unwrap(), &status_signature)
-        .unwrap();
-    let current = api.journal.find(attempt_id).unwrap().status();
-    assert_eq!(current.observation.phase, Phase::Running);
-    assert_eq!(status.response, Response::Status(current.clone()));
-    assert_eq!(status.status, Some(current));
-    assert_eq!(status.request_digest, wire::request_digest(&status_request, &owner.scope, 7).unwrap());
-    assert_eq!(
-        api.handle_signed(API_VERSION, &owner, 101, &status_request).await,
-        Err(core::Reject::Authority.into())
-    );
-
-    let mut denied = session(&[core::Permission::StatusRead]);
-    denied.one_shot_admission = Some("read-only-admission");
-    assert_eq!(api.handle_signed(API_VERSION, &denied, 102, &request).await, Err(core::Reject::Authority.into()));
-    let oversized = wire::Request::Usage {
-        items: MAX_USAGE_ITEMS + 1,
-    };
-    assert_eq!(
-        api.handle_signed(API_VERSION, &full_session(), 102, &oversized).await,
-        Err(core::Reject::Bound.into())
-    );
 }

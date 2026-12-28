@@ -43,9 +43,12 @@ const STDLIB_FILES: &[(&str, &str)] = &[
     ("project.ncl", include_str!("../../../lib/project.ncl")),
     ("project_outputs.ncl", include_str!("../../../lib/project_outputs.ncl")),
     ("seed.ncl", include_str!("../../../lib/seed.ncl")),
+    ("source.ncl", include_str!("../../../lib/source.ncl")),
     ("remote-builders.ncl", include_str!("../../../lib/remote-builders.ncl")),
+    ("repo_manifest.ncl", include_str!("../../../lib/repo_manifest.ncl")),
     ("wasm_component.ncl", include_str!("../../../lib/wasm_component.ncl")),
     ("scheduling.ncl", include_str!("../../../lib/scheduling.ncl")),
+    ("tcb_contracts.ncl", include_str!("../../../lib/tcb_contracts.ncl")),
     ("zephyr.ncl", include_str!("../../../lib/zephyr.ncl")),
 ];
 
@@ -70,6 +73,14 @@ const _: () = {
     }
 };
 
+pub(crate) fn default_embedded_stdlib_dir() -> PathBuf {
+    let cache = std::env::var("XDG_CACHE_HOME").map(PathBuf::from).unwrap_or_else(|_| {
+        let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".to_string());
+        PathBuf::from(home).join(".cache")
+    });
+    cache.join("crunch").join("stdlib")
+}
+
 /// Write the embedded stdlib to a directory. Returns the path that
 /// should be added to the Nickel import path.
 ///
@@ -84,13 +95,7 @@ pub fn write_stdlib(dir: Option<&Path>) -> Result<PathBuf, std::io::Error> {
 
     let target = match dir {
         Some(d) => d.to_path_buf(),
-        None => {
-            let cache = std::env::var("XDG_CACHE_HOME").map(PathBuf::from).unwrap_or_else(|_| {
-                let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".to_string());
-                PathBuf::from(home).join(".cache")
-            });
-            cache.join("crunch").join("stdlib")
-        }
+        None => default_embedded_stdlib_dir(),
     };
 
     std::fs::create_dir_all(&target)?;
@@ -157,23 +162,55 @@ fn force_embedded_stdlib_from_env() -> bool {
     }
 }
 
-/// Get the stdlib import path — tries source tree first, falls back to
-/// writing embedded files. Set `CRUNCH_FORCE_EMBEDDED_STDLIB=1` to force the
-/// embedded path even in a source checkout.
-pub fn stdlib_import_path() -> Result<PathBuf, std::io::Error> {
-    if !force_embedded_stdlib_from_env()
-        && let Some(source_dir) = source_stdlib_dir()
-    {
+/// Canonical BLAKE3 hex digest over all compile-time embedded stdlib files.
+pub fn embedded_stdlib_blake3() -> String {
+    assert!(!STDLIB_FILES.is_empty(), "embedded stdlib must not be empty");
+    let mut files: Vec<(&str, &str)> = STDLIB_FILES.to_vec();
+    files.sort_unstable_by_key(|(name, _)| *name);
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"mantle-embedded-stdlib-v1");
+    for (name, contents) in files {
+        let name_len = u64::try_from(name.len());
+        assert!(name_len.is_ok(), "embedded stdlib file name length must fit in u64");
+        if let Ok(name_len_bytes) = name_len {
+            hasher.update(&name_len_bytes.to_le_bytes());
+        }
+        hasher.update(name.as_bytes());
+
+        let content_len = u64::try_from(contents.len());
+        assert!(content_len.is_ok(), "embedded stdlib file content length must fit in u64");
+        if let Ok(content_len_bytes) = content_len {
+            hasher.update(&content_len_bytes.to_le_bytes());
+        }
+        hasher.update(contents.as_bytes());
+    }
+    let digest = hasher.finalize().to_hex().to_string();
+    debug_assert_eq!(digest.len(), 64, "BLAKE3 hex digest must be 64 characters");
+    digest
+}
+
+/// Returns whether `CRUNCH_FORCE_EMBEDDED_STDLIB` currently forces the embedded stdlib.
+pub fn is_embedded_stdlib_forced() -> bool {
+    force_embedded_stdlib_from_env()
+}
+
+fn stdlib_import_path_with_force(force_embedded: bool) -> Result<PathBuf, std::io::Error> {
+    if !force_embedded && let Some(source_dir) = source_stdlib_dir() {
         return Ok(source_dir);
     }
     write_stdlib(None)
 }
 
+/// Get the stdlib import path — tries source tree first, falls back to
+/// writing embedded files. Set `CRUNCH_FORCE_EMBEDDED_STDLIB=1` to force the
+/// embedded path even in a source checkout.
+pub fn stdlib_import_path() -> Result<PathBuf, std::io::Error> {
+    stdlib_import_path_with_force(force_embedded_stdlib_from_env())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    static STDLIB_ENV_MUTEX: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     #[test]
     fn write_stdlib_creates_all_files() {
@@ -256,6 +293,7 @@ mod tests {
         let expr = crate::evaluate_str(r#"let lib = import "lib.ncl" in "ok""#, &import_paths).unwrap();
         assert_eq!(expr.as_str(), Some("ok"));
         assert!(dir.path().join("fetch.ncl").exists());
+        assert!(dir.path().join("source.ncl").exists());
         assert!(dir.path().join("kernelscript_experiment.ncl").exists());
         assert!(dir.path().join("oci_registry_trust.ncl").exists());
         assert!(dir.path().join("android/sources.ncl").exists());
@@ -263,20 +301,8 @@ mod tests {
 
     #[test]
     fn stdlib_import_path_can_force_embedded_copy() {
-        let _guard = STDLIB_ENV_MUTEX.lock().unwrap();
-        // SAFETY: test process serializes all environment mutation through
-        // STDLIB_ENV_MUTEX, and this test restores the variable before exit.
-        unsafe {
-            std::env::set_var("CRUNCH_FORCE_EMBEDDED_STDLIB", "1");
-        }
-
-        let path = stdlib_import_path().unwrap();
+        let path = stdlib_import_path_with_force(true).unwrap();
         let repo_dir = source_stdlib_dir().unwrap();
-
-        // SAFETY: same serialization + restoration argument as above.
-        unsafe {
-            std::env::remove_var("CRUNCH_FORCE_EMBEDDED_STDLIB");
-        }
 
         assert_ne!(path, repo_dir);
         assert!(path.join("fetch.ncl").exists());

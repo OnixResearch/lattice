@@ -1,12 +1,4 @@
-// HARDENING-BACKLOG 2026-10-22: pre-existing tigerstyle findings in this file are
-// recorded in .cairn/archive/2026-10-22-schedule-tigerstyle-hardening-backlog/evidence/
-// tigerstyle-backlog-2026-10-22.log and scheduled for the standalone hardening
-// pass. Scoped to the lint categories present at recording time.
-//
-// `Report::detailed_net_timings` keeps `#[serde(default)]`: serde emits
-// `Default::default()` for the absent field, and dropping the attribute would
-// reject report documents that omit this optional field.
-#![allow(tigerstyle::explicit_defaults)]
+#![forbid(unsafe_code)]
 #![no_std]
 #![feature(register_tool)]
 #![register_tool(tigerstyle)]
@@ -20,6 +12,7 @@ use alloc::string::String;
 use alloc::string::ToString;
 use alloc::vec::Vec;
 
+use mantle_store_contract::Blake3Hex;
 use serde::Deserialize;
 use serde::Serialize;
 use serde_json::Error;
@@ -48,7 +41,7 @@ pub const NON_CLAIMS: &[&str] = &[
 pub struct FileInput {
     pub name: String,
     pub path: String,
-    pub blake3: String,
+    pub blake3: Blake3Hex,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -215,10 +208,6 @@ impl core::fmt::Display for AdmissionError {
 
 impl core::error::Error for AdmissionError {}
 
-fn is_digest(value: &str) -> bool {
-    value.len() == 64 && value.bytes().all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
-}
-
 fn safe_name(value: &str) -> bool {
     !value.is_empty()
         && value.len() <= 256
@@ -276,7 +265,8 @@ fn validate_tool(tool: &Tool, expectation: &ToolExpectation<'_>) -> Result<(), A
         return Err(AdmissionError::ToolClosure);
     }
     debug_assert!(tool.closure.windows(2).all(|pair| pair[0] < pair[1]));
-    let is_executable_digest = is_digest(&tool.executable.blake3);
+    let is_executable_digest = blake3::Hash::from_hex(tool.executable.blake3.as_bytes())
+        .is_ok_and(|hash| hash.to_hex().as_str() == tool.executable.blake3);
     let is_executable_admitted = tool
         .closure
         .iter()
@@ -284,7 +274,10 @@ fn validate_tool(tool: &Tool, expectation: &ToolExpectation<'_>) -> Result<(), A
     if [is_executable_digest, is_executable_admitted].iter().any(|fact| !*fact) {
         return Err(AdmissionError::ToolExecutable);
     }
-    debug_assert!(is_digest(&tool.executable.blake3));
+    debug_assert!(
+        blake3::Hash::from_hex(tool.executable.blake3.as_bytes())
+            .is_ok_and(|hash| hash.to_hex().as_str() == tool.executable.blake3)
+    );
     Ok(())
 }
 
@@ -408,7 +401,8 @@ fn validate_inputs(profile: &Profile) -> Result<(), AdmissionError> {
     for file in profile.rtl.iter().chain(&profile.includes).chain([&profile.synthesis_script, &profile.constraints]) {
         let is_name = safe_name(&file.name);
         let is_absolute = file.path.starts_with('/');
-        let is_digest_value = is_digest(&file.blake3);
+        let is_digest_value =
+            blake3::Hash::from_hex(file.blake3.as_bytes()).is_ok_and(|hash| hash.to_hex().as_str() == file.blake3);
         let is_unique = names.insert(&file.name);
         let is_unreserved = !RESERVED_NAMES.contains(&file.name.as_str());
         if [is_name, is_absolute, is_digest_value, is_unique, is_unreserved].iter().any(|fact| !*fact) {
@@ -627,7 +621,7 @@ pub struct Report {
     pub utilization: BTreeMap<String, UtilizationFact>,
     pub fmax: BTreeMap<String, FrequencyFact>,
     pub critical_paths: Vec<JsonValue>,
-    #[serde(default)]
+    #[serde(default = "Vec::new")]
     pub detailed_net_timings: Vec<JsonValue>,
 }
 

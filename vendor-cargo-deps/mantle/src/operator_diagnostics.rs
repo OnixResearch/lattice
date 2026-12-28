@@ -226,6 +226,8 @@ pub struct PreflightReport {
     pub profile: DoctorProfile,
     pub ok: bool,
     pub checks: Vec<PreflightCheck>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stale_fuse_repair: Option<crate::stale_fuse_reaper::StaleMountRepairReport>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -264,13 +266,6 @@ pub(crate) fn collect_doctor_report_with_env(
 
     use mantle_application_contract::ApplicationOutcome;
     use mantle_application_contract::CapabilityError;
-    use mantle_application_contract::EffectId;
-    use mantle_application_contract::EffectKind;
-    use mantle_application_contract::EffectMeasure;
-    use mantle_application_contract::EffectOutput;
-    use mantle_application_contract::Observation;
-    use mantle_application_contract::ObservationStatus;
-    use mantle_application_contract::diagnostics::DOCTOR_ENVIRONMENT_EFFECT;
     use mantle_application_contract::diagnostics::classify_doctor;
     use mantle_application_contract::diagnostics::doctor_probes;
     use mantle_application_contract::diagnostics::plan_doctor;
@@ -286,9 +281,44 @@ pub(crate) fn collect_doctor_report_with_env(
         },
     };
     let probes = doctor_probes(needs_nightly);
+    let (mut checks, observations) = run_doctor_probes(&mut port, &probes, plan.effects.len());
+    let is_ok = checks.iter().all(|check| check.status == PreflightStatus::Ok);
+    match classify_doctor(&plan, &observations, is_ok) {
+        ApplicationOutcome::Completed | ApplicationOutcome::Failed { .. } => {}
+        _ => {
+            return Err(CapabilityError::new(
+                "doctor-observation-mismatch",
+                "doctor probes contradicted their admitted profile",
+            ));
+        }
+    }
+    append_advisory_doctor_checks(&mut checks);
+    Ok(PreflightReport {
+        schema: "crunch-doctor-report-v1",
+        command: "doctor",
+        profile: request.profile,
+        ok: is_ok,
+        checks,
+        stale_fuse_repair: None,
+    })
+}
+
+fn run_doctor_probes<E: DoctorEnvironmentReader>(
+    port: &mut HostDoctorProbePort<'_, E>,
+    probes: &[mantle_application_contract::diagnostics::DoctorProbe],
+    effect_count: usize,
+) -> (Vec<PreflightCheck>, Vec<mantle_application_contract::Observation>) {
+    use mantle_application_contract::EffectId;
+    use mantle_application_contract::EffectKind;
+    use mantle_application_contract::EffectMeasure;
+    use mantle_application_contract::EffectOutput;
+    use mantle_application_contract::Observation;
+    use mantle_application_contract::ObservationStatus;
+    use mantle_application_contract::diagnostics::DOCTOR_ENVIRONMENT_EFFECT;
+
     let mut checks = Vec::with_capacity(probes.len());
-    let mut observations = Vec::with_capacity(plan.effects.len());
-    for probe in probes {
+    let mut observations = Vec::with_capacity(effect_count);
+    for &probe in probes {
         let check = port.probe(probe);
         let is_valid = check.id == probe.id();
         observations.push(Observation {
@@ -314,23 +344,7 @@ pub(crate) fn collect_doctor_report_with_env(
         usage: EffectMeasure::Calls(port.environment.reads),
         diagnostics_code: None,
     });
-    let is_ok = checks.iter().all(|check| check.status == PreflightStatus::Ok);
-    match classify_doctor(&plan, &observations, is_ok) {
-        ApplicationOutcome::Completed | ApplicationOutcome::Failed { .. } => {}
-        _ => {
-            return Err(CapabilityError::new(
-                "doctor-observation-mismatch",
-                "doctor probes contradicted their admitted profile",
-            ));
-        }
-    }
-    Ok(PreflightReport {
-        schema: "crunch-doctor-report-v1",
-        command: "doctor",
-        profile: request.profile,
-        ok: is_ok,
-        checks,
-    })
+    (checks, observations)
 }
 
 struct CountingDoctorEnvironment<'a, E> {
@@ -368,6 +382,7 @@ impl<E: DoctorEnvironmentReader> DoctorProbePort for HostDoctorProbePort<'_, E> 
             DoctorProbe::StoreDirectory => {
                 check_directory_writable("store-dir", self.request.store_dir, "store directory")
             }
+            DoctorProbe::WorkRoot => check_work_root(self.request.state_dir),
         }
     }
 }
@@ -397,6 +412,21 @@ impl PreflightReport {
             out.push_str(&format!("- [{marker}] {}: {}\n", check.id, check.summary));
             if let Some(detail) = &check.detail {
                 out.push_str(&format!("  {detail}\n"));
+            }
+        }
+        if let Some(repair) = &self.stale_fuse_repair {
+            out.push_str(&format!(
+                "stale-fuse-repair: discovered={} reaped={} active_skipped={} failed={}\n",
+                repair.discovered_mounts.len(),
+                repair.reaped_mounts.len(),
+                repair.active_mounts_skipped.len(),
+                repair.failed_unmounts.len(),
+            ));
+            for mount in &repair.reaped_mounts {
+                out.push_str(&format!("  reaped: {mount}\n"));
+            }
+            for failed in &repair.failed_unmounts {
+                out.push_str(&format!("  failed: {} ({})\n", failed.mount_path, failed.reason));
             }
         }
         out
@@ -619,6 +649,238 @@ fn check_directory_writable(id: &'static str, target_path: &Path, label: &str) -
     }
 }
 
+fn append_advisory_doctor_checks(checks: &mut Vec<PreflightCheck>) {
+    checks.push(check_userns_and_overlayfs_readiness());
+    let user_store_dir = crate::nixpkgs_adhoc::default_user_store_dir();
+    checks.push(check_user_store_hygiene(&user_store_dir));
+    let system = crate::shell_cmd::current_host_system();
+    let index_path = crate::nix_index_db::default_nix_index_path(&system);
+    checks.push(check_nix_index_availability(index_path.as_deref()));
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum UsernsReadiness {
+    Ready,
+    Restricted,
+    Unknown,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OverlayfsReadiness {
+    Available,
+    Unavailable,
+    Unknown,
+}
+
+fn check_userns_and_overlayfs_readiness() -> PreflightCheck {
+    probe_userns_and_overlayfs(
+        Path::new("/nix/store"),
+        Path::new("/proc/sys/kernel/unprivileged_userns_clone"),
+        Path::new("/proc/sys/user/max_user_namespaces"),
+        Path::new("/proc/filesystems"),
+    )
+}
+
+fn probe_userns_and_overlayfs(
+    nix_store_dir: &Path,
+    userns_clone_sysctl: &Path,
+    max_userns_sysctl: &Path,
+    proc_filesystems: &Path,
+) -> PreflightCheck {
+    let has_nix_store = nix_store_dir.is_dir();
+    let userns = probe_userns_state(userns_clone_sysctl, max_userns_sysctl);
+    let overlayfs = probe_overlayfs_state(proc_filesystems);
+
+    let nix_store_label = if has_nix_store { "present" } else { "absent" };
+    let userns_label = match userns {
+        UsernsReadiness::Ready => "ready",
+        UsernsReadiness::Restricted => "restricted",
+        UsernsReadiness::Unknown => "unknown",
+    };
+    let overlayfs_label = match overlayfs {
+        OverlayfsReadiness::Available => "available",
+        OverlayfsReadiness::Unavailable => "unavailable",
+        OverlayfsReadiness::Unknown => "unknown",
+    };
+
+    let mut hints = Vec::new();
+    if userns == UsernsReadiness::Restricted {
+        hints.push("enable unprivileged user namespaces (`kernel.unprivileged_userns_clone=1` and `user.max_user_namespaces > 0`) for rootless overlayfs store mode");
+    }
+    if overlayfs == OverlayfsReadiness::Unavailable {
+        hints.push("load the `overlay` kernel module for unprivileged user-store overlays");
+    }
+    if !has_nix_store {
+        hints.push("/nix/store does not exist; Mantle will operate in unprivileged user-store overlay mode");
+    }
+    let detail = if hints.is_empty() { None } else { Some(hints.join("; ")) };
+
+    ok_check(
+        "userns-overlayfs",
+        format!("/nix/store={nix_store_label}, unprivileged-userns={userns_label}, overlayfs={overlayfs_label}"),
+        detail,
+    )
+}
+
+fn probe_userns_state(userns_clone_sysctl: &Path, max_userns_sysctl: &Path) -> UsernsReadiness {
+    if let Ok(raw) = std::fs::read_to_string(userns_clone_sysctl) {
+        let trimmed = raw.trim();
+        if trimmed == "0" {
+            return UsernsReadiness::Restricted;
+        }
+        if trimmed == "1" {
+            return UsernsReadiness::Ready;
+        }
+    }
+    if let Ok(raw) = std::fs::read_to_string(max_userns_sysctl)
+        && let Ok(limit) = raw.trim().parse::<u64>()
+    {
+        return if limit == 0 {
+            UsernsReadiness::Restricted
+        } else {
+            UsernsReadiness::Ready
+        };
+    }
+    UsernsReadiness::Unknown
+}
+
+fn probe_overlayfs_state(proc_filesystems: &Path) -> OverlayfsReadiness {
+    let Ok(content) = std::fs::read_to_string(proc_filesystems) else {
+        return OverlayfsReadiness::Unknown;
+    };
+    let has_overlay = content.lines().any(|line| line.split_whitespace().any(|token| token == "overlay"));
+    if has_overlay {
+        OverlayfsReadiness::Available
+    } else {
+        OverlayfsReadiness::Unavailable
+    }
+}
+
+fn check_user_store_hygiene(user_store_dir: &Path) -> PreflightCheck {
+    if !user_store_dir.exists() {
+        return ok_check(
+            "user-store",
+            format!("{} not initialized yet (created on demand with 0700)", user_store_dir.display()),
+            None,
+        );
+    }
+    let meta = match std::fs::metadata(user_store_dir) {
+        Ok(meta) => meta,
+        Err(err) => {
+            return ok_check(
+                "user-store",
+                format!("{} metadata unreadable", user_store_dir.display()),
+                Some(err.to_string()),
+            );
+        }
+    };
+    if !meta.is_dir() {
+        return ok_check(
+            "user-store",
+            format!("{} exists but is not a directory", user_store_dir.display()),
+            Some("remove or relocate the non-directory path before using unprivileged user-store".to_string()),
+        );
+    }
+    let mode = meta.permissions().mode() & 0o777;
+    if (mode & 0o077) == 0 {
+        ok_check("user-store", format!("{} present (mode {:04o})", user_store_dir.display(), mode), None)
+    } else {
+        ok_check(
+            "user-store",
+            format!("{} present with permissive mode {:04o} (recommend 0700)", user_store_dir.display(), mode),
+            Some(format!("tighten permissions with `chmod 0700 {}`", user_store_dir.display())),
+        )
+    }
+}
+
+fn check_nix_index_availability(index_path: Option<&Path>) -> PreflightCheck {
+    let Some(path) = index_path else {
+        return ok_check(
+            "nix-index",
+            "offline nix-index path unavailable (HOME/XDG_CACHE_HOME unset)".to_string(),
+            Some("set HOME or XDG_CACHE_HOME and run `mantle nix-index build`".to_string()),
+        );
+    };
+    if path.is_file() {
+        let size = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+        ok_check(
+            "nix-index",
+            format!("offline nix-index available at {} ({})", path.display(), format_bytes(size)),
+            None,
+        )
+    } else {
+        ok_check(
+            "nix-index",
+            format!("offline nix-index not found at {}", path.display()),
+            Some("run `mantle nix-index build` or `mantle nix-index sync` for offline binary resolution".to_string()),
+        )
+    }
+}
+
+fn check_work_root(state_dir: &Path) -> PreflightCheck {
+    assert!(!state_dir.as_os_str().is_empty(), "state_dir must not be empty for work-root probe");
+    let work_root = crunch_pipeline::build_work_root_path(state_dir, "sandbox-local");
+    let anchor = nearest_existing_ancestor(&work_root).unwrap_or_else(|| state_dir.to_path_buf());
+    let free_bytes = match free_space_bytes(&anchor) {
+        Ok(free_bytes) => free_bytes,
+        Err(detail) => {
+            return failed_check(
+                "work-root",
+                format!("sandbox work root {} free space is unobserved", work_root.display()),
+                Some(detail),
+            );
+        }
+    };
+    if let Ok(orphaned) = crate::stale_fuse_reaper::discover_orphaned_sandbox_mounts(state_dir)
+        && !orphaned.is_empty()
+    {
+        return failed_check(
+            "work-root",
+            format!(
+                "sandbox work root {} has {} orphaned snix-castore FUSE mount(s)",
+                work_root.display(),
+                orphaned.len()
+            ),
+            Some("run `mantle doctor --repair` to safely unmount orphaned snix-castore FUSE mounts".to_string()),
+        );
+    }
+    ok_check(
+        "work-root",
+        format!(
+            "sandbox work root {} ({} free at {})",
+            work_root.display(),
+            format_bytes(free_bytes),
+            anchor.display()
+        ),
+        None,
+    )
+}
+
+fn free_space_bytes(path: &Path) -> Result<u64, String> {
+    let path_c = CString::new(path.as_os_str().as_bytes()).map_err(|_| "path contains NUL".to_string())?;
+    let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
+    // SAFETY: path_c is NUL-terminated and stat is a valid writable struct.
+    let result = unsafe { libc::statvfs(path_c.as_ptr(), &mut stat) };
+    if result != 0 {
+        return Err(format!("statvfs {}: {}", path.display(), std::io::Error::last_os_error()));
+    }
+    stat.f_bavail
+        .checked_mul(stat.f_frsize)
+        .ok_or_else(|| format!("free space for {} exceeded u64", path.display()))
+}
+
+fn format_bytes(bytes: u64) -> String {
+    const GIB: u64 = 1024 * 1024 * 1024;
+    const MIB: u64 = 1024 * 1024;
+    if bytes >= GIB {
+        format!("{:.1} GiB", bytes as f64 / GIB as f64)
+    } else if bytes >= MIB {
+        format!("{:.1} MiB", bytes as f64 / MIB as f64)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
 fn writable_anchor(target_path: &Path) -> Result<PathBuf, String> {
     assert!(!target_path.as_os_str().is_empty(), "target_path must not be empty");
     let anchor = nearest_existing_ancestor(target_path)
@@ -734,6 +996,9 @@ mod tests {
         )
         .unwrap();
         assert!(report.ok, "{report:?}");
+        let work_root_check = report.checks.iter().find(|check| check.id == "work-root").expect("work-root check");
+        assert!(work_root_check.summary.contains("sandbox work root"), "{}", work_root_check.summary);
+        assert!(work_root_check.summary.contains("free at"), "{}", work_root_check.summary);
         assert_eq!(environment.reads[0], BWRAP_PATH_ENV);
         assert_eq!(environment.reads[1], "SNIX_BUILD_SANDBOX_SHELL");
         assert!(
@@ -910,11 +1175,40 @@ mod tests {
             profile: DoctorProfile::SelfBuild,
             ok: false,
             checks: vec![failed_check("bwrap", "missing".to_string(), None)],
+            stale_fuse_repair: None,
         };
 
         let rendered = report.render_human();
         assert!(rendered.contains("doctor profile: self-build"));
         assert!(rendered.contains("status: failed (1 prerequisite failed)"));
+    }
+
+    #[test]
+    fn repair_report_serializes_structured_json_when_present() {
+        let repair = crate::stale_fuse_reaper::StaleMountRepairReport {
+            schema: crate::stale_fuse_reaper::STALE_FUSE_REPAIR_SCHEMA,
+            state_dir: "/var/lib/mantle/state".to_string(),
+            discovered_mounts: vec!["/var/lib/mantle/state/build-work/sandbox-local/job1/host_inputs_dir".to_string()],
+            active_mounts_skipped: Vec::new(),
+            reaped_mounts: vec!["/var/lib/mantle/state/build-work/sandbox-local/job1/host_inputs_dir".to_string()],
+            failed_unmounts: Vec::new(),
+            non_claims: vec!["no-mounts-outside-state-build-work-inspected-or-unmounted".to_string()],
+        };
+        let report = PreflightReport {
+            schema: "crunch-doctor-report-v1",
+            command: "doctor",
+            profile: DoctorProfile::Build,
+            ok: true,
+            checks: vec![ok_check("work-root", "ok".to_string(), None)],
+            stale_fuse_repair: Some(repair),
+        };
+        let json = report.render_json().expect("render doctor json");
+        assert!(json.contains("\"stale_fuse_repair\""));
+        assert!(json.contains("\"mantle-stale-fuse-repair-v1\""));
+        assert!(json.contains("\"reaped_mounts\""));
+        assert!(json.contains("\"non_claims\""));
+        let human = report.render_human();
+        assert!(human.contains("stale-fuse-repair: discovered=1 reaped=1 active_skipped=0 failed=0"));
     }
 
     #[test]
@@ -967,5 +1261,68 @@ mod tests {
 
         assert_eq!(check.status, PreflightStatus::Failed);
         assert!(check.summary.contains(BWRAP_PATH_ENV));
+    }
+
+    #[test]
+    fn advisory_doctor_probes_report_userns_overlayfs_user_store_and_nix_index_without_failing() {
+        let dir = tempfile::tempdir().unwrap();
+        let nix_store = dir.path().join("nix-store");
+        std::fs::create_dir(&nix_store).unwrap();
+        let userns_clone = dir.path().join("unprivileged_userns_clone");
+        let max_userns = dir.path().join("max_user_namespaces");
+        let filesystems = dir.path().join("filesystems");
+        std::fs::write(&userns_clone, "1\n").unwrap();
+        std::fs::write(&max_userns, "15000\n").unwrap();
+        std::fs::write(&filesystems, "nodev\ttmpfs\nnodev\toverlay\n").unwrap();
+
+        let ready = probe_userns_and_overlayfs(&nix_store, &userns_clone, &max_userns, &filesystems);
+        assert_eq!(ready.id, "userns-overlayfs");
+        assert_eq!(ready.status, PreflightStatus::Ok);
+        assert!(ready.summary.contains("/nix/store=present"));
+        assert!(ready.summary.contains("unprivileged-userns=ready"));
+        assert!(ready.summary.contains("overlayfs=available"));
+        assert!(ready.detail.is_none());
+
+        std::fs::write(&userns_clone, "0\n").unwrap();
+        std::fs::write(&filesystems, "nodev\ttmpfs\n").unwrap();
+        let restricted =
+            probe_userns_and_overlayfs(&dir.path().join("missing-nix-store"), &userns_clone, &max_userns, &filesystems);
+        assert_eq!(restricted.status, PreflightStatus::Ok);
+        assert!(restricted.summary.contains("/nix/store=absent"));
+        assert!(restricted.summary.contains("unprivileged-userns=restricted"));
+        assert!(restricted.summary.contains("overlayfs=unavailable"));
+        assert!(restricted.detail.is_some());
+
+        let missing_user_store = dir.path().join("user-store-missing");
+        let missing_us_check = check_user_store_hygiene(&missing_user_store);
+        assert_eq!(missing_us_check.id, "user-store");
+        assert_eq!(missing_us_check.status, PreflightStatus::Ok);
+        assert!(missing_us_check.summary.contains("0700"));
+
+        let user_store = dir.path().join("user-store");
+        std::fs::create_dir(&user_store).unwrap();
+        std::fs::set_permissions(&user_store, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let loose_check = check_user_store_hygiene(&user_store);
+        assert_eq!(loose_check.status, PreflightStatus::Ok);
+        assert!(loose_check.summary.contains("0755"));
+        assert!(loose_check.detail.as_deref().unwrap_or("").contains("chmod 0700"));
+
+        std::fs::set_permissions(&user_store, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let tight_check = check_user_store_hygiene(&user_store);
+        assert_eq!(tight_check.status, PreflightStatus::Ok);
+        assert!(tight_check.summary.contains("0700"));
+        assert!(tight_check.detail.is_none());
+
+        let index_file = dir.path().join("x86_64-linux.json");
+        let absent_idx = check_nix_index_availability(Some(&index_file));
+        assert_eq!(absent_idx.id, "nix-index");
+        assert_eq!(absent_idx.status, PreflightStatus::Ok);
+        assert!(absent_idx.detail.as_deref().unwrap_or("").contains("mantle nix-index"));
+
+        std::fs::write(&index_file, "{\"schema\":\"mantle-nix-index-v1\"}\n").unwrap();
+        let present_idx = check_nix_index_availability(Some(&index_file));
+        assert_eq!(present_idx.status, PreflightStatus::Ok);
+        assert!(present_idx.summary.contains("available"));
+        assert!(present_idx.detail.is_none());
     }
 }

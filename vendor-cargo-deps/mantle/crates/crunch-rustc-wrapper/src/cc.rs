@@ -1,12 +1,3 @@
-// HARDENING-BACKLOG 2026-10-22: pre-existing tigerstyle findings in this file are
-// recorded in .cairn/archive/2026-10-22-schedule-tigerstyle-hardening-backlog/evidence/
-// tigerstyle-backlog-2026-10-22.log and scheduled for the standalone hardening
-// pass. Scoped to the lint categories present at recording time.
-//
-// The compiler deadline is a wall-clock scheduling decision owned by this driver
-// boundary: the deadline is enforced where the compiler is supervised, so the
-// clock read stays in the driver.
-#![allow(tigerstyle::ambient_clock)]
 //! Explicit C/C++ compiler driver and existing-daemon object protocol.
 use std::collections::BTreeMap;
 use std::ffi::OsString;
@@ -74,14 +65,16 @@ pub struct DriverPolicy {
     pub receipt_dir: PathBuf,
 }
 
-// Keep the wire envelope unboxed; boxing adds allocation without changing serialized protocol
-// bytes.
-#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "operation", rename_all = "kebab-case", deny_unknown_fields)]
 pub enum Operation {
-    Lookup { base_key: String },
-    Publish { record: CcRecord, object: Option<Vec<u8>> },
+    Lookup {
+        base_key: String,
+    },
+    Publish {
+        record: Box<CcRecord>,
+        object: Option<Vec<u8>>,
+    },
 }
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -101,6 +94,27 @@ pub struct Response {
 pub(crate) struct CacheAccess {
     pub reads: bool,
     pub writes: bool,
+    /// Client-pushed `Operation::Publish` is trusted ONLY when `allowed_peer_uids`
+    /// is strictly `[daemon_uid]` matching `peer_uid`, or explicitly opted in via policy.
+    pub allow_client_publish: bool,
+}
+
+/// Returns `true` when a client peer is trusted to push C/C++ object records via
+/// `Operation::Publish`.
+///
+/// Multi-UID daemons reject untrusted cross-UID client-push `Publish` by default
+/// so one UID cannot poison another UID's C/C++ `.o` cache.
+#[must_use]
+pub(crate) fn cc_client_publish_allowed(
+    allowed_peer_uids: &[u32],
+    daemon_uid: u32,
+    peer_uid: u32,
+    allow_multi_uid_opt_in: bool,
+) -> bool {
+    if allow_multi_uid_opt_in {
+        return allowed_peer_uids.binary_search(&peer_uid).is_ok();
+    }
+    allowed_peer_uids == [daemon_uid] && peer_uid == daemon_uid
 }
 
 pub(crate) fn serve(
@@ -132,6 +146,9 @@ pub(crate) fn serve(
             }
         }
         Operation::Publish { record, object } => {
+            if !access.allow_client_publish {
+                return Err(Error::Policy("cc-publish-multi-uid-rejected".into()));
+            }
             if access.writes {
                 cache.cc_publish(&record, object.as_deref()).map_err(cache_error)?;
             }
@@ -152,9 +169,9 @@ pub(crate) fn serve(
 
 fn request(socket: &Path, operation: Operation) -> Result<Response, Error> {
     let budget = Duration::from_secs(5);
-    let deadline = Instant::now() + budget;
+    let started = Instant::now();
     let mut connection = crate::slots::connect_bounded(socket, budget).map_err(io)?;
-    let mut stream = crate::slots::DeadlineIo::new(&mut connection, deadline);
+    let mut stream = crate::slots::DeadlineIo::new(&mut connection, started, budget);
     write_frame(
         &mut stream,
         &Request {
@@ -438,7 +455,10 @@ impl Publication<'_> {
             "only a successful compilation publishes object bytes"
         );
         if let Some(socket) = self.socket {
-            let response = request(socket, Operation::Publish { record, object })?;
+            let response = request(socket, Operation::Publish {
+                record: Box::new(record),
+                object,
+            })?;
             if !response.accepted {
                 return Err(Error::Protocol("cc-publication-declined".into()));
             }
@@ -1382,5 +1402,92 @@ mod tests {
         fs::hard_link(&output, &hardlink).unwrap();
         assert!(atomic_output(&output, b"wrong", 0o600).is_err());
         assert_eq!(fs::read(&hardlink).unwrap(), b"new object");
+    }
+
+    #[test]
+    fn multi_uid_daemon_rejects_untrusted_cc_client_publish_fail_closed() {
+        // Policy helper checks.
+        assert!(cc_client_publish_allowed(&[1000], 1000, 1000, false));
+        assert!(!cc_client_publish_allowed(&[1000, 1001], 1000, 1000, false));
+        assert!(!cc_client_publish_allowed(&[1000, 1001], 1000, 1001, false));
+        assert!(!cc_client_publish_allowed(&[1001], 1000, 1001, false));
+        assert!(cc_client_publish_allowed(&[1000, 1001], 1000, 1001, true));
+        assert!(!cc_client_publish_allowed(&[1000, 1001], 1000, 1002, true));
+
+        let root = tempfile::tempdir().unwrap();
+        let store_config = crunch_store::StoreConfig::new(
+            crunch_store::StoreBackend::Snix,
+            root.path().join("state"),
+            root.path().join("store"),
+            "/mantle/store".to_string(),
+        );
+        let cache = crunch_rust_cache::RustCache::open(store_config).unwrap();
+        let payload = b"ELF-object-payload".to_vec();
+        let object_digest = blake3::hash(&payload).to_hex().to_string();
+        let base_key = "a".repeat(64);
+        let key = "b".repeat(64);
+        let record = CcRecord {
+            schema: "mantle-cc-cache-record-v1".into(),
+            base_key: base_key.clone(),
+            key,
+            dependencies: vec![CcDependency {
+                locator: "@source/a.c".into(),
+                digest_blake3: "c".repeat(64),
+            }],
+            complete: true,
+            status: 0,
+            stdout: Vec::new(),
+            stderr: Vec::new(),
+            object_digest: Some(object_digest),
+            object_bytes: payload.len() as u64,
+            object_mode: Some(0o644),
+            depfile: None,
+            depfile_mode: None,
+        };
+
+        // Multi-UID daemon rejects Operation::Publish fail-closed and writes nothing to cache.
+        let (mut server_stream, _client_stream) = UnixStream::pair().unwrap();
+        let err = serve(
+            &mut server_stream,
+            &cache,
+            CacheAccess {
+                reads: true,
+                writes: true,
+                allow_client_publish: cc_client_publish_allowed(&[1000, 1001], 1000, 1001, false),
+            },
+            Request {
+                schema: CC_PROTOCOL_SCHEMA.into(),
+                operation: Operation::Publish {
+                    record: Box::new(record.clone()),
+                    object: Some(payload.clone()),
+                },
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(err, Error::Policy(ref code) if code == "cc-publish-multi-uid-rejected"), "{err:?}");
+        assert!(cache.cc_lookup(&base_key).unwrap().is_none(), "rejected publish MUST NOT populate cache");
+
+        // Single-UID daemon matching own UID accepts Operation::Publish cleanly.
+        let (mut server_ok, mut client_ok) = UnixStream::pair().unwrap();
+        serve(
+            &mut server_ok,
+            &cache,
+            CacheAccess {
+                reads: true,
+                writes: true,
+                allow_client_publish: cc_client_publish_allowed(&[1000], 1000, 1000, false),
+            },
+            Request {
+                schema: CC_PROTOCOL_SCHEMA.into(),
+                operation: Operation::Publish {
+                    record: Box::new(record),
+                    object: Some(payload),
+                },
+            },
+        )
+        .unwrap();
+        let resp: Response = read_frame(&mut client_ok, MAX_CC_FRAME_BYTES).unwrap();
+        assert!(resp.accepted);
+        assert!(cache.cc_lookup(&base_key).unwrap().is_some());
     }
 }

@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 #![no_std]
 
 //! Pure, bounded ordinary Rust differential evidence policy. No execution or
@@ -6,6 +7,7 @@ extern crate alloc;
 
 mod edits;
 mod manifest;
+pub mod perturbation_oracle;
 mod population;
 mod recovery;
 mod semantics;

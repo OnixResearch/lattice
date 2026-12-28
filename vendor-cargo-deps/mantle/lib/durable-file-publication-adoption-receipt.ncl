@@ -16,10 +16,10 @@ let _expected = {
   producer_archive_receipt = "3a11ed34c922a32678f4e5e72bd9ea48b3e3d0eba35edf0c821c27f5a7920fe4",
   package = "durable-file-publication",
   package_version = "0.1.0",
-  cargo_manifest_blake3 = "862dcb7150c8c80878b985ebf460aa1a56a68b1e82238c53ad97a03dfda1a27a",
-  cargo_lock_blake3 = "6838b0045c18487579bd8f2bfb57001414ea544accabb43e162f841418eadb36",
-  flake_blake3 = "2611482aa7c2128a17b0aad0e86189f2e9672fae41101b6884a0168dcf5c6f28",
-  flake_lock_blake3 = "a24deee6f99134cfdfb141b33fca4959c831651f6a1d7f3815d1b298e66416bc",
+  cargo_manifest_blake3 = "c42a29ea2b14729204ad9ca852d62bfd15b130eb9ab3865c433f2a8e9f052f71",
+  cargo_lock_blake3 = "d0d6b77c634c6e2c5aa4d5368bd7783907905c506625048cfcca552a9cf79632",
+  flake_blake3 = "e747d7908bc64316a75f6121b788415f0eab60f61ee234849136e1679da8f00b",
+  flake_lock_blake3 = "1095e18485b3746e4aff36fc52deab1a01cffac9dd07f04bd14ea3165ff68521",
   nar_hash = "sha256-fKxZ+3rzWzVuawILnmpiYCCe8PT/z6usopFMbr2KFbI=",
 }
 in

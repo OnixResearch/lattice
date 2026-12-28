@@ -348,10 +348,11 @@ pub struct DynamicPlanV1 {
     pub provenance: BTreeMap<String, String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PlanProducer {
-    pub logical_name: String,
-    pub goal_hint: Option<String>,
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PlanProducer<S = String> {
+    pub logical_name: S,
+    pub goal_hint: Option<S>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -362,12 +363,13 @@ pub struct DynamicUnit {
     pub policy: DynamicUnitPolicy,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct DynamicUnitPolicy {
-    pub sandbox: String,
-    pub substitutions: String,
-    pub store_prefix: String,
-    pub host_paths: String,
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DynamicUnitPolicy<S = String> {
+    pub sandbox: S,
+    pub substitutions: S,
+    pub store_prefix: S,
+    pub host_paths: S,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -385,11 +387,12 @@ pub struct DynamicDerivation {
     pub dynamic_plan_outputs: Vec<OutputName>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct DeclaredSourceInput {
-    pub id: SourceId,
-    pub path: StorePathString,
-    pub nar_blake3: Option<NarDigest>,
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DeclaredSourceInput<Id = SourceId, Path = StorePathString, Digest = NarDigest> {
+    pub id: Id,
+    pub path: Path,
+    pub nar_blake3: Option<Digest>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -411,12 +414,7 @@ pub struct WireDynamicPlanV1 {
     pub provenance: BTreeMap<String, String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct WirePlanProducer {
-    pub logical_name: String,
-    pub goal_hint: Option<String>,
-}
+pub type WirePlanProducer = PlanProducer<String>;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -427,14 +425,7 @@ pub struct WireDynamicUnit {
     pub policy: WireDynamicUnitPolicy,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct WireDynamicUnitPolicy {
-    pub sandbox: String,
-    pub substitutions: String,
-    pub store_prefix: String,
-    pub host_paths: String,
-}
+pub type WireDynamicUnitPolicy = DynamicUnitPolicy<String>;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -452,13 +443,7 @@ pub struct WireDynamicDerivation {
     pub dynamic_plan_outputs: Vec<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct WireDeclaredSourceInput {
-    pub id: String,
-    pub path: String,
-    pub nar_blake3: Option<String>,
-}
+pub type WireDeclaredSourceInput = DeclaredSourceInput<String, String, String>;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -498,20 +483,15 @@ pub enum FixedOutputHashAlgo {
     Blake3,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum DynamicInput {
-    StorePath { path: StorePathString },
-    Source { source: SourceId },
-    UnitOutput { unit: UnitId, output: OutputName },
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
-pub enum WireDynamicInput {
-    StorePath { path: String },
-    Source { source: String },
-    UnitOutput { unit: String, output: String },
+pub enum DynamicInput<Path = StorePathString, Src = SourceId, Unit = UnitId, Out = OutputName> {
+    StorePath { path: Path },
+    Source { source: Src },
+    UnitOutput { unit: Unit, output: Out },
 }
+
+pub type WireDynamicInput = DynamicInput<String, String, String, String>;
 
 /// Decode the bounded `mantle-plan-v1` wire shape without admitting semantic values.
 pub fn decode_plan_v1(bytes: &[u8]) -> Result<WireDynamicPlanV1, DynamicPlanError> {
@@ -716,7 +696,7 @@ fn validate_dynamic_derivation(derivation: &DynamicDerivation, store_prefix: &st
     validate_required_string("system", &derivation.system, store_prefix)?;
     validate_argument_strings(&derivation.args, store_prefix)?;
     validate_output_names("unit outputs", &derivation.outputs)?;
-    validate_environment(&derivation.env, store_prefix)?;
+    validate_string_map(&derivation.env, store_prefix, "environment key", "environment value")?;
     validate_inputs(&derivation.inputs, store_prefix)?;
     validate_dynamic_placeholders(derivation)?;
     validate_fixed_output(derivation.fixed_output.as_ref(), store_prefix)?;
@@ -823,11 +803,16 @@ fn validate_argument_strings(args: &[String], store_prefix: &str) -> Result<(), 
     Ok(())
 }
 
-fn validate_environment(env: &BTreeMap<String, String>, store_prefix: &str) -> Result<(), DynamicPlanError> {
-    for (key, value) in env {
-        validate_required_string("environment key", key, "")?;
-        validate_bounded_string("environment value", value)?;
-        validate_no_absolute_host_path("environment value", value, store_prefix)?;
+fn validate_string_map(
+    entries: &BTreeMap<String, String>,
+    store_prefix: &str,
+    key_field: &'static str,
+    value_field: &'static str,
+) -> Result<(), DynamicPlanError> {
+    for (key, value) in entries {
+        validate_required_string(key_field, key, "")?;
+        validate_bounded_string(value_field, value)?;
+        validate_no_absolute_host_path(value_field, value, store_prefix)?;
     }
     Ok(())
 }
@@ -1030,12 +1015,7 @@ fn validate_roots(roots: &[UnitId]) -> Result<(), DynamicPlanError> {
 }
 
 fn validate_provenance(provenance: &BTreeMap<String, String>, store_prefix: &str) -> Result<(), DynamicPlanError> {
-    for (key, value) in provenance {
-        validate_required_string("provenance key", key, "")?;
-        validate_bounded_string("provenance value", value)?;
-        validate_no_absolute_host_path("provenance value", value, store_prefix)?;
-    }
-    Ok(())
+    validate_string_map(provenance, store_prefix, "provenance key", "provenance value")
 }
 
 fn validate_plan_graph(plan: &DynamicPlanV1) -> Result<(), DynamicPlanError> {

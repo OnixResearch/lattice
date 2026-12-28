@@ -601,6 +601,41 @@ fn doctor_json_failure_reports_missing_prerequisite() {
 }
 
 #[test]
+fn doctor_repair_json_emits_structured_stale_fuse_repair_diagnostics() {
+    let root = TempDir::new().unwrap();
+    let tool_dir = root.path().join("tools");
+    let store_dir = root.path().join("store");
+    let state_dir = root.path().join("state");
+    fs::create_dir_all(&tool_dir).unwrap();
+    fs::create_dir_all(&store_dir).unwrap();
+    fs::create_dir_all(&state_dir).unwrap();
+    for name in ["bwrap", "fusermount3", "busybox"] {
+        write_executable(&tool_dir, name, fake_ok_script());
+    }
+
+    crunch()
+        .arg("--json")
+        .arg("--state-dir")
+        .arg(&state_dir)
+        .arg("--store")
+        .arg(&store_dir)
+        .arg("doctor")
+        .arg("--repair")
+        .env("PATH", &tool_dir)
+        .env("SNIX_BUILD_SANDBOX_SHELL", tool_dir.join("busybox"))
+        .current_dir(root.path())
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("\"schema\": \"crunch-doctor-report-v1\""))
+        .stdout(predicate::str::contains("\"stale_fuse_repair\""))
+        .stdout(predicate::str::contains("\"mantle-stale-fuse-repair-v1\""))
+        .stdout(predicate::str::contains("\"reaped_mounts\": []"))
+        .stdout(predicate::str::contains("\"failed_unmounts\": []"))
+        .stdout(predicate::str::contains("\"non_claims\""))
+        .stdout(predicate::str::contains("\"ok\": true"));
+}
+
+#[test]
 fn build_plan_reports_build_for_uncached_root() {
     let root = TempDir::new().unwrap();
     let tool_dir = root.path().join("tools");
@@ -1027,4 +1062,109 @@ fn operator_contract_exports_sorted_public_clap_paths() {
     assert!(paths.contains(&"attest show"));
     assert!(!paths.iter().any(|path| path.contains("__operator-contract")));
     assert!(!paths.iter().any(|path| path.split_whitespace().any(|part| part == "help")));
+}
+
+#[test]
+fn build_json_sandbox_startup_failure_reports_sandbox_class() {
+    let root = TempDir::new().unwrap();
+    let store_dir = root.path().join("store");
+    let state_dir = root.path().join("state");
+    let ncl_file = root.path().join("sandbox-startup.ncl");
+    fs::create_dir_all(&store_dir).unwrap();
+    fs::create_dir_all(&state_dir).unwrap();
+    write_shell_derivation_ncl(&ncl_file);
+
+    let output = crunch()
+        .arg("--json")
+        .arg("--state-dir")
+        .arg(&state_dir)
+        .arg("--store")
+        .arg(&store_dir)
+        .arg("build")
+        .arg("--no-substitute")
+        .arg(&ncl_file)
+        .env("CRUNCH_NO_FUSE", "1")
+        .env("SNIX_BUILD_BWRAP", root.path().join("nonexistent-bwrap"))
+        .current_dir(root.path())
+        .output()
+        .unwrap();
+    assert!(!output.status.success(), "missing bwrap must fail");
+
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let json: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    let failure = &json["failed"][0];
+    assert_eq!(failure["phase"], "build");
+    assert_eq!(failure["error_class"], "sandbox");
+    let saved_log_path = failure["saved_log_path"].as_str().expect("saved_log_path");
+    assert!(Path::new(saved_log_path).exists(), "saved log path must exist");
+}
+
+fn real_bwrap_path() -> std::ffi::OsString {
+    std::env::var_os("MANTLE_TEST_REAL_BWRAP")
+        .or_else(|| std::env::var_os("SNIX_BUILD_BWRAP"))
+        .unwrap_or_else(|| "bwrap".into())
+}
+
+fn can_run_real_bwrap() -> bool {
+    std::process::Command::new(real_bwrap_path())
+        .args(["--unshare-pid", "--ro-bind", "/", "/", "--", "/bin/sh", "-c", "true"])
+        .status()
+        .is_ok_and(|status| status.success())
+}
+
+#[test]
+fn build_json_builder_failure_with_legacy_tokens_keeps_builder_class() {
+    if !can_run_real_bwrap() {
+        eprintln!("skipping: real bwrap user/pid namespace unavailable");
+        return;
+    }
+    let root = TempDir::new().unwrap();
+    let store_dir = root.path().join("store");
+    let state_dir = root.path().join("state");
+    let ncl_file = root.path().join("builder-legacy-tokens.ncl");
+    fs::create_dir_all(&store_dir).unwrap();
+    fs::create_dir_all(&state_dir).unwrap();
+    let lib_path = repo_lib_path();
+    fs::write(
+        &ncl_file,
+        format!(
+            r#"let crunch = import "{}" in
+{{
+  name = "builder-legacy-tokens-test",
+  builder = "/bin/sh",
+  args = ["-c", "echo \"bwrap fusermount trusted signature FOD hash mismatch opening store:\" >&2; exit 1"],
+  addressing_mode = 'input-addressed,
+}} | crunch.Derivation"#,
+            lib_path.display(),
+        ),
+    )
+    .unwrap();
+
+    let output = crunch()
+        .arg("--json")
+        .arg("--state-dir")
+        .arg(&state_dir)
+        .arg("--store")
+        .arg(&store_dir)
+        .arg("build")
+        .arg("--no-substitute")
+        .arg(&ncl_file)
+        .env("CRUNCH_NO_FUSE", "1")
+        .env("SNIX_BUILD_BWRAP", real_bwrap_path())
+        .current_dir(root.path())
+        .output()
+        .unwrap();
+    assert!(!output.status.success(), "builder nonzero exit must fail");
+
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let json: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    let failure = &json["failed"][0];
+    assert_eq!(failure["phase"], "build");
+    assert_eq!(failure["error_class"], "builder");
+    let saved_log_path = failure["saved_log_path"].as_str().expect("saved_log_path");
+    let saved_log = fs::read_to_string(saved_log_path).expect("saved log path must exist");
+    assert!(
+        saved_log.contains("bwrap fusermount trusted signature FOD hash mismatch opening store:"),
+        "expected legacy tokens in saved builder log: {saved_log}"
+    );
 }

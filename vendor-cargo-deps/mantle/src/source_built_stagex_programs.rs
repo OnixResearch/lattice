@@ -26,6 +26,21 @@ use crate::source_built_recipe::SourceRecipe;
 use crate::source_built_recipe::WordPart;
 use crate::source_built_recipe::{self as recipe};
 
+/// The pinned StageX lineage declares the TinyCC compatibility patch as
+/// `tinycc-0.9.27-stagex-patch` but three transition-tool entries list the
+/// phantom id `tinycc-0.9.27-patch-source`. Resolve the phantom id to the one
+/// declared patch without rewriting the lineage bytes or their pinned digest.
+pub(crate) const TINYCC_STAGEX_PATCH_ID: &str = "tinycc-0.9.27-stagex-patch";
+const LEGACY_TINYCC_PATCH_SOURCE_ID: &str = "tinycc-0.9.27-patch-source";
+
+pub(crate) fn canonical_original_source_id(id: &str) -> &str {
+    if id == LEGACY_TINYCC_PATCH_SOURCE_ID {
+        TINYCC_STAGEX_PATCH_ID
+    } else {
+        id
+    }
+}
+
 #[path = "source_built_stagex_programs_binutils.rs"]
 mod binutils;
 #[path = "source_built_stagex_programs_controller.rs"]
@@ -53,7 +68,7 @@ pub(super) fn error(message: impl Into<String>) -> RunError {
 }
 pub(super) fn literal(text: &str) -> RecipeWord {
     RecipeWord {
-        parts: vec![WordPart::Literal { text: text.into() }],
+        parts: vec![WordPart::LiteralData { text: text.into() }],
     }
 }
 pub(super) fn input(name: &str, path: &str) -> RecipeWord {
@@ -94,6 +109,10 @@ pub(super) fn program(stage: &str) -> SourceRecipe {
 pub(super) struct ExpandedTool {
     pub step_ids: BTreeSet<String>,
     pub outputs: BTreeMap<String, ArtifactRef>,
+    /// Lineage inputs this node deliberately does not bind as an operand,
+    /// each with the authored reason the expansion supersedes it.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub input_dispositions: BTreeMap<String, &'static str>,
 }
 #[derive(Serialize)]
 struct TransitionIndex<'a> {
@@ -121,9 +140,13 @@ pub(super) struct TransitionBuilder {
     original_tool_inputs: BTreeMap<String, Vec<String>>,
     original_tool_outputs: BTreeMap<String, Vec<String>>,
     graph_edges: Vec<(String, String)>,
+    /// Logical store prefix this plan admits, so authored runtime mounts use the
+    /// same namespace the recipe validator accepts.
+    logical_store_prefix: String,
 }
 impl TransitionBuilder {
     pub fn source(&self, id: &str) -> Result<ArtifactRef, RunError> {
+        let id = canonical_original_source_id(id);
         self.sources
             .get(id)
             .or_else(|| self.patches.get(id))
@@ -131,6 +154,7 @@ impl TransitionBuilder {
             .ok_or_else(|| error(format!("unknown original source {id}")))
     }
     pub fn artifact(&self, id: &str) -> Result<ArtifactRef, RunError> {
+        let id = canonical_original_source_id(id);
         self.artifacts.get(id).cloned().ok_or_else(|| error(format!("missing original producer {id}")))
     }
     pub fn original_inputs(&self, tool: &str) -> Result<BTreeMap<String, ArtifactRef>, RunError> {
@@ -138,10 +162,14 @@ impl TransitionBuilder {
             .get(tool)
             .ok_or_else(|| error(format!("unknown original tool {tool}")))?
             .iter()
-            .map(|id| Ok((id.clone(), self.artifact(id)?)))
+            .map(|id| {
+                let canonical = canonical_original_source_id(id);
+                Ok((canonical.to_string(), self.artifact(id)?))
+            })
             .collect()
     }
     pub fn predecessors(&self, tool: &str) -> Result<BTreeMap<String, ArtifactRef>, RunError> {
+        const MAX_PREDECESSOR_ARTIFACTS: usize = 4_096;
         let outputs =
             self.original_tool_outputs.get(tool).ok_or_else(|| error(format!("unknown original tool {tool}")))?;
         let mut predecessors = BTreeMap::new();
@@ -150,9 +178,15 @@ impl TransitionBuilder {
                 continue;
             }
             if let Some(reference) = self.artifacts.get(from) {
+                if predecessors.len() >= MAX_PREDECESSOR_ARTIFACTS {
+                    return Err(error("original predecessor artifact limit exceeded"));
+                }
                 predecessors.insert(from.clone(), reference.clone());
             } else if let Some(ids) = self.original_tool_outputs.get(from) {
                 for id in ids {
+                    if predecessors.len() >= MAX_PREDECESSOR_ARTIFACTS {
+                        return Err(error("original predecessor artifact limit exceeded"));
+                    }
                     predecessors.insert(id.clone(), self.artifact(id)?);
                 }
             } else {
@@ -162,6 +196,7 @@ impl TransitionBuilder {
         Ok(predecessors)
     }
     pub fn member(&mut self, id: &str, path: &str) -> Result<ArtifactRef, RunError> {
+        let id = canonical_original_source_id(id);
         recipe::relative(path, true)?;
         let key = (id.to_string(), path.to_string());
         if let Some(reference) = self.members.get(&key) {
@@ -199,6 +234,14 @@ impl TransitionBuilder {
                 member: path.into(),
             });
         }
+        self.materialize_archive_member(id, path, key)
+    }
+    fn materialize_archive_member(
+        &mut self,
+        id: &str,
+        path: &str,
+        key: (String, String),
+    ) -> Result<ArtifactRef, RunError> {
         // Archive members are not raw manifest members. Materialize the pinned
         // original fetcher result, then copy the actual member with produced cp.
         // No binary data or unpacked snapshots enter the inert program record.
@@ -252,6 +295,7 @@ impl TransitionBuilder {
     /// Hydrate an original fetcher result at execution, retaining its raw record
     /// identity separately for lineage source admission.
     pub fn fetcher(&mut self, tool: &str, id: &str) -> Result<ArtifactRef, RunError> {
+        let id = canonical_original_source_id(id);
         let key = format!("{tool}:{id}");
         if let Some(reference) = self.fetchers.get(&key) {
             return Ok(reference.clone());
@@ -316,20 +360,24 @@ impl TransitionBuilder {
         } else {
             self.files.insert(path.into(), text);
         }
+        // Authored helper/policy/original bytes are carried by the native
+        // source-authority closure; the canonical StageX closure keeps the
+        // identity its lineage pins.
         Ok(ArtifactRef::ManifestSource {
-            role: SourceAuthorityRole::StagexSourceBundle,
+            role: SourceAuthorityRole::NativeSourceBundle,
             record_identity: PROGRAM_RECORD.into(),
             member: path.into(),
         })
     }
     pub fn helper_source(&self) -> ArtifactRef {
         ArtifactRef::ManifestSource {
-            role: SourceAuthorityRole::StagexSourceBundle,
+            role: SourceAuthorityRole::NativeSourceBundle,
             record_identity: PROGRAM_RECORD.into(),
             member: "helpers/stagex-source-transform.c".into(),
         }
     }
     pub fn source_path(&mut self, id: &str) -> Result<PathBuf, RunError> {
+        let id = canonical_original_source_id(id);
         if let Some(path) = self.hydrated.get(id) {
             return Ok(path.clone());
         }
@@ -410,6 +458,11 @@ impl TransitionBuilder {
         self.recipe.steps.push(step);
         Ok(refs)
     }
+    /// Declare that the authored expansion supersedes a lineage input instead
+    /// of binding it as an operand, with the reason recorded in the expansion.
+    pub fn dispose_input(&mut self, tool: &str, id: &str, reason: &'static str) {
+        self.tools.entry(tool.into()).or_default().input_dispositions.insert(id.into(), reason);
+    }
     pub fn publish(&mut self, tool: &str, id: &str, reference: ArtifactRef) -> Result<(), RunError> {
         if self.artifacts.contains_key(id) {
             return Err(error(format!("duplicate original output {id}")));
@@ -419,25 +472,61 @@ impl TransitionBuilder {
         Ok(())
     }
 }
-fn collect_members(root: &Path, path: &Path, output: &mut Vec<String>) -> Result<(), RunError> {
-    let meta = std::fs::symlink_metadata(path).map_err(|e| error(e.to_string()))?;
-    if meta.is_dir() {
-        for entry in std::fs::read_dir(path).map_err(|e| error(e.to_string()))? {
-            collect_members(root, &entry.map_err(|e| error(e.to_string()))?.path(), output)?;
+fn collect_members(root: &Path, start: &Path, output: &mut Vec<String>) -> Result<(), RunError> {
+    const MAX_WALK_NODES: usize = 65_536;
+    let mut stack = Vec::with_capacity(64);
+    stack.push(start.to_path_buf());
+    for _ in 0..MAX_WALK_NODES {
+        let Some(path) = stack.pop() else {
+            return Ok(());
+        };
+        let meta = std::fs::symlink_metadata(&path).map_err(|e| error(e.to_string()))?;
+        if meta.is_dir() {
+            for entry in std::fs::read_dir(&path).map_err(|e| error(e.to_string()))? {
+                if stack.len() >= MAX_WALK_NODES {
+                    return Err(error("original source directory walk limit exceeded"));
+                }
+                stack.push(entry.map_err(|e| error(e.to_string()))?.path());
+            }
+        } else if path != root {
+            if output.len() >= MAX_WALK_NODES {
+                return Err(error("original source member count limit exceeded"));
+            }
+            output.push(
+                path.strip_prefix(root)
+                    .map_err(|e| error(e.to_string()))?
+                    .to_str()
+                    .ok_or_else(|| error("non UTF-8 original source member"))?
+                    .replace('\\', "/"),
+            );
         }
-    } else if path != root {
-        output.push(
-            path.strip_prefix(root)
-                .map_err(|e| error(e.to_string()))?
-                .to_str()
-                .ok_or_else(|| error("non UTF-8 original source member"))?
-                .replace('\\', "/"),
-        );
     }
-    Ok(())
+    Err(error("original source directory walk limit exceeded"))
 }
 
 pub(crate) fn author(request: &AuthoringRequest<'_>) -> Result<AuthoredPrograms, RunError> {
+    let (lineage, mut builder) = init_transition_builder(request)?;
+    bind_lineage_sources(&mut builder, request, &lineage)?;
+    seed_leaves(&mut builder)?;
+    early::extend(&mut builder, request)?;
+    middle::extend(&mut builder, request)?;
+    late::extend(&mut builder, request)?;
+    generators::extend(&mut builder, request)?;
+    // The binutils authoring and provider-publication paths belong to native
+    // provider construction. The pinned StageX transition lineage does not
+    // declare binutils sources or tools, so only extend them when the active
+    // lineage admits that source.
+    let is_binutils_admitted = builder.source(binutils::SOURCE_ARTIFACT_ID).is_ok();
+    if is_binutils_admitted {
+        binutils::extend(&mut builder, request)?;
+    }
+    verify_lineage_tool_outputs(&builder, &lineage)?;
+    finalize_transition_programs(builder, request, &lineage, is_binutils_admitted)
+}
+
+fn init_transition_builder(
+    request: &AuthoringRequest<'_>,
+) -> Result<(crunch_bootstrap_core::LineageManifest, TransitionBuilder), RunError> {
     let lineage_path = request
         .source_roots
         .get(&SourceAuthorityRole::StagexLineage)
@@ -469,7 +558,7 @@ pub(crate) fn author(request: &AuthoringRequest<'_>) -> Result<AuthoredPrograms,
         .prefix("stagex-author-original-")
         .tempdir_in(request.scratch_root)
         .map_err(|e| error(e.to_string()))?;
-    let mut builder = TransitionBuilder {
+    let builder = TransitionBuilder {
         recipe: program(TRANSITION),
         artifacts: BTreeMap::new(),
         tools: BTreeMap::new(),
@@ -495,15 +584,25 @@ pub(crate) fn author(request: &AuthoringRequest<'_>) -> Result<AuthoredPrograms,
             .iter()
             .map(|tool| (tool.id.clone(), tool.output_artifact_ids.clone()))
             .collect(),
+        logical_store_prefix: request.proof.logical_store_prefix.trim_end_matches('/').to_string(),
         graph_edges: lineage
             .stage_graph
             .iter()
             .map(|edge| (edge.from_node_id.clone(), edge.to_node_id.clone()))
             .collect(),
     };
+    Ok((lineage, builder))
+}
+
+fn bind_lineage_sources(
+    builder: &mut TransitionBuilder,
+    request: &AuthoringRequest<'_>,
+    lineage: &crunch_bootstrap_core::LineageManifest,
+) -> Result<(), RunError> {
     for tool in &lineage.transition_tools {
         for id in &tool.source_artifact_ids {
-            builder.source_owners.entry(id.clone()).or_insert_with(|| tool.id.clone());
+            let id = canonical_original_source_id(id);
+            builder.source_owners.entry(id.to_string()).or_insert_with(|| tool.id.clone());
         }
     }
     builder.authored(
@@ -511,12 +610,12 @@ pub(crate) fn author(request: &AuthoringRequest<'_>) -> Result<AuthoredPrograms,
         include_str!("source_built_stagex_programs_transform.c").into(),
     )?;
     for source in &lineage.source_artifacts {
-        let reference = bind_original(&mut builder, request, &source.id, &source.digest.hex_value)?;
+        let reference = bind_original(builder, request, &source.id, &source.digest.hex_value)?;
         builder.sources.insert(source.id.clone(), reference.clone());
         builder.artifacts.insert(source.id.clone(), reference);
     }
     for patch in &lineage.patches {
-        let reference = bind_original(&mut builder, request, &patch.id, &patch.digest.hex_value)?;
+        let reference = bind_original(builder, request, &patch.id, &patch.digest.hex_value)?;
         builder.patches.insert(patch.id.clone(), reference.clone());
         builder.artifacts.insert(patch.id.clone(), reference);
     }
@@ -528,18 +627,19 @@ pub(crate) fn author(request: &AuthoringRequest<'_>) -> Result<AuthoredPrograms,
     // phase for every original consumer, not a prepared tree imported as source.
     for tool in &lineage.transition_tools {
         for id in &tool.source_artifact_ids {
-            if matches!(builder.source(id)?,ArtifactRef::ManifestSource {ref member,ref record_identity,..} if member.is_empty()&&record_identity!=PROGRAM_RECORD)
+            if matches!(builder.source(id)?, ArtifactRef::ManifestSource { ref member, ref record_identity, .. } if member.is_empty() && record_identity != PROGRAM_RECORD)
             {
                 builder.fetcher(&tool.id, id)?;
             }
         }
     }
-    seed_leaves(&mut builder)?;
-    early::extend(&mut builder, request)?;
-    middle::extend(&mut builder, request)?;
-    late::extend(&mut builder, request)?;
-    generators::extend(&mut builder, request)?;
-    binutils::extend(&mut builder, request)?;
+    Ok(())
+}
+
+fn verify_lineage_tool_outputs(
+    builder: &TransitionBuilder,
+    lineage: &crunch_bootstrap_core::LineageManifest,
+) -> Result<(), RunError> {
     for tool in &lineage.transition_tools {
         let expanded = builder
             .tools
@@ -564,6 +664,74 @@ pub(crate) fn author(request: &AuthoringRequest<'_>) -> Result<AuthoredPrograms,
             }
         }
     }
+    Ok(())
+}
+
+fn finalize_transition_programs(
+    mut builder: TransitionBuilder,
+    request: &AuthoringRequest<'_>,
+    lineage: &crunch_bootstrap_core::LineageManifest,
+    is_binutils_admitted: bool,
+) -> Result<AuthoredPrograms, RunError> {
+    let (step, canonical) = build_canonical_transition_step(&builder, request);
+    // Canonical assembly belongs to the final original producer, not an extra
+    // topology node invented by the sidecar.
+    let final_tool = lineage.transition_tools.last().ok_or_else(|| error("empty original transition"))?.id.clone();
+    builder.add(&final_tool, step)?;
+    // Every authored action output is an execution obligation: generator
+    // products, observations, and negative smoke receipts must not become
+    // unreachable merely because they are not part of the canonical tree.
+    builder.recipe.roots = builder
+        .recipe
+        .steps
+        .iter()
+        .flat_map(|step| {
+            step.outputs.keys().map(|output| ArtifactRef::Produced {
+                action_id: format!("{TRANSITION}/{}", step.id),
+                output_id: output.clone(),
+            })
+        })
+        .collect();
+    builder.recipe.exports = builder
+        .artifacts
+        .iter()
+        .filter(|(_, r)| matches!(r, ArtifactRef::Produced { .. }))
+        .map(|(id, r)| (id.clone(), r.clone()))
+        .collect();
+    builder.recipe.exports.insert(TRANSITION.into(), canonical);
+    recipe::validate_source_recipe(&builder.recipe)?;
+    let index = TransitionIndex {
+        schema: INDEX_SCHEMA,
+        recipe_member: "stagex-transition.json",
+        sources: &builder.sources,
+        patches: &builder.patches,
+        tools: &builder.tools,
+    };
+    builder.files.insert(
+        "stagex-transition.json.expansion.json".into(),
+        serde_json::to_string_pretty(&index).map_err(|e| error(e.to_string()))?,
+    );
+    builder.files.insert(
+        "stagex-transition.json".into(),
+        serde_json::to_string_pretty(&builder.recipe).map_err(|e| error(e.to_string()))?,
+    );
+    let mut exports = builder
+        .recipe
+        .exports
+        .iter()
+        .map(|(k, v)| (format!("{TRANSITION}:{k}"), v.clone()))
+        .collect::<BTreeMap<_, _>>();
+    publication::extend(&mut builder, request, &mut exports, is_binutils_admitted)?;
+    Ok(AuthoredPrograms {
+        files: builder.files,
+        exports,
+    })
+}
+
+fn build_canonical_transition_step(
+    builder: &TransitionBuilder,
+    request: &AuthoringRequest<'_>,
+) -> (RecipeStep, ArtifactRef) {
     // The canonical transition retains every original output, including generator
     // products and observations, rather than replacing their ancestry with labels.
     let produced = builder
@@ -602,46 +770,9 @@ pub(crate) fn author(request: &AuthoringRequest<'_>) -> Result<AuthoredPrograms,
         action_id: format!("{TRANSITION}/{}", step.id),
         output_id: TRANSITION.into(),
     };
-    // Canonical assembly belongs to the final original producer, not an extra
-    // topology node invented by the sidecar.
-    let final_tool = lineage.transition_tools.last().ok_or_else(|| error("empty original transition"))?.id.clone();
-    builder.add(&final_tool, step)?;
-    builder.recipe.roots = vec![canonical.clone()];
-    builder.recipe.exports = builder
-        .artifacts
-        .iter()
-        .filter(|(_, r)| matches!(r, ArtifactRef::Produced { .. }))
-        .map(|(id, r)| (id.clone(), r.clone()))
-        .collect();
-    builder.recipe.exports.insert(TRANSITION.into(), canonical);
-    recipe::validate_source_recipe(&builder.recipe)?;
-    let index = TransitionIndex {
-        schema: INDEX_SCHEMA,
-        recipe_member: "stagex-transition.json",
-        sources: &builder.sources,
-        patches: &builder.patches,
-        tools: &builder.tools,
-    };
-    builder.files.insert(
-        "stagex-transition.json.expansion.json".into(),
-        serde_json::to_string_pretty(&index).map_err(|e| error(e.to_string()))?,
-    );
-    builder.files.insert(
-        "stagex-transition.json".into(),
-        serde_json::to_string_pretty(&builder.recipe).map_err(|e| error(e.to_string()))?,
-    );
-    let mut exports = builder
-        .recipe
-        .exports
-        .iter()
-        .map(|(k, v)| (format!("{TRANSITION}:{k}"), v.clone()))
-        .collect::<BTreeMap<_, _>>();
-    publication::extend(&mut builder, request, &mut exports)?;
-    Ok(AuthoredPrograms {
-        files: builder.files,
-        exports,
-    })
+    (step, canonical)
 }
+
 fn bind_original(
     builder: &mut TransitionBuilder,
     request: &AuthoringRequest<'_>,
@@ -654,8 +785,30 @@ fn bind_original(
             path: String::new(),
         });
     }
+    if let Some(reference) = find_manifest_source_match(&builder.manifest, digest) {
+        return Ok(reference);
+    }
+    if digest == blake3::hash(b"").to_hex().as_str() {
+        return builder.authored(&format!("original/{id}"), String::new());
+    }
+    // Policy helper/patch files already owned by the original repository are
+    // copied as inert source only when their exact original lineage digest fits.
+    if builder.policy_sources.is_none() {
+        let root = request
+            .source_roots
+            .get(&SourceAuthorityRole::MantleSource)
+            .ok_or_else(|| error(format!("original {id} is absent from source bundle")))?;
+        builder.policy_sources = Some(load_policy_sources(root)?);
+    }
+    if let Some(text) = builder.policy_sources.as_ref().and_then(|sources| sources.get(digest)).cloned() {
+        return builder.authored(&format!("original/{id}"), text);
+    }
+    Err(error(format!("authenticated original source/patch {id} ({digest}) is absent")))
+}
+
+fn find_manifest_source_match(manifest: &crate::source_bundle::SourceBundleManifest, digest: &str) -> Option<ArtifactRef> {
     let mut matches = BTreeSet::new();
-    for record in builder.manifest.records.iter().filter(|r| crate::source_bundle::source_record_is_fetcher_input(r)) {
+    for record in manifest.records.iter().filter(|r| crate::source_bundle::source_record_is_fetcher_input(r)) {
         if record.content_blake3 == digest {
             matches.insert(ArtifactRef::ManifestSource {
                 role: SourceAuthorityRole::StagexSourceBundle,
@@ -673,71 +826,73 @@ fn bind_original(
             }
         }
     }
-    if let Some(reference) = matches.into_iter().next() {
-        return Ok(reference);
-    }
-    if digest == blake3::hash(b"").to_hex().as_str() {
-        return builder.authored(&format!("original/{id}"), String::new());
-    }
-    // Policy helper/patch files already owned by the original repository are
-    // copied as inert source only when their exact original lineage digest fits.
-    if builder.policy_sources.is_none() {
-        let root = request
-            .source_roots
-            .get(&SourceAuthorityRole::MantleSource)
-            .ok_or_else(|| error(format!("original {id} is absent from source bundle")))?;
-        let mut sources = BTreeMap::new();
-        let bootstrap = root.join("bootstrap");
-        let mut candidates = Vec::new();
-        collect_members(&bootstrap, &bootstrap, &mut candidates)?;
-        candidates.sort();
-        for member in candidates {
-            let path = bootstrap.join(member);
-            let meta = std::fs::symlink_metadata(&path).map_err(|e| error(e.to_string()))?;
-            if !meta.is_file() || meta.len() > 16 * 1024 * 1024 {
-                continue;
-            }
-            let bytes = std::fs::read(path).map_err(|e| error(e.to_string()))?;
-            if let Ok(text) = String::from_utf8(bytes) {
-                sources.insert(blake3::hash(text.as_bytes()).to_hex().to_string(), text.clone());
-                // Original local helper sources are also embedded verbatim in
-                // checked recipe heredocs. Index those exact source slices by
-                // the original lineage digest, never any generated file.
-                for (start, _) in text.match_indices("<<") {
-                    let tail = &text[start + 2..];
-                    if tail.starts_with('<') {
-                        continue;
-                    }
-                    let tail = tail.trim_start_matches([' ', '\t']);
-                    let tail = tail.strip_prefix('-').unwrap_or(tail).trim_start_matches([' ', '\t']);
-                    let tag = if let Some(rest) = tail.strip_prefix('\'') {
-                        rest.split('\'').next().unwrap_or("")
-                    } else if let Some(rest) = tail.strip_prefix('"') {
-                        rest.split('"').next().unwrap_or("")
-                    } else {
-                        tail.split(|c: char| !c.is_ascii_alphanumeric() && c != '_').next().unwrap_or("")
-                    };
-                    if tag.is_empty() || !tag.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
-                        continue;
-                    }
-                    let Some(line_end) = tail.find('\n') else {
-                        continue;
-                    };
-                    let body = &tail[line_end + 1..];
-                    let terminator = format!("\n{tag}\n");
-                    if let Some(end) = body.find(&terminator) {
-                        let source = &body[..end + 1];
-                        sources.insert(blake3::hash(source.as_bytes()).to_hex().to_string(), source.to_string());
-                    }
-                }
-            }
+    matches.into_iter().next()
+}
+
+fn load_policy_sources(root: &Path) -> Result<BTreeMap<String, String>, RunError> {
+    const MAX_POLICY_SOURCES: usize = 32_768;
+    let mut sources = BTreeMap::new();
+    let bootstrap = root.join("bootstrap");
+    let mut candidates = Vec::new();
+    collect_members(&bootstrap, &bootstrap, &mut candidates)?;
+    candidates.sort();
+    for member in candidates {
+        let path = bootstrap.join(member);
+        let meta = std::fs::symlink_metadata(&path).map_err(|e| error(e.to_string()))?;
+        if !meta.is_file() || meta.len() > 16 * 1024 * 1024 {
+            continue;
         }
-        builder.policy_sources = Some(sources);
+        let bytes = std::fs::read(path).map_err(|e| error(e.to_string()))?;
+        if let Ok(text) = String::from_utf8(bytes) {
+            if sources.len() >= MAX_POLICY_SOURCES {
+                return Err(error("policy source index limit exceeded"));
+            }
+            sources.insert(blake3::hash(text.as_bytes()).to_hex().to_string(), text.clone());
+            index_heredoc_sources(&text, &mut sources, MAX_POLICY_SOURCES)?;
+        }
     }
-    if let Some(text) = builder.policy_sources.as_ref().and_then(|sources| sources.get(digest)).cloned() {
-        return builder.authored(&format!("original/{id}"), text);
+    Ok(sources)
+}
+
+fn index_heredoc_sources(
+    text: &str,
+    sources: &mut BTreeMap<String, String>,
+    max_entries: usize,
+) -> Result<(), RunError> {
+    // Original local helper sources are also embedded verbatim in
+    // checked recipe heredocs. Index those exact source slices by
+    // the original lineage digest, never any generated file.
+    for (start, _) in text.match_indices("<<") {
+        let tail = &text[start + 2..];
+        if tail.starts_with('<') {
+            continue;
+        }
+        let tail = tail.trim_start_matches([' ', '\t']);
+        let tail = tail.strip_prefix('-').unwrap_or(tail).trim_start_matches([' ', '\t']);
+        let tag = if let Some(rest) = tail.strip_prefix('\'') {
+            rest.split('\'').next().unwrap_or("")
+        } else if let Some(rest) = tail.strip_prefix('"') {
+            rest.split('"').next().unwrap_or("")
+        } else {
+            tail.split(|c: char| !c.is_ascii_alphanumeric() && c != '_').next().unwrap_or("")
+        };
+        if tag.is_empty() || !tag.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+            continue;
+        }
+        let Some(line_end) = tail.find('\n') else {
+            continue;
+        };
+        let body = &tail[line_end + 1..];
+        let terminator = format!("\n{tag}\n");
+        if let Some(end) = body.find(&terminator) {
+            if sources.len() >= max_entries {
+                return Err(error("policy source heredoc index limit exceeded"));
+            }
+            let source = &body[..end + 1];
+            sources.insert(blake3::hash(source.as_bytes()).to_hex().to_string(), source.to_string());
+        }
     }
-    Err(error(format!("authenticated original source/patch {id} ({digest}) is absent")))
+    Ok(())
 }
 fn seed_leaves(b: &mut TransitionBuilder) -> Result<(), RunError> {
     for (tool, id, executable, source, output_id, kind, args) in [

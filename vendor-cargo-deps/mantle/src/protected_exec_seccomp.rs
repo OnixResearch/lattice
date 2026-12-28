@@ -1,12 +1,3 @@
-// HARDENING-BACKLOG 2026-09-09: pre-existing tigerstyle findings in this file are
-// recorded in the store-capability-migration change evidence and scheduled for the
-// standalone hardening pass. Scoped to the lint categories present at recording time.
-#![allow(
-    tigerstyle::assertion_density,
-    tigerstyle::bool_naming,
-    tigerstyle::usize_in_public_api
-)]
-
 #[cfg(target_os = "linux")]
 mod linux {
     use std::collections::BTreeSet;
@@ -31,13 +22,13 @@ mod linux {
     use crate::protected_exec::ProtectedExecError;
     use crate::protected_exec::ProtectedExecPolicy;
     use crate::protected_exec::ProtectedSeccompAuditEvent;
-    use crate::protected_exec::blake3_file_hex;
+    use crate::protected_exec::blake3_open_file_hex;
 
     const AUDIT_ARCH_X86_64: u32 = 0xC000_003E;
     const AUDIT_ARCH_AARCH64: u32 = 0xC000_00B7;
-    const SECCOMP_IOCTL_NOTIF_RECV: libc::c_ulong = 0xC050_2100;
-    const SECCOMP_IOCTL_NOTIF_SEND: libc::c_ulong = 0xC018_2101;
-    const SECCOMP_IOCTL_NOTIF_ID_VALID: libc::c_ulong = 0x4008_2102;
+    const SECCOMP_IOCTL_NOTIF_RECV: libc::Ioctl = 0xC050_2100_u32 as libc::Ioctl;
+    const SECCOMP_IOCTL_NOTIF_SEND: libc::Ioctl = 0xC018_2101_u32 as libc::Ioctl;
+    const SECCOMP_IOCTL_NOTIF_ID_VALID: libc::Ioctl = 0x4008_2102_u32 as libc::Ioctl;
     const SECCOMP_DATA_NR_OFFSET: u32 = 0;
     const SECCOMP_DATA_ARCH_OFFSET: u32 = 4;
     const MAX_REMOTE_PATH_BYTES: usize = 4096;
@@ -422,8 +413,7 @@ mod linux {
     ) {
         while listener_is_open(listener_fd) {
             let mut notif: libc::seccomp_notif = unsafe { std::mem::zeroed() };
-            #[allow(clippy::unnecessary_cast)]
-            let recv_rc = unsafe { libc::ioctl(listener_fd, SECCOMP_IOCTL_NOTIF_RECV as libc::Ioctl, &mut notif) };
+            let recv_rc = unsafe { libc::ioctl(listener_fd, SECCOMP_IOCTL_NOTIF_RECV, &mut notif) };
             if recv_rc != 0 {
                 let err = io::Error::last_os_error();
                 if matches!(err.raw_os_error(), Some(libc::EINTR) | Some(libc::ENOENT)) {
@@ -434,8 +424,9 @@ mod linux {
             if event_limit_reached(&audit_events, DIAGNOSTIC_EXEC_EVENT_COUNT_MAX) {
                 // Deny-response send failure is best-effort: the tracee is already
                 // blocked and the supervisor loop must keep draining notifications.
-                #[allow(tigerstyle::ignored_result)]
-                let _ = send_response(listener_fd, notif.id, false);
+                if let Err(err) = send_response(listener_fd, notif.id, false) {
+                    tracing::debug!(error = %err, "best-effort diagnostic seccomp deny response failed");
+                }
                 continue;
             }
             let decision = classify_diagnostic_notification(listener_fd, &allowed_paths, &notif);
@@ -443,7 +434,7 @@ mod linux {
                 Ok(mut events) => events.push(decision.audit_event),
                 Err(poisoned) => poisoned.into_inner().push(decision.audit_event),
             }
-            if send_response(listener_fd, notif.id, decision.allowed).is_err() {
+            if send_response(listener_fd, notif.id, decision.is_allowed).is_err() {
                 continue;
             }
         }
@@ -478,8 +469,7 @@ mod linux {
     ) {
         while listener_is_open(listener_fd) {
             let mut notif: libc::seccomp_notif = unsafe { std::mem::zeroed() };
-            #[allow(clippy::unnecessary_cast)]
-            let recv_rc = unsafe { libc::ioctl(listener_fd, SECCOMP_IOCTL_NOTIF_RECV as libc::Ioctl, &mut notif) };
+            let recv_rc = unsafe { libc::ioctl(listener_fd, SECCOMP_IOCTL_NOTIF_RECV, &mut notif) };
             if recv_rc != 0 {
                 let err = io::Error::last_os_error();
                 if err.raw_os_error() == Some(libc::EINTR) {
@@ -493,8 +483,9 @@ mod linux {
             if event_limit_reached(&audit_events, PROTECTED_EXEC_EVENT_COUNT_MAX) {
                 // Deny-response send failure is best-effort: the tracee is already
                 // blocked and the supervisor loop must keep draining notifications.
-                #[allow(tigerstyle::ignored_result)]
-                let _ = send_response(listener_fd, notif.id, false);
+                if let Err(err) = send_response(listener_fd, notif.id, false) {
+                    tracing::debug!(error = %err, "best-effort protected seccomp deny response failed");
+                }
                 continue;
             }
             let decision = match shared_policy.read() {
@@ -509,13 +500,52 @@ mod linux {
                     inventory_entry_id: None,
                 }),
             };
+            #[cfg(test)]
+            let race_path = decision.audit_event.resolved_host_path.clone();
             match audit_events.lock() {
                 Ok(mut events) => events.push(decision.audit_event),
                 Err(poisoned) => poisoned.into_inner().push(decision.audit_event),
             }
-            if send_response(listener_fd, notif.id, decision.allowed).is_err() {
+            #[cfg(test)]
+            wait_seccomp_test_race_window(&race_path);
+            if send_response(listener_fd, notif.id, decision.is_allowed).is_err() {
                 continue;
             }
+        }
+    }
+
+    #[cfg(test)]
+    #[derive(Clone, Debug)]
+    pub(crate) struct SeccompRaceConfig {
+        pub path: PathBuf,
+        pub root: PathBuf,
+    }
+
+    #[cfg(test)]
+    static SECCOMP_RACE_CONFIG: Mutex<Option<SeccompRaceConfig>> = Mutex::new(None);
+
+    #[cfg(test)]
+    pub(crate) fn set_seccomp_race_config(config: Option<SeccompRaceConfig>) {
+        *SECCOMP_RACE_CONFIG.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = config;
+    }
+
+    #[cfg(test)]
+    fn wait_seccomp_test_race_window(path: &Path) {
+        let config = SECCOMP_RACE_CONFIG.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
+        let Some(config) = config else {
+            return;
+        };
+        if config.path != path {
+            return;
+        }
+        let ready = config.root.join("hashed");
+        let swapped = config.root.join("swapped");
+        if std::fs::write(&ready, b"hashed").is_err() {
+            return;
+        }
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !swapped.is_file() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(1));
         }
     }
 
@@ -528,13 +558,14 @@ mod linux {
     }
 
     struct SupervisorDecision {
-        allowed: bool,
+        is_allowed: bool,
         audit_event: ProtectedSeccompAuditEvent,
     }
 
     struct ExecTarget {
         tracee_path: PathBuf,
         resolved_host_path: PathBuf,
+        file: File,
     }
 
     fn classify_diagnostic_notification(
@@ -581,7 +612,7 @@ mod linux {
                 inventory_entry_id: None,
             });
         }
-        let digest_hex = match blake3_file_hex(&target.resolved_host_path) {
+        let digest_hex = match blake3_open_file_hex(&target.resolved_host_path, target.file) {
             Ok(digest) => digest,
             Err(err) => {
                 return denied_event(DeniedEventInput {
@@ -596,7 +627,7 @@ mod linux {
             }
         };
         SupervisorDecision {
-            allowed: true,
+            is_allowed: true,
             audit_event: ProtectedSeccompAuditEvent {
                 pid,
                 syscall: syscall_name.to_string(),
@@ -651,7 +682,7 @@ mod linux {
             target.resolved_host_path.is_absolute(),
             "resolved host path must be absolute after target resolution"
         );
-        let digest_hex = match blake3_file_hex(&target.resolved_host_path) {
+        let digest_hex = match blake3_open_file_hex(&target.resolved_host_path, target.file) {
             Ok(digest) => digest,
             Err(err) => {
                 return denied_event(DeniedEventInput {
@@ -670,7 +701,7 @@ mod linux {
             digest_hex: digest_hex.clone(),
         }) {
             Ok(decision) => SupervisorDecision {
-                allowed: true,
+                is_allowed: true,
                 audit_event: ProtectedSeccompAuditEvent {
                     pid,
                     syscall: syscall_name.to_string(),
@@ -708,7 +739,7 @@ mod linux {
 
     fn denied_event(input: DeniedEventInput) -> SupervisorDecision {
         SupervisorDecision {
-            allowed: false,
+            is_allowed: false,
             audit_event: ProtectedSeccompAuditEvent {
                 pid: input.pid,
                 syscall: input.syscall_name.to_string(),
@@ -746,13 +777,14 @@ mod linux {
         if !tracee_path.is_absolute() {
             return Err((tracee_path, "relative exec path cannot be resolved safely".to_string()));
         }
-        let resolved_host_path = resolve_tracee_exec_path(listener_fd, notif.pid, notif.id, &tracee_path)
+        let (resolved_host_path, file) = resolve_tracee_exec_path(listener_fd, notif.pid, notif.id, &tracee_path)
             .map_err(|err| (tracee_path.clone(), err))?;
         assert!(tracee_path.is_absolute());
         assert!(resolved_host_path.is_absolute());
         Ok(ExecTarget {
             tracee_path,
             resolved_host_path,
+            file,
         })
     }
 
@@ -794,7 +826,12 @@ mod linux {
         signed_long == at_fdcwd || signed_int == at_fdcwd
     }
 
-    fn resolve_tracee_exec_path(listener_fd: RawFd, pid: u32, id: u64, tracee_path: &Path) -> Result<PathBuf, String> {
+    fn resolve_tracee_exec_path(
+        listener_fd: RawFd,
+        pid: u32,
+        id: u64,
+        tracee_path: &Path,
+    ) -> Result<(PathBuf, File), String> {
         if !tracee_path.is_absolute() {
             return Err("relative exec path cannot be resolved safely".to_string());
         }
@@ -810,7 +847,9 @@ mod linux {
         if !resolved_host_path.is_absolute() {
             return Err(format!("resolved tracee exec path is not absolute: {}", resolved_host_path.display()));
         }
-        Ok(resolved_host_path)
+        // A namespace-local name may not exist, or may name different bytes,
+        // in the supervisor. Keep the opened tracee file for bounded hashing.
+        Ok((resolved_host_path, file))
     }
 
     fn proc_root_exec_path(pid: u32, tracee_path: &Path) -> Result<PathBuf, String> {
@@ -892,25 +931,23 @@ mod linux {
 
     fn validate_notification_id(listener_fd: RawFd, id: u64) -> Result<(), String> {
         let mut id_value = id;
-        #[allow(clippy::unnecessary_cast)]
-        let rc = unsafe { libc::ioctl(listener_fd, SECCOMP_IOCTL_NOTIF_ID_VALID as libc::Ioctl, &mut id_value) };
+        let rc = unsafe { libc::ioctl(listener_fd, SECCOMP_IOCTL_NOTIF_ID_VALID, &mut id_value) };
         if rc == 0 {
             return Ok(());
         }
         Err(last_os_error("SECCOMP_IOCTL_NOTIF_ID_VALID"))
     }
 
-    fn send_response(listener_fd: RawFd, id: u64, allowed: bool) -> Result<(), String> {
+    fn send_response(listener_fd: RawFd, id: u64, is_allowed: bool) -> Result<(), String> {
         let mut resp: libc::seccomp_notif_resp = unsafe { std::mem::zeroed() };
         resp.id = id;
-        if allowed {
+        if is_allowed {
             resp.flags = u32::try_from(libc::SECCOMP_USER_NOTIF_FLAG_CONTINUE)
                 .map_err(|_| "seccomp continue flag exceeds u32".to_string())?;
         } else {
             resp.error = -libc::EACCES;
         }
-        #[allow(clippy::unnecessary_cast)]
-        let rc = unsafe { libc::ioctl(listener_fd, SECCOMP_IOCTL_NOTIF_SEND as libc::Ioctl, &mut resp) };
+        let rc = unsafe { libc::ioctl(listener_fd, SECCOMP_IOCTL_NOTIF_SEND, &mut resp) };
         if rc == 0 {
             return Ok(());
         }
@@ -941,6 +978,7 @@ mod linux {
         use crate::protected_exec::DigestSpec;
         use crate::protected_exec::ExecutableSeedEntry;
         use crate::protected_exec::Stage0Inventory;
+        use crate::protected_exec::blake3_file_hex;
 
         const CHILD_MODE_VAR: &str = "CRUNCH_TEST_SECCOMP_CHILD_MODE";
         const DEEP_LEAF_PATH_VAR: &str = "CRUNCH_TEST_SECCOMP_DEEP_LEAF_PATH";
@@ -964,7 +1002,7 @@ mod linux {
             ProtectedExecPolicy::from_inventory(inventory).unwrap()
         }
 
-        fn seed_entry(id: &str, role: &str, path: &Path, digest_hex: String, required: bool) -> ExecutableSeedEntry {
+        fn seed_entry(id: &str, role: &str, path: &Path, digest_hex: String, is_required: bool) -> ExecutableSeedEntry {
             ExecutableSeedEntry {
                 schema_version: "host-tool-free-stage0-v1".to_string(),
                 id: id.to_string(),
@@ -985,7 +1023,7 @@ mod linux {
                 provenance: "seccomp unit test".to_string(),
                 allowed_reason: format!("allow {id}"),
                 owner: "bootstrap".to_string(),
-                required,
+                required: is_required,
             }
         }
 
@@ -1021,6 +1059,35 @@ mod linux {
 
             assert!(relative.contains("relative exec path"), "reason: {relative}");
             assert!(parent.contains("parent component"), "reason: {parent}");
+        }
+
+        #[test]
+        fn tracee_file_identity_wins_over_same_host_path_for_policy_and_diagnostics() {
+            let temp = tempfile::tempdir().unwrap();
+            let guest_file = temp.path().join("guest-executable");
+            let guest_bytes = b"distinct namespace executable bytes";
+            std::fs::write(&guest_file, guest_bytes).unwrap();
+            let guest_digest = blake3::hash(guest_bytes).to_hex().to_string();
+            let host_path = std::env::current_exe().unwrap();
+            let host_digest = blake3_file_hex(&host_path).unwrap();
+            assert_ne!(guest_digest, host_digest);
+            let target = || ExecTarget {
+                tracee_path: host_path.clone(),
+                resolved_host_path: host_path.clone(),
+                file: File::open(&guest_file).unwrap(),
+            };
+            let admitted =
+                classify_path(&current_exe_policy(guest_digest.clone()), std::process::id(), "execve", target());
+            assert!(admitted.is_allowed);
+            assert_eq!(admitted.audit_event.digest_hex, guest_digest);
+            let refused = classify_path(&current_exe_policy(host_digest), std::process::id(), "execve", target());
+            assert!(!refused.is_allowed);
+            assert_eq!(refused.audit_event.digest_hex, guest_digest);
+            let diagnostic =
+                classify_diagnostic_path(&BTreeSet::from([host_path.clone()]), std::process::id(), "execve", target());
+            assert_eq!(diagnostic.audit_event.digest_hex, guest_digest);
+            assert_eq!(diagnostic.audit_event.phase, PHASE_DIAGNOSTIC);
+            assert!(diagnostic.audit_event.inventory_entry_id.is_none());
         }
 
         #[test]
@@ -1249,6 +1316,91 @@ mod linux {
                 String::from_utf8_lossy(&output.stdout),
                 String::from_utf8_lossy(&output.stderr)
             );
+        }
+
+        #[test]
+        fn seccomp_supervisor_continue_race_executes_replaced_bytes() {
+            if std::env::var(CHILD_MODE_VAR).ok().as_deref() == Some("rename-swap-race") {
+                run_rename_swap_race_child();
+                return;
+            }
+            let output = Command::new(std::env::current_exe().unwrap())
+                .arg("--exact")
+                .arg("protected_exec_seccomp::linux::tests::seccomp_supervisor_continue_race_executes_replaced_bytes")
+                .arg("--nocapture")
+                .env(CHILD_MODE_VAR, "rename-swap-race")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "stdout={}\nstderr={}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+
+        /// Write an executable script whose bytes and exit status identify it.
+        /// The interpreter is the shell the flake check phase exports, so the
+        /// test needs no host `/bin/true` or `/bin/false` inside the Nix sandbox.
+        fn write_exit_script(path: &Path, exit_status: u8) {
+            let shell = std::env::var_os("MANTLE_TEST_SCRIPT_SHELL").unwrap_or_else(|| "/bin/sh".into());
+            std::fs::write(path, format!("#!{}\nexit {exit_status}\n", Path::new(&shell).display())).unwrap();
+            make_executable(path);
+        }
+
+        fn run_rename_swap_race_child() {
+            let root = tempfile::tempdir().unwrap();
+            let approved = root.path().join("approved");
+            let shell = root.path().join("shell");
+            let replacement = root.path().join("replacement");
+            write_exit_script(&approved, 0);
+            write_exit_script(&shell, 0);
+            write_exit_script(&replacement, 1);
+            // The race outcome is read from the exit status, so both programs must
+            // behave as declared before any exec is supervised.
+            assert!(Command::new(&approved).status().unwrap().success());
+            assert!(!Command::new(&replacement).status().unwrap().success());
+            let digest = blake3_file_hex(&approved).unwrap();
+            let inventory = Stage0Inventory {
+                executable_entries: vec![
+                    seed_entry("sandbox-entry", "sandbox-entry", &approved, digest.clone(), true),
+                    seed_entry("sandbox-shell", "sandbox-shell", &shell, digest.clone(), true),
+                ],
+                source_entries: Vec::new(),
+            };
+            let policy = ProtectedExecPolicy::from_inventory(inventory).unwrap();
+            let race_root = root.path().join("race");
+            std::fs::create_dir(&race_root).unwrap();
+            set_seccomp_race_config(Some(SeccompRaceConfig {
+                path: approved.clone(),
+                root: race_root.clone(),
+            }));
+            let supervisor = install_current_thread_exec_supervisor(policy).unwrap();
+
+            let racer = {
+                let approved = approved.clone();
+                let replacement = replacement.clone();
+                let race_root = race_root.clone();
+                std::thread::spawn(move || {
+                    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+                    while !race_root.join("hashed").is_file() && std::time::Instant::now() < deadline {
+                        std::thread::sleep(std::time::Duration::from_millis(1));
+                    }
+                    std::fs::rename(&replacement, &approved).unwrap();
+                    std::fs::write(race_root.join("swapped"), b"swapped").unwrap();
+                })
+            };
+
+            let status = Command::new(&approved).arg("--version").status().unwrap();
+            racer.join().unwrap();
+            set_seccomp_race_config(None);
+
+            assert!(!status.success(), "raced exec must run the replacement's bytes");
+            let events = supervisor.audit_events();
+            assert_eq!(events.len(), 1);
+            assert_eq!(events[0].policy_decision, "allowed");
+            assert_eq!(events[0].resolved_host_path, approved);
+            assert_eq!(events[0].digest_hex, digest);
         }
 
         #[test]
@@ -1704,7 +1856,6 @@ mod linux {
     }
 }
 
-#[allow(unused_imports)]
 #[cfg(target_os = "linux")]
 pub use linux::*;
 

@@ -29,11 +29,7 @@ pub(crate) const POSITIVE_BINARY_BLAKE3: &str = "2a6733b887417ec6f848ece381d125e
 const POSITIVE_SOURCE: &[u8] = b"#include \"tcc-stdarg-prefix.h\"\nenum { EXPECTED_VARIADIC_VALUE = 7 };\nstatic int first_variadic(int ignored, ...) { va_list arguments; int value; va_start(arguments, ignored); value = va_arg(arguments, int); va_end(arguments); return value; }\nint main(void) { return first_variadic(0, EXPECTED_VARIADIC_VALUE) == EXPECTED_VARIADIC_VALUE ? 0 : 1; }\n";
 const MALFORMED_SOURCE: &[u8] = b"#include \"tcc-stdarg-prefix.h\"\nstatic int malformed_variadic(int ignored, ...) { va_list arguments; va_start(arguments, ignored); return va_arg(arguments, ); }\n";
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct ExpectedOutput {
-    pub artifact_id: &'static str,
-    pub digest_blake3: &'static str,
-}
+pub(crate) type ExpectedOutput = crate::stagex_common::StagexExpectedOutput;
 
 pub(crate) const EXPECTED_OUTPUTS: [ExpectedOutput; OUTPUT_COUNT] = [
     ExpectedOutput {
@@ -70,13 +66,7 @@ pub(crate) const EXPECTED_OUTPUTS: [ExpectedOutput; OUTPUT_COUNT] = [
     },
 ];
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub(crate) struct OutputReport {
-    pub artifact_id: String,
-    pub path: PathBuf,
-    pub bytes_len: u64,
-    pub digest_blake3: String,
-}
+pub(crate) type OutputReport = crate::stagex_common::StagexOutputReport;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub(crate) struct InventoryReport {
@@ -100,46 +90,7 @@ pub(crate) struct InventoryRequest<'a> {
     pub protected_exec_enforced: bool,
 }
 
-#[derive(Debug)]
-pub(crate) enum Error {
-    Materialization(String),
-    Runtime(crate::stagex_mes_lib::MesLibraryPlanError),
-}
-
-impl std::fmt::Display for Error {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Materialization(message) => write!(formatter, "TinyCC musl-v2 materialization failed: {message}"),
-            Self::Runtime(error) => write!(formatter, "TinyCC musl-v2 runtime failed: {error}"),
-        }
-    }
-}
-
-impl std::error::Error for Error {}
-
-impl From<crate::stagex_mes_lib::MesLibraryPlanError> for Error {
-    fn from(error: crate::stagex_mes_lib::MesLibraryPlanError) -> Self {
-        Self::Runtime(error)
-    }
-}
-
-impl From<crate::stagex_tinycc::TinyccError> for Error {
-    fn from(error: crate::stagex_tinycc::TinyccError) -> Self {
-        Self::Materialization(error.to_string())
-    }
-}
-
-impl From<crate::stagex_tinycc27::Tinycc27Error> for Error {
-    fn from(error: crate::stagex_tinycc27::Tinycc27Error) -> Self {
-        Self::Materialization(error.to_string())
-    }
-}
-
-impl From<crate::stagex_tcc_musl_prep::TccMuslPrepError> for Error {
-    fn from(error: crate::stagex_tcc_musl_prep::TccMuslPrepError) -> Self {
-        Self::Materialization(error.to_string())
-    }
-}
+pub(crate) type Error = crate::stagex_common::StagexRuntimeError;
 
 pub(crate) fn source_artifact_digests() -> [(&'static str, &'static str); 2] {
     [
@@ -511,11 +462,12 @@ fn run_smokes(
     crate::stagex_tinycc::set_owner_executable(&binary)?;
     let execution = smoke.join("positive-execution.stdout.txt");
     crate::stagex_mes_lib::run_bounded_process(&binary, &[] as &[&str], &smoke, &empty_env, &execution)?;
-    require_expected_failure(
+    crate::stagex_common::require_expected_process_failure(
         compiler,
         &["-c", "-o", "variadic-negative.o", "variadic-negative.c"],
         &smoke,
         &smoke.join("negative.stderr.txt"),
+        "TinyCC musl-v2 accepted malformed source",
     )?;
     validate_nonempty_file(&object, "TinyCC musl-v2 positive object")?;
     validate_nonempty_file(&binary, "TinyCC musl-v2 positive binary")?;
@@ -528,29 +480,6 @@ fn run_smokes(
     assert!(binary.is_file());
     assert!(!smoke.join("variadic-negative.o").exists());
     Ok((object, binary, execution))
-}
-
-fn require_expected_failure(
-    compiler: &Path,
-    args: &[&str],
-    current_dir: &Path,
-    stderr_path: &Path,
-) -> Result<(), Error> {
-    match crate::stagex_mes_lib::run_bounded_process(
-        compiler,
-        args,
-        current_dir,
-        &BTreeMap::<String, String>::new(),
-        stderr_path,
-    ) {
-        Err(crate::stagex_mes_lib::MesLibraryPlanError::ProcessFailure {
-            exit_code: Some(exit_code),
-            stderr,
-            ..
-        }) if exit_code != 0 && !stderr.trim().is_empty() => Ok(()),
-        Ok(()) => Err(Error::Materialization("TinyCC musl-v2 accepted malformed source".to_string())),
-        Err(error) => Err(Error::Runtime(error)),
-    }
 }
 
 fn collect_outputs(
@@ -599,25 +528,11 @@ fn collect_outputs(
 }
 
 fn validate_expected_outputs(outputs: &[OutputReport]) -> Result<(), Error> {
-    let mut mismatches = Vec::new();
-    for expected in EXPECTED_OUTPUTS {
-        let output = outputs
-            .iter()
-            .find(|output| output.artifact_id == expected.artifact_id)
-            .ok_or_else(|| Error::Materialization(format!("TinyCC musl-v2 report lacks {}", expected.artifact_id)))?;
-        if output.digest_blake3 != expected.digest_blake3 {
-            mismatches.push(format!("{}={}", expected.artifact_id, output.digest_blake3));
-        }
-    }
-    if !mismatches.is_empty() {
-        return Err(Error::Materialization(format!(
-            "TinyCC musl-v2 output BLAKE3 mismatches: {}",
-            mismatches.join(",")
-        )));
-    }
-    assert_eq!(outputs.len(), EXPECTED_OUTPUTS.len());
-    assert!(outputs.iter().all(|output| output.digest_blake3.len() == blake3::OUT_LEN * 2));
-    Ok(())
+    crate::stagex_common::validate_expected_outputs(
+        outputs,
+        &EXPECTED_OUTPUTS,
+        crate::stagex_common::ExpectedOutputsValidationSpec::collect_report_lacks("TinyCC musl-v2"),
+    )
 }
 
 fn configured_source_digest_blake3() -> String {

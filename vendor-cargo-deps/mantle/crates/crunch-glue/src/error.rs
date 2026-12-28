@@ -31,6 +31,12 @@ pub enum Error {
     #[error("invalid plan-output binding: {0}")]
     InvalidPlanOutputBinding(String),
 
+    #[error("invalid symbolic string: {0}")]
+    InvalidSymbolicString(String),
+
+    #[error("invalid source: {0}")]
+    InvalidSource(String),
+
     #[error("invalid addressing mode: {0}")]
     InvalidAddressingMode(String),
 

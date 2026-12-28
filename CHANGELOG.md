@@ -9,6 +9,24 @@ interfaces.
 
 ### Changed
 
+- Moved the patched transitive `verified-logic` source from Trellis
+  `d65974b1` to the public Terrane revision
+  `65058ec60d69e405ffd324c44cf9fcba5177d453` (formerly Trellis), the newest
+  Terrane revision compatible with the pinned Choregraph and vendored Basalt
+  `vstd` 2026-01-25 cohort; this also updates `cap-std` to 4.0.3.
+- Refreshed the vendored Mantle snapshot to `78ec18f8fb7e7e632d20d23a52c06046fa147f07`
+  (including the `mantle-build-contract::async_api` consumer contract, the
+  bounded-tree-backed wasm consumer verifier with exact declared source-closure
+  inventory enforcement, and caret `cap-std` requirements in Mantle and Bounded
+  Tree revision `4d5e4edd56d33427f3530a65e55c4fa62a73c354` so consumers on
+  `cap-std` 4.0.3 unify cleanly).
+- Refreshed the vendored Aspen render snapshot to
+  `830486cbb46db9f74644b91ff1a4746790e963a2`, updating producer job/execution
+  contracts to v2, the worker compute binding to the latest Aspen/Molten
+  surface, and the live-reliability harness child entry path.
+- Updated the Vein pre-commit remediation parser for the latest Vein schema
+  fields (`rel_path`, `mneme_severity`, `mneme_rule_id`, `action`, and
+  non-blocking advisory findings).
 - Completed and archived `integrate-consumer-release-readiness`: added
   `lattice.release_integration.selection` traceability markers in
   `cairn-policy/default.ncl` and `tests/test_release_readiness_integration.rs`,
@@ -19,6 +37,11 @@ interfaces.
 
 ### Fixed
 
+- Component operation-pack source-closure admission now walks the actual
+  capability-relative tree and requires an exact manifest file path, byte
+  length, and BLAKE3 match; Vein remediation severity prefers
+  `mneme_severity`; and the vendored Mantle snapshot has no trailing-EOF
+  whitespace warning.
 - Complete `complete-tui-nickel-authoring-parity` and re-enable all 3 TUI PTY
   regression tests in `tests/test_tui_ux_completion.rs`:
   - Reordered `FocusPanel::Canvas` contextual help in

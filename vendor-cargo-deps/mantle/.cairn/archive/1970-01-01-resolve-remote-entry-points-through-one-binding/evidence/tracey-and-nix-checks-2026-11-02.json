@@ -1,0 +1,94 @@
+{
+  "schema": "mantle-t4-2-partial-v1",
+  "date": "2026-11-02",
+  "change": "resolve-remote-entry-points-through-one-binding",
+  "acceptance_claimed": false,
+  "checkboxes_changed": false,
+  "tree": {
+    "commit": "fe3440896",
+    "clean": true
+  },
+  "tracey": {
+    "command": "cairn tracey coverage --root .",
+    "exit": 0,
+    "output": "traceability coverage ok: 155/155 referenced (profile mantle-default)"
+  },
+  "nix": {
+    "command": "nix flake check --no-build -L",
+    "exit": 1,
+    "error": "error: path '/nix/store/p1s6asfx03907773g3q655d144pa1ri5-source.drv' is not valid",
+    "context": "evaluating derivation 'cargo-vendor-dir'; the referenced source derivation is absent from the local store and --no-build cannot realize it",
+    "full_build_attempted": false,
+    "reason_not_attempted": "the root filesystem had ~18 GiB free and the full check builds every exported package; running it risked exhausting the store",
+    "full_build_attempt": {
+      "command": "nix build -L --option builders '' --option build-hook '' .#wrpc-reference-bundle",
+      "exit": 1,
+      "result": "the wrpc bindgen, author, and mantle toolchain derivations built, but the reference-bundle derivation stopped at an authoritative wasm-component blocker; the emitted report path was not materialized",
+      "note": "the default host build hook also fails before building (a lock file name derived from the configured remote socket exceeds the filename limit), so the hook was disabled for this attempt",
+      "blocker_detail": {
+        "code": "octet-report-not-admitted",
+        "stage_key": "octet-validation",
+        "octet_status": "failed",
+        "profile": "portable-component-baseline",
+        "finding_counts": {
+          "disallowed-import": 1,
+          "disallowed-proposal": 1
+        },
+        "first_finding": "import `component@3::import-func-hello::Func(0)` is not allowed by profile `portable-component-baseline`",
+        "evidence": "/nix/store/i818gryb5pah8n4xdpcyva34xslz7fxp-mantle-wrpc-reference-bundle-aa01409ed38bf7a978570ff567c4475376925df6/server/artifacts/octet-evidence-rail-receipt.json",
+        "interpretation": "the wrpc reference bundle imports a function outside the portable-component-baseline profile; this is a wasm-component fixture/profile finding independent of the resolve change, so the Nix check cannot pass without a separate fixture or profile decision",
+        "profile_admission": {
+          "portable-component-baseline": {
+            "allowed_imports": [],
+            "allowed_proposals": [
+              "wasm1",
+              "component-model"
+            ]
+          },
+          "molten-component-baseline": {
+            "allowed_imports": [
+              "component::preserves-payload::Type(Eq(0))"
+            ],
+            "allowed_proposals": [
+              "wasm1",
+              "component-model",
+              "bulk-memory",
+              "call-indirect-overlong"
+            ]
+          },
+          "molten-component-effects-v1": {
+            "allowed_imports": [
+              "component::preserves-payload::Type(list<u8>)",
+              "component::effect-request::Func(list<u8>)->result<list<u8>,string>"
+            ],
+            "allowed_exports": [
+              "component::invoke::Func(list<u8>)->result<list<u8>,string>"
+            ],
+            "allowed_proposals": [
+              "wasm1",
+              "component-model",
+              "bulk-memory",
+              "call-indirect-overlong"
+            ]
+          },
+          "spacewasm-mvp": {
+            "allowed_imports": [],
+            "allowed_proposals": [
+              "wasm1"
+            ]
+          },
+          "observation": "no shipped profile admits 'component@3::import-func-hello::Func(0)'; the wrpc reference bundle is evaluated against portable-component-baseline, so the gap needs its own profile/fixture decision"
+        },
+        "profile_ownership": {
+          "mantle_reference": "flake.nix:679 octetProfileConfig = \"${octet}/standards/wasm-artifact/generated/profiles.json\"",
+          "installed_by": "flake.nix:736 copies the Octet profile file into the wasm-component toolchain",
+          "owner": "the sibling octet repository (generated profiles), with its own change lifecycle; no profile edit is made from this change"
+        }
+      }
+    }
+  },
+  "open_t4_2_items": [
+    "the wrpc reference-bundle Octet profile finding (disallowed-import/disallowed-proposal)"
+  ],
+  "non_claim": "Tracey coverage is green, but T4.2 is not complete: the Nix check did not pass, and T4.3 sync/archive remains open."
+}

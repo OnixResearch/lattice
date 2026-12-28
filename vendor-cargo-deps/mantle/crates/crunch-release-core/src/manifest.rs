@@ -148,12 +148,7 @@ const FUNCTION_ADDRESS_OVERCLAIM_FRAGMENTS: &[&str] = &[
     "proves verifier soundness",
 ];
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum BundledArtifactKind {
-    File,
-    Directory,
-}
+pub use crunch_source_core::PathEntryKind as BundledArtifactKind;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BundledArtifact {
@@ -180,22 +175,11 @@ fn validate_bundled_artifact(artifact: &BundledArtifact, field_name: &str) -> Re
     Ok(())
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ReleaseWorkflowIdentity {
-    pub command: String,
-    pub version: String,
-}
+pub use crunch_attestation_core::Workflow as ReleaseWorkflowIdentity;
+
+pub type ProviderFixedPointProofArtifact = RoleBoundedReleaseArtifact;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ProviderFixedPointProofArtifact {
-    pub kind: BundledArtifactKind,
-    pub relative_path: String,
-    pub size_bytes: u64,
-    pub digest_blake3: String,
-    pub evidence_role: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProviderFixedPointReleaseArtifactBinding {
     pub relative_path: String,
     pub digest_blake3: String,
@@ -377,27 +361,26 @@ impl SourceObservationBinding {
         commit: Option<String>,
     ) -> Result<Self, ReleaseEvidenceError> {
         use crunch_source_core::Blake3Digest;
-        use crunch_source_core::GitObjectFormat;
+        use crunch_source_core::GitRevision;
         use crunch_source_core::LocatorBoundaryPolicy;
         use crunch_source_core::LocatorClass;
         use crunch_source_core::ProjectionPath;
         use crunch_source_core::SnapshotProfile;
         use crunch_source_core::SourceKind;
         use crunch_source_core::SourceObservationRequest;
-        let (kind, locator, git_object_format) = match acquisition_kind {
-            SOURCE_ACQUISITION_KIND_EXTERNAL_ARCHIVE => (SourceKind::FixedUrl, LocatorClass::FixedUrl { url }, None),
+        let (kind, locator, git_object_format, git_revision) = match acquisition_kind {
+            SOURCE_ACQUISITION_KIND_EXTERNAL_ARCHIVE => {
+                (SourceKind::FixedUrl, LocatorClass::FixedUrl { url }, None, None)
+            }
             SOURCE_ACQUISITION_KIND_GIT => {
-                let revision = commit.as_deref().unwrap_or("");
-                let format = match revision.len() {
-                    40 => GitObjectFormat::Sha1,
-                    64 => GitObjectFormat::Sha256,
-                    _ => {
-                        return Err(validation_error(
-                            "source observation requires an immutable Git object ID".to_string(),
-                        ));
-                    }
-                };
-                (SourceKind::Git, LocatorClass::GitRemote { remote: url }, Some(format))
+                let revision = commit.ok_or_else(|| {
+                    validation_error("source observation requires an immutable Git object ID".to_string())
+                })?;
+                let parsed_revision = GitRevision::parse_owned(revision).map_err(|_| {
+                    validation_error("source observation requires an immutable Git object ID".to_string())
+                })?;
+                let format = parsed_revision.object_format();
+                (SourceKind::Git, LocatorClass::GitRemote { remote: url }, Some(format), Some(parsed_revision))
             }
             _ => return Err(validation_error("source observation acquisition kind is unsupported".to_string())),
         };
@@ -408,7 +391,7 @@ impl SourceObservationBinding {
             locator,
             mutable_ref_hint: None,
             git_object_format,
-            git_revision: commit,
+            git_revision,
             projection: ProjectionPath::parse("source")
                 .map_err(|_| validation_error("source observation projection is invalid".to_string()))?,
             snapshot_profile: SnapshotProfile {
@@ -913,7 +896,6 @@ fn validate_opaque_evidence_sidecar_bindings(manifest: &ReleaseEvidenceManifest)
     Ok(())
 }
 
-#[allow(tigerstyle::ambiguous_params)]
 pub fn stack_provenance_mode_for_release_profile(
     release_profile: String,
     requested_mode: String,
@@ -1020,7 +1002,6 @@ fn present_stack_provenance_verification(
     verification
 }
 
-#[allow(tigerstyle::ambiguous_params)]
 pub fn function_address_evidence_mode_for_release_profile(
     release_profile: String,
     requested_mode: String,
@@ -1187,16 +1168,9 @@ struct FunctionAddressVerificationLinks {
 }
 
 #[derive(Debug, Clone, Copy)]
-struct DiagnosticField<'a> {
-    value: &'a str,
-    field_name: &'a str,
-}
-
-#[derive(Debug, Clone, Copy)]
-struct LiteralDiagnosticField<'a> {
-    actual: &'a str,
-    expected: &'a str,
-    field_name: &'a str,
+pub(crate) struct DiagnosticField<'a> {
+    pub(crate) value: &'a str,
+    pub(crate) field_name: &'a str,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1207,13 +1181,6 @@ struct ExternalEvidenceLink<'a> {
     relative_path: &'a str,
     digest_blake3: &'a str,
     label: &'a str,
-}
-
-#[derive(Debug, Clone, Copy)]
-struct RequiredLiteralField<'a> {
-    actual: &'a str,
-    expected: &'a str,
-    field_name: &'a str,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1366,40 +1333,34 @@ fn validate_stack_provenance_literals(evidence: &StackProvenanceReleaseEvidence,
     debug_assert_ne!(STACK_PROVENANCE_EVIDENCE_ROLE, VALENCE_STACK_PROVENANCE_RECEIPT_ROLE);
     debug_assert_ne!(STACK_PROVENANCE_SIDECAR_SCHEMA, STACK_PROVENANCE_GRAPH_REPORT_SCHEMA);
     let fields = [
-        LiteralDiagnosticField {
+        crate::ExpectedLiteralField {
             actual: &evidence.sidecar_role,
             expected: STACK_PROVENANCE_EVIDENCE_ROLE,
             field_name: "stack_provenance.sidecar_role",
         },
-        LiteralDiagnosticField {
+        crate::ExpectedLiteralField {
             actual: &evidence.sidecar_schema,
             expected: STACK_PROVENANCE_SIDECAR_SCHEMA,
             field_name: "stack_provenance.sidecar_schema",
         },
-        LiteralDiagnosticField {
+        crate::ExpectedLiteralField {
             actual: &evidence.sidecar_claim_scope,
             expected: STACK_PROVENANCE_CLAIM_SCOPE,
             field_name: "stack_provenance.sidecar_claim_scope",
         },
-        LiteralDiagnosticField {
+        crate::ExpectedLiteralField {
             actual: &evidence.valence_receipt_role,
             expected: VALENCE_STACK_PROVENANCE_RECEIPT_ROLE,
             field_name: "stack_provenance.valence_receipt_role",
         },
-        LiteralDiagnosticField {
+        crate::ExpectedLiteralField {
             actual: &evidence.valence_receipt_schema,
             expected: STACK_PROVENANCE_GRAPH_REPORT_SCHEMA,
             field_name: "stack_provenance.valence_receipt_schema",
         },
     ];
     for field in fields {
-        push_literal_diagnostic(field, diagnostics);
-    }
-}
-
-fn push_literal_diagnostic(field: LiteralDiagnosticField<'_>, diagnostics: &mut Vec<String>) {
-    if field.actual != field.expected {
-        diagnostics.push(format!("{} must be {}, got {}", field.field_name, field.expected, field.actual));
+        crate::push_literal_diagnostic(field, diagnostics);
     }
 }
 
@@ -1423,7 +1384,7 @@ fn validate_stack_provenance_paths_and_hashes(
     ];
     debug_assert!(!paths.is_empty());
     for field in paths {
-        push_relative_path_diagnostic(field, diagnostics);
+        push_validation_diagnostic(validate_relative_member_path(field.value, field.field_name), diagnostics);
     }
     let digests = [
         DiagnosticField {
@@ -1441,18 +1402,12 @@ fn validate_stack_provenance_paths_and_hashes(
     ];
     debug_assert!(!digests.is_empty());
     for field in digests {
-        push_blake3_diagnostic(field, diagnostics);
+        push_validation_diagnostic(validate_blake3_hex(field.value, field.field_name), diagnostics);
     }
 }
 
-fn push_relative_path_diagnostic(field: DiagnosticField<'_>, diagnostics: &mut Vec<String>) {
-    if let Err(error) = validate_relative_member_path(field.value, field.field_name) {
-        diagnostics.push(error.to_string());
-    }
-}
-
-fn push_blake3_diagnostic(field: DiagnosticField<'_>, diagnostics: &mut Vec<String>) {
-    if let Err(error) = validate_blake3_hex(field.value, field.field_name) {
+fn push_validation_diagnostic(result: Result<(), ReleaseEvidenceError>, diagnostics: &mut Vec<String>) {
+    if let Err(error) = result {
         diagnostics.push(error.to_string());
     }
 }
@@ -1574,34 +1529,34 @@ fn validate_function_address_literals(evidence: &FunctionAddressReleaseEvidence,
     debug_assert_ne!(FUNCTION_ADDRESS_EVIDENCE_ROLE, VALENCE_FUNCTION_ADDRESS_RECEIPT_ROLE);
     debug_assert_ne!(FUNCTION_ADDRESS_EVIDENCE_SCHEMA, VALENCE_FUNCTION_ADDRESS_RECEIPT_SCHEMA);
     let fields = [
-        LiteralDiagnosticField {
+        crate::ExpectedLiteralField {
             actual: &evidence.sidecar_role,
             expected: FUNCTION_ADDRESS_EVIDENCE_ROLE,
             field_name: "function_address_evidence.sidecar_role",
         },
-        LiteralDiagnosticField {
+        crate::ExpectedLiteralField {
             actual: &evidence.sidecar_schema,
             expected: FUNCTION_ADDRESS_EVIDENCE_SCHEMA,
             field_name: "function_address_evidence.sidecar_schema",
         },
-        LiteralDiagnosticField {
+        crate::ExpectedLiteralField {
             actual: &evidence.sidecar_claim_scope,
             expected: FUNCTION_ADDRESS_CLAIM_SCOPE,
             field_name: "function_address_evidence.sidecar_claim_scope",
         },
-        LiteralDiagnosticField {
+        crate::ExpectedLiteralField {
             actual: &evidence.valence_receipt_role,
             expected: VALENCE_FUNCTION_ADDRESS_RECEIPT_ROLE,
             field_name: "function_address_evidence.valence_receipt_role",
         },
-        LiteralDiagnosticField {
+        crate::ExpectedLiteralField {
             actual: &evidence.valence_receipt_schema,
             expected: VALENCE_FUNCTION_ADDRESS_RECEIPT_SCHEMA,
             field_name: "function_address_evidence.valence_receipt_schema",
         },
     ];
     for field in fields {
-        push_literal_diagnostic(field, diagnostics);
+        crate::push_literal_diagnostic(field, diagnostics);
     }
 }
 
@@ -1625,7 +1580,7 @@ fn validate_function_address_paths_and_hashes(
     ];
     debug_assert!(!paths.is_empty());
     for field in paths {
-        push_relative_path_diagnostic(field, diagnostics);
+        push_validation_diagnostic(validate_relative_member_path(field.value, field.field_name), diagnostics);
     }
     let digests = [
         DiagnosticField {
@@ -1647,7 +1602,7 @@ fn validate_function_address_paths_and_hashes(
     ];
     debug_assert!(!digests.is_empty());
     for field in digests {
-        push_blake3_diagnostic(field, diagnostics);
+        push_validation_diagnostic(validate_blake3_hex(field.value, field.field_name), diagnostics);
     }
 }
 
@@ -1722,34 +1677,31 @@ fn validate_optional_kamacite_function_address_external_link(
     ) {
         (None, None, None, None) => {}
         (Some(role), Some(schema), Some(relative_path), Some(digest_blake3)) => {
-            push_literal_diagnostic(
-                LiteralDiagnosticField {
+            crate::push_literal_diagnostic(
+                crate::ExpectedLiteralField {
                     actual: role,
                     expected: KAMACITE_FUNCTION_ADDRESS_RECEIPT_ROLE,
                     field_name: "function_address_evidence.kamacite_receipt_role",
                 },
                 diagnostics,
             );
-            push_literal_diagnostic(
-                LiteralDiagnosticField {
+            crate::push_literal_diagnostic(
+                crate::ExpectedLiteralField {
                     actual: schema,
                     expected: KAMACITE_FUNCTION_ADDRESS_RECEIPT_SCHEMA,
                     field_name: "function_address_evidence.kamacite_receipt_schema",
                 },
                 diagnostics,
             );
-            push_relative_path_diagnostic(
-                DiagnosticField {
-                    value: relative_path,
-                    field_name: "function_address_evidence.kamacite_receipt_relative_path",
-                },
+            push_validation_diagnostic(
+                validate_relative_member_path(
+                    relative_path,
+                    "function_address_evidence.kamacite_receipt_relative_path",
+                ),
                 diagnostics,
             );
-            push_blake3_diagnostic(
-                DiagnosticField {
-                    value: digest_blake3,
-                    field_name: "function_address_evidence.kamacite_receipt_digest_blake3",
-                },
+            push_validation_diagnostic(
+                validate_blake3_hex(digest_blake3, "function_address_evidence.kamacite_receipt_digest_blake3"),
                 diagnostics,
             );
             validate_function_address_external_link(
@@ -1869,7 +1821,7 @@ fn validate_kani_toolchain_entry(
     evidence: &KaniToolchainEvidence,
     field_name: &str,
 ) -> Result<(), ReleaseEvidenceError> {
-    validate_required_literal_string(RequiredLiteralField {
+    validate_required_literal_string(crate::ExpectedLiteralField {
         actual: &evidence.schema,
         expected: KANI_TOOLCHAIN_EVIDENCE_SCHEMA,
         field_name: &format!("{field_name}.schema"),
@@ -1907,12 +1859,12 @@ fn validate_kani_toolchain_entry(
             "release evidence {field_name}.closure_identity_blake3 is stale or does not match expected_closure_identity_blake3"
         )));
     }
-    validate_required_literal_string(RequiredLiteralField {
+    validate_required_literal_string(crate::ExpectedLiteralField {
         actual: &evidence.valence_semantic_role,
         expected: KANI_VALENCE_SEMANTIC_ROLE,
         field_name: &format!("{field_name}.valence_semantic_role"),
     })?;
-    validate_required_literal_string(RequiredLiteralField {
+    validate_required_literal_string(crate::ExpectedLiteralField {
         actual: &evidence.claim_scope,
         expected: KANI_EVIDENCE_CLAIM_SCOPE,
         field_name: &format!("{field_name}.claim_scope"),
@@ -2006,7 +1958,7 @@ fn validate_non_empty_string(field: DiagnosticField<'_>) -> Result<(), ReleaseEv
     Ok(())
 }
 
-fn validate_required_literal_string(field: RequiredLiteralField<'_>) -> Result<(), ReleaseEvidenceError> {
+fn validate_required_literal_string(field: crate::ExpectedLiteralField<'_>) -> Result<(), ReleaseEvidenceError> {
     validate_non_empty_string(DiagnosticField {
         value: field.actual,
         field_name: field.field_name,
@@ -2864,6 +2816,100 @@ pub(crate) fn validation_error(message: String) -> ReleaseEvidenceError {
 
 pub(crate) fn u32_count(count: usize, overflow_message: &str) -> Result<u32, ReleaseEvidenceError> {
     u32::try_from(count).map_err(|_| validation_error(overflow_message.to_string()))
+}
+
+pub(crate) fn validate_optional_blake3_hex(
+    digest_hex: Option<&str>,
+    field_name: &str,
+) -> Result<(), ReleaseEvidenceError> {
+    if let Some(digest_hex) = digest_hex {
+        validate_blake3_hex(digest_hex, field_name)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn serialize_canonical<T: Serialize>(value: &T, label: &str) -> Result<Vec<u8>, ReleaseEvidenceError> {
+    serde_json::to_vec(value).map_err(|err| ReleaseEvidenceError::Parse(format!("serializing {label}: {err}")))
+}
+
+pub(crate) fn validate_unique_non_empty_strings(values: &[String], label: &str) -> Result<(), ReleaseEvidenceError> {
+    let mut seen = BTreeSet::new();
+    for value in values {
+        if value.trim().is_empty() {
+            return Err(validation_error(format!("{label} entries must not be empty")));
+        }
+        if !seen.insert(value) {
+            return Err(validation_error(format!("{label} contains duplicate {value}")));
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_non_empty_u32_count(
+    count: usize,
+    max: u32,
+    overflow_msg: &str,
+    empty_err: impl FnOnce() -> String,
+    limit_err: impl FnOnce(u32) -> String,
+) -> Result<(), ReleaseEvidenceError> {
+    let count_u32 = u32_count(count, overflow_msg)?;
+    if count_u32 == 0 {
+        return Err(validation_error(empty_err()));
+    }
+    if count_u32 > max {
+        return Err(validation_error(limit_err(count_u32)));
+    }
+    Ok(())
+}
+
+pub(crate) fn require_expected_field(
+    field: crate::ExpectedLiteralField<'_>,
+    linkage_prefix: Option<&str>,
+) -> Result<(), ReleaseEvidenceError> {
+    if field.actual != field.expected {
+        let message = match linkage_prefix {
+            Some(prefix) => format!(
+                "{prefix} {} linkage mismatch: expected {}, got {}",
+                field.field_name, field.expected, field.actual
+            ),
+            None => format!("{} must be {}, got {}", field.field_name, field.expected, field.actual),
+        };
+        return Err(validation_error(message));
+    }
+    Ok(())
+}
+
+pub(crate) fn canonicalize_bounded_string_vec(
+    values: &mut Vec<String>,
+    max_entries: u32,
+    field_name: &str,
+    max_bytes: u32,
+) -> Result<(), ReleaseEvidenceError> {
+    values.sort();
+    values.dedup();
+    validate_bounded_string_slice(values, max_entries, field_name, max_bytes)
+}
+
+pub(crate) fn validate_bounded_string_slice(
+    values: &[String],
+    max_entries: u32,
+    field_name: &str,
+    max_bytes: u32,
+) -> Result<(), ReleaseEvidenceError> {
+    let count_u32 = u32_count(values.len(), &format!("{field_name} count overflowed u32"))?;
+    if count_u32 > max_entries {
+        return Err(validation_error(format!("{field_name} has {count_u32} entries, limit is {max_entries}")));
+    }
+    for value in values {
+        if value.is_empty() {
+            return Err(validation_error(format!("{field_name} must not be empty")));
+        }
+        let byte_count = u32_count(value.len(), &format!("{field_name} length overflowed u32"))?;
+        if byte_count > max_bytes {
+            return Err(validation_error(format!("{field_name} exceeds {max_bytes} bytes")));
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -3772,7 +3818,9 @@ mod tests {
                 },
                 mutable_ref_hint: None,
                 git_object_format: Some(crunch_source_core::GitObjectFormat::Sha1),
-                git_revision: Some("a".repeat(40)),
+                git_revision: Some(
+                    crunch_source_core::GitRevision::parse_owned("a".repeat(40)).expect("valid sha1 revision"),
+                ),
                 projection: crunch_source_core::ProjectionPath::parse("other").unwrap(),
                 snapshot_profile: crunch_source_core::SnapshotProfile {
                     name: RELEASE_SOURCE_ARCHIVE_PROFILE.to_string(),

@@ -1,6 +1,6 @@
 name: mantle
 repository: ssh://git@github.com/OnixResearch/mantle.git
-revision: dcf4b51b3210f25f08e96d4e7bc1653d2fbcd240
+revision: 78ec18f8fb7e7e632d20d23a52c06046fa147f07
 paths:
 - .autoresearch
 - .cairn

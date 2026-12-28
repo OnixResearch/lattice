@@ -18,7 +18,7 @@ pub(super) fn accepted_task(
     let execution = execution_request(request, snapshot, task, fence)?;
     molten_batch_core::validate_request(&execution).map_err(|e| anyhow::anyhow!("{e}"))?;
     anyhow::ensure!(
-        *request_ref == molten_orchestrator_codec::identity("execution-request.v1", &execution)?,
+        *request_ref == molten_orchestrator_codec::identity("execution-request.v2", &execution)?,
         "crossed execution request"
     );
     validate_result(*request_ref, *output, *result)
@@ -55,12 +55,13 @@ fn execution_request(
     Ok(molten_batch_core::ExecutionRequest {
         fence: fence.clone(),
         policy_ref: request.route.policy_ref,
-        component: task.component,
+        workload: task.workload,
         inputs: execution_inputs(snapshot, task)?,
         resources: task.resources,
         fuel: task.fuel,
         timeout_ms: task.timeout_ms,
         max_output_bytes: task.max_output_bytes,
+        max_attempts: task.max_attempts,
     })
 }
 
@@ -91,9 +92,10 @@ fn validate_result(
         request_ref,
         outcome: molten_batch_core::ExecutionOutcome::Succeeded { output },
         stopped: true,
+        report: None,
     };
     anyhow::ensure!(
-        result == molten_orchestrator_codec::identity("execution-result.v1", &accepted)?,
+        result == molten_orchestrator_codec::identity("execution-result.v2", &accepted)?,
         "wrong accepted result identity"
     );
     Ok(())
@@ -109,7 +111,7 @@ pub(super) fn snapshot_binding(
             && snapshot.cluster == request.route.cluster
             && snapshot.generation == request.route.generation
             && snapshot.run == request.run_id()?
-            && snapshot.spec_ref == molten_orchestrator_codec::identity("job-spec.v1", &prepared.job)?,
+            && snapshot.spec_ref == molten_orchestrator_codec::identity("job-spec.v2", &prepared.job)?,
         "crossed producer observation"
     );
     anyhow::ensure!(

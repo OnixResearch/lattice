@@ -11,8 +11,6 @@ use std::io::Read as _;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::SystemTime;
-use std::time::UNIX_EPOCH;
 
 use crunch_remote_core::endpoint::EndpointBinding;
 use crunch_remote_core::endpoint::EndpointKind;
@@ -29,6 +27,10 @@ use crate::errors::RunError;
 pub const REMOTE_ENDPOINT_BINDING_CONFIG_SCHEMA: &str = "mantle-remote-endpoint-binding-config-v1";
 pub const MAX_REMOTE_ENDPOINT_BINDING_CONFIG_BYTES: u64 = 65_536;
 
+fn default_empty_vec<T>() -> Vec<T> {
+    Vec::new()
+}
+
 /// Local configuration is authoritative only for name admission. Existing
 /// ticket, replay, signature, content and output checks remain mandatory.
 #[derive(Debug, Clone, Deserialize)]
@@ -36,7 +38,11 @@ pub const MAX_REMOTE_ENDPOINT_BINDING_CONFIG_BYTES: u64 = 65_536;
 pub struct RemoteEndpointBindingConfig {
     schema: String,
     pub endpoint_state_directory: PathBuf,
+    /// Single-endpoint build binding used by the existing `--builder` interface.
     pub build: Option<BuildEndpointBindingConfig>,
+    /// Additional independently bound build endpoints for explicit pool selection.
+    #[serde(default = "default_empty_vec")]
+    pub build_bindings: Vec<BuildEndpointBindingConfig>,
     #[serde(deserialize_with = "deserialize_source_bindings")]
     pub source_bindings: Vec<SourceEndpointBindingConfig>,
 }
@@ -69,7 +75,7 @@ impl RemoteEndpointBindingConfig {
             bytes_max: MAX_REMOTE_ENDPOINT_BINDING_CONFIG_BYTES,
             schema: &config.schema,
             expected_schema: REMOTE_ENDPOINT_BINDING_CONFIG_SCHEMA,
-            bindings: config.source_bindings.len() + usize::from(config.build.is_some()),
+            bindings: config.source_bindings.len() + usize::from(config.build.is_some()) + config.build_bindings.len(),
             bindings_max: MAX_ENDPOINT_BINDINGS,
         })?;
         Ok(config)
@@ -82,15 +88,44 @@ impl RemoteEndpointBindingConfig {
             schema: REMOTE_ENDPOINT_BINDING_CONFIG_SCHEMA.into(),
             endpoint_state_directory,
             build: Some(build),
+            build_bindings: Vec::new(),
             source_bindings: Vec::new(),
         };
         config.validate()?;
         Ok(config)
     }
 
+    #[cfg(test)]
     pub fn build_binding(&self) -> Result<&EndpointBinding, RunError> {
         self.validate()?;
         Ok(&self.build_config()?.endpoint_binding)
+    }
+
+    /// Test-only constructor for a pooled binding configuration.
+    #[cfg(test)]
+    pub(crate) fn from_build_endpoints(
+        endpoint_state_directory: PathBuf,
+        builds: Vec<BuildEndpointBindingConfig>,
+    ) -> Result<Self, RunError> {
+        let config = Self {
+            schema: REMOTE_ENDPOINT_BINDING_CONFIG_SCHEMA.into(),
+            endpoint_state_directory,
+            build: None,
+            build_bindings: builds,
+            source_bindings: Vec::new(),
+        };
+        config.validate()?;
+        Ok(config)
+    }
+
+    /// Every configured build endpoint, single or pooled, by exact name.
+    pub fn build_endpoints(&self) -> impl Iterator<Item = &BuildEndpointBindingConfig> {
+        self.build.iter().chain(self.build_bindings.iter())
+    }
+
+    /// The exact configured build binding for one endpoint name.
+    pub fn build_endpoint(&self, endpoint_name: &str) -> Option<&BuildEndpointBindingConfig> {
+        self.build_endpoints().find(|build| build.endpoint_binding.spec.name == endpoint_name)
     }
 
     /// Short pre-prepare check only. The receiver must independently load its
@@ -118,7 +153,9 @@ impl RemoteEndpointBindingConfig {
         store_prefix: &str,
     ) -> Result<EndpointAdmissionGuard, RunError> {
         self.validate()?;
-        let build = self.build_config()?;
+        // Pool dispatch binds one endpoint per job; the receiver admits the
+        // presented descriptor against that endpoint's configured binding.
+        let build = self.build_endpoint(&presented.spec.name).ok_or_else(|| config_error("descriptor-mismatch"))?;
         if presented != &build.endpoint_binding {
             return Err(config_error("descriptor-mismatch"));
         }
@@ -140,13 +177,18 @@ impl RemoteEndpointBindingConfig {
         if self.endpoint_state_directory.as_os_str().is_empty() {
             return Err(config_error("state-directory-missing"));
         }
-        if self.source_bindings.len() > MAX_ENDPOINT_BINDINGS - usize::from(self.build.is_some()) {
+        let build_count = usize::from(self.build.is_some()) + self.build_bindings.len();
+        if self.source_bindings.len() > MAX_ENDPOINT_BINDINGS - build_count {
             return Err(config_error("binding-limit-exceeded"));
         }
-        if let Some(build) = &self.build {
+        let mut build_names = BTreeSet::new();
+        for build in self.build.iter().chain(self.build_bindings.iter()) {
             validate_descriptor(&build.endpoint_binding, &build.scope, &build.trust_requirement)?;
             if build.endpoint_binding.spec.kind != EndpointKind::BuilderTicket {
                 return Err(config_error("kind-mismatch"));
+            }
+            if !build_names.insert(build.endpoint_binding.spec.name.clone()) {
+                return Err(config_error("build-endpoint-duplicate"));
             }
         }
         let mut sources = BTreeSet::new();
@@ -203,7 +245,7 @@ impl crunch_store::StoreSourceAdmission for RemoteEndpointBindingConfig {
         store_prefix: &str,
     ) -> Result<Arc<dyn crunch_store::StoreSourceLease>, crunch_store::Error> {
         let denial = || crunch_store::Error::Store("source endpoint admission denied".into());
-        let now_unix_s = SystemTime::now().duration_since(UNIX_EPOCH).map_err(|_| denial())?.as_secs();
+        let now_unix_s = crate::host_environment::unix_time_now().map_err(|_| denial())?.as_secs();
         let guard = self.admit_source_at(source, store_prefix, now_unix_s).map_err(|_| denial())?;
         Ok(Arc::new(guard))
     }
@@ -233,10 +275,8 @@ fn validate_descriptor(binding: &EndpointBinding, scope: &str, trust_requirement
 }
 
 fn validate_source(row: &SourceEndpointBindingConfig) -> Result<(), RunError> {
-    let canonical = match row.endpoint_binding.spec.kind {
-        EndpointKind::Substituter => {
-            url::Url::parse(&row.source).map(|url| url.as_str() == row.source).unwrap_or(false)
-        }
+    let is_canonical = match row.endpoint_binding.spec.kind {
+        EndpointKind::Substituter => is_admissible_substituter_source_url(&row.source),
         EndpointKind::BaseLayer => {
             let path = Path::new(&row.source);
             path.is_absolute()
@@ -245,10 +285,34 @@ fn validate_source(row: &SourceEndpointBindingConfig) -> Result<(), RunError> {
         }
         EndpointKind::BuilderTicket | EndpointKind::Transfer => return Err(config_error("kind-mismatch")),
     };
-    if !canonical {
+    if !is_canonical {
         return Err(config_error("source-invalid"));
     }
     Ok(())
+}
+
+/// Fail-closed substituter URL admission: exact canonical `url::Url` form, no
+/// embedded credentials, HTTPS for any non-unspecified routable host (e.g.
+/// `https://cache.nixos.org/`), and plain HTTP strictly limited to explicit
+/// loopback, Tailscale CGNAT (`100.64.0.0/10`), or RFC 1918 private LAN IPv4
+/// (e.g. `http://192.168.1.239:5000/`) or IPv6 loopback (`http://[::1]:5000/`).
+fn is_admissible_substituter_source_url(raw: &str) -> bool {
+    let Ok(url) = url::Url::parse(raw) else {
+        return false;
+    };
+    if url.as_str() != raw || !url.username().is_empty() || url.password().is_some() {
+        return false;
+    }
+    match (url.scheme(), url.host()) {
+        ("https", Some(url::Host::Domain(domain))) => !domain.is_empty(),
+        ("https", Some(url::Host::Ipv4(ip))) => {
+            !ip.is_unspecified() && !ip.is_broadcast() && !ip.is_multicast() && !ip.is_link_local()
+        }
+        ("https", Some(url::Host::Ipv6(ip))) => !ip.is_unspecified() && !ip.is_multicast(),
+        ("http", Some(url::Host::Ipv4(ip))) => crunch_rust_cache::fleet_peers::is_allowed_private_iroh_ipv4(ip),
+        ("http", Some(url::Host::Ipv6(ip))) => ip.is_loopback(),
+        _ => false,
+    }
 }
 
 fn deserialize_source_bindings<'de, D>(deserializer: D) -> Result<Vec<SourceEndpointBindingConfig>, D::Error>
@@ -300,7 +364,8 @@ fn private_read(path: &Path) -> Result<Vec<u8>, RunError> {
     if metadata.len() > MAX_REMOTE_ENDPOINT_BINDING_CONFIG_BYTES {
         return Err(config_error("size-limit-exceeded"));
     }
-    let mut bytes = Vec::with_capacity(metadata.len() as usize);
+    let capacity = usize::try_from(metadata.len()).map_err(|_| config_error("size-limit-exceeded"))?;
+    let mut bytes = Vec::with_capacity(capacity);
     file.take(MAX_REMOTE_ENDPOINT_BINDING_CONFIG_BYTES + 1)
         .read_to_end(&mut bytes)
         .map_err(|_| config_error("read-failed"))?;
@@ -706,5 +771,102 @@ mod tests {
                 .binding(),
             &recreated
         );
+    }
+
+    #[test]
+    fn substituter_binding_admits_https_and_explicit_private_lan_http_and_rejects_public_or_wildcard_http() {
+        let temporary = tempfile::tempdir().unwrap();
+        let store = EndpointBindingStore::open(temporary.path()).unwrap();
+        let path = temporary.path().join("config.json");
+
+        let mut nixos_spec = spec("cache-nixos-org");
+        nixos_spec.kind = EndpointKind::Substituter;
+        nixos_spec.store_prefix = "/nix/store".into();
+        let nixos_binding = store.create(nixos_spec, None, 1).unwrap();
+
+        let mut lan_spec = spec("harmonia-lan");
+        lan_spec.kind = EndpointKind::Substituter;
+        lan_spec.store_prefix = "/nix/store".into();
+        let lan_binding = store.create(lan_spec, None, 1).unwrap();
+
+        let combined = json!({
+            "schema": REMOTE_ENDPOINT_BINDING_CONFIG_SCHEMA,
+            "endpoint_state_directory": temporary.path(),
+            "source_bindings": [
+                {
+                    "source": "https://cache.nixos.org/",
+                    "endpoint_binding": nixos_binding,
+                    "scope": "farm-a",
+                    "trust_requirement": "existing-ticket-policy",
+                },
+                {
+                    "source": "http://192.168.1.239:5000/",
+                    "endpoint_binding": lan_binding,
+                    "scope": "farm-a",
+                    "trust_requirement": "existing-ticket-policy",
+                },
+            ],
+        });
+        let config = load_document(&path, &combined).unwrap();
+        assert_eq!(
+            config
+                .admit_source_at(crunch_store::StoreSource::Substituter("https://cache.nixos.org/"), "/nix/store", 2)
+                .unwrap()
+                .binding(),
+            &nixos_binding
+        );
+        assert_eq!(
+            config
+                .admit_source_at(crunch_store::StoreSource::Substituter("http://192.168.1.239:5000/"), "/nix/store", 2)
+                .unwrap()
+                .binding(),
+            &lan_binding
+        );
+        // Undeclared sources fail closed even when another source is bound.
+        for undeclared in [
+            "https://other.nixos.org/",
+            "http://192.168.1.240:5000/",
+            "http://127.0.0.1:5000/",
+        ] {
+            assert!(
+                config.admit_source_at(crunch_store::StoreSource::Substituter(undeclared), "/nix/store", 2).is_err(),
+                "unexpectedly admitted undeclared {undeclared}"
+            );
+        }
+
+        // Additional explicit private/local HTTP ranges are valid when declared.
+        for allowed in [
+            "http://10.0.0.5:5000/",
+            "http://172.16.0.5:5000/",
+            "http://100.64.0.10:5000/",
+            "http://127.0.0.1:5000/",
+            "http://[::1]:5000/",
+            "https://192.168.1.239:5443/",
+        ] {
+            let doc = source_document(temporary.path(), &lan_binding, allowed);
+            assert!(load_document(&path, &doc).is_ok(), "rejected allowed source {allowed}");
+        }
+
+        // Wildcard, public plain HTTP, link-local, multicast, broadcast, non-HTTP(S), and
+        // credential URLs fail closed.
+        for rejected in [
+            "http://0.0.0.0:5000/",
+            "https://0.0.0.0/",
+            "http://[::]:5000/",
+            "https://[::]/",
+            "http://cache.nixos.org/",
+            "http://example.com/",
+            "http://8.8.8.8:5000/",
+            "http://169.254.1.1:5000/",
+            "https://169.254.1.1/",
+            "http://224.0.0.1:5000/",
+            "http://255.255.255.255:5000/",
+            "ftp://cache.nixos.org/",
+            "file:///tmp/cache",
+            "https://user:pass@cache.nixos.org/",
+        ] {
+            let doc = source_document(temporary.path(), &lan_binding, rejected);
+            assert!(load_document(&path, &doc).is_err(), "accepted forbidden source {rejected}");
+        }
     }
 }

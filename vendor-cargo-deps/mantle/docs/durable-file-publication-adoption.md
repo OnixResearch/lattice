@@ -77,6 +77,17 @@ It does not establish upstream source correctness, a fresh public HTTPS fetch,
 a successful full flake gate, self-hosting, release eligibility, or deployment
 readiness.
 
+The 2026-10-28 hosted-effects checker repin refreshed only the current Nix
+file bindings and their independent validator constants. `flake.nix` measured
+`e747d7908bc64316a75f6121b788415f0eab60f61ee234849136e1679da8f00b`;
+`flake.lock` measured
+`1095e18485b3746e4aff36fc52deab1a01cffac9dd07f04bd14ea3165ff68521`.
+Pinned Nickel regenerated the live JSON; its adjacent checksum is
+`6774ae413951a69de543f491ecfe69c490176c50c7575c27c3d3338b0f7917c5`.
+Historical adoption observations and governed publication identities remain
+unchanged; this is source-binding maintenance, not a new upstream fetch or
+durability proof.
+
 The 2026-10-08 Tiger Style and Nix source-closure repairs, plus existing
 workspace dependency changes, require refreshing three current bindings.
 Direct BLAKE3 over the Leviathan worktree gives `Cargo.toml`
@@ -198,3 +209,30 @@ also recorded in the sidecar. This repairs source admission and receipt
 freshness only. Historical gate failures remain failures; this remeasurement
 does not by itself establish a successful replacement full gate, fresh
 upstream fetch, bootstrap result or release eligibility.
+
+The 2026-10-27 Wasm source-closure verifier repair pins the published
+nonblocking Bounded Tree implementation and regenerates its dependency cohort.
+Direct BLAKE3 measurements refresh all four current workspace bindings:
+`Cargo.toml` is `c42a29ea2b14729204ad9ca852d62bfd15b130eb9ab3865c433f2a8e9f052f71`,
+`Cargo.lock` is `d0d6b77c634c6e2c5aa4d5368bd7783907905c506625048cfcca552a9cf79632`,
+`flake.nix` is `82756f706a8f7b79ca98023b04129f983df81e0ecf0edb914261f52eef4b7c95`,
+and `flake.lock` is `685db7856ff7920b2bd67b5c4868196feef703c903280176dc61a3596810b808`.
+The typed receipt and independent validator bind these measurements. Pinned
+Nickel regeneration produces JSON BLAKE3
+`85e36562bf737408e12918ec2e3e28fcb3000af3eb6d70bd85f6c96b2bb0ec40`,
+also recorded in the sidecar. This is source-binding maintenance, not a new
+durable-publication behavior, upstream validation or release-readiness claim;
+the original observed date, outcomes, source revision and non-claims remain
+unchanged.
+
+The 2026-10-28 Octet component-profile cohort update changes only the current
+Nix input bindings: `flake.nix` BLAKE3 is
+`a2edba2e7202bac75c170e8b5b63650338d6e4af18a796ce4d41cbda44c705d0`
+and `flake.lock` is
+`1c6ee995657d8d68d080a3d66e49ce8abba7db994d486bea06125b9f14eedfbe`.
+Cargo bindings remain unchanged. Pinned Nickel 1.17.0 regenerates the receipt
+with BLAKE3 `b2037139b4450ddbff7131b836c845074b5a729fa5a86bd1a527b125eb41a4bf`,
+also recorded in its sidecar. This is current source-binding maintenance, not
+new durable-publication behavior or a replay of historical adoption evidence.
+The reviewed publication revision, original date and claim boundaries remain
+unchanged.
