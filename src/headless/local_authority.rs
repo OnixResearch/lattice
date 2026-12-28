@@ -94,6 +94,10 @@ impl dispatch::ConfiguredRootRegistry for LazyLocalRoots {
     fn root_path(&self, root_id: &str) -> Option<&std::path::Path> {
         self.roots.get(root_id).map(PathBuf::as_path)
     }
+
+    fn root_bindings(&self) -> BTreeMap<String, PathBuf> {
+        self.roots.clone()
+    }
 }
 
 impl execution::RunContextProvider for LocalExactWorkflowAuthorityProvider {

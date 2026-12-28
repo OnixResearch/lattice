@@ -839,7 +839,7 @@ async fn run_main() -> Result<ExitCode, lattice::error::Error> {
         return Ok(lattice::shift_left_cli::run_lint(lint_args));
     }
     if let Some(CliCommand::PreCommit(pre_commit_args)) = &args.command {
-        return Ok(lattice::pre_commit::run_pre_commit(pre_commit_args));
+        return Ok(lattice::pre_commit::run_pre_commit(pre_commit_args).await);
     }
     if let Some(CliCommand::Plan(plan_args)) = &args.command {
         return Ok(lattice::shift_left_cli::run_plan(plan_args));

@@ -146,6 +146,40 @@ impl crate::store::Store {
             None => Ok(None),
         }
     }
+
+    /// Load cached node outputs keyed by [`crate::engine::ContentHash`] (bounded to avoid
+    /// unbounded memory growth on very old stores).
+    pub fn load_all_cache(
+        &self,
+        max_entries: usize,
+    ) -> Result<
+        std::collections::HashMap<
+            crate::engine::ContentHash,
+            std::collections::HashMap<crate::engine::workflow::PortId, crate::engine::Value>,
+        >,
+        crate::store::StoreError,
+    > {
+        let txn = self.db.begin_read().map_err(|e| crate::store::StoreError::Db(e.to_string()))?;
+        let table = txn.open_table(crate::store::CACHE).map_err(|e| crate::store::StoreError::Table(e.to_string()))?;
+        let mut out = std::collections::HashMap::new();
+        for entry in table.iter().map_err(|e| crate::store::StoreError::Db(e.to_string()))? {
+            if out.len() >= max_entries {
+                break;
+            }
+            let (key_guard, val_guard) = entry.map_err(|e| crate::store::StoreError::Db(e.to_string()))?;
+            let key_bytes: &[u8] = key_guard.value();
+            let Ok(arr): Result<[u8; 32], _> = key_bytes.try_into() else {
+                continue;
+            };
+            if let Ok(map) = serde_json::from_slice::<
+                std::collections::HashMap<crate::engine::workflow::PortId, crate::engine::Value>,
+            >(val_guard.value())
+            {
+                out.insert(crate::engine::ContentHash(arr), map);
+            }
+        }
+        Ok(out)
+    }
     // r[impl lattice.workflow_templates.activation]
     pub fn save_workflow_template_activation(
         &self,

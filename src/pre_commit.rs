@@ -7,7 +7,9 @@
 //! Also provides `lattice pre-commit --install` to install an idempotent, portable, zero-`/home/`
 //! hook block honoring `core.hooksPath` (or `.git/hooks/pre-commit`).
 
+use std::collections::BTreeMap;
 use std::collections::BTreeSet;
+use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
 use std::path::PathBuf;
@@ -18,11 +20,18 @@ use std::time::Instant;
 use clap::Args;
 use serde::Serialize;
 
+use crate::engine::effect::execution::RunContextProvider as _;
+use crate::engine::executor::Executor;
+use crate::engine::executor::NodeStatus;
+use crate::engine::workflow::NodeConfig;
+use crate::engine::workflow::Workflow;
+use crate::headless::local_authority::LocalExactWorkflowAuthorityProvider;
 use crate::orchestration::workflow_revision;
 use crate::shift_left::LintOptions;
 use crate::shift_left::lint_workflow_with_options;
 use crate::shift_left::load_workflow_from_nickel_file;
 use crate::shift_left::load_workflow_from_nickel_source;
+use crate::store::Store;
 use crate::workflow_validation::DiagnosticSeverity;
 use crate::workflow_validation::validate_workflow;
 
@@ -31,6 +40,11 @@ pub const PRE_COMMIT_SCHEMA: &str = "lattice.pre-commit.v1";
 
 const HOOK_BEGIN_MARKER: &str = "# BEGIN LATTICE-PRE-COMMIT-HOOK";
 const HOOK_END_MARKER: &str = "# END LATTICE-PRE-COMMIT-HOOK";
+const DEFAULT_PRE_COMMIT_WORKFLOW: &str = "workflows/pre-commit.ncl";
+const PRE_COMMIT_ACTIVE_ENV: &str = "LATTICE_PRE_COMMIT_ACTIVE";
+const PRE_COMMIT_REPO_ENV: &str = "LATTICE_PRE_COMMIT_REPO";
+const PRE_COMMIT_STAGED_KEY_ENV: &str = "LATTICE_STAGED_KEY";
+const MAX_PRE_COMMIT_CACHE_ENTRIES: usize = 4_096;
 
 /// CLI arguments for `lattice pre-commit`.
 #[derive(Args, Debug, Clone)]
@@ -42,6 +56,28 @@ pub struct PreCommitCommandArgs {
     /// Repository-relative workflow directory prefix to validate (repeatable; defaults to `workflows`).
     #[arg(long = "workflow-dir", value_name = "DIR")]
     pub workflow_dirs: Vec<String>,
+
+    /// Explicit Nickel workflow file to execute as the repository's pre-commit DAG
+    /// (defaults to auto-discovering `workflows/pre-commit.ncl` when present).
+    #[arg(long, value_name = "PATH")]
+    pub workflow: Option<PathBuf>,
+
+    /// Skip executing `workflows/pre-commit.ncl` (run static staged-workflow validation only).
+    #[arg(long)]
+    pub no_run_workflow: bool,
+
+    /// Persistent store directory for content-addressed pre-commit caching
+    /// (defaults to `<git-dir>/lattice-precommit-store`).
+    #[arg(long, value_name = "DIR")]
+    pub cache_dir: Option<PathBuf>,
+
+    /// Bypass content-addressed node cache reads for this pre-commit workflow run.
+    #[arg(long)]
+    pub no_cache: bool,
+
+    /// Maximum concurrent ready-frontier nodes when executing the pre-commit workflow.
+    #[arg(long, default_value_t = 4)]
+    pub jobs: u32,
 
     /// Do not promote shell-injection and strict lint warnings to fatal errors (strict is enabled by default).
     #[arg(long)]
@@ -77,6 +113,27 @@ struct PreCommitFileReport {
 }
 
 #[derive(Debug, Serialize)]
+struct PreCommitFailedNodeJson {
+    node_id: u64,
+    label: String,
+    error: String,
+}
+
+#[derive(Debug, Serialize)]
+struct PreCommitWorkflowRunReport {
+    path: String,
+    workflow_name: String,
+    run_id: u64,
+    succeeded: bool,
+    nodes_completed: usize,
+    nodes_skipped: usize,
+    nodes_failed: usize,
+    cache_hits: usize,
+    elapsed_ms: u64,
+    failed_nodes: Vec<PreCommitFailedNodeJson>,
+}
+
+#[derive(Debug, Serialize)]
 struct PreCommitReport {
     schema: &'static str,
     mode: &'static str,
@@ -87,6 +144,8 @@ struct PreCommitReport {
     failed_count: usize,
     elapsed_ms: u64,
     files: Vec<PreCommitFileReport>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    workflow_run: Option<PreCommitWorkflowRunReport>,
 }
 
 #[derive(Debug, Serialize)]
@@ -99,8 +158,8 @@ struct PreCommitInstallReport {
 
 /// Execute `lattice pre-commit`.
 #[must_use]
-pub fn run_pre_commit(args: &PreCommitCommandArgs) -> ExitCode {
-    match run_pre_commit_inner(args) {
+pub async fn run_pre_commit(args: &PreCommitCommandArgs) -> ExitCode {
+    match run_pre_commit_inner(args).await {
         Ok(passed) => {
             if passed {
                 ExitCode::SUCCESS
@@ -115,7 +174,7 @@ pub fn run_pre_commit(args: &PreCommitCommandArgs) -> ExitCode {
     }
 }
 
-fn run_pre_commit_inner(args: &PreCommitCommandArgs) -> Result<bool, String> {
+async fn run_pre_commit_inner(args: &PreCommitCommandArgs) -> Result<bool, String> {
     let started = Instant::now();
     let repo_root = resolve_repo_root(args.repo.as_deref())?;
 
@@ -161,96 +220,98 @@ fn run_pre_commit_inner(args: &PreCommitCommandArgs) -> Result<bool, String> {
         }
     }
 
-    if target_workflows.is_empty() && staged_helpers.is_empty() {
-        let elapsed_ms = elapsed_millis(started);
-        let report = PreCommitReport {
-            schema: PRE_COMMIT_SCHEMA,
-            mode: "pre-commit",
-            repo: repo_root.display().to_string(),
-            status: "pass",
-            strict,
-            files_checked: 0,
-            failed_count: 0,
-            elapsed_ms,
-            files: Vec::new(),
-        };
-        emit_report(args.json, &report)?;
-        return Ok(true);
-    }
+    let mut file_reports: Vec<PreCommitFileReport> = Vec::new();
 
-    let mut staged_sources: Vec<(String, String)> = Vec::with_capacity(target_workflows.len());
-    let mut needs_index_snapshot = !staged_helpers.is_empty();
-    for rel in &target_workflows {
-        let Some(src) = read_staged_blob(&repo_root, rel)? else {
-            return Err(format!("staged workflow {rel} is not valid UTF-8"));
-        };
-        if source_needs_filesystem_context(&src) {
-            needs_index_snapshot = true;
+    if !target_workflows.is_empty() || !staged_helpers.is_empty() {
+        let mut staged_sources: Vec<(String, String)> = Vec::with_capacity(target_workflows.len());
+        let mut needs_index_snapshot = !staged_helpers.is_empty();
+        for rel in &target_workflows {
+            let Some(src) = read_staged_blob(&repo_root, rel)? else {
+                return Err(format!("staged workflow {rel} is not valid UTF-8"));
+            };
+            if source_needs_filesystem_context(&src) {
+                needs_index_snapshot = true;
+            }
+            staged_sources.push((rel.clone(), src));
         }
-        staged_sources.push((rel.clone(), src));
+
+        // Materialize ONLY index-tracked `.ncl` / `.md` blobs into a temp directory when relative
+        // Nickel `import`s or Markdown agent prompt files are referenced.
+        let snapshot_dir = if needs_index_snapshot {
+            Some(materialize_staged_nickel_index(&repo_root)?)
+        } else {
+            None
+        };
+
+        // Validate syntax of any staged helper library module first.
+        for helper_rel in &staged_helpers {
+            let eval_res: Result<(), String> = match snapshot_dir.as_ref() {
+                Some(dir) => crate::nickel::evaluate_file(&dir.path().join(helper_rel))
+                    .map(|_| ())
+                    .map_err(|err| err.to_string()),
+                None => match read_staged_blob(&repo_root, helper_rel)? {
+                    Some(src) => crate::nickel::evaluate_source(&src)
+                        .map(|_| ())
+                        .map_err(|err| err.to_string()),
+                    None => Err("non-UTF-8 Nickel helper".to_owned()),
+                },
+            };
+            if let Err(err) = eval_res {
+                file_reports.push(PreCommitFileReport {
+                    rel_path: helper_rel.clone(),
+                    workflow_name: None,
+                    workflow_revision: None,
+                    passed: false,
+                    fatal_count: 1,
+                    warning_count: 0,
+                    error: Some(format!("helper Nickel evaluation failed: {err}")),
+                    diagnostics: Vec::new(),
+                });
+            }
+        }
+
+        for (rel, src) in &staged_sources {
+            let workflow_result = match snapshot_dir.as_ref() {
+                Some(dir) if source_needs_filesystem_context(src) || !staged_helpers.is_empty() => {
+                    load_workflow_from_nickel_file(&dir.path().join(rel))
+                }
+                _ => load_workflow_from_nickel_source(src),
+            };
+            let report = match workflow_result {
+                Ok(workflow) => evaluate_loaded_workflow(rel, &workflow, strict),
+                Err(error) => PreCommitFileReport {
+                    rel_path: rel.clone(),
+                    workflow_name: None,
+                    workflow_revision: None,
+                    passed: false,
+                    fatal_count: 1,
+                    warning_count: 0,
+                    error: Some(error),
+                    diagnostics: Vec::new(),
+                },
+            };
+            file_reports.push(report);
+        }
     }
 
-    // Materialize ONLY index-tracked `.ncl` / `.md` blobs into a temp directory when relative
-    // Nickel `import`s or Markdown agent prompt files are referenced.
-    let snapshot_dir = if needs_index_snapshot {
-        Some(materialize_staged_nickel_index(&repo_root)?)
+    let static_failed_count = file_reports.iter().filter(|r| !r.passed).count();
+    let recursion_active = std::env::var_os(PRE_COMMIT_ACTIVE_ENV).is_some_and(|v| !v.is_empty());
+
+    // Step 2: Execute the repository's declarative pre-commit workflow DAG (explicit `--workflow`
+    // or auto-discovered `workflows/pre-commit.ncl`) if static checks passed and recursion guard
+    // is not active.
+    let workflow_run = if static_failed_count == 0
+        && !args.no_run_workflow
+        && !recursion_active
+        && let Some(wf_path) = resolve_pre_commit_workflow_path(&repo_root, args.workflow.as_deref())?
+    {
+        Some(execute_pre_commit_workflow(&repo_root, &wf_path, &staged_files, args, strict).await?)
     } else {
         None
     };
 
-    let mut file_reports: Vec<PreCommitFileReport> = Vec::with_capacity(staged_sources.len() + staged_helpers.len());
-
-    // Validate syntax of any staged helper library module first.
-    for helper_rel in &staged_helpers {
-        let eval_res: Result<(), String> = match snapshot_dir.as_ref() {
-            Some(dir) => crate::nickel::evaluate_file(&dir.path().join(helper_rel))
-                .map(|_| ())
-                .map_err(|err| err.to_string()),
-            None => match read_staged_blob(&repo_root, helper_rel)? {
-                Some(src) => crate::nickel::evaluate_source(&src)
-                    .map(|_| ())
-                    .map_err(|err| err.to_string()),
-                None => Err("non-UTF-8 Nickel helper".to_owned()),
-            },
-        };
-        if let Err(err) = eval_res {
-            file_reports.push(PreCommitFileReport {
-                rel_path: helper_rel.clone(),
-                workflow_name: None,
-                workflow_revision: None,
-                passed: false,
-                fatal_count: 1,
-                warning_count: 0,
-                error: Some(format!("helper Nickel evaluation failed: {err}")),
-                diagnostics: Vec::new(),
-            });
-        }
-    }
-
-    for (rel, src) in &staged_sources {
-        let workflow_result = match snapshot_dir.as_ref() {
-            Some(dir) if source_needs_filesystem_context(src) || !staged_helpers.is_empty() => {
-                load_workflow_from_nickel_file(&dir.path().join(rel))
-            }
-            _ => load_workflow_from_nickel_source(src),
-        };
-        let report = match workflow_result {
-            Ok(workflow) => evaluate_loaded_workflow(rel, &workflow, strict),
-            Err(error) => PreCommitFileReport {
-                rel_path: rel.clone(),
-                workflow_name: None,
-                workflow_revision: None,
-                passed: false,
-                fatal_count: 1,
-                warning_count: 0,
-                error: Some(error),
-                diagnostics: Vec::new(),
-            },
-        };
-        file_reports.push(report);
-    }
-
-    let failed_count = file_reports.iter().filter(|r| !r.passed).count();
+    let workflow_failed = workflow_run.as_ref().is_some_and(|run| !run.succeeded);
+    let failed_count = static_failed_count + usize::from(workflow_failed);
     let elapsed_ms = elapsed_millis(started);
     let report = PreCommitReport {
         schema: PRE_COMMIT_SCHEMA,
@@ -262,9 +323,259 @@ fn run_pre_commit_inner(args: &PreCommitCommandArgs) -> Result<bool, String> {
         failed_count,
         elapsed_ms,
         files: file_reports,
+        workflow_run,
     };
     emit_report(args.json, &report)?;
     Ok(failed_count == 0)
+}
+
+fn resolve_pre_commit_workflow_path(repo_root: &Path, explicit: Option<&Path>) -> Result<Option<PathBuf>, String> {
+    if let Some(path) = explicit {
+        let resolved = if path.is_absolute() {
+            path.to_path_buf()
+        } else {
+            repo_root.join(path)
+        };
+        if !resolved.is_file() {
+            return Err(format!("pre-commit workflow not found: {}", resolved.display()));
+        }
+        return Ok(Some(resolved));
+    }
+    let candidate = repo_root.join(DEFAULT_PRE_COMMIT_WORKFLOW);
+    if candidate.is_file() {
+        Ok(Some(candidate))
+    } else {
+        Ok(None)
+    }
+}
+
+fn resolve_pre_commit_cache_dir(repo_root: &Path, explicit: Option<&Path>) -> Result<PathBuf, String> {
+    if let Some(dir) = explicit {
+        return Ok(if dir.is_absolute() {
+            dir.to_path_buf()
+        } else {
+            repo_root.join(dir)
+        });
+    }
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(repo_root)
+        .args(["rev-parse", "--git-path", "lattice-precommit-store"])
+        .output()
+        .map_err(|error| format!("failed to resolve git pre-commit cache dir: {error}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "git rev-parse --git-path lattice-precommit-store failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    let rel = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+    let path = PathBuf::from(rel);
+    Ok(if path.is_absolute() { path } else { repo_root.join(path) })
+}
+
+fn compute_staged_index_key(repo_root: &Path) -> Result<String, String> {
+    let head_out = Command::new("git")
+        .arg("-C")
+        .arg(repo_root)
+        .args(["rev-parse", "--verify", "-q", "HEAD"])
+        .output()
+        .map_err(|error| format!("failed to query git HEAD: {error}"))?;
+    let head = if head_out.status.success() {
+        String::from_utf8_lossy(&head_out.stdout).trim().to_owned()
+    } else {
+        "unborn".to_owned()
+    };
+    let tree_out = Command::new("git")
+        .arg("-C")
+        .arg(repo_root)
+        .arg("write-tree")
+        .output()
+        .map_err(|error| format!("failed to compute git write-tree for staged index: {error}"))?;
+    if !tree_out.status.success() {
+        return Err(format!(
+            "git write-tree failed: {}",
+            String::from_utf8_lossy(&tree_out.stderr).trim()
+        ));
+    }
+    let tree = String::from_utf8_lossy(&tree_out.stdout).trim().to_owned();
+    Ok(format!("{head}:{tree}"))
+}
+
+fn inject_pre_commit_shell_context(workflow: &mut Workflow, repo_root: &Path, staged_key: &str) {
+    let repo_str = repo_root.display().to_string();
+    let node_ids: Vec<_> = workflow.graph.nodes().map(|n| n.id).collect();
+    for node_id in node_ids {
+        if let Some(NodeConfig::Shell {
+            command,
+            cwd,
+            mut env,
+            timeout_secs,
+            pipe_stdin,
+        }) = workflow.node_config(node_id).cloned()
+        {
+            env.insert(PRE_COMMIT_ACTIVE_ENV.to_owned(), "1".to_owned());
+            env.insert(PRE_COMMIT_REPO_ENV.to_owned(), repo_str.clone());
+            env.insert(PRE_COMMIT_STAGED_KEY_ENV.to_owned(), staged_key.to_owned());
+            let effective_cwd = cwd.or_else(|| Some(repo_str.clone()));
+            workflow.set_node_config(node_id, NodeConfig::Shell {
+                command,
+                cwd: effective_cwd,
+                env,
+                timeout_secs,
+                pipe_stdin,
+            });
+        }
+    }
+}
+
+async fn execute_pre_commit_workflow(
+    repo_root: &Path,
+    workflow_path: &Path,
+    staged_files: &[String],
+    args: &PreCommitCommandArgs,
+    strict: bool,
+) -> Result<PreCommitWorkflowRunReport, String> {
+    let started = Instant::now();
+    let rel_display = workflow_path
+        .strip_prefix(repo_root)
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|_| workflow_path.display().to_string());
+
+    // Staged-blob consistency: if the pre-commit workflow itself is staged, load from the
+    // staged index rather than an unstaged working-tree edit.
+    let mut workflow = if staged_files.iter().any(|p| p == &rel_display) {
+        let Some(staged_src) = read_staged_blob(repo_root, &rel_display)? else {
+            return Err(format!("staged pre-commit workflow {rel_display} is not valid UTF-8"));
+        };
+        if source_needs_filesystem_context(&staged_src) {
+            let snap = materialize_staged_nickel_index(repo_root)?;
+            load_workflow_from_nickel_file(&snap.path().join(&rel_display))?
+        } else {
+            load_workflow_from_nickel_source(&staged_src)?
+        }
+    } else {
+        load_workflow_from_nickel_file(workflow_path)?
+    };
+
+    let check = evaluate_loaded_workflow(&rel_display, &workflow, strict);
+    if !check.passed {
+        let detail = check
+            .diagnostics
+            .iter()
+            .map(|d| format!("[{}] {}", d.code, d.message))
+            .collect::<Vec<_>>()
+            .join("; ");
+        return Err(format!("pre-commit workflow {rel_display} failed static validation: {detail}"));
+    }
+
+    let staged_key = compute_staged_index_key(repo_root)?;
+    inject_pre_commit_shell_context(&mut workflow, repo_root, &staged_key);
+
+    let cache_dir = resolve_pre_commit_cache_dir(repo_root, args.cache_dir.as_deref())?;
+    fs::create_dir_all(&cache_dir)
+        .map_err(|error| format!("failed to create pre-commit cache dir {}: {error}", cache_dir.display()))?;
+    let store_path = crate::config::store_path(&cache_dir);
+    let store = Store::new(&store_path).map_err(|error| format!("failed to open pre-commit store: {error}"))?;
+    let run_id = store
+        .next_run_id()
+        .map_err(|error| format!("failed to allocate pre-commit run id: {error}"))?;
+
+    let mut local_roots = BTreeMap::new();
+    local_roots.insert("repo".to_owned(), repo_root.to_path_buf());
+    let authority_provider = LocalExactWorkflowAuthorityProvider::for_workflow_with_roots(&workflow, run_id, local_roots.clone())?;
+    let authority = authority_provider
+        .load(run_id, Some(store.clone()))
+        .map_err(|error| format!("failed to load pre-commit local authority: {error}"))?;
+
+    let workflow_catalog = std::sync::Arc::new(
+        crate::engine::WorkflowCatalogRepository::from_repository(&store)
+            .map_err(|error| format!("failed to load workflow catalog: {error}"))?,
+    );
+    let subworkflow_shell = crate::engine::RepositorySubworkflowRunnerShell::product(workflow_catalog)
+        .with_local_effect_authority(store.clone(), local_roots)
+        .with_required_shell_success();
+
+    let slots = args.jobs.max(1);
+    let frontier_policy = lattice_core::scheduling::CapacityPolicy {
+        total_slots: slots,
+        lane_slots: crate::engine::frontier::uniform_lane_limits(slots),
+    };
+    let mut executor = Executor::new()
+        .with_frontier_policy(frontier_policy)
+        .map_err(|error| format!("invalid pre-commit frontier policy: {error:?}"))?
+        .with_required_shell_success()
+        .with_subworkflow_runner_shell(Box::new(subworkflow_shell));
+
+    let cache = if args.no_cache {
+        HashMap::new()
+    } else {
+        store.load_all_cache(MAX_PRE_COMMIT_CACHE_ENTRIES).unwrap_or_default()
+    };
+
+    let outcome = executor.run_authorized_until_approval(&workflow, &cache, &authority).await;
+
+    let mut nodes_completed = 0usize;
+    let mut nodes_skipped = 0usize;
+    let mut nodes_failed = 0usize;
+    let mut cache_hits = 0usize;
+    let mut failed_nodes = Vec::new();
+
+    for step in &outcome.results {
+        match &step.status {
+            NodeStatus::Completed { outputs, cached, .. } => {
+                nodes_completed += 1;
+                if *cached {
+                    cache_hits += 1;
+                } else if !args.no_cache {
+                    let _ = store.put_cache(&step.input_hash, outputs);
+                }
+            }
+            NodeStatus::Skipped => {
+                nodes_skipped += 1;
+            }
+            NodeStatus::Failed { error, .. } => {
+                nodes_failed += 1;
+                let label = workflow
+                    .graph
+                    .node(step.node_id)
+                    .map(|n| n.label.clone())
+                    .unwrap_or_else(|| format!("node-{}", step.node_id.0));
+                failed_nodes.push(PreCommitFailedNodeJson {
+                    node_id: step.node_id.0,
+                    label,
+                    error: error.clone(),
+                });
+            }
+            NodeStatus::Pending | NodeStatus::Running => {
+                nodes_failed += 1;
+                let label = workflow
+                    .graph
+                    .node(step.node_id)
+                    .map(|n| n.label.clone())
+                    .unwrap_or_else(|| format!("node-{}", step.node_id.0));
+                failed_nodes.push(PreCommitFailedNodeJson {
+                    node_id: step.node_id.0,
+                    label,
+                    error: "node did not reach terminal state".to_owned(),
+                });
+            }
+        }
+    }
+
+    let succeeded = nodes_failed == 0 && outcome.suspension.is_none();
+    Ok(PreCommitWorkflowRunReport {
+        path: rel_display,
+        workflow_name: workflow.meta.name.clone(),
+        run_id: run_id.0,
+        succeeded,
+        nodes_completed,
+        nodes_skipped,
+        nodes_failed,
+        cache_hits,
+        elapsed_ms: elapsed_millis(started),
+        failed_nodes,
+    })
 }
 
 fn evaluate_loaded_workflow(
@@ -345,14 +656,35 @@ fn emit_report(as_json: bool, report: &PreCommitReport) -> Result<(), String> {
         }
     }
 
+    if let Some(run) = &report.workflow_run {
+        for failed in &run.failed_nodes {
+            eprintln!(
+                "lattice pre-commit [FAIL] {} node {} ({}): {}",
+                run.path, failed.node_id, failed.label, failed.error
+            );
+        }
+    }
+
     if report.failed_count == 0 {
-        println!(
-            "lattice pre-commit: PASS ({} staged workflow(s), {}ms)",
-            report.files_checked, report.elapsed_ms
-        );
+        if let Some(run) = &report.workflow_run {
+            println!(
+                "lattice pre-commit: PASS ({} staged workflow(s); DAG '{}' completed={}, skipped={}, cache_hits={}, {}ms)",
+                report.files_checked,
+                run.workflow_name,
+                run.nodes_completed,
+                run.nodes_skipped,
+                run.cache_hits,
+                report.elapsed_ms
+            );
+        } else {
+            println!(
+                "lattice pre-commit: PASS ({} staged workflow(s), {}ms)",
+                report.files_checked, report.elapsed_ms
+            );
+        }
     } else {
         eprintln!(
-            "lattice pre-commit: FAIL ({}/{} staged workflow(s) failed in {}ms)",
+            "lattice pre-commit: FAIL ({} failure(s), {} staged workflow(s) checked in {}ms)",
             report.failed_count, report.files_checked, report.elapsed_ms
         );
     }
