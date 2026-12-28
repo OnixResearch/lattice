@@ -932,20 +932,19 @@ async fn run_pre_commit_pass(ctx: &PreCommitExecContext<'_>) -> Result<PreCommit
             None
         };
 
-        // Validate syntax of any staged helper library module first.
+        // Typecheck any staged helper/prelude library module first (record contracts like
+        // `Workflow = { meta | Meta, ... }` are intentionally abstract until imported by a
+        // concrete workflow, so `typecheck_file` validates syntax/types without falsely failing
+        // on missing concrete contract fields).
         for helper_rel in &staged_helpers {
-            let eval_res: Result<(), String> = match snapshot_dir.as_ref() {
-                Some(dir) => crate::nickel::evaluate_file(&dir.path().join(helper_rel))
-                    .map(|_| ())
-                    .map_err(|err| err.to_string()),
-                None => match read_staged_blob_with_env(repo_root, helper_rel, &git_env)? {
-                    Some(src) => crate::nickel::evaluate_source(&src)
-                        .map(|_| ())
-                        .map_err(|err| err.to_string()),
-                    None => Err("non-UTF-8 Nickel helper".to_owned()),
-                },
+            let check_res: Result<(), String> = match snapshot_dir.as_ref() {
+                Some(dir) => crate::nickel::typecheck_file(
+                    &dir.path().join(helper_rel),
+                    Some(dir.path()),
+                ),
+                None => Err("missing staged Nickel snapshot for helper validation".to_owned()),
             };
-            if let Err(err) = eval_res {
+            if let Err(err) = check_res {
                 file_reports.push(PreCommitFileReport {
                     rel_path: helper_rel.clone(),
                     workflow_name: None,
@@ -953,7 +952,7 @@ async fn run_pre_commit_pass(ctx: &PreCommitExecContext<'_>) -> Result<PreCommit
                     passed: false,
                     fatal_count: 1,
                     warning_count: 0,
-                    error: Some(format!("helper Nickel evaluation failed: {err}")),
+                    error: Some(format!("helper Nickel typecheck failed: {err}")),
                     diagnostics: Vec::new(),
                     sim_scenarios_run: None,
                     sim_deadlocked_scenarios: None,
