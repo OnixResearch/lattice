@@ -217,7 +217,7 @@ pub struct PreCommitClassifyArgs {
     #[arg(long, value_name = "DIR")]
     pub repo: Option<PathBuf>,
 
-    /// Classification rule `NAME=SPEC` (repeatable; SPEC supports comma-separated prefixes, `*suffix`, or `prefix:suffix`).
+    /// Classification rule `NAME=SPEC` (repeatable; SPEC supports comma-separated prefixes, `*suffix`, globs with `*`/`**`, or `prefix:suffix`).
     #[arg(long = "rule", value_name = "NAME=SPEC")]
     pub rules: Vec<String>,
 
@@ -3160,10 +3160,149 @@ fn parse_key_value_arg<'a>(raw: &'a str, flag_name: &str) -> Result<(&'a str, &'
     Ok((key, value))
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ClassifyGlobToken {
+    Literal(u8),
+    SegmentStar,
+    ZeroOrMoreDirs,
+    AnyChars,
+}
+
+fn push_dedup_glob_token(tokens: &mut Vec<ClassifyGlobToken>, token: ClassifyGlobToken) {
+    if tokens.last() != Some(&token) {
+        tokens.push(token);
+    }
+}
+
+fn tokenize_classify_glob(pattern: &str) -> Vec<ClassifyGlobToken> {
+    let mut tokens = Vec::with_capacity(pattern.len().saturating_add(1));
+    let mut star_run: usize = 0;
+    let mut prev_was_boundary = true;
+
+    for &byte in pattern.as_bytes() {
+        if byte == b'*' {
+            star_run = star_run.saturating_add(1).min(2);
+            continue;
+        }
+        if star_run == 1 {
+            push_dedup_glob_token(&mut tokens, ClassifyGlobToken::SegmentStar);
+            tokens.push(ClassifyGlobToken::Literal(byte));
+            prev_was_boundary = byte == b'/';
+            star_run = 0;
+            continue;
+        }
+        if star_run >= 2 {
+            if prev_was_boundary && byte == b'/' {
+                push_dedup_glob_token(&mut tokens, ClassifyGlobToken::ZeroOrMoreDirs);
+                prev_was_boundary = true;
+            } else {
+                push_dedup_glob_token(&mut tokens, ClassifyGlobToken::AnyChars);
+                tokens.push(ClassifyGlobToken::Literal(byte));
+                prev_was_boundary = byte == b'/';
+            }
+            star_run = 0;
+            continue;
+        }
+        tokens.push(ClassifyGlobToken::Literal(byte));
+        prev_was_boundary = byte == b'/';
+    }
+
+    if star_run == 1 {
+        push_dedup_glob_token(&mut tokens, ClassifyGlobToken::SegmentStar);
+    } else if star_run >= 2 {
+        push_dedup_glob_token(&mut tokens, ClassifyGlobToken::AnyChars);
+    }
+    if pattern.ends_with('/') {
+        push_dedup_glob_token(&mut tokens, ClassifyGlobToken::AnyChars);
+    }
+
+    tokens
+}
+
+fn advance_classify_glob_state(
+    token: ClassifyGlobToken,
+    path_bytes: &[u8],
+    dp: &[bool],
+    next: &mut [bool],
+) {
+    next.fill(false);
+    match token {
+        ClassifyGlobToken::Literal(expected) => {
+            for ((&was_reachable, &byte), next_slot) in
+                dp.iter().zip(path_bytes.iter()).zip(next.iter_mut().skip(1))
+            {
+                if was_reachable && byte == expected {
+                    *next_slot = true;
+                }
+            }
+        }
+        ClassifyGlobToken::SegmentStar => {
+            let mut active = false;
+            for (j, (&was_reachable, next_slot)) in dp.iter().zip(next.iter_mut()).enumerate() {
+                if was_reachable {
+                    active = true;
+                }
+                if active {
+                    *next_slot = true;
+                }
+                if path_bytes.get(j) == Some(&b'/') {
+                    active = false;
+                }
+            }
+        }
+        ClassifyGlobToken::ZeroOrMoreDirs => {
+            let mut seen = false;
+            let mut prev_was_slash = false;
+            for (j, (&was_reachable, next_slot)) in dp.iter().zip(next.iter_mut()).enumerate() {
+                if was_reachable {
+                    *next_slot = true;
+                    seen = true;
+                } else if seen && prev_was_slash {
+                    *next_slot = true;
+                }
+                prev_was_slash = path_bytes.get(j) == Some(&b'/');
+            }
+        }
+        ClassifyGlobToken::AnyChars => {
+            let mut seen = false;
+            for (&was_reachable, next_slot) in dp.iter().zip(next.iter_mut()) {
+                if was_reachable {
+                    seen = true;
+                }
+                if seen {
+                    *next_slot = true;
+                }
+            }
+        }
+    }
+}
+
+fn path_matches_classify_glob(path: &str, pattern: &str) -> bool {
+    let path_bytes = path.as_bytes();
+    let state_len = path_bytes.len().saturating_add(1);
+    let tokens = tokenize_classify_glob(pattern);
+
+    let mut dp = vec![false; state_len];
+    let mut next = vec![false; state_len];
+    if let Some(first) = dp.first_mut() {
+        *first = true;
+    }
+
+    for token in tokens {
+        advance_classify_glob_state(token, path_bytes, &dp, &mut next);
+        std::mem::swap(&mut dp, &mut next);
+        if !dp.iter().any(|&reachable| reachable) {
+            return false;
+        }
+    }
+
+    matches!(dp.last(), Some(true))
+}
+
 fn path_matches_classify_clause(path: &str, clause: &str) -> bool {
     let path = path.trim_start_matches("./");
     let clause = clause.trim().trim_start_matches("./");
-    if clause.is_empty() {
+    if path.is_empty() || clause.is_empty() {
         return false;
     }
     if let Some((raw_prefix, raw_suffix)) = clause.split_once(':') {
@@ -3183,8 +3322,14 @@ fn path_matches_classify_clause(path: &str, clause: &str) -> bool {
         let suffix_ok = suffix.is_empty() || path.ends_with(suffix);
         return prefix_ok && suffix_ok;
     }
-    if let Some(suffix) = clause.strip_prefix('*') {
+    if let Some(suffix) = clause.strip_prefix('*')
+        && !suffix.contains('*')
+        && !suffix.contains('/')
+    {
         return path.ends_with(suffix);
+    }
+    if clause.contains('*') {
+        return path_matches_classify_glob(path, clause);
     }
     if clause.ends_with('/') {
         return path.starts_with(clause);
@@ -6236,6 +6381,76 @@ fi
         assert!(path_matches_classify_clause("workflows/pre-commit.ncl", "./workflows/:.ncl"));
         assert!(path_matches_classify_clause("crates/core/src/sec.rs", "crates/core/src/sec:.rs"));
         assert!(!path_matches_classify_clause("crates/core/src/sec_v2/a.rs", "crates/core/src/sec:.rs"));
+    }
+
+    #[test]
+    fn classify_clause_supports_embedded_single_star_globs() {
+        assert!(path_matches_classify_clause("docs/vault/01-overview.adoc", "docs/vault/*.adoc"));
+        assert!(path_matches_classify_clause("./docs/vault/foo.adoc", "./docs/vault/*.adoc"));
+        assert!(!path_matches_classify_clause("docs/vault/sub/foo.adoc", "docs/vault/*.adoc"));
+        assert!(!path_matches_classify_clause("docs/vault/foo.md", "docs/vault/*.adoc"));
+        assert!(!path_matches_classify_clause("docs/vault_extra/foo.adoc", "docs/vault/*.adoc"));
+
+        assert!(path_matches_classify_clause("workflows/pre-commit.ncl", "workflows/*.ncl"));
+        assert!(!path_matches_classify_clause("workflows/sub/pre-commit.ncl", "workflows/*.ncl"));
+        assert!(!path_matches_classify_clause("workflows/README.md", "workflows/*.ncl"));
+
+        assert!(path_matches_classify_clause("crates/noble-pcc/Cargo.toml", "crates/*/Cargo.toml"));
+        assert!(!path_matches_classify_clause("crates/a/b/Cargo.toml", "crates/*/Cargo.toml"));
+        assert!(!path_matches_classify_clause("crates/Cargo.toml", "crates/*/Cargo.toml"));
+
+        assert!(path_matches_classify_clause("docs/vault/02-audit.adoc", "docs/vault/0*-*.adoc"));
+        assert!(!path_matches_classify_clause("docs/vault/02/audit.adoc", "docs/vault/0*-*.adoc"));
+
+        assert!(path_matches_classify_clause("a/foo.rs", "*/foo.rs"));
+        assert!(!path_matches_classify_clause("a/b/foo.rs", "*/foo.rs"));
+        assert!(!path_matches_classify_clause("foo.rs", "*/foo.rs"));
+
+        assert!(path_matches_classify_clause("crates/core/src/lib.rs", "crates/*/"));
+        assert!(!path_matches_classify_clause("crates/Cargo.toml", "crates/*/"));
+    }
+
+    #[test]
+    fn classify_clause_supports_double_star_recursive_globs() {
+        assert!(path_matches_classify_clause("docs/vault/foo.adoc", "docs/vault/**/*.adoc"));
+        assert!(path_matches_classify_clause("docs/vault/sub/foo.adoc", "docs/vault/**/*.adoc"));
+        assert!(path_matches_classify_clause("docs/vault/a/b/foo.adoc", "docs/vault/**/*.adoc"));
+        assert!(!path_matches_classify_clause("docs/vault/sub/foo.md", "docs/vault/**/*.adoc"));
+        assert!(!path_matches_classify_clause("docs/vault_other/foo.adoc", "docs/vault/**/*.adoc"));
+        assert!(!path_matches_classify_clause("docs/foo.adoc", "docs/vault/**/*.adoc"));
+
+        assert!(path_matches_classify_clause("foo.adoc", "**/*.adoc"));
+        assert!(path_matches_classify_clause("docs/foo.adoc", "**/*.adoc"));
+        assert!(path_matches_classify_clause("docs/vault/sub/foo.adoc", "**/*.adoc"));
+        assert!(!path_matches_classify_clause("docs/vault/foo.md", "**/*.adoc"));
+
+        assert!(path_matches_classify_clause("docs/vault/foo.adoc", "docs/vault/**"));
+        assert!(path_matches_classify_clause("docs/vault/sub/foo.adoc", "docs/vault/**"));
+        assert!(!path_matches_classify_clause("docs/vault_other/foo.adoc", "docs/vault/**"));
+
+        assert!(path_matches_classify_clause("docs/vault/foo.adoc", "docs/**/vault/*.adoc"));
+        assert!(path_matches_classify_clause("docs/a/b/vault/foo.adoc", "docs/**/vault/*.adoc"));
+        assert!(!path_matches_classify_clause("docs/xvault/foo.adoc", "docs/**/vault/*.adoc"));
+        assert!(!path_matches_classify_clause("docs/a/vault/sub/foo.adoc", "docs/**/vault/*.adoc"));
+
+        assert!(path_matches_classify_spec(
+            "docs/vault/02-audit.adoc",
+            "workflows/*.ncl,docs/vault/*.adoc"
+        ));
+        assert!(path_matches_classify_spec(
+            "workflows/pre-commit.ncl",
+            "workflows/*.ncl,docs/vault/*.adoc"
+        ));
+        assert!(!path_matches_classify_spec(
+            "docs/vault/nested/02-audit.adoc",
+            "workflows/*.ncl,docs/vault/*.adoc"
+        ));
+        assert!(path_matches_classify_spec(
+            "docs/vault/nested/02-audit.adoc",
+            "workflows/*.ncl,docs/vault/**/*.adoc"
+        ));
+        assert!(!path_matches_classify_clause("", "docs/vault/*.adoc"));
+        assert!(!path_matches_classify_clause("docs/vault/foo.adoc", ""));
     }
 
     #[test]
