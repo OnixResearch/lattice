@@ -11,3 +11,11 @@ vendor-cargo-deps/animus/source.ncl !whitespace
 vendor-cargo-deps/animus/Cargo.toml !whitespace
 vendor-cargo-deps/animus/crates/*/Cargo.toml !whitespace
 vendor-cargo-deps/rats/Cargo.toml !whitespace
+
+# TOON keeps pristine upstream crate bytes separate from Lattice-patched
+# manifest and provenance notes.
+src/vendor-cargo-deps/toon-format/** whitespace=-trailing-space
+src/vendor-cargo-deps/toon-format/Cargo.toml !whitespace
+src/vendor-cargo-deps/toon-format/PATCH.md !whitespace
+src/vendor-cargo-deps/toon-format/SOURCE.ncl !whitespace
+src/vendor-cargo-deps/toon-format/UPSTREAM-FILES.b3 !whitespace

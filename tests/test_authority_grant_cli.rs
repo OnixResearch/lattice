@@ -3,6 +3,7 @@
 #[path = "support/run_inputs.rs"]
 mod run_inputs_fixture;
 
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::process::Command;
 use std::process::Output;
@@ -79,6 +80,48 @@ fn setup_shell_and_file_workflow() -> (tempfile::TempDir, std::path::PathBuf, st
     store.save_workflow(&workflow).expect("workflow saves");
 
     (dir, config_path, workspace_dir, sentinel_path)
+}
+
+#[test]
+fn render_config_preserves_agent_runtime_and_process_limits() {
+    let resource_lanes = BTreeMap::from([("gpu".to_owned(), 2)]);
+    let app_config = lattice::config::AppConfig {
+        default_timeout_secs: 45,
+        shell: "bash".to_owned(),
+        max_parallelism: 3,
+        resource_lanes,
+        agent_runtime: lattice::agent_node::RuntimeOptions {
+            max_output_bytes: 131_072,
+            ..lattice::agent_node::RuntimeOptions::default()
+        },
+        process_limits: lattice::process::core::LimitConfig {
+            stdin_max_bytes: 4_096,
+            stdout_max_bytes: 8_192,
+            stderr_max_bytes: 2_048,
+            command_agent_timeout_secs: 120,
+            poll_interval_millis: 25,
+            teardown_grace_millis: 500,
+        },
+        ..lattice::config::AppConfig::default()
+    };
+
+    let data_dir = Path::new("/tmp/lattice-grant-config-test/data");
+    let authority_path = Path::new("/tmp/lattice-grant-config-test/authority.ncl");
+    let rendered =
+        lattice::engine::effect::standalone::grant::render_config_nickel(&app_config, data_dir, authority_path)
+            .expect("config renders");
+    let evaluated = lattice::nickel::evaluate_source(&rendered).expect("rendered config evaluates");
+    let decoded: lattice::config::AppConfig = serde_json::from_value(evaluated).expect("evaluated config decodes");
+
+    assert_eq!(decoded.data_dir, data_dir);
+    assert_eq!(decoded.effect_authority.as_deref(), Some(authority_path));
+    assert_eq!(decoded.default_timeout_secs, 45);
+    assert_eq!(decoded.shell, "bash");
+    assert_eq!(decoded.max_parallelism, 3);
+    assert_eq!(decoded.resource_lanes.get("gpu"), Some(&2));
+    assert_eq!(decoded.agent_runtime.max_output_bytes, 131_072);
+    assert_eq!(decoded.agent_runtime.runtimes, app_config.agent_runtime.runtimes);
+    assert_eq!(decoded.process_limits, app_config.process_limits);
 }
 
 #[test]

@@ -2255,50 +2255,45 @@ async fn approval_gate_resume_with_downstream_operation_pack_node_succeeds() {
     let approval_digest = operation::identity::hash_bytes("test.approval.lat2_h1.v1", b"approved-resume-mutation");
 
     let mut workflow = Workflow::new("approval-then-pack-dag", WorkflowTimestamp::epoch());
-    let gate_node = workflow.add_approval_node(
-        "release-approval",
-        ApprovalNodeConfig {
-            gate_id: GateId::try_from_text("release-gate").expect("gate id"),
-            safe_summary: "Approve downstream mutating operation pack node".to_string(),
-            selected_input_ports: Vec::new(),
-            required_artifacts: Vec::new(),
-            authority: ApprovalAuthorityPolicy {
-                profile: AuthorityProfile::LocalOperator,
-                local_actors: vec![ActorId::try_from_text("reviewer").expect("actor")],
-                accepted_abilities: vec![DecisionAbility::Approve, DecisionAbility::Reject],
-                prohibit_self_approval: true,
-                delegated_policy_reference: None,
-            },
-            expiry: ApprovalExpiryPolicy {
-                decision_ttl_millis: 60_000,
-                resume_ttl_millis: 60_000,
-                approval_must_be_fresh_at_resume: true,
-                clock_source: ClockSourceClass::UtcWallClock,
-            },
-            reason: ApprovalReasonPolicy {
-                required: false,
-                identity_bound: true,
-                max_bytes: 256,
-            },
-            resume: ApprovalResumeSchema {
-                values: vec![ResumeValueField {
-                    name: ResumeBindingName::try_from_text("approval_digest").expect("binding"),
-                    type_tag: "string".to_string(),
-                }],
-                credential_bindings: Vec::new(),
-            },
-            terminal: ApprovalTerminalPolicy {
-                on_rejection: TerminalOutcome::FailWorkflow,
-                on_expiry: TerminalOutcome::CancelWorkflow,
-            },
-            required_non_claims: REQUIRED_APPROVAL_NON_CLAIMS.map(str::to_owned).to_vec(),
+    let gate_node = workflow.add_approval_node("release-approval", ApprovalNodeConfig {
+        gate_id: GateId::try_from_text("release-gate").expect("gate id"),
+        safe_summary: "Approve downstream mutating operation pack node".to_string(),
+        selected_input_ports: Vec::new(),
+        required_artifacts: Vec::new(),
+        authority: ApprovalAuthorityPolicy {
+            profile: AuthorityProfile::LocalOperator,
+            local_actors: vec![ActorId::try_from_text("reviewer").expect("actor")],
+            accepted_abilities: vec![DecisionAbility::Approve, DecisionAbility::Reject],
+            prohibit_self_approval: true,
+            delegated_policy_reference: None,
         },
-    );
-    let pack_node = workflow.graph.add_node(
-        "apply-after-approval",
-        &[PortSpec::new("trigger", "string")],
-        &[PortSpec::new("result", "json")],
-    );
+        expiry: ApprovalExpiryPolicy {
+            decision_ttl_millis: 60_000,
+            resume_ttl_millis: 60_000,
+            approval_must_be_fresh_at_resume: true,
+            clock_source: ClockSourceClass::UtcWallClock,
+        },
+        reason: ApprovalReasonPolicy {
+            required: false,
+            identity_bound: true,
+            max_bytes: 256,
+        },
+        resume: ApprovalResumeSchema {
+            values: vec![ResumeValueField {
+                name: ResumeBindingName::try_from_text("approval_digest").expect("binding"),
+                type_tag: "string".to_string(),
+            }],
+            credential_bindings: Vec::new(),
+        },
+        terminal: ApprovalTerminalPolicy {
+            on_rejection: TerminalOutcome::FailWorkflow,
+            on_expiry: TerminalOutcome::CancelWorkflow,
+        },
+        required_non_claims: REQUIRED_APPROVAL_NON_CLAIMS.map(str::to_owned).to_vec(),
+    });
+    let pack_node = workflow
+        .graph
+        .add_node("apply-after-approval", &[PortSpec::new("trigger", "string")], &[PortSpec::new("result", "json")]);
     workflow.set_node_config(
         pack_node,
         NodeConfig::operation_pack(pack::OperationPackNodeConfig {
@@ -2343,18 +2338,15 @@ async fn approval_gate_resume_with_downstream_operation_pack_node_succeeds() {
         .load_workflow_approval_for_run(RunId(1))
         .expect("load approval request")
         .expect("approval request exists");
-    let decide_out = lattice::workflow::gate::shell::decide(
-        &store,
-        &DecisionCommand {
-            request_id: request.id.clone(),
-            expected_workflow_revision: request.workflow_revision.clone(),
-            actor: ActorId::try_from_text("reviewer").expect("actor"),
-            decision: DecisionClass::Approve,
-            reason: Some("approved for LAT2-H1 test".to_string()),
-            observed_epoch_millis: request.requested_epoch_millis + 1_000,
-            evidence: DecisionAuthorityEvidence::LocalOperator,
-        },
-    )
+    let decide_out = lattice::workflow::gate::shell::decide(&store, &DecisionCommand {
+        request_id: request.id.clone(),
+        expected_workflow_revision: request.workflow_revision.clone(),
+        actor: ActorId::try_from_text("reviewer").expect("actor"),
+        decision: DecisionClass::Approve,
+        reason: Some("approved for LAT2-H1 test".to_string()),
+        observed_epoch_millis: request.requested_epoch_millis + 1_000,
+        evidence: DecisionAuthorityEvidence::LocalOperator,
+    })
     .expect("approve gate");
     assert!(matches!(decide_out, DecisionOutcome::Recorded { .. }));
 
@@ -2450,7 +2442,13 @@ fn post_dispatch_publication_failure_records_unknown_after_dispatch() {
 
     let run_out = fixture
         .lattice_cmd()
-        .args(["run", "--allow-local-effects", "--output", "json", "post-dispatch-fail-dag"])
+        .args([
+            "run",
+            "--allow-local-effects",
+            "--output",
+            "json",
+            "post-dispatch-fail-dag",
+        ])
         .output()
         .expect("run");
     assert!(!run_out.status.success(), "post-dispatch publication failure must fail workflow");
@@ -2480,7 +2478,8 @@ fn analyzer_timeout_clamped_by_timeout_secs_and_persists_unknown_after_dispatch(
     use redb::ReadableTable as _;
 
     let fixture = WorkflowPackFixture::build();
-    // Replace only the analyzer script with a busy loop while keeping primary operation fast & successful.
+    // Replace only the analyzer script with a busy loop while keeping primary operation fast &
+    // successful.
     let slow_analyzer = "#!/bin/sh\nset -eu\nwhile :; do :; done\n";
     let analyzer_exec = fixture.pack_root.join("acme-analyzer");
     write_executable(&analyzer_exec, slow_analyzer);
@@ -2560,7 +2559,13 @@ fn analyzer_timeout_clamped_by_timeout_secs_and_persists_unknown_after_dispatch(
     let started = std::time::Instant::now();
     let run_out = fixture
         .lattice_cmd()
-        .args(["run", "--allow-local-effects", "--output", "json", "slow-analyzer-timeout-dag"])
+        .args([
+            "run",
+            "--allow-local-effects",
+            "--output",
+            "json",
+            "slow-analyzer-timeout-dag",
+        ])
         .output()
         .expect("run");
     let elapsed = started.elapsed();
@@ -2737,7 +2742,8 @@ fn unsettled_read_only_workflow_run_blocks_subsequent_workflow_and_cli_runs_symm
         "expected unsettled conflict error for CLI run, got: {cli_retry_err}"
     );
 
-    // 2. On a normal fast fixture, completing workflow attempt #1 clears the unsettled index so attempt #2 succeeds!
+    // 2. On a normal fast fixture, completing workflow attempt #1 clears the unsettled index so attempt
+    //    #2 succeeds!
     let fast_fixture = WorkflowPackFixture::build();
     let fast_config = lattice::config::AppConfig {
         data_dir: fast_fixture.data_dir.clone(),
@@ -2840,7 +2846,8 @@ fn pass2_topology_self_cycle_edge_dedup_condition_sim_parity_and_lossy_bindings(
         })
     };
 
-    // 1. LAT2-M4: Self-referencing OperationPack binding sets has_cycle = true in WorkflowTopology and MCP sim!
+    // 1. LAT2-M4: Self-referencing OperationPack binding sets has_cycle = true in WorkflowTopology and
+    //    MCP sim!
     let mut self_cycle_wf = Workflow::new("self-cycle-pack", WorkflowTimestamp::epoch());
     let n1 = self_cycle_wf.graph.add_node("self-pack", &[], &[PortSpec::new("result", "json")]);
     self_cycle_wf.set_node_config(
@@ -2855,13 +2862,12 @@ fn pass2_topology_self_cycle_edge_dedup_condition_sim_parity_and_lossy_bindings(
         "LAT2-M4: MCP analysis must detect self-referencing OperationPack binding cycle"
     );
 
-    // 2. LAT2-M5: Explicit edge + implicit binding sharing node-wide schema/unit mismatch emits no duplicates!
+    // 2. LAT2-M5: Explicit edge + implicit binding sharing node-wide schema/unit mismatch emits no
+    //    duplicates!
     let mut dedup_wf = Workflow::new("dedup-contracts", WorkflowTimestamp::epoch());
-    let src = dedup_wf.graph.add_node(
-        "src @output_schema:schema.a.v1 @output_unit:time:seconds",
-        &[],
-        &[PortSpec::new("result", "json")],
-    );
+    let src = dedup_wf
+        .graph
+        .add_node("src @output_schema:schema.a.v1 @output_unit:time:seconds", &[], &[PortSpec::new("result", "json")]);
     let dst = dedup_wf.graph.add_node(
         "dst @input_schema:schema.b.v1 @input_unit:time:milliseconds",
         &[PortSpec::new("in", "json")],
@@ -2886,13 +2892,12 @@ fn pass2_topology_self_cycle_edge_dedup_condition_sim_parity_and_lossy_bindings(
     assert_eq!(schema_count, 1, "LAT2-M5: duplicate EdgeContractMismatch must be deduplicated: {diags:?}");
     assert_eq!(unit_count, 1, "LAT2-M5: duplicate EdgeUnitMismatch must be deduplicated: {diags:?}");
 
-    // 3. LAT2-L2: Condition node + nonexistent source_port binding simulates as Skipped in BOTH shift_left and MCP!
+    // 3. LAT2-L2: Condition node + nonexistent source_port binding simulates as Skipped in BOTH
+    //    shift_left and MCP!
     let mut cond_wf = Workflow::new("cond-nonexistent-port", WorkflowTimestamp::epoch());
-    let cond = cond_wf.graph.add_node(
-        "gate-cond",
-        &[],
-        &[PortSpec::new("yes", "json"), PortSpec::new("no", "json")],
-    );
+    let cond = cond_wf
+        .graph
+        .add_node("gate-cond", &[], &[PortSpec::new("yes", "json"), PortSpec::new("no", "json")]);
     cond_wf.set_node_config(
         cond,
         NodeConfig::Condition(ConditionNodeConfig {
@@ -2939,7 +2944,8 @@ fn pass2_topology_self_cycle_edge_dedup_condition_sim_parity_and_lossy_bindings(
         );
     }
 
-    // 4. LAT2-L3: Malformed sibling binding must NOT drop valid sibling binding edge in topology or MCP!
+    // 4. LAT2-L3: Malformed sibling binding must NOT drop valid sibling binding edge in topology or
+    //    MCP!
     let mut lossy_wf = Workflow::new("lossy-sibling-bindings", WorkflowTimestamp::epoch());
     let upstream = lossy_wf.graph.add_node("upstream-src", &[], &[PortSpec::new("result", "json")]);
     let consumer = lossy_wf.graph.add_node("consumer-pack", &[], &[PortSpec::new("result", "json")]);

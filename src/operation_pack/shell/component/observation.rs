@@ -160,25 +160,10 @@ mod tests {
 
     #[test]
     fn deadline_exceeded_and_cancelled_map_to_unknown_observation() {
-        assert_eq!(
-            failed(Class::DeadlineExceeded).class,
-            crate::operation::runtime::ObservationClass::Unknown
-        );
-        assert_eq!(
-            failed(Class::Cancelled).class,
-            crate::operation::runtime::ObservationClass::Unknown
-        );
-        assert_eq!(
-            failed(Class::Unknown).class,
-            crate::operation::runtime::ObservationClass::Unknown
-        );
-        assert_eq!(
-            failed(Class::Trapped).class,
-            crate::operation::runtime::ObservationClass::DeterministicFailure
-        );
-        assert_eq!(
-            failed(Class::Denied).class,
-            crate::operation::runtime::ObservationClass::DeterministicFailure
-        );
+        assert_eq!(failed(Class::DeadlineExceeded).class, crate::operation::runtime::ObservationClass::Unknown);
+        assert_eq!(failed(Class::Cancelled).class, crate::operation::runtime::ObservationClass::Unknown);
+        assert_eq!(failed(Class::Unknown).class, crate::operation::runtime::ObservationClass::Unknown);
+        assert_eq!(failed(Class::Trapped).class, crate::operation::runtime::ObservationClass::DeterministicFailure);
+        assert_eq!(failed(Class::Denied).class, crate::operation::runtime::ObservationClass::DeterministicFailure);
     }
 }

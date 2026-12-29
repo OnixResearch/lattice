@@ -57,3 +57,14 @@ scripts/sync_rats.rs PATH_TO_RATS_REPOSITORY vendor-cargo-deps/rats/source
 ```
 
 Run the focused consumer tests after each synchronization.
+
+After refreshing a snapshot, confirm that no selected source file is hidden by
+an upstream `.gitignore` rule:
+
+```bash
+git ls-files --others --ignored --exclude-standard -- vendor-cargo-deps
+```
+
+The command must print nothing. Force-add legitimate snapshot sources that
+upstream ignore rules match (for example, Mantle's `result*` rule matches
+`crates/crunch-spacewasm-core/src/results.rs`).

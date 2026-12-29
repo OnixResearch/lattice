@@ -227,12 +227,9 @@ fn check_data_edge_contract(
         dst_contract.input_schema_for_port(&edge.target_port_label),
     ) && src_schema != dst_schema
     {
-        reported.schemas.insert((
-            edge.source_node,
-            edge.target_node,
-            src_schema.to_string(),
-            dst_schema.to_string(),
-        ));
+        reported
+            .schemas
+            .insert((edge.source_node, edge.target_node, src_schema.to_string(), dst_schema.to_string()));
         diagnostics.push(schema_mismatch_diagnostic(&pair, src_schema, dst_schema));
     }
     if let (Some(src_unit), Some(dst_unit)) = (
@@ -242,12 +239,7 @@ fn check_data_edge_contract(
         && !src_contract.has_conversion(src_unit, dst_unit)
         && !dst_contract.has_conversion(src_unit, dst_unit)
     {
-        reported.units.insert((
-            edge.source_node,
-            edge.target_node,
-            src_unit.clone(),
-            dst_unit.clone(),
-        ));
+        reported.units.insert((edge.source_node, edge.target_node, src_unit.clone(), dst_unit.clone()));
         diagnostics.push(unit_mismatch_diagnostic(&pair, src_unit, dst_unit));
     }
 }

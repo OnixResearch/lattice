@@ -189,32 +189,15 @@ pub fn render_config_nickel(
     if !abs_authority_path.is_absolute() {
         return Err("effect_authority must be an absolute path when writing config".to_owned());
     }
-    let data_dir = abs_data_dir.to_str().ok_or_else(|| "data_dir is not valid UTF-8".to_owned())?;
-    let authority = abs_authority_path.to_str().ok_or_else(|| "effect_authority path is not valid UTF-8".to_owned())?;
+    abs_data_dir.to_str().ok_or_else(|| "data_dir is not valid UTF-8".to_owned())?;
+    abs_authority_path.to_str().ok_or_else(|| "effect_authority path is not valid UTF-8".to_owned())?;
 
-    let mut object = serde_json::Map::new();
-    object.insert("data_dir".to_owned(), serde_json::Value::String(data_dir.to_owned()));
-    object.insert("effect_authority".to_owned(), serde_json::Value::String(authority.to_owned()));
-    object.insert("default_timeout_secs".to_owned(), serde_json::Value::from(app_config.default_timeout_secs));
-    object.insert("shell".to_owned(), serde_json::Value::String(app_config.shell.clone()));
-    object.insert("max_parallelism".to_owned(), serde_json::Value::from(app_config.max_parallelism));
-    if !app_config.resource_lanes.is_empty() {
-        let lanes = serde_json::to_value(&app_config.resource_lanes)
-            .map_err(|error| format!("failed to serialize resource_lanes: {error}"))?;
-        object.insert("resource_lanes".to_owned(), lanes);
-    }
-    if !app_config.credential_providers.is_empty() {
-        let providers = serde_json::to_value(&app_config.credential_providers)
-            .map_err(|error| format!("failed to serialize credential_providers: {error}"))?;
-        object.insert("credential_providers".to_owned(), providers);
-    }
-    if !app_config.credential_hosts.is_empty() {
-        let hosts = serde_json::to_value(&app_config.credential_hosts)
-            .map_err(|error| format!("failed to serialize credential_hosts: {error}"))?;
-        object.insert("credential_hosts".to_owned(), hosts);
-    }
-    crate::nickel::render_value(&serde_json::Value::Object(object))
-        .map_err(|error| format!("failed to render Lattice config as Nickel: {error}"))
+    let mut config = app_config.clone();
+    config.data_dir = abs_data_dir.to_path_buf();
+    config.effect_authority = Some(abs_authority_path.to_path_buf());
+    let value =
+        serde_json::to_value(&config).map_err(|error| format!("failed to serialize Lattice config: {error}"))?;
+    crate::nickel::render_value(&value).map_err(|error| format!("failed to render Lattice config as Nickel: {error}"))
 }
 
 #[cfg(test)]

@@ -10,7 +10,7 @@
     "profile_hash": "b3:654f7c50ddb64cd01e3f8b8815bd3142d059beea0f507f6bd41476e9cae1aa8d",
     "config_hash": "b3:09939ff9fe88ed5031155f03c75ad4c7913fb6d6e5f08cf3c81173a3c1f31053"
   },
-  "baseline_hash": "b3:8c0a6a66b0c5f3fcbc94449377cfa0de3d20aa91db4a8599ca879e3ec7dc66a6",
+  "baseline_hash": "b3:f80cd2ffb734a5f6ac92e8bc77cf31a5494b41e2b4e65edfc6874b37f403a6cc",
   "findings": [
     {
       "stable_id": "b3:001babab4e4273f9",
@@ -579,7 +579,7 @@
       "group": "tigerstyle::safety",
       "severity": "warning",
       "file": "src/shift_left/edge_contracts.rs",
-      "line": 487,
+      "line": 530,
       "column": 73,
       "message": "function `parse_annotations_from_text` has 0 assertion(s) in 35 lines (need 2+)",
       "crate_name": "lattice"
@@ -878,7 +878,7 @@
       "group": "tigerstyle::structure",
       "severity": "warning",
       "file": "src/operation_pack/node.rs",
-      "line": 634,
+      "line": 643,
       "column": 1,
       "message": "function has 6 parameters (limit: 5) — consider an options struct",
       "crate_name": "lattice"
@@ -1191,7 +1191,7 @@
       "severity": "warning",
       "file": "src/shift_left/mod.rs",
       "line": 192,
-      "column": 25,
+      "column": 21,
       "message": "collection grows in loop without a prior reservation or explicit local bound",
       "crate_name": "lattice"
     },
@@ -1437,7 +1437,7 @@
       "group": "tigerstyle::safety",
       "severity": "warning",
       "file": "src/mcp_server/analysis.rs",
-      "line": 1237,
+      "line": 1233,
       "column": 17,
       "message": "collection grows in loop without a prior reservation or explicit local bound",
       "crate_name": "lattice"
@@ -1599,6 +1599,19 @@
       "crate_name": "lattice"
     },
     {
+      "stable_id": "b3:0abe358db6bf9fa3",
+      "semantic_id": "b3:0abe358db6bf9fa3",
+      "identity_status": "computed",
+      "lint": "assertion_density",
+      "group": "tigerstyle::safety",
+      "severity": "warning",
+      "file": "src/shift_left/edge_contracts.rs",
+      "line": 210,
+      "column": 3,
+      "message": "function `check_data_edge_contract` has 0 assertion(s) in 36 lines (need 2+)",
+      "crate_name": "lattice"
+    },
+    {
       "stable_id": "b3:0ae65c3b527ddce0",
       "semantic_id": "b3:0ae65c3b527ddce0",
       "identity_status": "computed",
@@ -1635,19 +1648,6 @@
       "line": 684,
       "column": 21,
       "message": "extreme sentinel fallback masks absence or failure",
-      "crate_name": "lattice"
-    },
-    {
-      "stable_id": "b3:0b020b334663aa7d",
-      "semantic_id": "b3:0b020b334663aa7d",
-      "identity_status": "computed",
-      "lint": "excessive_file_length",
-      "group": "tigerstyle::structure",
-      "severity": "warning",
-      "file": "src/shift_left/edge_contracts.rs",
-      "line": 1,
-      "column": 1,
-      "message": "source file is 635 lines (limit: 300)",
       "crate_name": "lattice"
     },
     {
@@ -1807,6 +1807,19 @@
       "crate_name": "lattice"
     },
     {
+      "stable_id": "b3:0c1bdabd80ff65bb",
+      "semantic_id": "b3:0c1bdabd80ff65bb",
+      "identity_status": "computed",
+      "lint": "excessive_file_length",
+      "group": "tigerstyle::structure",
+      "severity": "warning",
+      "file": "src/temporal_runtime/cassette.rs",
+      "line": 1,
+      "column": 1,
+      "message": "source file is 1116 lines (limit: 300)",
+      "crate_name": "lattice"
+    },
+    {
       "stable_id": "b3:0c26705ddab34e73",
       "semantic_id": "b3:0c26705ddab34e73",
       "identity_status": "computed",
@@ -1853,7 +1866,7 @@
       "group": "tigerstyle::naming",
       "severity": "warning",
       "file": "src/operation_pack/node.rs",
-      "line": 500,
+      "line": 509,
       "column": 1,
       "message": "item name `remap_node_ids` repeats `node` from ancestor path segment `node`",
       "crate_name": "lattice"
@@ -1879,7 +1892,7 @@
       "group": "tigerstyle::safety",
       "severity": "warning",
       "file": "src/mcp_server/analysis.rs",
-      "line": 1205,
+      "line": 1201,
       "column": 22,
       "message": "function `simulate_one_scenario` has 0 assertion(s) in 109 lines (need 2+)",
       "crate_name": "lattice"
@@ -2142,6 +2155,19 @@
       "line": 750,
       "column": 1,
       "message": "item name `replay_bundle_to_pretty_json` repeats `replay` from ancestor path segment `replay`",
+      "crate_name": "lattice"
+    },
+    {
+      "stable_id": "b3:0e3aa36c6e8884ce",
+      "semantic_id": "b3:0e3aa36c6e8884ce",
+      "identity_status": "computed",
+      "lint": "bool_naming",
+      "group": "tigerstyle::naming",
+      "severity": "warning",
+      "file": "src/operation_pack/shell/component.rs",
+      "line": 213,
+      "column": 9,
+      "message": "boolean binding `cancelled` should have a predicate prefix",
       "crate_name": "lattice"
     },
     {
@@ -2470,19 +2496,6 @@
       "crate_name": "lattice"
     },
     {
-      "stable_id": "b3:0fee0964705a989f",
-      "semantic_id": "b3:0fee0964705a989f",
-      "identity_status": "computed",
-      "lint": "borrowed_argument_types",
-      "group": "tigerstyle::structure",
-      "severity": "warning",
-      "file": "src/shift_left/edge_contracts.rs",
-      "line": 197,
-      "column": 1,
-      "message": "parameter uses `&Vec<ShiftLeftDiagnostic>`; accept `&[ShiftLeftDiagnostic]` unless ownership, capacity, or exact owned type identity is required",
-      "crate_name": "lattice"
-    },
-    {
       "stable_id": "b3:0ff0315880b2877d",
       "semantic_id": "b3:0ff0315880b2877d",
       "identity_status": "computed",
@@ -2802,7 +2815,7 @@
       "group": "tigerstyle::safety",
       "severity": "warning",
       "file": "src/operation_pack/node.rs",
-      "line": 547,
+      "line": 556,
       "column": 17,
       "message": "function calls itself recursively",
       "crate_name": "lattice"
@@ -3211,19 +3224,6 @@
       "crate_name": "lattice"
     },
     {
-      "stable_id": "b3:141ced7403a37e72",
-      "semantic_id": "b3:141ced7403a37e72",
-      "identity_status": "computed",
-      "lint": "excessive_file_length",
-      "group": "tigerstyle::structure",
-      "severity": "warning",
-      "file": "src/pre_commit.rs",
-      "line": 1,
-      "column": 1,
-      "message": "source file is 6729 lines (limit: 300)",
-      "crate_name": "lattice"
-    },
-    {
       "stable_id": "b3:143364e3d45480b1",
       "semantic_id": "b3:143364e3d45480b1",
       "identity_status": "computed",
@@ -3543,7 +3543,7 @@
       "group": "tigerstyle::safety",
       "severity": "warning",
       "file": "src/mcp_server/analysis.rs",
-      "line": 1274,
+      "line": 1270,
       "column": 17,
       "message": "collection grows in loop without a prior reservation or explicit local bound",
       "crate_name": "lattice"
@@ -3637,6 +3637,19 @@
       "line": 29,
       "column": 1,
       "message": "item name `ImageInputPlan` repeats `image` from ancestor path segment `image_node`",
+      "crate_name": "lattice"
+    },
+    {
+      "stable_id": "b3:16fafc76c2df3f1e",
+      "semantic_id": "b3:16fafc76c2df3f1e",
+      "identity_status": "computed",
+      "lint": "path_segment_repetition",
+      "group": "tigerstyle::naming",
+      "severity": "warning",
+      "file": "src/shift_left/edge_contracts.rs",
+      "line": 169,
+      "column": 1,
+      "message": "item name `ReportedEdgeMismatches` repeats `edge` from ancestor path segment `edge_contracts`",
       "crate_name": "lattice"
     },
     {
@@ -3855,7 +3868,7 @@
       "group": "tigerstyle::safety",
       "severity": "warning",
       "file": "src/shift_left/edge_contracts.rs",
-      "line": 567,
+      "line": 610,
       "column": 40,
       "message": "unprotected unsigned addition may overflow",
       "crate_name": "lattice"
@@ -4222,19 +4235,6 @@
       "line": 586,
       "column": 1,
       "message": "parameter uses `&Vec<ReplayEventRecord>`; accept `&[ReplayEventRecord]` unless ownership, capacity, or exact owned type identity is required",
-      "crate_name": "lattice"
-    },
-    {
-      "stable_id": "b3:1b09c2f52f031bfd",
-      "semantic_id": "b3:1b09c2f52f031bfd",
-      "identity_status": "computed",
-      "lint": "path_segment_repetition",
-      "group": "tigerstyle::naming",
-      "severity": "warning",
-      "file": "src/engine/executor/operation.rs",
-      "line": 321,
-      "column": 1,
-      "message": "item name `execute_admitted_operation_pack` repeats `operation` from ancestor path segment `operation`",
       "crate_name": "lattice"
     },
     {
@@ -5220,22 +5220,9 @@
       "group": "tigerstyle::safety",
       "severity": "warning",
       "file": "src/operation_pack/shell/execution.rs",
-      "line": 353,
+      "line": 358,
       "column": 9,
       "message": "collection grows in loop without a prior reservation or explicit local bound",
-      "crate_name": "lattice"
-    },
-    {
-      "stable_id": "b3:212c4851a5fd9075",
-      "semantic_id": "b3:212c4851a5fd9075",
-      "identity_status": "computed",
-      "lint": "function_length",
-      "group": "tigerstyle::structure",
-      "severity": "warning",
-      "file": "src/temporal_runtime/cassette.rs",
-      "line": 882,
-      "column": 59,
-      "message": "function `match_secret_kv` is 88 lines (limit: 70)",
       "crate_name": "lattice"
     },
     {
@@ -5337,7 +5324,7 @@
       "group": "tigerstyle::safety",
       "severity": "warning",
       "file": "src/mcp_server/analysis.rs",
-      "line": 1334,
+      "line": 1330,
       "column": 22,
       "message": "function `collect_incoming_signals` has 0 assertion(s) in 22 lines (need 2+)",
       "crate_name": "lattice"
@@ -5610,7 +5597,7 @@
       "group": "tigerstyle::naming",
       "severity": "warning",
       "file": "src/mcp_server/analysis.rs",
-      "line": 1367,
+      "line": 1363,
       "column": 9,
       "message": "boolean binding `ready` should have a predicate prefix",
       "crate_name": "lattice"
@@ -5831,7 +5818,7 @@
       "group": "tigerstyle::safety",
       "severity": "warning",
       "file": "src/mcp_server/analysis.rs",
-      "line": 1024,
+      "line": 1020,
       "column": 9,
       "message": "collection grows in loop without a prior reservation or explicit local bound",
       "crate_name": "lattice"
@@ -6364,7 +6351,7 @@
       "group": "tigerstyle::safety",
       "severity": "warning",
       "file": "src/shift_left/mod.rs",
-      "line": 234,
+      "line": 233,
       "column": 13,
       "message": "collection grows in loop without a prior reservation or explicit local bound",
       "crate_name": "lattice"
@@ -6611,7 +6598,7 @@
       "group": "tigerstyle::structure",
       "severity": "warning",
       "file": "src/mcp_server/analysis.rs",
-      "line": 1396,
+      "line": 1392,
       "column": 1,
       "message": "function has 7 parameters (limit: 5) — consider an options struct",
       "crate_name": "lattice"
@@ -7378,7 +7365,7 @@
       "group": "tigerstyle::safety",
       "severity": "warning",
       "file": "src/operation_pack/node.rs",
-      "line": 432,
+      "line": 441,
       "column": 92,
       "message": "function `validate_side_effect_policy` has 0 assertion(s) in 37 lines (need 2+)",
       "crate_name": "lattice"
@@ -7618,6 +7605,19 @@
       "crate_name": "lattice"
     },
     {
+      "stable_id": "b3:3081e2d121166e19",
+      "semantic_id": "b3:3081e2d121166e19",
+      "identity_status": "computed",
+      "lint": "excessive_file_length",
+      "group": "tigerstyle::structure",
+      "severity": "warning",
+      "file": "src/engine/executor/operation.rs",
+      "line": 1,
+      "column": 1,
+      "message": "source file is 457 lines (limit: 300)",
+      "crate_name": "lattice"
+    },
+    {
       "stable_id": "b3:30841826bfefd573",
       "semantic_id": "b3:30841826bfefd573",
       "identity_status": "computed",
@@ -7716,7 +7716,7 @@
       "group": "tigerstyle::safety",
       "severity": "warning",
       "file": "src/mcp_server/analysis.rs",
-      "line": 874,
+      "line": 870,
       "column": 116,
       "message": "function `check_shell_and_timeout_hazards` has 0 assertion(s) in 55 lines (need 2+)",
       "crate_name": "lattice"
@@ -8015,7 +8015,7 @@
       "group": "tigerstyle::structure",
       "severity": "warning",
       "file": "src/mcp_server/analysis.rs",
-      "line": 874,
+      "line": 870,
       "column": 1,
       "message": "parameter uses `&Vec<StructuredDiagnostic>`; accept `&[StructuredDiagnostic]` unless ownership, capacity, or exact owned type identity is required",
       "crate_name": "lattice"
@@ -8106,7 +8106,7 @@
       "group": "tigerstyle::safety",
       "severity": "warning",
       "file": "src/shift_left/edge_contracts.rs",
-      "line": 559,
+      "line": 602,
       "column": 81,
       "message": "function `parse_tag` has 0 assertion(s) in 26 lines (need 2+)",
       "crate_name": "lattice"
@@ -8177,6 +8177,19 @@
       "crate_name": "lattice"
     },
     {
+      "stable_id": "b3:33b42927c68818e7",
+      "semantic_id": "b3:33b42927c68818e7",
+      "identity_status": "computed",
+      "lint": "function_length",
+      "group": "tigerstyle::structure",
+      "severity": "warning",
+      "file": "src/temporal_runtime/cassette.rs",
+      "line": 882,
+      "column": 59,
+      "message": "function `match_secret_kv` is 88 lines (limit: 70)",
+      "crate_name": "lattice"
+    },
+    {
       "stable_id": "b3:33c563822fc26204",
       "semantic_id": "b3:33c563822fc26204",
       "identity_status": "computed",
@@ -8226,19 +8239,6 @@
       "line": 797,
       "column": 71,
       "message": "function `run_claim_fence` has 0 assertion(s) in 23 lines (need 2+)",
-      "crate_name": "lattice"
-    },
-    {
-      "stable_id": "b3:341e428d144575dc",
-      "semantic_id": "b3:341e428d144575dc",
-      "identity_status": "computed",
-      "lint": "assertion_density",
-      "group": "tigerstyle::safety",
-      "severity": "warning",
-      "file": "src/orchestration/format.rs",
-      "line": 111,
-      "column": 51,
-      "message": "function `is_safe_unquoted_nickel_key` has 0 assertion(s) in 36 lines (need 2+)",
       "crate_name": "lattice"
     },
     {
@@ -8473,19 +8473,6 @@
       "line": 260,
       "column": 12,
       "message": "condition has 9 boolean operators",
-      "crate_name": "lattice"
-    },
-    {
-      "stable_id": "b3:35479807a9e8a1ce",
-      "semantic_id": "b3:35479807a9e8a1ce",
-      "identity_status": "computed",
-      "lint": "assertion_density",
-      "group": "tigerstyle::safety",
-      "severity": "warning",
-      "file": "src/mcp_server/analysis.rs",
-      "line": 812,
-      "column": 95,
-      "message": "function `operation_pack_binding_edges` has 0 assertion(s) in 23 lines (need 2+)",
       "crate_name": "lattice"
     },
     {
@@ -9776,6 +9763,19 @@
       "crate_name": "lattice"
     },
     {
+      "stable_id": "b3:3dcdc417588cf492",
+      "semantic_id": "b3:3dcdc417588cf492",
+      "identity_status": "computed",
+      "lint": "excessive_file_length",
+      "group": "tigerstyle::structure",
+      "severity": "warning",
+      "file": "src/store/operation.rs",
+      "line": 1,
+      "column": 1,
+      "message": "source file is 352 lines (limit: 300)",
+      "crate_name": "lattice"
+    },
+    {
       "stable_id": "b3:3df19a5b0be61aac",
       "semantic_id": "b3:3df19a5b0be61aac",
       "identity_status": "computed",
@@ -10127,19 +10127,6 @@
       "crate_name": "lattice"
     },
     {
-      "stable_id": "b3:40b02c2d393cdc85",
-      "semantic_id": "b3:40b02c2d393cdc85",
-      "identity_status": "computed",
-      "lint": "compound_condition",
-      "group": "tigerstyle::structure",
-      "severity": "warning",
-      "file": "src/operation_pack/shell/component/effects.rs",
-      "line": 119,
-      "column": 8,
-      "message": "condition has 7 boolean operators",
-      "crate_name": "lattice"
-    },
-    {
       "stable_id": "b3:40cb61e7e069cfc9",
       "semantic_id": "b3:40cb61e7e069cfc9",
       "identity_status": "computed",
@@ -10163,19 +10150,6 @@
       "line": 367,
       "column": 1,
       "message": "item name `PreCommitNickelCheckArgs` repeats `pre` from ancestor path segment `pre_commit`",
-      "crate_name": "lattice"
-    },
-    {
-      "stable_id": "b3:40d66348081bf7bb",
-      "semantic_id": "b3:40d66348081bf7bb",
-      "identity_status": "computed",
-      "lint": "assertion_density",
-      "group": "tigerstyle::safety",
-      "severity": "warning",
-      "file": "src/shift_left/edge_contracts.rs",
-      "line": 202,
-      "column": 3,
-      "message": "function `check_data_edge_contract` has 0 assertion(s) in 32 lines (need 2+)",
       "crate_name": "lattice"
     },
     {
@@ -10238,7 +10212,7 @@
       "group": "tigerstyle::safety",
       "severity": "warning",
       "file": "src/orchestration/format.rs",
-      "line": 168,
+      "line": 176,
       "column": 47,
       "message": "function `render_object` has 0 assertion(s) in 24 lines (need 2+)",
       "crate_name": "lattice"
@@ -10251,7 +10225,7 @@
       "group": "tigerstyle::safety",
       "severity": "warning",
       "file": "src/operation_pack/node.rs",
-      "line": 778,
+      "line": 787,
       "column": 41,
       "message": "function `resolve_runtime_inputs` has 0 assertion(s) in 50 lines (need 2+)",
       "crate_name": "lattice"
@@ -10472,7 +10446,7 @@
       "group": "tigerstyle::safety",
       "severity": "warning",
       "file": "src/operation_pack/node.rs",
-      "line": 641,
+      "line": 650,
       "column": 40,
       "message": "function `resolve_json_object` has 0 assertion(s) in 20 lines (need 2+)",
       "crate_name": "lattice"
@@ -10852,6 +10826,19 @@
       "line": 6,
       "column": 1,
       "message": "non-trait import `ContentIdentity` hides the owner path; prefer the qualified path at the use site",
+      "crate_name": "lattice"
+    },
+    {
+      "stable_id": "b3:45ae323afcc75a65",
+      "semantic_id": "b3:45ae323afcc75a65",
+      "identity_status": "computed",
+      "lint": "ambient_env",
+      "group": "tigerstyle::purity",
+      "severity": "warning",
+      "file": "src/operation_pack/shell/support.rs",
+      "line": 160,
+      "column": 15,
+      "message": "direct `std::env::current_dir` access reads or mutates ambient process state",
       "crate_name": "lattice"
     },
     {
@@ -11284,19 +11271,6 @@
       "crate_name": "lattice"
     },
     {
-      "stable_id": "b3:493fa9528202a247",
-      "semantic_id": "b3:493fa9528202a247",
-      "identity_status": "computed",
-      "lint": "excessive_file_length",
-      "group": "tigerstyle::structure",
-      "severity": "warning",
-      "file": "src/operation/shell.rs",
-      "line": 1,
-      "column": 1,
-      "message": "source file is 663 lines (limit: 300)",
-      "crate_name": "lattice"
-    },
-    {
       "stable_id": "b3:4940f33b1982dd71",
       "semantic_id": "b3:4940f33b1982dd71",
       "identity_status": "computed",
@@ -11375,6 +11349,19 @@
       "crate_name": "lattice"
     },
     {
+      "stable_id": "b3:49aafb8bca91244c",
+      "semantic_id": "b3:49aafb8bca91244c",
+      "identity_status": "computed",
+      "lint": "excessive_file_length",
+      "group": "tigerstyle::structure",
+      "severity": "warning",
+      "file": "src/operation_pack/shell/execution.rs",
+      "line": 1,
+      "column": 1,
+      "message": "source file is 546 lines (limit: 300)",
+      "crate_name": "lattice"
+    },
+    {
       "stable_id": "b3:49b8b270fd202967",
       "semantic_id": "b3:49b8b270fd202967",
       "identity_status": "computed",
@@ -11437,6 +11424,19 @@
       "line": 262,
       "column": 1,
       "message": "3 `&str` parameters are easy to swap by accident",
+      "crate_name": "lattice"
+    },
+    {
+      "stable_id": "b3:4a2818d73085ec36",
+      "semantic_id": "b3:4a2818d73085ec36",
+      "identity_status": "computed",
+      "lint": "borrowed_argument_types",
+      "group": "tigerstyle::structure",
+      "severity": "warning",
+      "file": "src/operation_pack/shell/component/effects.rs",
+      "line": 17,
+      "column": 1,
+      "message": "parameter uses `&Vec<u64>`; accept `&[u64]` unless ownership, capacity, or exact owned type identity is required",
       "crate_name": "lattice"
     },
     {
@@ -11720,7 +11720,7 @@
       "group": "tigerstyle::structure",
       "severity": "warning",
       "file": "src/store/mod.rs",
-      "line": 125,
+      "line": 126,
       "column": 1,
       "message": "trait has 11 methods (limit: 7) — split it into cohesive role interfaces",
       "crate_name": "lattice"
@@ -11843,19 +11843,6 @@
       "crate_name": "lattice"
     },
     {
-      "stable_id": "b3:4c78c14082dec80c",
-      "semantic_id": "b3:4c78c14082dec80c",
-      "identity_status": "computed",
-      "lint": "assertion_density",
-      "group": "tigerstyle::safety",
-      "severity": "warning",
-      "file": "src/operation_pack/node.rs",
-      "line": 330,
-      "column": 116,
-      "message": "function `collect_binding_refs` has 0 assertion(s) in 41 lines (need 2+)",
-      "crate_name": "lattice"
-    },
-    {
       "stable_id": "b3:4cae95abbf538ec0",
       "semantic_id": "b3:4cae95abbf538ec0",
       "identity_status": "computed",
@@ -11918,6 +11905,19 @@
       "line": 259,
       "column": 5,
       "message": "implicit default on external type — construct with explicit values",
+      "crate_name": "lattice"
+    },
+    {
+      "stable_id": "b3:4d3f0e2a88c29885",
+      "semantic_id": "b3:4d3f0e2a88c29885",
+      "identity_status": "computed",
+      "lint": "assertion_density",
+      "group": "tigerstyle::safety",
+      "severity": "warning",
+      "file": "src/mcp_server/analysis.rs",
+      "line": 989,
+      "column": 84,
+      "message": "function `build_node_adjacency` has 0 assertion(s) in 26 lines (need 2+)",
       "crate_name": "lattice"
     },
     {
@@ -12240,7 +12240,7 @@
       "group": "tigerstyle::safety",
       "severity": "warning",
       "file": "src/operation_pack/node.rs",
-      "line": 411,
+      "line": 420,
       "column": 13,
       "message": "collection grows in loop without a prior reservation or explicit local bound",
       "crate_name": "lattice"
@@ -12786,7 +12786,7 @@
       "group": "tigerstyle::safety",
       "severity": "warning",
       "file": "src/mcp_server/analysis.rs",
-      "line": 1100,
+      "line": 1096,
       "column": 13,
       "message": "collection grows in loop without a prior reservation or explicit local bound",
       "crate_name": "lattice"
@@ -13156,19 +13156,6 @@
       "crate_name": "lattice"
     },
     {
-      "stable_id": "b3:55d55926a874b15b",
-      "semantic_id": "b3:55d55926a874b15b",
-      "identity_status": "computed",
-      "lint": "excessive_file_length",
-      "group": "tigerstyle::structure",
-      "severity": "warning",
-      "file": "src/engine/executor/operation.rs",
-      "line": 1,
-      "column": 1,
-      "message": "source file is 450 lines (limit: 300)",
-      "crate_name": "lattice"
-    },
-    {
       "stable_id": "b3:55e5c3a9aaef6a86",
       "semantic_id": "b3:55e5c3a9aaef6a86",
       "identity_status": "computed",
@@ -13192,19 +13179,6 @@
       "line": 258,
       "column": 39,
       "message": "function `classify_process_output` is 71 lines (limit: 70)",
-      "crate_name": "lattice"
-    },
-    {
-      "stable_id": "b3:56370812aaf82712",
-      "semantic_id": "b3:56370812aaf82712",
-      "identity_status": "computed",
-      "lint": "underscore_in_module_filename",
-      "group": "tigerstyle::naming",
-      "severity": "warning",
-      "file": "src/pre_commit.rs",
-      "line": 1,
-      "column": 1,
-      "message": "module filename `pre_commit.rs` contains an underscore; prefer `pre/commit.rs`",
       "crate_name": "lattice"
     },
     {
@@ -13241,7 +13215,7 @@
       "group": "tigerstyle::structure",
       "severity": "warning",
       "file": "src/mcp_server/analysis.rs",
-      "line": 1327,
+      "line": 1323,
       "column": 1,
       "message": "function has 6 parameters (limit: 5) — consider an options struct",
       "crate_name": "lattice"
@@ -13332,7 +13306,7 @@
       "group": "tigerstyle::naming",
       "severity": "warning",
       "file": "src/store/mod.rs",
-      "line": 237,
+      "line": 238,
       "column": 1,
       "message": "item name `StoreError` repeats `store` from ancestor path segment `store`",
       "crate_name": "lattice"
@@ -13546,6 +13520,19 @@
       "crate_name": "lattice"
     },
     {
+      "stable_id": "b3:58730dddddadb181",
+      "semantic_id": "b3:58730dddddadb181",
+      "identity_status": "computed",
+      "lint": "path_segment_repetition",
+      "group": "tigerstyle::naming",
+      "severity": "warning",
+      "file": "src/shift_left/edge_contracts.rs",
+      "line": 204,
+      "column": 1,
+      "message": "item name `check_data_edge_contract` repeats `edge` from ancestor path segment `edge_contracts`",
+      "crate_name": "lattice"
+    },
+    {
       "stable_id": "b3:587b9e58e3c84c61",
       "semantic_id": "b3:587b9e58e3c84c61",
       "identity_status": "computed",
@@ -13644,7 +13631,7 @@
       "group": "tigerstyle::safety",
       "severity": "warning",
       "file": "src/operation_pack/node.rs",
-      "line": 475,
+      "line": 484,
       "column": 3,
       "message": "function `remap_json_refs` has 0 assertion(s) in 24 lines (need 2+)",
       "crate_name": "lattice"
@@ -13936,19 +13923,6 @@
       "crate_name": "lattice"
     },
     {
-      "stable_id": "b3:5b2ec12668f4c970",
-      "semantic_id": "b3:5b2ec12668f4c970",
-      "identity_status": "computed",
-      "lint": "compound_condition",
-      "group": "tigerstyle::structure",
-      "severity": "warning",
-      "file": "src/shift_left/edge_contracts.rs",
-      "line": 289,
-      "column": 8,
-      "message": "condition has 3 boolean operators",
-      "crate_name": "lattice"
-    },
-    {
       "stable_id": "b3:5b49d40c98844fe3",
       "semantic_id": "b3:5b49d40c98844fe3",
       "identity_status": "computed",
@@ -14105,6 +14079,19 @@
       "crate_name": "lattice"
     },
     {
+      "stable_id": "b3:5c2c43d01ac7754e",
+      "semantic_id": "b3:5c2c43d01ac7754e",
+      "identity_status": "computed",
+      "lint": "compound_condition",
+      "group": "tigerstyle::structure",
+      "severity": "warning",
+      "file": "src/shift_left/edge_contracts.rs",
+      "line": 328,
+      "column": 8,
+      "message": "condition has 3 boolean operators",
+      "crate_name": "lattice"
+    },
+    {
       "stable_id": "b3:5c35137c3af81ab8",
       "semantic_id": "b3:5c35137c3af81ab8",
       "identity_status": "computed",
@@ -14112,7 +14099,7 @@
       "group": "tigerstyle::structure",
       "severity": "warning",
       "file": "src/mcp_server/analysis.rs",
-      "line": 1432,
+      "line": 1428,
       "column": 1,
       "message": "function has 7 parameters (limit: 5) — consider an options struct",
       "crate_name": "lattice"
@@ -14333,7 +14320,7 @@
       "group": "tigerstyle::safety",
       "severity": "warning",
       "file": "src/operation_pack/node.rs",
-      "line": 488,
+      "line": 497,
       "column": 17,
       "message": "function calls itself recursively",
       "crate_name": "lattice"
@@ -14476,7 +14463,7 @@
       "group": "tigerstyle::structure",
       "severity": "warning",
       "file": "src/shift_left/edge_contracts.rs",
-      "line": 559,
+      "line": 602,
       "column": 1,
       "message": "2 `&str` parameters are easy to swap by accident",
       "crate_name": "lattice"
@@ -15464,7 +15451,7 @@
       "group": "tigerstyle::safety",
       "severity": "warning",
       "file": "src/operation_pack/node.rs",
-      "line": 374,
+      "line": 383,
       "column": 78,
       "message": "function `validate_node_config` has 0 assertion(s) in 57 lines (need 2+)",
       "crate_name": "lattice"
@@ -15532,19 +15519,6 @@
       "line": 14,
       "column": 1,
       "message": "non-trait import `fs` hides the owner path; prefer the qualified path at the use site",
-      "crate_name": "lattice"
-    },
-    {
-      "stable_id": "b3:6586c3ac0afa79f6",
-      "semantic_id": "b3:6586c3ac0afa79f6",
-      "identity_status": "computed",
-      "lint": "function_length",
-      "group": "tigerstyle::structure",
-      "severity": "warning",
-      "file": "src/shift_left/sim.rs",
-      "line": 344,
-      "column": 111,
-      "message": "function `evaluate_node_readiness` is 110 lines (limit: 70)",
       "crate_name": "lattice"
     },
     {
@@ -15724,7 +15698,7 @@
       "group": "tigerstyle::safety",
       "severity": "warning",
       "file": "src/shift_left/edge_contracts.rs",
-      "line": 400,
+      "line": 443,
       "column": 81,
       "message": "function `extract_from_kv_binding` has 0 assertion(s) in 39 lines (need 2+)",
       "crate_name": "lattice"
@@ -15750,7 +15724,7 @@
       "group": "tigerstyle::safety",
       "severity": "warning",
       "file": "src/mcp_server/analysis.rs",
-      "line": 1020,
+      "line": 1016,
       "column": 79,
       "message": "function `topological_waves` has 0 assertion(s) in 46 lines (need 2+)",
       "crate_name": "lattice"
@@ -15779,19 +15753,6 @@
       "line": 195,
       "column": 1,
       "message": "item name `portable_kind_for_config` repeats `kind` from ancestor path segment `node_kind_provider`",
-      "crate_name": "lattice"
-    },
-    {
-      "stable_id": "b3:66b10e201609bf4b",
-      "semantic_id": "b3:66b10e201609bf4b",
-      "identity_status": "computed",
-      "lint": "path_segment_repetition",
-      "group": "tigerstyle::naming",
-      "severity": "warning",
-      "file": "src/shift_left/edge_contracts.rs",
-      "line": 168,
-      "column": 1,
-      "message": "item name `check_edge_contracts_with_topology` repeats `edge` from ancestor path segment `edge_contracts`",
       "crate_name": "lattice"
     },
     {
@@ -15841,7 +15802,7 @@
       "group": "tigerstyle::safety",
       "severity": "warning",
       "file": "src/mcp_server/analysis.rs",
-      "line": 840,
+      "line": 836,
       "column": 23,
       "message": "function `reachable_from_port` has 0 assertion(s) in 33 lines (need 2+)",
       "crate_name": "lattice"
@@ -16023,7 +15984,7 @@
       "group": "tigerstyle::structure",
       "severity": "warning",
       "file": "src/mcp_server/analysis.rs",
-      "line": 938,
+      "line": 934,
       "column": 1,
       "message": "parameter uses `&Vec<StructuredDiagnostic>`; accept `&[StructuredDiagnostic]` unless ownership, capacity, or exact owned type identity is required",
       "crate_name": "lattice"
@@ -16208,19 +16169,6 @@
       "line": 149,
       "column": 1,
       "message": "item name `ReplayBundleError` repeats `replay` from ancestor path segment `replay`",
-      "crate_name": "lattice"
-    },
-    {
-      "stable_id": "b3:68fcf88d515ca829",
-      "semantic_id": "b3:68fcf88d515ca829",
-      "identity_status": "computed",
-      "lint": "excessive_file_length",
-      "group": "tigerstyle::structure",
-      "severity": "warning",
-      "file": "src/operation_pack/node.rs",
-      "line": 1,
-      "column": 1,
-      "message": "source file is 975 lines (limit: 300)",
       "crate_name": "lattice"
     },
     {
@@ -16533,6 +16481,19 @@
       "line": 49,
       "column": 31,
       "message": "direct system clock read in production code",
+      "crate_name": "lattice"
+    },
+    {
+      "stable_id": "b3:6aaceca3e9a121eb",
+      "semantic_id": "b3:6aaceca3e9a121eb",
+      "identity_status": "computed",
+      "lint": "excessive_file_length",
+      "group": "tigerstyle::structure",
+      "severity": "warning",
+      "file": "src/mcp_server/analysis.rs",
+      "line": 1,
+      "column": 1,
+      "message": "source file is 1470 lines (limit: 300)",
       "crate_name": "lattice"
     },
     {
@@ -17108,6 +17069,19 @@
       "crate_name": "lattice"
     },
     {
+      "stable_id": "b3:6d9ce561c5dfadc9",
+      "semantic_id": "b3:6d9ce561c5dfadc9",
+      "identity_status": "computed",
+      "lint": "path_segment_repetition",
+      "group": "tigerstyle::naming",
+      "severity": "warning",
+      "file": "src/engine/executor/operation.rs",
+      "line": 321,
+      "column": 1,
+      "message": "item name `execute_admitted_operation_pack` repeats `operation` from ancestor path segment `operation`",
+      "crate_name": "lattice"
+    },
+    {
       "stable_id": "b3:6da09f516d15ac0f",
       "semantic_id": "b3:6da09f516d15ac0f",
       "identity_status": "computed",
@@ -17479,7 +17453,7 @@
       "group": "tigerstyle::structure",
       "severity": "warning",
       "file": "src/shift_left/edge_contracts.rs",
-      "line": 498,
+      "line": 541,
       "column": 13,
       "message": "conditional nesting is 4 levels deep (limit: 3)",
       "crate_name": "lattice"
@@ -17700,7 +17674,7 @@
       "group": "tigerstyle::naming",
       "severity": "warning",
       "file": "src/operation_pack/node.rs",
-      "line": 374,
+      "line": 383,
       "column": 1,
       "message": "item name `validate_node_config` repeats `node` from ancestor path segment `node`",
       "crate_name": "lattice"
@@ -17755,19 +17729,6 @@
       "line": 200,
       "column": 1,
       "message": "item name `image_error_from_io` repeats `image` from ancestor path segment `image_node`",
-      "crate_name": "lattice"
-    },
-    {
-      "stable_id": "b3:7175b9537dda30af",
-      "semantic_id": "b3:7175b9537dda30af",
-      "identity_status": "computed",
-      "lint": "excessive_file_length",
-      "group": "tigerstyle::structure",
-      "severity": "warning",
-      "file": "src/temporal_runtime/cassette.rs",
-      "line": 1,
-      "column": 1,
-      "message": "source file is 1116 lines (limit: 300)",
       "crate_name": "lattice"
     },
     {
@@ -18135,6 +18096,19 @@
       "crate_name": "lattice"
     },
     {
+      "stable_id": "b3:74c81dfa1e1b076c",
+      "semantic_id": "b3:74c81dfa1e1b076c",
+      "identity_status": "computed",
+      "lint": "excessive_file_length",
+      "group": "tigerstyle::structure",
+      "severity": "warning",
+      "file": "src/shift_left/edge_contracts.rs",
+      "line": 1,
+      "column": 1,
+      "message": "source file is 678 lines (limit: 300)",
+      "crate_name": "lattice"
+    },
+    {
       "stable_id": "b3:74dbac2787b8481e",
       "semantic_id": "b3:74dbac2787b8481e",
       "identity_status": "computed",
@@ -18369,19 +18343,6 @@
       "crate_name": "lattice"
     },
     {
-      "stable_id": "b3:768834f21a8c8f13",
-      "semantic_id": "b3:768834f21a8c8f13",
-      "identity_status": "computed",
-      "lint": "assertion_density",
-      "group": "tigerstyle::safety",
-      "severity": "warning",
-      "file": "src/mcp_server/analysis.rs",
-      "line": 993,
-      "column": 84,
-      "message": "function `build_node_adjacency` has 0 assertion(s) in 26 lines (need 2+)",
-      "crate_name": "lattice"
-    },
-    {
       "stable_id": "b3:7688f48fbebb7286",
       "semantic_id": "b3:7688f48fbebb7286",
       "identity_status": "computed",
@@ -18480,7 +18441,7 @@
       "group": "tigerstyle::safety",
       "severity": "warning",
       "file": "src/mcp_server/analysis.rs",
-      "line": 1286,
+      "line": 1282,
       "column": 17,
       "message": "collection grows in loop without a prior reservation or explicit local bound",
       "crate_name": "lattice"
@@ -18623,7 +18584,7 @@
       "group": "tigerstyle::safety",
       "severity": "warning",
       "file": "src/shift_left/edge_contracts.rs",
-      "line": 440,
+      "line": 483,
       "column": 98,
       "message": "function `extract_from_json_map` has 0 assertion(s) in 33 lines (need 2+)",
       "crate_name": "lattice"
@@ -18818,7 +18779,7 @@
       "group": "tigerstyle::structure",
       "severity": "warning",
       "file": "src/shift_left/edge_contracts.rs",
-      "line": 298,
+      "line": 341,
       "column": 1,
       "message": "2 `&str` parameters are easy to swap by accident",
       "crate_name": "lattice"
@@ -18896,7 +18857,7 @@
       "group": "tigerstyle::safety",
       "severity": "warning",
       "file": "src/shift_left/edge_contracts.rs",
-      "line": 174,
+      "line": 180,
       "column": 9,
       "message": "collection grows in loop without a prior reservation or explicit local bound",
       "crate_name": "lattice"
@@ -19156,7 +19117,7 @@
       "group": "tigerstyle::safety",
       "severity": "warning",
       "file": "src/mcp_server/analysis.rs",
-      "line": 1211,
+      "line": 1207,
       "column": 13,
       "message": "collection grows in loop without a prior reservation or explicit local bound",
       "crate_name": "lattice"
@@ -19195,7 +19156,7 @@
       "group": "tigerstyle::safety",
       "severity": "warning",
       "file": "src/operation_pack/node.rs",
-      "line": 530,
+      "line": 539,
       "column": 25,
       "message": "function `estimate_and_bound_json_value` has 0 assertion(s) in 34 lines (need 2+)",
       "crate_name": "lattice"
@@ -19656,6 +19617,19 @@
       "crate_name": "lattice"
     },
     {
+      "stable_id": "b3:7ee08fe244c5cc93",
+      "semantic_id": "b3:7ee08fe244c5cc93",
+      "identity_status": "computed",
+      "lint": "excessive_file_length",
+      "group": "tigerstyle::structure",
+      "severity": "warning",
+      "file": "src/shift_left/sim.rs",
+      "line": 1,
+      "column": 1,
+      "message": "source file is 662 lines (limit: 300)",
+      "crate_name": "lattice"
+    },
+    {
       "stable_id": "b3:7ee32d0f9be107c9",
       "semantic_id": "b3:7ee32d0f9be107c9",
       "identity_status": "computed",
@@ -19666,19 +19640,6 @@
       "line": 156,
       "column": 8,
       "message": "condition has 3 boolean operators",
-      "crate_name": "lattice"
-    },
-    {
-      "stable_id": "b3:7f034ec5f544f77c",
-      "semantic_id": "b3:7f034ec5f544f77c",
-      "identity_status": "computed",
-      "lint": "path_segment_repetition",
-      "group": "tigerstyle::naming",
-      "severity": "warning",
-      "file": "src/shift_left/edge_contracts.rs",
-      "line": 197,
-      "column": 1,
-      "message": "item name `check_data_edge_contract` repeats `edge` from ancestor path segment `edge_contracts`",
       "crate_name": "lattice"
     },
     {
@@ -19903,6 +19864,19 @@
       "crate_name": "lattice"
     },
     {
+      "stable_id": "b3:801e8f0280a4f183",
+      "semantic_id": "b3:801e8f0280a4f183",
+      "identity_status": "computed",
+      "lint": "assertion_density",
+      "group": "tigerstyle::safety",
+      "severity": "warning",
+      "file": "src/shift_left/sim.rs",
+      "line": 344,
+      "column": 111,
+      "message": "function `evaluate_node_readiness` has 0 assertion(s) in 112 lines (need 2+)",
+      "crate_name": "lattice"
+    },
+    {
       "stable_id": "b3:802ab45feea5e5a6",
       "semantic_id": "b3:802ab45feea5e5a6",
       "identity_status": "computed",
@@ -19926,6 +19900,19 @@
       "line": 25,
       "column": 1,
       "message": "item name `UsageProvenance` repeats `usage` from ancestor path segment `usage`",
+      "crate_name": "lattice"
+    },
+    {
+      "stable_id": "b3:80317717c3528852",
+      "semantic_id": "b3:80317717c3528852",
+      "identity_status": "computed",
+      "lint": "excessive_file_length",
+      "group": "tigerstyle::structure",
+      "severity": "warning",
+      "file": "src/operation_pack/node.rs",
+      "line": 1,
+      "column": 1,
+      "message": "source file is 984 lines (limit: 300)",
       "crate_name": "lattice"
     },
     {
@@ -20215,6 +20202,19 @@
       "crate_name": "lattice"
     },
     {
+      "stable_id": "b3:822f55da4d8180a4",
+      "semantic_id": "b3:822f55da4d8180a4",
+      "identity_status": "computed",
+      "lint": "raw_arithmetic_overflow",
+      "group": "tigerstyle::safety",
+      "severity": "warning",
+      "file": "src/orchestration/format.rs",
+      "line": 153,
+      "column": 18,
+      "message": "unprotected unsigned addition may overflow",
+      "crate_name": "lattice"
+    },
+    {
       "stable_id": "b3:825aed561f04944d",
       "semantic_id": "b3:825aed561f04944d",
       "identity_status": "computed",
@@ -20316,6 +20316,19 @@
       "line": 12,
       "column": 1,
       "message": "non-trait import `MergeNodeConfig` hides the owner path; prefer the qualified path at the use site",
+      "crate_name": "lattice"
+    },
+    {
+      "stable_id": "b3:82cd3a3a2e3d4320",
+      "semantic_id": "b3:82cd3a3a2e3d4320",
+      "identity_status": "computed",
+      "lint": "assertion_density",
+      "group": "tigerstyle::safety",
+      "severity": "warning",
+      "file": "src/shift_left/edge_contracts.rs",
+      "line": 294,
+      "column": 3,
+      "message": "function `check_implicit_binding_contract` has 0 assertion(s) in 46 lines (need 2+)",
       "crate_name": "lattice"
     },
     {
@@ -20475,6 +20488,19 @@
       "crate_name": "lattice"
     },
     {
+      "stable_id": "b3:846b133803b00e18",
+      "semantic_id": "b3:846b133803b00e18",
+      "identity_status": "computed",
+      "lint": "excessive_file_length",
+      "group": "tigerstyle::structure",
+      "severity": "warning",
+      "file": "src/pre_commit.rs",
+      "line": 1,
+      "column": 1,
+      "message": "source file is 6732 lines (limit: 300)",
+      "crate_name": "lattice"
+    },
+    {
       "stable_id": "b3:847f95cc04d14e87",
       "semantic_id": "b3:847f95cc04d14e87",
       "identity_status": "computed",
@@ -20550,6 +20576,19 @@
       "line": 966,
       "column": 1,
       "message": "2 `&str` parameters are easy to swap by accident",
+      "crate_name": "lattice"
+    },
+    {
+      "stable_id": "b3:84b8af5e633e4649",
+      "semantic_id": "b3:84b8af5e633e4649",
+      "identity_status": "computed",
+      "lint": "assertion_density",
+      "group": "tigerstyle::safety",
+      "severity": "warning",
+      "file": "src/operation_pack/node.rs",
+      "line": 332,
+      "column": 116,
+      "message": "function `collect_binding_refs_lossy` has 0 assertion(s) in 41 lines (need 2+)",
       "crate_name": "lattice"
     },
     {
@@ -20891,6 +20930,19 @@
       "crate_name": "lattice"
     },
     {
+      "stable_id": "b3:87672f86c7a68d35",
+      "semantic_id": "b3:87672f86c7a68d35",
+      "identity_status": "computed",
+      "lint": "borrowed_argument_types",
+      "group": "tigerstyle::structure",
+      "severity": "warning",
+      "file": "src/shift_left/edge_contracts.rs",
+      "line": 204,
+      "column": 1,
+      "message": "parameter uses `&Vec<ShiftLeftDiagnostic>`; accept `&[ShiftLeftDiagnostic]` unless ownership, capacity, or exact owned type identity is required",
+      "crate_name": "lattice"
+    },
+    {
       "stable_id": "b3:878d8c4ce6f583fc",
       "semantic_id": "b3:878d8c4ce6f583fc",
       "identity_status": "computed",
@@ -20995,19 +21047,6 @@
       "crate_name": "lattice"
     },
     {
-      "stable_id": "b3:88800a3591696b2d",
-      "semantic_id": "b3:88800a3591696b2d",
-      "identity_status": "computed",
-      "lint": "assertion_density",
-      "group": "tigerstyle::safety",
-      "severity": "warning",
-      "file": "src/shift_left/sim.rs",
-      "line": 344,
-      "column": 111,
-      "message": "function `evaluate_node_readiness` has 0 assertion(s) in 110 lines (need 2+)",
-      "crate_name": "lattice"
-    },
-    {
       "stable_id": "b3:888b5516c3813ac6",
       "semantic_id": "b3:888b5516c3813ac6",
       "identity_status": "computed",
@@ -21093,7 +21132,7 @@
       "group": "tigerstyle::safety",
       "severity": "warning",
       "file": "src/mcp_server/analysis.rs",
-      "line": 1362,
+      "line": 1358,
       "column": 21,
       "message": "function `evaluate_node_admission` has 0 assertion(s) in 31 lines (need 2+)",
       "crate_name": "lattice"
@@ -21135,6 +21174,19 @@
       "line": 4794,
       "column": 9,
       "message": "boolean binding `must_be_signed` should have a predicate prefix",
+      "crate_name": "lattice"
+    },
+    {
+      "stable_id": "b3:8981b802fea0560c",
+      "semantic_id": "b3:8981b802fea0560c",
+      "identity_status": "computed",
+      "lint": "assertion_density",
+      "group": "tigerstyle::safety",
+      "severity": "warning",
+      "file": "src/store/operation.rs",
+      "line": 52,
+      "column": 29,
+      "message": "function `insert_started_operation_run` has 0 assertion(s) in 26 lines (need 2+)",
       "crate_name": "lattice"
     },
     {
@@ -21366,7 +21418,7 @@
       "group": "tigerstyle::structure",
       "severity": "warning",
       "file": "src/shift_left/edge_contracts.rs",
-      "line": 224,
+      "line": 235,
       "column": 8,
       "message": "condition has 3 boolean operators",
       "crate_name": "lattice"
@@ -23374,6 +23426,19 @@
       "crate_name": "lattice"
     },
     {
+      "stable_id": "b3:95dacc436c3677c3",
+      "semantic_id": "b3:95dacc436c3677c3",
+      "identity_status": "computed",
+      "lint": "bool_naming",
+      "group": "tigerstyle::naming",
+      "severity": "warning",
+      "file": "src/operation_pack/shell/execution/analyzers.rs",
+      "line": 17,
+      "column": 13,
+      "message": "boolean binding `any_cancelled` should have a predicate prefix",
+      "crate_name": "lattice"
+    },
+    {
       "stable_id": "b3:95f380ca5eb9ac6a",
       "semantic_id": "b3:95f380ca5eb9ac6a",
       "identity_status": "computed",
@@ -23816,6 +23881,19 @@
       "crate_name": "lattice"
     },
     {
+      "stable_id": "b3:98d0e3f5b3058b80",
+      "semantic_id": "b3:98d0e3f5b3058b80",
+      "identity_status": "computed",
+      "lint": "bool_naming",
+      "group": "tigerstyle::naming",
+      "severity": "warning",
+      "file": "src/operation_pack/shell/execution.rs",
+      "line": 239,
+      "column": 9,
+      "message": "boolean binding `cancelled` should have a predicate prefix",
+      "crate_name": "lattice"
+    },
+    {
       "stable_id": "b3:98e95eebc17fbc2f",
       "semantic_id": "b3:98e95eebc17fbc2f",
       "identity_status": "computed",
@@ -24239,7 +24317,7 @@
       "group": "tigerstyle::safety",
       "severity": "warning",
       "file": "src/mcp_server/analysis.rs",
-      "line": 1404,
+      "line": 1400,
       "column": 3,
       "message": "function `propagate_condition_outputs` has 0 assertion(s) in 27 lines (need 2+)",
       "crate_name": "lattice"
@@ -24252,22 +24330,9 @@
       "group": "tigerstyle::structure",
       "severity": "warning",
       "file": "src/store/mod.rs",
-      "line": 266,
+      "line": 267,
       "column": 5,
       "message": "`usize` in public API — use `u32` or `u64` for cross-platform consistency",
-      "crate_name": "lattice"
-    },
-    {
-      "stable_id": "b3:9c1a78b6a298cc14",
-      "semantic_id": "b3:9c1a78b6a298cc14",
-      "identity_status": "computed",
-      "lint": "function_length",
-      "group": "tigerstyle::structure",
-      "severity": "warning",
-      "file": "src/operation_pack/shell/component.rs",
-      "line": 38,
-      "column": 79,
-      "message": "function `run_with_store` is 188 lines (limit: 70)",
       "crate_name": "lattice"
     },
     {
@@ -24525,7 +24590,7 @@
       "group": "tigerstyle::safety",
       "severity": "warning",
       "file": "src/operation_pack/node.rs",
-      "line": 695,
+      "line": 704,
       "column": 31,
       "message": "function calls itself recursively",
       "crate_name": "lattice"
@@ -24616,7 +24681,7 @@
       "group": "tigerstyle::structure",
       "severity": "warning",
       "file": "src/store/mod.rs",
-      "line": 107,
+      "line": 108,
       "column": 1,
       "message": "trait has 8 methods (limit: 7) — split it into cohesive role interfaces",
       "crate_name": "lattice"
@@ -26052,6 +26117,19 @@
       "crate_name": "lattice"
     },
     {
+      "stable_id": "b3:a8e836cb055932de",
+      "semantic_id": "b3:a8e836cb055932de",
+      "identity_status": "computed",
+      "lint": "function_length",
+      "group": "tigerstyle::structure",
+      "severity": "warning",
+      "file": "src/operation_pack/shell/component.rs",
+      "line": 38,
+      "column": 79,
+      "message": "function `run_with_store` is 191 lines (limit: 70)",
+      "crate_name": "lattice"
+    },
+    {
       "stable_id": "b3:a9099ff035ec631f",
       "semantic_id": "b3:a9099ff035ec631f",
       "identity_status": "computed",
@@ -26075,6 +26153,19 @@
       "line": 1034,
       "column": 1,
       "message": "2 `&str` parameters are easy to swap by accident",
+      "crate_name": "lattice"
+    },
+    {
+      "stable_id": "b3:a939b1283c37961e",
+      "semantic_id": "b3:a939b1283c37961e",
+      "identity_status": "computed",
+      "lint": "too_many_parameters",
+      "group": "tigerstyle::structure",
+      "severity": "warning",
+      "file": "src/engine/executor/operation.rs",
+      "line": 321,
+      "column": 1,
+      "message": "function has 7 parameters (limit: 5) — consider an options struct",
       "crate_name": "lattice"
     },
     {
@@ -26234,19 +26325,6 @@
       "crate_name": "lattice"
     },
     {
-      "stable_id": "b3:aa505c411878dd3d",
-      "semantic_id": "b3:aa505c411878dd3d",
-      "identity_status": "computed",
-      "lint": "underscore_in_module_filename",
-      "group": "tigerstyle::naming",
-      "severity": "warning",
-      "file": "src/shift_left/edge_contracts.rs",
-      "line": 1,
-      "column": 1,
-      "message": "module filename `edge_contracts.rs` contains an underscore; prefer `edge/contracts.rs`",
-      "crate_name": "lattice"
-    },
-    {
       "stable_id": "b3:aa5f00061e7d8067",
       "semantic_id": "b3:aa5f00061e7d8067",
       "identity_status": "computed",
@@ -26270,19 +26348,6 @@
       "line": 276,
       "column": 1,
       "message": "parameter uses `&Vec<Field>`; accept `&[Field]` unless ownership, capacity, or exact owned type identity is required",
-      "crate_name": "lattice"
-    },
-    {
-      "stable_id": "b3:aa848ab46af7ff89",
-      "semantic_id": "b3:aa848ab46af7ff89",
-      "identity_status": "computed",
-      "lint": "excessive_file_length",
-      "group": "tigerstyle::structure",
-      "severity": "warning",
-      "file": "src/shift_left/sim.rs",
-      "line": 1,
-      "column": 1,
-      "message": "source file is 660 lines (limit: 300)",
       "crate_name": "lattice"
     },
     {
@@ -26611,6 +26676,19 @@
       "crate_name": "lattice"
     },
     {
+      "stable_id": "b3:ad370385ddeaed87",
+      "semantic_id": "b3:ad370385ddeaed87",
+      "identity_status": "computed",
+      "lint": "underscore_in_module_filename",
+      "group": "tigerstyle::naming",
+      "severity": "warning",
+      "file": "src/pre_commit.rs",
+      "line": 1,
+      "column": 1,
+      "message": "module filename `pre_commit.rs` contains an underscore; prefer `pre/commit.rs`",
+      "crate_name": "lattice"
+    },
+    {
       "stable_id": "b3:ad3fd0978f370dde",
       "semantic_id": "b3:ad3fd0978f370dde",
       "identity_status": "computed",
@@ -26741,6 +26819,19 @@
       "crate_name": "lattice"
     },
     {
+      "stable_id": "b3:adc631b795db541b",
+      "semantic_id": "b3:adc631b795db541b",
+      "identity_status": "computed",
+      "lint": "assertion_density",
+      "group": "tigerstyle::safety",
+      "severity": "warning",
+      "file": "src/orchestration/format.rs",
+      "line": 111,
+      "column": 51,
+      "message": "function `is_safe_unquoted_nickel_key` has 0 assertion(s) in 44 lines (need 2+)",
+      "crate_name": "lattice"
+    },
+    {
       "stable_id": "b3:adf04c14911e1a7c",
       "semantic_id": "b3:adf04c14911e1a7c",
       "identity_status": "computed",
@@ -26748,7 +26839,7 @@
       "group": "tigerstyle::safety",
       "severity": "warning",
       "file": "src/operation_pack/node.rs",
-      "line": 721,
+      "line": 730,
       "column": 37,
       "message": "function `resolve_mutation_approval_digest` has 0 assertion(s) in 50 lines (need 2+)",
       "crate_name": "lattice"
@@ -27515,7 +27606,7 @@
       "group": "tigerstyle::safety",
       "severity": "warning",
       "file": "src/mcp_server/analysis.rs",
-      "line": 1099,
+      "line": 1095,
       "column": 13,
       "message": "collection grows in loop without a prior reservation or explicit local bound",
       "crate_name": "lattice"
@@ -27658,7 +27749,7 @@
       "group": "tigerstyle::safety",
       "severity": "warning",
       "file": "src/mcp_server/analysis.rs",
-      "line": 1155,
+      "line": 1151,
       "column": 17,
       "message": "collection grows in loop without a prior reservation or explicit local bound",
       "crate_name": "lattice"
@@ -28106,6 +28197,19 @@
       "crate_name": "lattice"
     },
     {
+      "stable_id": "b3:b789e81ab553afda",
+      "semantic_id": "b3:b789e81ab553afda",
+      "identity_status": "computed",
+      "lint": "function_length",
+      "group": "tigerstyle::structure",
+      "severity": "warning",
+      "file": "src/shift_left/sim.rs",
+      "line": 344,
+      "column": 111,
+      "message": "function `evaluate_node_readiness` is 112 lines (limit: 70)",
+      "crate_name": "lattice"
+    },
+    {
       "stable_id": "b3:b797ca40cf22372d",
       "semantic_id": "b3:b797ca40cf22372d",
       "identity_status": "computed",
@@ -28230,7 +28334,7 @@
       "group": "tigerstyle::safety",
       "severity": "warning",
       "file": "src/mcp_server/analysis.rs",
-      "line": 1165,
+      "line": 1161,
       "column": 22,
       "message": "function `enumerate_branch_combinations` has 0 assertion(s) in 24 lines (need 2+)",
       "crate_name": "lattice"
@@ -29010,7 +29114,7 @@
       "group": "tigerstyle::safety",
       "severity": "warning",
       "file": "src/mcp_server/analysis.rs",
-      "line": 1060,
+      "line": 1056,
       "column": 9,
       "message": "collection grows in loop without a prior reservation or explicit local bound",
       "crate_name": "lattice"
@@ -29439,7 +29543,7 @@
       "group": "tigerstyle::structure",
       "severity": "warning",
       "file": "src/shift_left/edge_contracts.rs",
-      "line": 400,
+      "line": 443,
       "column": 1,
       "message": "2 `&str` parameters are easy to swap by accident",
       "crate_name": "lattice"
@@ -29855,7 +29959,7 @@
       "group": "tigerstyle::structure",
       "severity": "warning",
       "file": "src/operation_pack/shell/component.rs",
-      "line": 233,
+      "line": 236,
       "column": 1,
       "message": "function has 6 parameters (limit: 5) — consider an options struct",
       "crate_name": "lattice"
@@ -30066,6 +30170,19 @@
       "line": 967,
       "column": 30,
       "message": "unprotected unsigned addition may overflow",
+      "crate_name": "lattice"
+    },
+    {
+      "stable_id": "b3:c41431a225b6964f",
+      "semantic_id": "b3:c41431a225b6964f",
+      "identity_status": "computed",
+      "lint": "assertion_density",
+      "group": "tigerstyle::safety",
+      "severity": "warning",
+      "file": "src/temporal_runtime/cassette.rs",
+      "line": 882,
+      "column": 59,
+      "message": "function `match_secret_kv` has 0 assertion(s) in 88 lines (need 2+)",
       "crate_name": "lattice"
     },
     {
@@ -30505,7 +30622,7 @@
       "group": "tigerstyle::safety",
       "severity": "warning",
       "file": "src/operation_pack/node.rs",
-      "line": 346,
+      "line": 348,
       "column": 9,
       "message": "collection grows in loop without a prior reservation or explicit local bound",
       "crate_name": "lattice"
@@ -30927,6 +31044,19 @@
       "crate_name": "lattice"
     },
     {
+      "stable_id": "b3:c944442129b3d470",
+      "semantic_id": "b3:c944442129b3d470",
+      "identity_status": "computed",
+      "lint": "assertion_density",
+      "group": "tigerstyle::safety",
+      "severity": "warning",
+      "file": "src/engine/executor/operation.rs",
+      "line": 329,
+      "column": 36,
+      "message": "function `execute_admitted_operation_pack` has 0 assertion(s) in 57 lines (need 2+)",
+      "crate_name": "lattice"
+    },
+    {
       "stable_id": "b3:c963e35959376cd8",
       "semantic_id": "b3:c963e35959376cd8",
       "identity_status": "computed",
@@ -30989,19 +31119,6 @@
       "line": 1015,
       "column": 5,
       "message": "`usize` in public API — use `u32` or `u64` for cross-platform consistency",
-      "crate_name": "lattice"
-    },
-    {
-      "stable_id": "b3:c991ef15c38abfd5",
-      "semantic_id": "b3:c991ef15c38abfd5",
-      "identity_status": "computed",
-      "lint": "excessive_file_length",
-      "group": "tigerstyle::structure",
-      "severity": "warning",
-      "file": "src/engine/effect/standalone/grant.rs",
-      "line": 1,
-      "column": 1,
-      "message": "source file is 315 lines (limit: 300)",
       "crate_name": "lattice"
     },
     {
@@ -31116,7 +31233,7 @@
       "group": "tigerstyle::safety",
       "severity": "warning",
       "file": "src/mcp_server/analysis.rs",
-      "line": 938,
+      "line": 934,
       "column": 116,
       "message": "function `check_dead_branches_and_orphans` has 0 assertion(s) in 53 lines (need 2+)",
       "crate_name": "lattice"
@@ -31337,7 +31454,7 @@
       "group": "tigerstyle::safety",
       "severity": "warning",
       "file": "src/mcp_server/analysis.rs",
-      "line": 1262,
+      "line": 1258,
       "column": 17,
       "message": "collection grows in loop without a prior reservation or explicit local bound",
       "crate_name": "lattice"
@@ -32117,9 +32234,22 @@
       "group": "tigerstyle::structure",
       "severity": "warning",
       "file": "src/store/operation.rs",
-      "line": 126,
+      "line": 139,
       "column": 5,
       "message": "2 `&str` parameters are easy to swap by accident",
+      "crate_name": "lattice"
+    },
+    {
+      "stable_id": "b3:d0a82d1532087104",
+      "semantic_id": "b3:d0a82d1532087104",
+      "identity_status": "computed",
+      "lint": "excessive_file_length",
+      "group": "tigerstyle::structure",
+      "severity": "warning",
+      "file": "src/operation/shell.rs",
+      "line": 1,
+      "column": 1,
+      "message": "source file is 663 lines (limit: 300)",
       "crate_name": "lattice"
     },
     {
@@ -32130,7 +32260,7 @@
       "group": "tigerstyle::safety",
       "severity": "warning",
       "file": "src/mcp_server/analysis.rs",
-      "line": 1070,
+      "line": 1066,
       "column": 92,
       "message": "function `compute_critical_path` has 0 assertion(s) in 49 lines (need 2+)",
       "crate_name": "lattice"
@@ -32377,7 +32507,7 @@
       "group": "tigerstyle::naming",
       "severity": "warning",
       "file": "src/operation/promotion.rs",
-      "line": 153,
+      "line": 154,
       "column": 9,
       "message": "boolean binding `allow_top_level_approval_digest` should have a predicate prefix",
       "crate_name": "lattice"
@@ -32520,7 +32650,7 @@
       "group": "tigerstyle::structure",
       "severity": "warning",
       "file": "src/mcp_server/analysis.rs",
-      "line": 1372,
+      "line": 1368,
       "column": 17,
       "message": "conditional nesting is 4 levels deep (limit: 3)",
       "crate_name": "lattice"
@@ -32689,7 +32819,7 @@
       "group": "tigerstyle::safety",
       "severity": "warning",
       "file": "src/mcp_server/analysis.rs",
-      "line": 1210,
+      "line": 1206,
       "column": 13,
       "message": "collection grows in loop without a prior reservation or explicit local bound",
       "crate_name": "lattice"
@@ -33163,6 +33293,19 @@
       "crate_name": "lattice"
     },
     {
+      "stable_id": "b3:d716e7a9332482ed",
+      "semantic_id": "b3:d716e7a9332482ed",
+      "identity_status": "computed",
+      "lint": "underscore_in_module_filename",
+      "group": "tigerstyle::naming",
+      "severity": "warning",
+      "file": "src/shift_left/edge_contracts.rs",
+      "line": 1,
+      "column": 1,
+      "message": "module filename `edge_contracts.rs` contains an underscore; prefer `edge/contracts.rs`",
+      "crate_name": "lattice"
+    },
+    {
       "stable_id": "b3:d722f8153f0d11fa",
       "semantic_id": "b3:d722f8153f0d11fa",
       "identity_status": "computed",
@@ -33332,19 +33475,6 @@
       "crate_name": "lattice"
     },
     {
-      "stable_id": "b3:d87773545fa37911",
-      "semantic_id": "b3:d87773545fa37911",
-      "identity_status": "computed",
-      "lint": "assertion_density",
-      "group": "tigerstyle::safety",
-      "severity": "warning",
-      "file": "src/engine/effect/standalone/grant.rs",
-      "line": 185,
-      "column": 29,
-      "message": "function `render_config_nickel` has 0 assertion(s) in 33 lines (need 2+)",
-      "crate_name": "lattice"
-    },
-    {
       "stable_id": "b3:d88396b40cc3c027",
       "semantic_id": "b3:d88396b40cc3c027",
       "identity_status": "computed",
@@ -33459,19 +33589,6 @@
       "line": 65,
       "column": 1,
       "message": "item name `LatticeRunIncidentExport` repeats `incident` from ancestor path segment `incident_export`",
-      "crate_name": "lattice"
-    },
-    {
-      "stable_id": "b3:d9d9d8f2fe46832c",
-      "semantic_id": "b3:d9d9d8f2fe46832c",
-      "identity_status": "computed",
-      "lint": "excessive_file_length",
-      "group": "tigerstyle::structure",
-      "severity": "warning",
-      "file": "src/mcp_server/analysis.rs",
-      "line": 1,
-      "column": 1,
-      "message": "source file is 1474 lines (limit: 300)",
       "crate_name": "lattice"
     },
     {
@@ -33615,19 +33732,6 @@
       "line": 265,
       "column": 58,
       "message": "function `verify_wasm_commit_pack_replay` is 84 lines (limit: 70)",
-      "crate_name": "lattice"
-    },
-    {
-      "stable_id": "b3:da9cf95ee3691f5e",
-      "semantic_id": "b3:da9cf95ee3691f5e",
-      "identity_status": "computed",
-      "lint": "borrowed_argument_types",
-      "group": "tigerstyle::structure",
-      "severity": "warning",
-      "file": "src/shift_left/edge_contracts.rs",
-      "line": 235,
-      "column": 1,
-      "message": "parameter uses `&Vec<ShiftLeftDiagnostic>`; accept `&[ShiftLeftDiagnostic]` unless ownership, capacity, or exact owned type identity is required",
       "crate_name": "lattice"
     },
     {
@@ -33963,7 +34067,7 @@
       "group": "tigerstyle::safety",
       "severity": "warning",
       "file": "src/operation_pack/node.rs",
-      "line": 613,
+      "line": 622,
       "column": 40,
       "message": "function `resolve_binding_value` has 0 assertion(s) in 20 lines (need 2+)",
       "crate_name": "lattice"
@@ -33992,19 +34096,6 @@
       "line": 246,
       "column": 1,
       "message": "item name `validate_candidate_path` repeats `candidate` from ancestor path segment `candidate`",
-      "crate_name": "lattice"
-    },
-    {
-      "stable_id": "b3:dc90d5f4c1c2eefd",
-      "semantic_id": "b3:dc90d5f4c1c2eefd",
-      "identity_status": "computed",
-      "lint": "excessive_file_length",
-      "group": "tigerstyle::structure",
-      "severity": "warning",
-      "file": "src/operation_pack/shell/execution.rs",
-      "line": 1,
-      "column": 1,
-      "message": "source file is 541 lines (limit: 300)",
       "crate_name": "lattice"
     },
     {
@@ -34106,7 +34197,7 @@
       "group": "tigerstyle::structure",
       "severity": "warning",
       "file": "src/operation_pack/node.rs",
-      "line": 432,
+      "line": 441,
       "column": 1,
       "message": "parameter uses `&Vec<String>`; accept `&[String]` unless ownership, capacity, or exact owned type identity is required",
       "crate_name": "lattice"
@@ -34249,7 +34340,7 @@
       "group": "tigerstyle::structure",
       "severity": "warning",
       "file": "src/operation_pack/node.rs",
-      "line": 662,
+      "line": 671,
       "column": 1,
       "message": "function has 6 parameters (limit: 5) — consider an options struct",
       "crate_name": "lattice"
@@ -34671,6 +34762,19 @@
       "crate_name": "lattice"
     },
     {
+      "stable_id": "b3:e067d76691c6c132",
+      "semantic_id": "b3:e067d76691c6c132",
+      "identity_status": "computed",
+      "lint": "path_segment_repetition",
+      "group": "tigerstyle::naming",
+      "severity": "warning",
+      "file": "src/shift_left/edge_contracts.rs",
+      "line": 174,
+      "column": 1,
+      "message": "item name `check_edge_contracts_with_topology` repeats `edge` from ancestor path segment `edge_contracts`",
+      "crate_name": "lattice"
+    },
+    {
       "stable_id": "b3:e085533723d37076",
       "semantic_id": "b3:e085533723d37076",
       "identity_status": "computed",
@@ -34834,7 +34938,7 @@
       "group": "tigerstyle::naming",
       "severity": "warning",
       "file": "src/shift_left/edge_contracts.rs",
-      "line": 188,
+      "line": 195,
       "column": 1,
       "message": "item name `EdgeEndpointPair` repeats `edge` from ancestor path segment `edge_contracts`",
       "crate_name": "lattice"
@@ -34886,7 +34990,7 @@
       "group": "tigerstyle::safety",
       "severity": "warning",
       "file": "src/operation_pack/node.rs",
-      "line": 336,
+      "line": 338,
       "column": 13,
       "message": "collection grows in loop without a prior reservation or explicit local bound",
       "crate_name": "lattice"
@@ -35341,7 +35445,7 @@
       "group": "tigerstyle::structure",
       "severity": "warning",
       "file": "src/mcp_server/analysis.rs",
-      "line": 1197,
+      "line": 1193,
       "column": 1,
       "message": "function has 7 parameters (limit: 5) — consider an options struct",
       "crate_name": "lattice"
@@ -35367,7 +35471,7 @@
       "group": "tigerstyle::safety",
       "severity": "warning",
       "file": "src/operation_pack/node.rs",
-      "line": 669,
+      "line": 678,
       "column": 40,
       "message": "function `resolve_json_value` has 0 assertion(s) in 46 lines (need 2+)",
       "crate_name": "lattice"
@@ -35822,7 +35926,7 @@
       "group": "tigerstyle::structure",
       "severity": "warning",
       "file": "src/operation_pack/node.rs",
-      "line": 606,
+      "line": 615,
       "column": 1,
       "message": "function has 6 parameters (limit: 5) — consider an options struct",
       "crate_name": "lattice"
@@ -36634,19 +36738,6 @@
       "crate_name": "lattice"
     },
     {
-      "stable_id": "b3:ebb74a9fca78a410",
-      "semantic_id": "b3:ebb74a9fca78a410",
-      "identity_status": "computed",
-      "lint": "assertion_density",
-      "group": "tigerstyle::safety",
-      "severity": "warning",
-      "file": "src/engine/executor/operation.rs",
-      "line": 329,
-      "column": 36,
-      "message": "function `execute_admitted_operation_pack` has 0 assertion(s) in 52 lines (need 2+)",
-      "crate_name": "lattice"
-    },
-    {
       "stable_id": "b3:ebd1abd11986da1d",
       "semantic_id": "b3:ebd1abd11986da1d",
       "identity_status": "computed",
@@ -36751,19 +36842,6 @@
       "crate_name": "lattice"
     },
     {
-      "stable_id": "b3:ec786ff370423bf1",
-      "semantic_id": "b3:ec786ff370423bf1",
-      "identity_status": "computed",
-      "lint": "bool_naming",
-      "group": "tigerstyle::naming",
-      "severity": "warning",
-      "file": "src/operation_pack/shell/component.rs",
-      "line": 210,
-      "column": 9,
-      "message": "boolean binding `cancelled` should have a predicate prefix",
-      "crate_name": "lattice"
-    },
-    {
       "stable_id": "b3:ec8c66d646953e6a",
       "semantic_id": "b3:ec8c66d646953e6a",
       "identity_status": "computed",
@@ -36823,7 +36901,7 @@
       "group": "tigerstyle::safety",
       "severity": "warning",
       "file": "src/mcp_server/analysis.rs",
-      "line": 1118,
+      "line": 1114,
       "column": 9,
       "message": "collection grows in loop without a prior reservation or explicit local bound",
       "crate_name": "lattice"
@@ -37109,7 +37187,7 @@
       "group": "tigerstyle::structure",
       "severity": "warning",
       "file": "src/mcp_server/analysis.rs",
-      "line": 1205,
+      "line": 1201,
       "column": 22,
       "message": "function `simulate_one_scenario` is 109 lines (limit: 70)",
       "crate_name": "lattice"
@@ -37151,6 +37229,19 @@
       "line": 87,
       "column": 1,
       "message": "non-trait import `PRE_COMMIT_CAS_PULL_SCHEMA` hides the owner path; prefer the qualified path at the use site",
+      "crate_name": "lattice"
+    },
+    {
+      "stable_id": "b3:ee5c991784fc6abe",
+      "semantic_id": "b3:ee5c991784fc6abe",
+      "identity_status": "computed",
+      "lint": "compound_condition",
+      "group": "tigerstyle::structure",
+      "severity": "warning",
+      "file": "src/operation_pack/shell/component/effects.rs",
+      "line": 93,
+      "column": 8,
+      "message": "condition has 7 boolean operators",
       "crate_name": "lattice"
     },
     {
@@ -37203,19 +37294,6 @@
       "line": 135,
       "column": 21,
       "message": "collection grows in loop without a prior reservation or explicit local bound",
-      "crate_name": "lattice"
-    },
-    {
-      "stable_id": "b3:eee84ed292bf20f6",
-      "semantic_id": "b3:eee84ed292bf20f6",
-      "identity_status": "computed",
-      "lint": "assertion_density",
-      "group": "tigerstyle::safety",
-      "severity": "warning",
-      "file": "src/temporal_runtime/cassette.rs",
-      "line": 882,
-      "column": 59,
-      "message": "function `match_secret_kv` has 0 assertion(s) in 88 lines (need 2+)",
       "crate_name": "lattice"
     },
     {
@@ -37606,6 +37684,19 @@
       "line": 64,
       "column": 12,
       "message": "condition has 15 boolean operators",
+      "crate_name": "lattice"
+    },
+    {
+      "stable_id": "b3:f143e52c58b65152",
+      "semantic_id": "b3:f143e52c58b65152",
+      "identity_status": "computed",
+      "lint": "borrowed_argument_types",
+      "group": "tigerstyle::structure",
+      "severity": "warning",
+      "file": "src/shift_left/edge_contracts.rs",
+      "line": 288,
+      "column": 1,
+      "message": "parameter uses `&Vec<ShiftLeftDiagnostic>`; accept `&[ShiftLeftDiagnostic]` unless ownership, capacity, or exact owned type identity is required",
       "crate_name": "lattice"
     },
     {
@@ -38012,32 +38103,6 @@
       "crate_name": "lattice"
     },
     {
-      "stable_id": "b3:f360beee940da3b1",
-      "semantic_id": "b3:f360beee940da3b1",
-      "identity_status": "computed",
-      "lint": "assertion_density",
-      "group": "tigerstyle::safety",
-      "severity": "warning",
-      "file": "src/shift_left/edge_contracts.rs",
-      "line": 240,
-      "column": 3,
-      "message": "function `check_implicit_binding_contract` has 0 assertion(s) in 57 lines (need 2+)",
-      "crate_name": "lattice"
-    },
-    {
-      "stable_id": "b3:f368a33b98af5509",
-      "semantic_id": "b3:f368a33b98af5509",
-      "identity_status": "computed",
-      "lint": "bool_naming",
-      "group": "tigerstyle::naming",
-      "severity": "warning",
-      "file": "src/operation_pack/shell/execution.rs",
-      "line": 204,
-      "column": 9,
-      "message": "boolean binding `cancelled` should have a predicate prefix",
-      "crate_name": "lattice"
-    },
-    {
       "stable_id": "b3:f3943c039b38b406",
       "semantic_id": "b3:f3943c039b38b406",
       "identity_status": "computed",
@@ -38227,7 +38292,7 @@
       "group": "tigerstyle::safety",
       "severity": "warning",
       "file": "src/shift_left/mod.rs",
-      "line": 285,
+      "line": 284,
       "column": 13,
       "message": "collection grows in loop without a prior reservation or explicit local bound",
       "crate_name": "lattice"
@@ -38360,19 +38425,6 @@
       "line": 313,
       "column": 17,
       "message": "boolean binding `parent_tree_ready` should have a predicate prefix",
-      "crate_name": "lattice"
-    },
-    {
-      "stable_id": "b3:f5aba4ed78d0a93b",
-      "semantic_id": "b3:f5aba4ed78d0a93b",
-      "identity_status": "computed",
-      "lint": "too_many_parameters",
-      "group": "tigerstyle::structure",
-      "severity": "warning",
-      "file": "src/engine/executor/operation.rs",
-      "line": 321,
-      "column": 1,
-      "message": "function has 7 parameters (limit: 5) — consider an options struct",
       "crate_name": "lattice"
     },
     {
@@ -39657,7 +39709,7 @@
       "group": "tigerstyle::safety",
       "severity": "warning",
       "file": "src/mcp_server/analysis.rs",
-      "line": 1339,
+      "line": 1335,
       "column": 13,
       "message": "collection grows in loop without a prior reservation or explicit local bound",
       "crate_name": "lattice"
@@ -39891,7 +39943,7 @@
       "group": "tigerstyle::naming",
       "severity": "warning",
       "file": "src/store/mod.rs",
-      "line": 169,
+      "line": 170,
       "column": 1,
       "message": "item name `Store` repeats `store` from ancestor path segment `store`",
       "crate_name": "lattice"

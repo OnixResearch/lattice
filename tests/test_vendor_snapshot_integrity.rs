@@ -25,6 +25,7 @@ const SNAPSHOT_SOURCE_ROOTS: &[&str] = &[
 ];
 
 const BROAD_VENDOR_RULE: &str = "vendor-cargo-deps/*/** whitespace=-trailing-space";
+const TOON_BROAD_RULE: &str = "src/vendor-cargo-deps/toon-format/** whitespace=-trailing-space";
 const REQUIRED_OWNED_RULES: &[&str] = &[
     "vendor-cargo-deps/README.md !whitespace",
     "vendor-cargo-deps/**/SOURCE !whitespace",
@@ -36,6 +37,13 @@ const REQUIRED_OWNED_RULES: &[&str] = &[
     "vendor-cargo-deps/animus/crates/*/Cargo.toml !whitespace",
     "vendor-cargo-deps/rats/Cargo.toml !whitespace",
 ];
+const REQUIRED_TOON_OWNED_RULES: &[&str] = &[
+    "src/vendor-cargo-deps/toon-format/Cargo.toml !whitespace",
+    "src/vendor-cargo-deps/toon-format/PATCH.md !whitespace",
+    "src/vendor-cargo-deps/toon-format/SOURCE.ncl !whitespace",
+    "src/vendor-cargo-deps/toon-format/UPSTREAM-FILES.b3 !whitespace",
+];
+const TOON_OWNED_FILES: &[&str] = &["Cargo.toml", "PATCH.md", "SOURCE.ncl", "UPSTREAM-FILES.b3"];
 
 fn repository_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -458,8 +466,18 @@ fn check_no_trailing_whitespace(path: &Path) -> Result<(), String> {
 fn aspen_render_snapshot_matches_source_hashes() -> TestResult {
     let root = repository_root().join("vendor-cargo-deps/aspen-render");
     let metadata: serde_json::Value = serde_json::from_str(&fs::read_to_string(root.join("SOURCE.json"))?)?;
+    for field in ["repository", "revision", "archive_url", "archive_blake3", "wrapper"] {
+        if metadata[field].as_str().is_none_or(|value| value.is_empty()) {
+            return Err(format!("aspen-render SOURCE.json has incomplete metadata field {field}").into());
+        }
+    }
+    if metadata["selection"].as_array().is_none_or(|selection| selection.is_empty()) {
+        return Err("aspen-render SOURCE.json has no selection".into());
+    }
     let files = metadata["files"].as_object().ok_or("aspen-render SOURCE.json has no files map")?;
+    let mut listed = BTreeSet::new();
     for (relative, expected) in files {
+        validate_source_path(relative).map_err(|error| format!("aspen-render SOURCE.json: {error}"))?;
         let expected = expected.as_str().ok_or("aspen-render SOURCE.json has a non-string hash")?;
         let path = root.join(relative);
         let bytes = fs::read(&path).map_err(|error| format!("read {}: {error}", path.display()))?;
@@ -469,6 +487,114 @@ fn aspen_render_snapshot_matches_source_hashes() -> TestResult {
                 "aspen-render snapshot hash mismatch for {relative}: expected {expected}, got {actual}"
             )
             .into());
+        }
+        listed.insert(relative.clone());
+    }
+    let mut files_on_disk = Vec::new();
+    collect_files(&root, &root, &mut files_on_disk)?;
+    let mut actual = BTreeSet::new();
+    for relative in files_on_disk {
+        if relative == Path::new("SOURCE.json") {
+            continue;
+        }
+        let relative = relative.to_str().ok_or("aspen-render file path is not UTF-8")?.replace('\\', "/");
+        actual.insert(relative);
+    }
+    if actual != listed {
+        return Err(format!(
+            "aspen-render SOURCE.json file inventory mismatch: listed={} actual={}",
+            listed.len(),
+            actual.len()
+        )
+        .into());
+    }
+    Ok(())
+}
+
+#[test]
+fn toon_snapshot_matches_upstream_manifest_and_keeps_owned_files_separate() -> TestResult {
+    let root = repository_root().join("src/vendor-cargo-deps/toon-format");
+    let manifest = fs::read_to_string(root.join("UPSTREAM-FILES.b3"))?;
+    let mut listed = BTreeSet::new();
+    for line in manifest.lines() {
+        let (expected, relative) = line.split_once("  ./").ok_or("malformed TOON upstream manifest line")?;
+        validate_source_path(relative).map_err(|error| format!("TOON upstream manifest: {error}"))?;
+        if !listed.insert(relative.to_owned()) {
+            return Err(format!("duplicate TOON upstream manifest path: {relative}").into());
+        }
+        let bytes = fs::read(root.join(relative)).map_err(|error| format!("read {relative}: {error}"))?;
+        let actual = blake3::hash(&bytes).to_hex();
+        if actual.as_str() != expected {
+            return Err(format!("TOON snapshot hash mismatch for {relative}: expected {expected}, got {actual}").into());
+        }
+    }
+    let mut files_on_disk = Vec::new();
+    collect_files(&root, &root, &mut files_on_disk)?;
+    let mut actual = BTreeSet::new();
+    for relative in files_on_disk {
+        let relative = relative.to_str().ok_or("TOON snapshot file path is not UTF-8")?.replace('\\', "/");
+        if TOON_OWNED_FILES.contains(&relative.as_str()) {
+            continue;
+        }
+        actual.insert(relative);
+    }
+    if actual != listed {
+        return Err(
+            format!("TOON snapshot inventory mismatch: manifest={} actual={}", listed.len(), actual.len()).into()
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn animus_snapshot_metadata_matches_crate_inventory() -> TestResult {
+    let root = repository_root().join("vendor-cargo-deps/animus");
+    let evaluated = lattice::nickel::evaluate_file(&root.join("source.ncl"))?;
+    let metadata = evaluated.as_object().ok_or("animus source.ncl must evaluate to a record")?;
+    for field in [
+        "repository",
+        "revision",
+        "source_archive_blake3",
+        "source_archive_format",
+    ] {
+        if metadata.get(field).and_then(serde_json::Value::as_str).is_none_or(|value| value.is_empty()) {
+            return Err(format!("animus source.ncl has incomplete metadata field {field}").into());
+        }
+    }
+    let crates = metadata
+        .get("crates")
+        .and_then(serde_json::Value::as_array)
+        .ok_or("animus source.ncl has no crates array")?;
+    let mut listed = BTreeSet::new();
+    for value in crates {
+        let name = value.as_str().ok_or("animus source.ncl crate name is not a string")?;
+        if name.is_empty() || !listed.insert(name.to_owned()) {
+            return Err(format!("animus source.ncl has an invalid or duplicate crate: {name}").into());
+        }
+        if !root.join("crates").join(name).join("Cargo.toml").is_file() {
+            return Err(format!("animus crate manifest is missing for {name}").into());
+        }
+    }
+    let mut actual = BTreeSet::new();
+    for entry in fs::read_dir(root.join("crates"))? {
+        let entry = entry?;
+        if entry.file_type()?.is_dir() {
+            let name = entry
+                .file_name()
+                .into_string()
+                .map_err(|_| "animus crate directory name is not UTF-8".to_string())?;
+            actual.insert(name);
+        }
+    }
+    if actual != listed {
+        return Err(
+            format!("animus crate inventory mismatch: metadata={} actual={}", listed.len(), actual.len()).into()
+        );
+    }
+    let workspace = fs::read_to_string(root.join("Cargo.toml"))?;
+    for name in &listed {
+        if !workspace.contains(&format!("crates/{name}")) {
+            return Err(format!("animus workspace manifest omits crate {name}").into());
         }
     }
     Ok(())
@@ -496,6 +622,19 @@ fn lattice_owned_vendor_metadata_stays_under_whitespace_checks() -> TestResult {
             return Err(format!("Lattice-owned vendor rule must follow the broad snapshot rule: {required}").into());
         }
     }
+    let toon_broad_position = rules
+        .iter()
+        .position(|rule| *rule == TOON_BROAD_RULE)
+        .ok_or("missing broad TOON snapshot whitespace rule")?;
+    for required in REQUIRED_TOON_OWNED_RULES {
+        let position = rules
+            .iter()
+            .position(|rule| rule == required)
+            .ok_or_else(|| format!("missing Lattice-owned TOON whitespace rule: {required}"))?;
+        if position <= toon_broad_position {
+            return Err(format!("Lattice-owned TOON rule must follow the TOON snapshot rule: {required}").into());
+        }
+    }
     if attributes.contains("vendor-cargo-deps/animus/crates/**/Cargo.toml") {
         return Err("Animus crate manifest rule must not match upstream fixture manifests".into());
     }
@@ -511,6 +650,10 @@ fn lattice_owned_vendor_metadata_stays_under_whitespace_checks() -> TestResult {
         root.join("vendor-cargo-deps/animus/Cargo.toml"),
         root.join("vendor-cargo-deps/animus/source.ncl"),
         root.join("vendor-cargo-deps/rats/Cargo.toml"),
+        root.join("src/vendor-cargo-deps/toon-format/Cargo.toml"),
+        root.join("src/vendor-cargo-deps/toon-format/PATCH.md"),
+        root.join("src/vendor-cargo-deps/toon-format/SOURCE.ncl"),
+        root.join("src/vendor-cargo-deps/toon-format/UPSTREAM-FILES.b3"),
     ]);
     let animus_crates = root.join("vendor-cargo-deps/animus/crates");
     for entry in fs::read_dir(animus_crates)? {

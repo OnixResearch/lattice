@@ -150,9 +150,7 @@ fn is_safe_unquoted_nickel_key(key: &str) -> bool {
         return false;
     };
     bytes[first_non_underscore].is_ascii_alphabetic()
-        && bytes[first_non_underscore + 1..]
-            .iter()
-            .all(|byte| byte.is_ascii_alphanumeric() || *byte == b'_')
+        && bytes[first_non_underscore + 1..].iter().all(|byte| byte.is_ascii_alphanumeric() || *byte == b'_')
 }
 
 fn render_array(values: &[serde_json::Value], indent: usize) -> Result<String, OrchestrationFormatError> {
@@ -210,16 +208,10 @@ mod tests {
             "", "Array", "Number", "String", "Bool", "Dyn", "array", "number", "string", "bool", "dyn", "_", "__",
             "_0", "_0a", "0abc", "a-b", "if", "let", "null", "true", "false",
         ] {
-            assert!(
-                !is_safe_unquoted_nickel_key(must_quote),
-                "Nickel key '{must_quote}' must be quoted"
-            );
+            assert!(!is_safe_unquoted_nickel_key(must_quote), "Nickel key '{must_quote}' must be quoted");
         }
         for safe in ["foo", "_foo", "__bar_0", "CamelCase", "a1_b2"] {
-            assert!(
-                is_safe_unquoted_nickel_key(safe),
-                "Nickel key '{safe}' should remain unquoted"
-            );
+            assert!(is_safe_unquoted_nickel_key(safe), "Nickel key '{safe}' should remain unquoted");
         }
         let sample = serde_json::json!({
             "Array": 1,

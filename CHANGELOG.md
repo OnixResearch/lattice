@@ -41,6 +41,9 @@ interfaces.
 
 ### Fixed
 
+- Restored the ignored Mantle snapshot source
+  `crates/crunch-spacewasm-core/src/results.rs` to version control and
+  documented the post-refresh ignored-file check.
 - Restored maintained source-authoring scenario markers, cleared full-gate
   Clippy condition-combination findings, and refreshed root and Lattice Core
   Octet baselines to the current workspace/profile cohort.

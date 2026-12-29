@@ -908,7 +908,7 @@ fn match_secret_kv(slice: &str) -> Option<(usize, usize)> {
     if key_len == 0 {
         return None;
     }
-    let key_lower = key_slice[..key_len].to_ascii_lowercase();
+    let key_lower = key_slice[..key_len].to_ascii_lowercase().replace('-', "_");
     let is_secret_key = SECRET_KEYS.iter().any(|k| key_lower == *k || key_lower.ends_with(&format!("_{k}")));
     if !is_secret_key {
         return None;

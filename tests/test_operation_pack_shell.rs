@@ -438,18 +438,9 @@ fn load_lock_rejects_fifo_without_blocking() {
     let root = tempfile::tempdir().expect("fifo root");
     let canonical_root = std::fs::canonicalize(root.path()).expect("canonical root");
     let fifo_path = canonical_root.join("trap.lock.json");
-    let status = std::process::Command::new("mkfifo")
-        .arg(&fifo_path)
-        .status()
-        .expect("invoke mkfifo");
+    let status = std::process::Command::new("mkfifo").arg(&fifo_path).status().expect("invoke mkfifo");
     assert!(status.success(), "mkfifo failed");
     let started = std::time::Instant::now();
-    assert!(
-        pack::shell::load_lock(&fifo_path).is_err(),
-        "FIFO lock path must be rejected fail-closed"
-    );
-    assert!(
-        started.elapsed() < std::time::Duration::from_secs(2),
-        "opening FIFO lock path must not block"
-    );
+    assert!(pack::shell::load_lock(&fifo_path).is_err(), "FIFO lock path must be rejected fail-closed");
+    assert!(started.elapsed() < std::time::Duration::from_secs(2), "opening FIFO lock path must not block");
 }

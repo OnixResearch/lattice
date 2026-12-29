@@ -6111,7 +6111,9 @@ fi
         assert!(source_needs_filesystem_context("let s = import\n  \"./shared.ncl\" in s"));
         assert!(source_needs_filesystem_context("let s = import\t\"./shared.ncl\" in s"));
         assert!(source_needs_filesystem_context("agent_prompt_file = \"prompt.md\""));
-        assert!(source_needs_filesystem_context("kind = \"operation_pack\", operation_pack = { pack_path = \"packs/demo\" }"));
+        assert!(source_needs_filesystem_context(
+            "kind = \"operation_pack\", operation_pack = { pack_path = \"packs/demo\" }"
+        ));
         assert!(!source_needs_filesystem_context("let reimport = \"x\" in reimport"));
         assert!(!source_needs_filesystem_context("{ meta = { name = \"simple\" } }"));
     }

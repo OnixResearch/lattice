@@ -54,6 +54,10 @@ fn cassette_record_redact_atomic_write_and_replay() {
 
     let raw_stdout = concat!(
         "Authorization: Bearer super_secret_bearer_token_12345\n",
+        "X-Api-Key: header_api_key_secret_111\n",
+        "X-Auth-Token: header_auth_token_secret_222\n",
+        "X-Client-Secret: header_client_secret_333\n",
+        "X-Trace-Id: trace_id_keep_444\n",
         "token=ghp_1234567890abcdef1234567890abcdef\n",
         "OPENAI_API_KEY=sk-1234567890abcdef1234567890\n",
         "{\"password\": \"json_secret_hunter2\", \"api_key\": \"json_key_999\"}\n",
@@ -97,6 +101,10 @@ fn cassette_record_redact_atomic_write_and_replay() {
     // Ensure raw secrets never landed on disk.
     let raw_file = fs::read_to_string(&cassette_path).expect("read cassette.json");
     assert!(!raw_file.contains("super_secret_bearer_token_12345"));
+    assert!(!raw_file.contains("header_api_key_secret_111"));
+    assert!(!raw_file.contains("header_auth_token_secret_222"));
+    assert!(!raw_file.contains("header_client_secret_333"));
+    assert!(raw_file.contains("trace_id_keep_444"));
     assert!(!raw_file.contains("ghp_1234567890abcdef1234567890abcdef"));
     assert!(!raw_file.contains("sk-1234567890abcdef1234567890"));
     assert!(!raw_file.contains("json_secret_hunter2"));
