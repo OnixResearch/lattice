@@ -90,6 +90,12 @@ pub enum ResumeCheckpointError {
         expected: String,
         persisted: String,
     },
+    CaVerificationFailed {
+        run_id: RunId,
+        node_id: NodeId,
+        node_label: String,
+        detail: String,
+    },
 }
 
 impl From<StoreError> for ResumeCheckpointError {
@@ -175,6 +181,16 @@ impl fmt::Display for ResumeCheckpointError {
             } => write!(
                 f,
                 "stale resume checkpoint from run {}: node {} ('{node_label}') input hash changed (expected {expected}, persisted {persisted}); --env or node configuration differs from prior run",
+                run_id.0, node_id.0
+            ),
+            Self::CaVerificationFailed {
+                run_id,
+                node_id,
+                node_label,
+                detail,
+            } => write!(
+                f,
+                "stale resume checkpoint from run {}: node {} ('{node_label}') failed CA verification ({detail})",
                 run_id.0, node_id.0
             ),
         }
@@ -381,6 +397,15 @@ pub fn load_resume_checkpoint_for_inputs_with_context(
                         node_label,
                         expected: expected.to_hex(),
                         persisted: persisted.to_hex(),
+                    }
+                }
+                crate::engine::executor::CheckpointInputVerificationError::CaVerificationFailed { node_id, detail } => {
+                    let node_label = workflow.graph.node(node_id).map(|node| node.label.clone()).unwrap_or_default();
+                    ResumeCheckpointError::CaVerificationFailed {
+                        run_id: prior_run_id,
+                        node_id,
+                        node_label,
+                        detail,
                     }
                 }
             },

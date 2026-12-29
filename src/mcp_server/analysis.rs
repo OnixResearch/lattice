@@ -666,6 +666,11 @@ fn summarize_node_authorities(workflow: &Workflow, node: &Node) -> NodeAuthority
                     if !pack_config.pack_path.trim().is_empty() {
                         allowed_roots.insert(pack_config.pack_path.clone());
                     }
+                    if let Some(ca_store_path) = pack_config.ca_store_path.as_deref()
+                        && !ca_store_path.trim().is_empty()
+                    {
+                        allowed_roots.insert(ca_store_path.to_owned());
+                    }
                 }
                 NodeConfig::Condition(_)
                 | NodeConfig::Merge(_)

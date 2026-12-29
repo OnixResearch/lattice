@@ -252,8 +252,10 @@ fn sync_snapshot_in_temp(
         Some(prefix) => staging.join(prefix),
         None => staging,
     };
-    if !extracted_root.is_dir() {
-        return Err(format!("extracted source root is missing: {}", extracted_root.display()));
+    let extracted_metadata = fs::symlink_metadata(&extracted_root)
+        .map_err(|error| format!("extracted source root is missing: {}: {error}", extracted_root.display()))?;
+    if extracted_metadata.file_type().is_symlink() || !extracted_metadata.is_dir() {
+        return Err(format!("extracted source root must be a non-symlink directory: {}", extracted_root.display()));
     }
 
     reset_path(destination)?;
@@ -309,6 +311,11 @@ fn run_status(command: &mut Command, label: &str) -> Result<(), String> {
 }
 
 fn copy_tree(source: &Path, destination: &Path) -> Result<(), String> {
+    let root_metadata =
+        fs::symlink_metadata(source).map_err(|error| format!("failed to inspect {}: {error}", source.display()))?;
+    if root_metadata.file_type().is_symlink() || !root_metadata.is_dir() {
+        return Err(format!("refusing symlinked or non-directory archive tree root: {}", source.display()));
+    }
     fs::create_dir_all(destination).map_err(|error| format!("failed to create {}: {error}", destination.display()))?;
     let mut entries = fs::read_dir(source)
         .map_err(|error| format!("failed to read {}: {error}", source.display()))?

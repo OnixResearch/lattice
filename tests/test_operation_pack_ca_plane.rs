@@ -28,12 +28,15 @@ use lattice::operation_pack::ca_plane::CaStepKeyInput;
 use lattice::operation_pack::ca_plane::EMPTY_BAO_ROOT_BLAKE3;
 use lattice::operation_pack::ca_plane::EMPTY_CONTENT_BLAKE3;
 use lattice::operation_pack::ca_plane::LatticeCaBaoStore;
+use lattice::operation_pack::ca_plane::MAX_STEP_ENTRY_BYTES;
 use lattice::operation_pack::ca_plane::build_bao_blob_ref;
 use lattice::operation_pack::ca_plane::build_inclusion_proof_from_bytes;
 use lattice::operation_pack::ca_plane::compute_canonical_bao_root_hex;
 use lattice::operation_pack::ca_plane::verify_inclusion_proof;
+use lattice::pre_commit_mesh::HostSigningKey;
 use lattice::store::Store;
 use lattice::workflow_format::workflow_to_portable;
+use zeroize::Zeroizing;
 
 const EXECUTABLE_MODE: u32 = 0o755;
 const PACK_LICENSE: &str = "Apache-2.0";
@@ -87,6 +90,10 @@ fn write_executable(path: &Path, script: &str) {
     let mut permissions = std::fs::metadata(path).expect("executable metadata").permissions();
     permissions.set_mode(EXECUTABLE_MODE);
     std::fs::set_permissions(path, permissions).expect("chmod executable");
+}
+
+fn test_signing_key(seed_byte: u8) -> HostSigningKey {
+    HostSigningKey::from_seed(&Zeroizing::new([seed_byte; 32])).expect("test Ed25519 signing key")
 }
 
 struct CaWorkflowFixture {
@@ -473,8 +480,9 @@ fn ca_bao_16k_v1_empty_hash_and_inclusion_proof_tamper_detection() {
         assert_eq!(proof.bao_root_blake3, blob_ref.bao_root_blake3);
         assert!(proof.siblings.len() <= 4, "proof must be O(log N), got {}", proof.siblings.len());
 
-        let (stored_chunk, stored_proof) =
-            store.read_verified_chunk(&blob_ref.bao_root_blake3, chunk_index as u64).expect("read verified chunk");
+        let (stored_chunk, stored_proof) = store
+            .read_verified_chunk(&blob_ref.bao_root_blake3, chunk_index as u64)
+            .expect("read verified chunk");
         assert_eq!(stored_proof, proof);
         verify_inclusion_proof(&proof, &stored_chunk).expect("valid inclusion proof must pass");
 
@@ -555,10 +563,7 @@ fn two_node_operation_pack_workflow_passes_two_mib_payload_via_bao_blob_ref() {
         stdin_bytes < 4_096,
         "2 MiB blob must cross node edge via tiny BaoBlobRef without stdin bloat, got {stdin_bytes} bytes"
     );
-    assert_eq!(
-        stage2_json["verified_uri"],
-        serde_json::json!(format!("ca://{}", output_ref.bao_root_blake3))
-    );
+    assert_eq!(stage2_json["verified_uri"], serde_json::json!(format!("ca://{}", output_ref.bao_root_blake3)));
 
     let audit_log = std::fs::read_to_string(fixture.repository_root.join("spawn-audit.log")).expect("spawn log");
     let spawn_lines: Vec<&str> = audit_log.lines().collect();
@@ -621,10 +626,7 @@ fn one_bit_disk_corruption_in_ca_store_fails_closed_before_spawning_process() {
     );
 
     let spawn_log_path = fixture.repository_root.join("spawn-audit.log");
-    assert!(
-        !spawn_log_path.exists(),
-        "bounded process must NEVER be spawned when input CA verification fails!"
-    );
+    assert!(!spawn_log_path.exists(), "bounded process must NEVER be spawned when input CA verification fails!");
 }
 
 #[test]
@@ -635,6 +637,8 @@ fn cross_machine_ca_step_cache_delta_bundle_and_poison_rejection() {
     let store_b = LatticeCaBaoStore::open_or_create(dir_b.path().join("ca")).expect("store b");
     let cache_a = CaStepCache::new(store_a.clone());
     let cache_b = CaStepCache::new(store_b.clone());
+    let signing_key = test_signing_key(7);
+    let trusted_pubkeys = vec![signing_key.public_key_hex()];
 
     // Build an 8-chunk (128 KiB) artifact where chunks 0..2 are already present on Node B.
     let mut artifact = vec![0u8; 8 * BAO_CHUNK_BYTES];
@@ -672,7 +676,7 @@ fn cross_machine_ca_step_cache_delta_bundle_and_poison_rejection() {
 
     // Node A exports a delta bundle containing ONLY chunks missing from Node B.
     let bundle = cache_a
-        .export_cache_bundle(std::slice::from_ref(&entry_a.step_key), &node_b_have)
+        .export_cache_bundle(std::slice::from_ref(&entry_a.step_key), &node_b_have, &signing_key)
         .expect("export delta bundle");
     // 8 artifact chunks - 2 already on Node B + 1 output JSON chunk = 7 chunks exported!
     assert_eq!(bundle.chunks.len(), 7, "delta export must omit the 2 chunks Node B already has");
@@ -688,8 +692,9 @@ fn cross_machine_ca_step_cache_delta_bundle_and_poison_rejection() {
     let mut raw = base64::engine::general_purpose::STANDARD.decode(&poison_b64).expect("decode");
     raw[0] ^= 0x01;
     poisoned.chunks.insert(poison_key.clone(), base64::engine::general_purpose::STANDARD.encode(&raw));
+    lattice::operation_pack::ca_plane::sign_cache_bundle(&mut poisoned, &signing_key).expect("re-sign poisoned bundle");
     let err = cache_b
-        .import_verified_cache_bundle(&poisoned)
+        .import_verified_cache_bundle(&poisoned, &trusted_pubkeys)
         .expect_err("1-bit poisoned chunk must be rejected fail-closed");
     assert!(matches!(err, CaPlaneError::VerificationFailed(_)), "unexpected error: {err:?}");
     assert!(
@@ -702,7 +707,8 @@ fn cross_machine_ca_step_cache_delta_bundle_and_poison_rejection() {
         "rejected poisoned bundle must not pollute Node B's chunk pool"
     );
 
-    // Attack 2: re-keyed poisoned chunk (content hash matches tampered bytes, but leaf/Merkle root does not).
+    // Attack 2: re-keyed poisoned chunk (content hash matches tampered bytes, but leaf/Merkle root does
+    // not).
     let mut rekeyed_poison = bundle.clone();
     let tampered_content_key = blake3::hash(&raw).to_hex().to_string();
     rekeyed_poison.chunks.remove(&poison_key);
@@ -716,8 +722,10 @@ fn cross_machine_ca_step_cache_delta_bundle_and_poison_rejection() {
             }
         }
     }
+    lattice::operation_pack::ca_plane::sign_cache_bundle(&mut rekeyed_poison, &signing_key)
+        .expect("re-sign rekeyed poisoned bundle");
     let err = cache_b
-        .import_verified_cache_bundle(&rekeyed_poison)
+        .import_verified_cache_bundle(&rekeyed_poison, &trusted_pubkeys)
         .expect_err("re-keyed poisoned chunk must fail ca-bao.16k.v1 leaf/root verification");
     assert!(matches!(err, CaPlaneError::VerificationFailed(_)), "unexpected error: {err:?}");
     assert_eq!(
@@ -726,8 +734,49 @@ fn cross_machine_ca_step_cache_delta_bundle_and_poison_rejection() {
         "re-keyed poisoned bundle must not pollute Node B's chunk pool"
     );
 
+    // Attack 3: a self-consistent forged entry + new manifest/chunks cannot poison the cache
+    // without a trusted producer signature (and empty trust anchors fail closed).
+    let attacker_temp = tempfile::tempdir().expect("attacker tempdir");
+    let attacker_store = LatticeCaBaoStore::open_or_create(attacker_temp.path().join("ca")).expect("attacker store");
+    let attacker_output = attacker_store.put_bytes(br#"{"status":"forged"}"#).expect("attacker output");
+    let attacker_manifest = attacker_store.read_manifest(&attacker_output.bao_root_blake3).expect("attacker manifest");
+    let mut forged = bundle.clone();
+    forged.entries[0].output_json_bao_root = attacker_output.bao_root_blake3.clone();
+    for content_hash in &attacker_manifest.chunk_content_hashes {
+        let chunk_path = attacker_store.chunk_file_path(content_hash).expect("attacker chunk path");
+        let chunk_bytes = std::fs::read(&chunk_path).expect("attacker chunk");
+        forged
+            .chunks
+            .insert(content_hash.clone(), base64::engine::general_purpose::STANDARD.encode(&chunk_bytes));
+    }
+    forged.manifests.insert(attacker_output.bao_root_blake3.clone(), attacker_manifest);
+    let err = cache_b
+        .import_verified_cache_bundle(&forged, &trusted_pubkeys)
+        .expect_err("unsigned forged self-consistent bundle must be rejected");
+    assert!(matches!(err, CaPlaneError::VerificationFailed(_)), "unexpected error: {err:?}");
+    let attacker_key = test_signing_key(9);
+    lattice::operation_pack::ca_plane::sign_cache_bundle(&mut forged, &attacker_key)
+        .expect("attacker signs forged bundle");
+    let err = cache_b
+        .import_verified_cache_bundle(&forged, &trusted_pubkeys)
+        .expect_err("untrusted signer forged bundle must be rejected");
+    assert!(matches!(err, CaPlaneError::VerificationFailed(_)), "unexpected error: {err:?}");
+    assert!(
+        cache_b.get_verified_entry(&entry_a.step_key).expect("lookup").is_none(),
+        "forged bundle must not write any step cache entry"
+    );
+    assert_eq!(
+        store_b.list_chunk_hashes().expect("chunks after forgery").len(),
+        2,
+        "forged bundle must not pollute the chunk pool"
+    );
+    let err = cache_b
+        .import_verified_cache_bundle(&bundle, &[])
+        .expect_err("empty trusted public key allowlist must fail closed");
+    assert!(matches!(err, CaPlaneError::VerificationFailed(_)), "unexpected error: {err:?}");
+
     // Valid delta bundle imports cleanly and gives Node B an instant verified hit (0 re-execution)!
-    let report = cache_b.import_verified_cache_bundle(&bundle).expect("import valid delta bundle");
+    let report = cache_b.import_verified_cache_bundle(&bundle, &trusted_pubkeys).expect("import valid delta bundle");
     assert_eq!(report.entries_imported, 1);
     assert_eq!(report.manifests_imported, 2);
     assert_eq!(report.chunks_imported, 7);
@@ -739,8 +788,9 @@ fn cross_machine_ca_step_cache_delta_bundle_and_poison_rejection() {
     assert_eq!(hit_entry, entry_a);
     assert_eq!(hit_json, expected_output);
 
-    let verified_artifact =
-        store_b.read_verified_bytes(&artifact_ref.bao_root_blake3, 1024 * 1024).expect("read verified artifact");
+    let verified_artifact = store_b
+        .read_verified_bytes(&artifact_ref.bao_root_blake3, 1024 * 1024)
+        .expect("read verified artifact");
     assert_eq!(verified_artifact, artifact);
 }
 
@@ -884,5 +934,205 @@ fn forged_output_bao_blob_ref_fails_post_dispatch_and_store_refuses_symlinks_and
     assert!(
         err_msg.contains("output CA verification failed"),
         "expected post-dispatch output CA verification failure, got: {err_msg:?}"
+    );
+}
+
+#[test]
+fn checkpoint_resume_rejects_corrupted_ca_output_blob() {
+    let fixture = CaWorkflowFixture::build();
+    let store = LatticeCaBaoStore::open_existing(&fixture.ca_store_dir).expect("open ca store");
+    let input_ref = store.put_bytes(b"checkpoint resume input").expect("put input");
+    let output_ref = store.put_bytes(b"checkpoint resume output payload").expect("put output");
+    let wf_name = "ca-resume-corrupt";
+    let wf_path = fixture.write_two_node_ca_workflow(wf_name, &input_ref, &output_ref);
+    let import = fixture.lattice_cmd().arg("import").arg(&wf_path).output().expect("import");
+    assert!(import.status.success(), "import failed: {}", String::from_utf8_lossy(&import.stderr));
+    let run = fixture
+        .lattice_cmd()
+        .args(["run", wf_name, "--allow-local-effects", "--output", "json"])
+        .output()
+        .expect("run");
+    assert!(run.status.success(), "run failed: {}", String::from_utf8_lossy(&run.stderr));
+    let run_json: serde_json::Value = serde_json::from_slice(&run.stdout).expect("run json");
+    let run_id = run_json["run_id"].as_u64().expect("run_id");
+
+    let manifest = store.read_manifest(&output_ref.bao_root_blake3).expect("manifest");
+    let chunk_path = store.chunk_file_path(&manifest.chunk_content_hashes[0]).expect("chunk path");
+    let mut bytes = std::fs::read(&chunk_path).expect("read chunk");
+    bytes[0] ^= 0x40;
+    std::fs::write(&chunk_path, &bytes).expect("write corrupted chunk");
+    std::fs::set_permissions(&chunk_path, std::fs::Permissions::from_mode(0o600)).expect("restore 0600");
+
+    let resume = fixture
+        .lattice_cmd()
+        .args([
+            "run",
+            wf_name,
+            "--allow-local-effects",
+            "--resume",
+            &run_id.to_string(),
+            "--output",
+            "json",
+        ])
+        .output()
+        .expect("resume");
+    assert!(!resume.status.success(), "resume must reject corrupted CA output blobs");
+    let combined = format!("{}{}", String::from_utf8_lossy(&resume.stdout), String::from_utf8_lossy(&resume.stderr));
+    assert!(
+        combined.contains("CA verification failed"),
+        "expected checkpoint CA verification diagnostic, got: {combined}"
+    );
+    let spawn_log = std::fs::read_to_string(fixture.repository_root.join("spawn-audit.log")).expect("spawn log");
+    assert_eq!(spawn_log.lines().count(), 2, "corrupted checkpoint resume must not execute nodes");
+}
+
+#[test]
+fn ca_step_cache_rejects_symlinked_or_broad_step_cache_directory() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let store = LatticeCaBaoStore::open_or_create(temp.path().join("ca")).expect("store");
+    let cache = CaStepCache::new(store.clone());
+    let input = CaStepKeyInput {
+        pack_identity: "b3:1111111111111111111111111111111111111111111111111111111111111111".to_string(),
+        catalog_identity: "b3:2222222222222222222222222222222222222222222222222222222222222222".to_string(),
+        type_id: "acme.transform".to_string(),
+        type_revision: "b3:3333333333333333333333333333333333333333333333333333333333333333".to_string(),
+        method: "compute_summary".to_string(),
+        arguments_identity: "b3:4444444444444444444444444444444444444444444444444444444444444444".to_string(),
+        input_bao_roots: Vec::new(),
+    };
+    let entry = cache
+        .record_step_output(&input, &serde_json::json!({"ok": true}), Vec::new(), 1_767_000_000)
+        .expect("record output");
+    let step_cache_dir = store.root().join("step_cache");
+    assert!(cache.get_verified_entry(&entry.step_key).expect("lookup").is_some());
+
+    std::fs::set_permissions(&step_cache_dir, std::fs::Permissions::from_mode(0o755)).expect("chmod 0755");
+    assert!(matches!(cache.get_verified_entry(&entry.step_key), Err(CaPlaneError::UnsafePath(_))));
+    assert!(matches!(LatticeCaBaoStore::open_existing(store.root()), Err(CaPlaneError::UnsafePath(_))));
+    std::fs::set_permissions(&step_cache_dir, std::fs::Permissions::from_mode(0o700)).expect("chmod 0700");
+
+    let outside = tempfile::tempdir().expect("outside dir");
+    let entry_name = format!("{}.json", entry.step_key);
+    std::fs::copy(step_cache_dir.join(&entry_name), outside.path().join(&entry_name)).expect("copy entry");
+    std::fs::remove_dir_all(&step_cache_dir).expect("remove step_cache");
+    std::os::unix::fs::symlink(outside.path(), &step_cache_dir).expect("symlink step_cache");
+    assert!(matches!(cache.get_verified_entry(&entry.step_key), Err(CaPlaneError::UnsafePath(_))));
+    assert!(matches!(LatticeCaBaoStore::open_existing(store.root()), Err(CaPlaneError::UnsafePath(_))));
+}
+
+#[test]
+fn signed_bundle_export_and_import_enforce_caps_and_reference_closure() {
+    let dir_a = tempfile::tempdir().expect("dir a");
+    let dir_b = tempfile::tempdir().expect("dir b");
+    let store_a = LatticeCaBaoStore::open_or_create(dir_a.path().join("ca")).expect("store a");
+    let store_b = LatticeCaBaoStore::open_or_create(dir_b.path().join("ca")).expect("store b");
+    let cache_a = CaStepCache::new(store_a.clone());
+    let cache_b = CaStepCache::new(store_b.clone());
+    let signing_key = test_signing_key(13);
+    let trusted = vec![signing_key.public_key_hex()];
+    let input = CaStepKeyInput {
+        pack_identity: "b3:1111111111111111111111111111111111111111111111111111111111111111".to_string(),
+        catalog_identity: "b3:2222222222222222222222222222222222222222222222222222222222222222".to_string(),
+        type_id: "acme.transform".to_string(),
+        type_revision: "b3:3333333333333333333333333333333333333333333333333333333333333333".to_string(),
+        method: "compute_summary".to_string(),
+        arguments_identity: "b3:4444444444444444444444444444444444444444444444444444444444444444".to_string(),
+        input_bao_roots: Vec::new(),
+    };
+    let entry = cache_a
+        .record_step_output(&input, &serde_json::json!({"value": 1}), Vec::new(), 1_767_000_000)
+        .expect("record output");
+    let manifest = store_a.read_manifest(&entry.output_json_bao_root).expect("manifest");
+    let leaf_hash = manifest.chunk_hashes[0].clone();
+    let content_hash = manifest.chunk_content_hashes[0].clone();
+    let leaf_only_have = BTreeSet::from([leaf_hash]);
+    let bundle = cache_a
+        .export_cache_bundle(std::slice::from_ref(&entry.step_key), &leaf_only_have, &signing_key)
+        .expect("export");
+    assert!(
+        bundle.chunks.contains_key(&content_hash),
+        "manifest leaf hash in have_chunks must not suppress missing content chunk"
+    );
+    let duplicate_export =
+        cache_a.export_cache_bundle(&[entry.step_key.clone(), entry.step_key.clone()], &BTreeSet::new(), &signing_key);
+    assert!(matches!(duplicate_export, Err(CaPlaneError::InvalidBundle(_))));
+
+    cache_b.import_verified_cache_bundle(&bundle, &trusted).expect("import valid signed bundle");
+    let baseline_chunks = store_b.list_chunk_hashes().expect("chunks").len();
+
+    let extra_bytes = b"unreferenced chunk bytes";
+    let extra_hash = blake3::hash(extra_bytes).to_hex().to_string();
+    let mut unreferenced_chunk = bundle.clone();
+    unreferenced_chunk
+        .chunks
+        .insert(extra_hash.clone(), base64::engine::general_purpose::STANDARD.encode(extra_bytes));
+    lattice::operation_pack::ca_plane::sign_cache_bundle(&mut unreferenced_chunk, &signing_key).expect("re-sign");
+    assert!(matches!(
+        cache_b.import_verified_cache_bundle(&unreferenced_chunk, &trusted),
+        Err(CaPlaneError::InvalidBundle(_))
+    ));
+    assert_eq!(store_b.list_chunk_hashes().expect("chunks").len(), baseline_chunks);
+
+    let extra_ref = store_a.put_bytes(b"unreferenced manifest data").expect("extra blob");
+    let extra_manifest = store_a.read_manifest(&extra_ref.bao_root_blake3).expect("extra manifest");
+    let mut unreferenced_manifest = bundle.clone();
+    unreferenced_manifest.manifests.insert(extra_ref.bao_root_blake3.clone(), extra_manifest);
+    lattice::operation_pack::ca_plane::sign_cache_bundle(&mut unreferenced_manifest, &signing_key).expect("re-sign");
+    assert!(matches!(
+        cache_b.import_verified_cache_bundle(&unreferenced_manifest, &trusted),
+        Err(CaPlaneError::InvalidBundle(_))
+    ));
+    assert_eq!(store_b.list_chunk_hashes().expect("chunks").len(), baseline_chunks);
+
+    let mut oversized_entry = bundle.clone();
+    oversized_entry.entries[0].output_artifact_roots = vec!["0".repeat(64); MAX_STEP_ENTRY_BYTES / 64 + 1];
+    lattice::operation_pack::ca_plane::sign_cache_bundle(&mut oversized_entry, &signing_key).expect("re-sign");
+    assert!(matches!(
+        cache_b.import_verified_cache_bundle(&oversized_entry, &trusted),
+        Err(CaPlaneError::LimitExceeded(_))
+    ));
+    assert_eq!(store_b.list_chunk_hashes().expect("chunks").len(), baseline_chunks);
+
+    let mut oversized_chunk = bundle.clone();
+    oversized_chunk.chunks.insert(extra_hash, "A".repeat(22_000));
+    lattice::operation_pack::ca_plane::sign_cache_bundle(&mut oversized_chunk, &signing_key).expect("re-sign");
+    assert!(matches!(
+        cache_b.import_verified_cache_bundle(&oversized_chunk, &trusted),
+        Err(CaPlaneError::LimitExceeded(_))
+    ));
+    assert_eq!(store_b.list_chunk_hashes().expect("chunks").len(), baseline_chunks);
+}
+
+#[test]
+fn authority_audit_includes_operation_pack_ca_store_root() {
+    let mut workflow = Workflow::new("ca-authority-audit", WorkflowTimestamp::epoch());
+    let cfg = pack::OperationPackNodeConfig {
+        pack_path: "/tmp/pack".to_string(),
+        lock_path: "/tmp/pack.lock.json".to_string(),
+        instances_path: "/tmp/instances.ncl".to_string(),
+        instance_id: "acme-ro".to_string(),
+        method: "inspect_state".to_string(),
+        arguments: serde_json::json!({}),
+        input_bindings: BTreeMap::new(),
+        allow_licenses: vec!["Apache-2.0".to_string()],
+        confirm_trust_local: true,
+        confirm_read_only: true,
+        mutation_approval_digest: None,
+        mutation_approval_binding: None,
+        side_effect: operation::model::SideEffectClass::ReadOnly,
+        timeout_secs: Some(30),
+        sequence: 1,
+        ca_store_path: Some("/tmp/ca-store".to_string()),
+    };
+    let node = workflow.add_operation_pack_node("ca-node", cfg);
+    let report = lattice::mcp_server::audit_workflow_authorities(&workflow, Some(&["shell".to_string()]));
+    let summary = report.per_node.values().find(|summary| summary.node_id == node.0).expect("node summary");
+    assert!(summary.allowed_roots.contains(&"/tmp/pack".to_string()));
+    assert!(
+        summary.allowed_roots.contains(&"/tmp/ca-store".to_string()),
+        "ca_store_path must be reported in authority audit: {:?}",
+        summary.allowed_roots
     );
 }

@@ -156,3 +156,13 @@ fn analyzer_inputs_expose_only_declared_metadata_and_exact_data_references() {
             .expect("metadata-only input");
     assert!(input.data_references.is_empty());
 }
+
+#[test]
+fn required_workflow_scope_analyzers_are_rejected_at_manifest_validation() {
+    let root = std::fs::canonicalize(VALID_FIXTURE).expect("fixture root");
+    let candidate = pack::shell::load(&root).expect("candidate");
+    let mut manifest = candidate.manifest;
+    manifest.analyzers[0].scope = pack::AnalyzerScope::Workflow;
+    manifest.analyzers[0].required = true;
+    assert!(pack::validate_manifest(manifest).is_err());
+}

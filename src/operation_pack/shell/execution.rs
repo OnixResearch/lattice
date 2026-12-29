@@ -308,7 +308,7 @@ pub(crate) fn preview_method_side_effect(
     Ok(method.side_effect)
 }
 
-fn admitted_pack_bindings_from_source(
+pub(super) fn admitted_pack_bindings_from_source(
     pack_root: &std::path::Path,
     admitted: &super::super::model::AdmittedPack,
     catalog_content_id: &str,

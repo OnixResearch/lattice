@@ -5,6 +5,7 @@ use crate::operation_pack::wasm_output::EffectIntent;
 struct AdmittedEffect {
     operation: crate::operation::cli::AdmittedPlan,
     authority: crate::operation::shell::LocalReadOnlyAuthorityProvider,
+    pack_bindings: Vec<crate::operation::AdmittedPackBinding>,
     effective_timeout_override: Option<u64>,
     storage_key: String,
 }
@@ -31,7 +32,7 @@ fn execute_single_effect(
             credentials: &credentials,
             clock: &crate::operation::shell::SystemClock,
             cancellation: request.cancellation,
-            pack_bindings: &[],
+            pack_bindings: &effect.pack_bindings,
         },
         crate::operation::shell::DirectRunOptions {
             storage_key: Some(&effect.storage_key),
@@ -100,10 +101,30 @@ fn validate_effect_scope(
         || plan.bounds.timeout_seconds > runtime.timeout_seconds
         || plan.bounds.input_bytes > runtime.input_bytes
         || plan.bounds.output_bytes > runtime.output_bytes
+        || !bounds_fit_within(&plan.bounds, &parent_plan.bounds)
     {
         return Err(crate::operation_pack::Error::Invalid("component effect scope"));
     }
     Ok(())
+}
+
+fn bounds_fit_within(child: &crate::operation::Bounds, parent: &crate::operation::Bounds) -> bool {
+    child.timeout_seconds <= parent.timeout_seconds
+        && child.input_bytes <= parent.input_bytes
+        && child.output_bytes <= parent.output_bytes
+        && child.artifact_bytes <= parent.artifact_bytes
+}
+
+fn effective_timeout_override(
+    request_override: Option<u64>,
+    runtime_timeout_seconds: u64,
+    parent_timeout_seconds: u64,
+) -> Option<u64> {
+    match request_override {
+        Some(secs) => Some(secs.min(runtime_timeout_seconds).min(parent_timeout_seconds)),
+        None if parent_timeout_seconds < runtime_timeout_seconds => Some(parent_timeout_seconds),
+        None => None,
+    }
 }
 
 fn admit(
@@ -134,13 +155,23 @@ fn admit(
             runtime.id == operation.runtime_id && runtime.kind == "bounded_process" && runtime.wasm.is_none()
         })
         .ok_or(crate::operation_pack::Error::Invalid("component recursive or alternate effect runtime"))?;
-    let effective_timeout_override = request.timeout_secs_override.map(|secs| secs.min(runtime.timeout_seconds));
+    let effective_timeout_override = effective_timeout_override(
+        request.timeout_secs_override,
+        runtime.timeout_seconds,
+        parent_plan.bounds.timeout_seconds,
+    );
     let catalog_bytes =
         super::super::read_content(request.pack_root, &request.admitted.candidate, &operation.catalog_content_id)?;
     let catalog_source = std::str::from_utf8(&catalog_bytes)
         .map_err(|_| crate::operation_pack::Error::Invalid("operation catalog UTF-8"))?;
     let instances_source = super::super::execution::read_external_instances_source(request.instances_path)?;
     let executable = super::super::content_path(request.pack_root, &request.admitted.candidate, &runtime.content_id)?;
+    let pack_bindings = super::super::execution::admitted_pack_bindings_from_source(
+        request.pack_root,
+        request.admitted,
+        &operation.catalog_content_id,
+        catalog_source,
+    )?;
     let arguments = serde_json::to_string(&intent.arguments).map_err(|_| crate::operation_pack::Error::Encoding)?;
     let admitted = crate::operation::cli::admit_for_pack_sources_with_options(
         crate::operation::cli::VerifiedPlanSources {
@@ -153,7 +184,7 @@ fn admit(
         },
         &crate::operation::cli::PackAdmissionOptions {
             process_runtime: process,
-            pack_bindings: &[],
+            pack_bindings: &pack_bindings,
             allow_mutation: false,
         },
     )?;
@@ -162,7 +193,7 @@ fn admit(
         &admitted.catalog,
         &admitted.instance,
         &admitted.plan,
-        &[],
+        &pack_bindings,
         effective_timeout_override,
     )?;
     let storage_key =
@@ -170,7 +201,46 @@ fn admit(
     Ok(AdmittedEffect {
         operation: admitted,
         authority,
+        pack_bindings,
         effective_timeout_override,
         storage_key,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn bounds(timeout_seconds: u64) -> crate::operation::Bounds {
+        crate::operation::Bounds {
+            timeout_seconds,
+            input_bytes: 4_096,
+            output_bytes: 4_096,
+            artifact_bytes: 4_096,
+        }
+    }
+
+    #[test]
+    fn effect_timeout_is_capped_by_parent_plan_bounds() {
+        assert_eq!(effective_timeout_override(None, 60, 2), Some(2));
+        assert_eq!(effective_timeout_override(None, 1, 60), None);
+        assert_eq!(effective_timeout_override(Some(30), 60, 2), Some(2));
+        assert_eq!(effective_timeout_override(Some(30), 10, 60), Some(10));
+        assert_eq!(effective_timeout_override(Some(3), 10, 60), Some(3));
+    }
+
+    #[test]
+    fn effect_bounds_cannot_expand_parent_plan_bounds() {
+        assert!(bounds_fit_within(&bounds(1), &bounds(1)));
+        assert!(!bounds_fit_within(&bounds(2), &bounds(1)));
+        let mut wider_input = bounds(1);
+        wider_input.input_bytes = 8_192;
+        assert!(!bounds_fit_within(&wider_input, &bounds(1)));
+        let mut wider_output = bounds(1);
+        wider_output.output_bytes = 8_192;
+        assert!(!bounds_fit_within(&wider_output, &bounds(1)));
+        let mut wider_artifact = bounds(1);
+        wider_artifact.artifact_bytes = 8_192;
+        assert!(!bounds_fit_within(&wider_artifact, &bounds(1)));
+    }
 }

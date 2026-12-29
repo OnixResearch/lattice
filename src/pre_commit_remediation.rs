@@ -129,7 +129,7 @@ pub fn scrub_secret_markers(text: &str) -> String {
         Regex::new(concat!(
             r#"(?i)(["']?\b(?:[a-z0-9_-]+[-_])*(?:api[-_]?key|auth[-_]?token|access[-_]?token|"#,
             r#"refresh[-_]?token|client[-_]?secret|secret[-_]?key|private[-_]?key|password|passwd|token|secret|"#,
-            r#"aws_secret_access_key)(?:["']?\s*[:=]\s*))(?:"[^"\r\n]{4,}"|'[^'\r\n]{4,}'|[^\s"'`<>]{4,})"#
+            r#"aws_secret_access_key)(?:["']?\s*[:=]\s*))(?:"(?:[^"\\\r\n]|\\.){4,}"|'(?:[^'\\\r\n]|\\.){4,}'|[^\s"'`<>]{4,})"#
         ))
         .expect("valid secret env assignment regex")
     });
@@ -148,10 +148,18 @@ pub fn scrub_secret_markers(text: &str) -> String {
     let s = secret_env_assign_re.replace_all(&s, |caps: &regex::Captures<'_>| {
         let full = caps.get(0).map(|m| m.as_str()).unwrap_or_default();
         if full.contains("[REDACTED_") {
-            full.to_owned()
-        } else {
-            format!("{}[REDACTED_SECRET]", &caps[1])
+            return full.to_owned();
         }
+        let prefix = &caps[1];
+        let value = full.strip_prefix(prefix).unwrap_or_default();
+        let quote = if value.len() >= 2 && value.starts_with('"') && value.ends_with('"') {
+            "\""
+        } else if value.len() >= 2 && value.starts_with('\'') && value.ends_with('\'') {
+            "'"
+        } else {
+            ""
+        };
+        format!("{prefix}{quote}[REDACTED_SECRET]{quote}")
     });
     url_creds_re.replace_all(&s, "://[REDACTED_CREDENTIALS]@").into_owned()
 }

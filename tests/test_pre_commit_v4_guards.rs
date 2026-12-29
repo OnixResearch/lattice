@@ -686,3 +686,15 @@ fn impact_tests_extracts_crates_modules_functions_and_integration_targets() {
     .expect("run impact tests");
     assert_eq!(exit, 0);
 }
+
+#[test]
+fn secret_scrubber_redacts_escaped_quoted_values_without_leaking_tails() {
+    let json = r#"{"X-Api-Key": "abc\"def","Authorization":"Bearer secret-token-value"}"#;
+    let scrubbed = scrub_secret_markers(json);
+    assert!(scrubbed.contains(r#""X-Api-Key": "[REDACTED_SECRET]""#), "scrubbed={scrubbed}");
+    assert!(!scrubbed.contains("def"), "escaped-quote tail leaked: {scrubbed}");
+    let single = scrub_secret_markers("password = 'abc\\def'");
+    assert_eq!(single, "password = '[REDACTED_SECRET]'");
+    let bare = scrub_secret_markers("api_key=plainsecret");
+    assert_eq!(bare, "api_key=[REDACTED_SECRET]");
+}

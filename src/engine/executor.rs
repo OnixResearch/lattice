@@ -539,11 +539,7 @@ fn update_node_config_hash(hasher: &mut blake3::Hasher, config: &NodeConfig) {
                 }
             }
             update_u64(hasher, HASH_TAG_OPERATION_PACK_SEQUENCE, pack_config.sequence);
-            update_optional_str(
-                hasher,
-                HASH_TAG_OPERATION_PACK_CA_STORE_PATH,
-                pack_config.ca_store_path.as_deref(),
-            );
+            update_optional_str(hasher, HASH_TAG_OPERATION_PACK_CA_STORE_PATH, pack_config.ca_store_path.as_deref());
         }
         NodeConfig::Condition(config) => {
             hasher.update(HASH_TAG_CONDITION_CONFIG);
@@ -3476,6 +3472,10 @@ pub(crate) enum CheckpointInputVerificationError {
         expected: ContentHash,
         persisted: ContentHash,
     },
+    CaVerificationFailed {
+        node_id: crate::engine::workflow::NodeId,
+        detail: String,
+    },
 }
 
 /// Runtime context needed to reproduce effective node `input_hash` values during checkpoint
@@ -3694,6 +3694,24 @@ pub(crate) fn verify_checkpoint_input_hashes(
             });
         }
         if let NodeStatus::Completed { outputs, .. } = &step.status {
+            if let Some(crate::engine::workflow::NodeConfig::OperationPack(pack_config)) = workflow.node_config(node_id)
+                && let Some(ca_store_path) = pack_config.ca_store_path.as_deref()
+            {
+                let ca_store = crate::operation_pack::ca_plane::LatticeCaBaoStore::open_existing(ca_store_path)
+                    .map_err(|error| CheckpointInputVerificationError::CaVerificationFailed {
+                        node_id,
+                        detail: format!("operation pack ca_store_path failed verification during resume: {error}"),
+                    })?;
+                for value in outputs.values() {
+                    let json_value = value_to_json(value);
+                    let _ = crate::operation_pack::ca_plane::verify_json_ca_refs(&ca_store, &json_value).map_err(
+                        |error| CheckpointInputVerificationError::CaVerificationFailed {
+                            node_id,
+                            detail: format!("operation pack checkpoint output CA verification failed: {error}"),
+                        },
+                    )?;
+                }
+            }
             for (port_id, value) in outputs {
                 port_values.insert(*port_id, value.clone());
             }

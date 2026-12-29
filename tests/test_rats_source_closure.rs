@@ -78,14 +78,22 @@ fn validate_source_closure(closure: &SourceClosure<'_>) -> Result<(), String> {
     let exact_generated_docs_root = format!("${{sourceRoot}}/vendor-cargo-deps/rats/source/{GENERATED_DOCS_ROOT}/");
     let exact_meteorite_root = format!("${{sourceRoot}}/vendor-cargo-deps/rats/source/{METEORITE_GENERATED_ROOT}/");
     let exact_theme_root = format!("${{sourceRoot}}/vendor-cargo-deps/rats/source/{THEME_ROOT}/");
-    let broad_source_root = "hasPrefix \"${sourceRoot}/vendor-cargo-deps/rats/source/\" (toString path)";
+    let broad_vendor_root = "hasPrefix \"${sourceRoot}/vendor-cargo-deps/\" (toString path)";
+    let rats_in_broad_vendor_roots = closure
+        .flake
+        .split("vendorSnapshotRoots = [")
+        .nth(1)
+        .and_then(|tail| tail.split("];").next())
+        .is_some_and(|roots| roots.contains("\"rats\""));
     if !closure.flake.contains(exact_source_asset)
         || !closure.flake.contains(&exact_ratcore_generated_root)
         || !closure.flake.contains(&exact_generated_docs_root)
         || !closure.flake.contains(&exact_meteorite_root)
         || !closure.flake.contains(&exact_theme_root)
         || !closure.flake.contains("isRatsCompileTimeAssetPath path")
-        || closure.flake.contains(broad_source_root)
+        || !closure.flake.contains("vendorSnapshotRoots")
+        || rats_in_broad_vendor_roots
+        || closure.flake.contains(broad_vendor_root)
     {
         return Err("Rats Nix source closure is missing or over-broad".to_string());
     }
@@ -167,7 +175,7 @@ fn rats_source_closure_rejects_revision_missing_module_snapshot_and_compile_drif
     );
     let complete_check = "const FOCUSED_CONSUMER_CHECK_ARGS: &[&str] = &[\"check\", \"--package\", \"lattice\", \"--all-targets\", \"--locked\"];";
     let complete_flake = format!(
-        "${{sourceRoot}}/vendor-cargo-deps/rats/source/SOURCE ${{sourceRoot}}/vendor-cargo-deps/rats/source/{RATCORE_GENERATED_ROOT}/ ${{sourceRoot}}/vendor-cargo-deps/rats/source/{GENERATED_DOCS_ROOT}/ ${{sourceRoot}}/vendor-cargo-deps/rats/source/{METEORITE_GENERATED_ROOT}/ ${{sourceRoot}}/vendor-cargo-deps/rats/source/{THEME_ROOT}/ isRatsCompileTimeAssetPath path"
+        "${{sourceRoot}}/vendor-cargo-deps/rats/source/SOURCE ${{sourceRoot}}/vendor-cargo-deps/rats/source/{RATCORE_GENERATED_ROOT}/ ${{sourceRoot}}/vendor-cargo-deps/rats/source/{GENERATED_DOCS_ROOT}/ ${{sourceRoot}}/vendor-cargo-deps/rats/source/{METEORITE_GENERATED_ROOT}/ ${{sourceRoot}}/vendor-cargo-deps/rats/source/{THEME_ROOT}/ isRatsCompileTimeAssetPath path vendorSnapshotRoots = [ \"mantle\" ]; "
     );
     let complete_manual_tests = "pub(super) mod assertions;";
     let complete_assertions = SNAPSHOT_PATHS.join("\n");
@@ -223,10 +231,16 @@ fn rats_source_closure_rejects_revision_missing_module_snapshot_and_compile_drif
     };
     assert!(validate_source_closure(&missing_compile).is_err());
     let broad_flake_source =
-        format!("{complete_flake} hasPrefix \"${{sourceRoot}}/vendor-cargo-deps/rats/source/\" (toString path)");
+        format!("{complete_flake} hasPrefix \"${{sourceRoot}}/vendor-cargo-deps/\" (toString path)");
     let broad_flake = SourceClosure {
         flake: &broad_flake_source,
-        ..complete
+        ..complete.clone()
     };
     assert!(validate_source_closure(&broad_flake).is_err());
+    let broad_rats_root_source = complete_flake.replace("[ \"mantle\" ]", "[ \"mantle\" \"rats\" ]");
+    let broad_rats_root = SourceClosure {
+        flake: &broad_rats_root_source,
+        ..complete
+    };
+    assert!(validate_source_closure(&broad_rats_root).is_err());
 }

@@ -280,13 +280,17 @@ fn operation_property_lines(plan: &crate::operation::InvocationPlan) -> Vec<Node
 }
 
 fn operation_pack_property_lines(config: &crate::operation_pack::OperationPackNodeConfig) -> Vec<NodePropertyLine> {
-    vec![
+    let mut lines = vec![
         property_line("Type", DISPLAY_OPERATION_PACK),
         property_line("Pack", &config.pack_path),
         property_line("Instance", &config.instance_id),
         property_line("Method", &config.method),
         property_line("Side effect", format!("{:?}", config.side_effect).to_lowercase()),
-    ]
+    ];
+    if let Some(ca_store_path) = config.ca_store_path.as_deref() {
+        lines.push(property_line("CA store", ca_store_path));
+    }
+    lines
 }
 
 fn shell_property_lines(

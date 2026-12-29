@@ -1,0 +1,11 @@
+{
+  "profile_id": "cairn-default",
+  "requirements": 1533,
+  "referenced": 1533,
+  "missing": [],
+  "dangling": [],
+  "policy_hash": "a88e98316e48fb6e54901fd7a88dd890c86d1ab7c830098084fe5dfaa70d1a4a",
+  "input_hash": "07e234af76f0d6c64434f4b5ffb6eaf0a76900be053ff1cd2c5bcf7e7751b557",
+  "receipt_hash": "8e1430df9265036a0ee5656b923a38d3353e5bcfc2eb339508f2c03864f81140",
+  "valid": true
+}

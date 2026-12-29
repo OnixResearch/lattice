@@ -2319,10 +2319,38 @@ fn compute_step2_workflow_source_digest(
     }
 }
 
+fn workflow_source_uses_operation_pack(src: &str) -> bool {
+    src.contains("\"operation_pack\"") || src.contains("operation_pack =") || src.contains("operation_pack=")
+}
+
+fn workflow_contains_operation_pack(workflow: &Workflow) -> bool {
+    workflow
+        .graph
+        .nodes()
+        .any(|node| matches!(workflow.node_config(node.id), Some(NodeConfig::OperationPack(_))))
+}
+
+fn reject_operation_pack_in_pre_commit(rel_path: &str) -> String {
+    format!(
+        "pre-commit workflow {rel_path} contains operation_pack nodes; staged/tree pre-commit execution refuses mutable operation-pack content (run operation packs through the normal runtime instead)"
+    )
+}
+
 fn load_snapshot_workflow(repo_root: &Path, snapshot_path: &Path, rel_path: &str) -> Result<Workflow, String> {
-    let logical_path = repo_root.join(rel_path);
-    let operation_pack_root = logical_path.parent().unwrap_or(repo_root);
-    crate::shift_left::load_workflow_from_nickel_file_with_operation_pack_root(snapshot_path, operation_pack_root)
+    let staged_source = fs::read_to_string(snapshot_path)
+        .map_err(|error| format!("failed to read staged workflow snapshot {}: {error}", snapshot_path.display()))?;
+    if workflow_source_uses_operation_pack(&staged_source) {
+        return Err(reject_operation_pack_in_pre_commit(rel_path));
+    }
+    // Resolve operation-pack paths against the staged snapshot directory, never the mutable
+    // working tree, and fail closed if a dynamically constructed operation_pack config appears.
+    let operation_pack_root = snapshot_path.parent().unwrap_or(repo_root);
+    let workflow =
+        crate::shift_left::load_workflow_from_nickel_file_with_operation_pack_root(snapshot_path, operation_pack_root)?;
+    if workflow_contains_operation_pack(&workflow) {
+        return Err(reject_operation_pack_in_pre_commit(rel_path));
+    }
+    Ok(workflow)
 }
 
 fn load_step2_workflow(
@@ -2330,7 +2358,7 @@ fn load_step2_workflow(
     wf_target: &WorkflowTarget,
     git_env: &BTreeMap<String, String>,
 ) -> Result<Workflow, String> {
-    match wf_target {
+    let workflow = match wf_target {
         WorkflowTarget::RepoRelative(rel) => {
             // Whenever the workflow is tracked in the git index, ALWAYS load from the staged
             // index so unstaged working-tree edits never silently leak into Step 2 execution.
@@ -2349,7 +2377,11 @@ fn load_step2_workflow(
             }
         }
         WorkflowTarget::External(abs) => load_workflow_from_nickel_file(abs),
+    }?;
+    if workflow_contains_operation_pack(&workflow) {
+        return Err(reject_operation_pack_in_pre_commit(&wf_target.display_path()));
     }
+    Ok(workflow)
 }
 
 fn shell_outputs_exit_zero(workflow: &Workflow, node_id: NodeId, outputs: &HashMap<PortId, Value>) -> bool {
@@ -5826,12 +5858,19 @@ fn load_workflow_from_tree(repo_root: &Path, tree_oid: &str, rel_path: &str) -> 
     let Some(src) = read_tree_blob(repo_root, tree_oid, rel_path)? else {
         return Err(format!("workflow '{rel_path}' not found in tree {tree_oid}"));
     };
-    if source_needs_filesystem_context(&src) {
+    if workflow_source_uses_operation_pack(&src) {
+        return Err(reject_operation_pack_in_pre_commit(rel_path));
+    }
+    let workflow = if source_needs_filesystem_context(&src) {
         let snap = materialize_tree_nickel_files(repo_root, tree_oid)?;
         load_snapshot_workflow(repo_root, &snap.path().join(rel_path), rel_path)
     } else {
         load_workflow_from_nickel_source(&src)
+    }?;
+    if workflow_contains_operation_pack(&workflow) {
+        return Err(reject_operation_pack_in_pre_commit(rel_path));
     }
+    Ok(workflow)
 }
 
 struct StagedSnapshotDir {
@@ -6149,6 +6188,7 @@ fi
             side_effect: crate::operation::model::SideEffectClass::ReadOnly,
             timeout_secs: Some(60),
             sequence: 1,
+            ca_store_path: None,
         });
         let source = crate::workflow_format::try_workflow_to_nickel(&workflow).expect("workflow Nickel");
         let logical_path = workflows.join("pack.ncl");
@@ -6158,13 +6198,17 @@ fi
         fs::create_dir_all(temp.path().join("snapshot/workflows/packs/demo")).expect("snapshot pack dir");
         fs::write(&snapshot_path, &source).expect("write snapshot workflow");
 
-        let loaded = load_snapshot_workflow(&repo, &snapshot_path, "workflows/pack.ncl").expect("snapshot load");
-        let direct = load_workflow_from_nickel_file(&logical_path).expect("direct load");
-        let loaded_revision = workflow_revision(&loaded).expect("loaded revision").content_hash;
-        let direct_revision = workflow_revision(&direct).expect("direct revision").content_hash;
-        assert_eq!(loaded_revision, direct_revision);
-        let node = loaded.graph.nodes().next().expect("node");
-        let Some(NodeConfig::OperationPack(config)) = loaded.node_config(node.id) else {
+        assert!(
+            load_snapshot_workflow(&repo, &snapshot_path, "workflows/pack.ncl").is_err(),
+            "staged pre-commit snapshots must fail closed on operation_pack nodes"
+        );
+        let resolved = crate::shift_left::load_workflow_from_nickel_file_with_operation_pack_root(
+            &logical_path,
+            logical_path.parent().expect("logical workflow parent"),
+        )
+        .expect("explicit logical root resolution");
+        let node = resolved.graph.nodes().next().expect("node");
+        let Some(NodeConfig::OperationPack(config)) = resolved.node_config(node.id) else {
             panic!("expected operation pack node");
         };
         let expected_pack = std::fs::canonicalize(&workflows).expect("canonical workflows").join("packs/demo");

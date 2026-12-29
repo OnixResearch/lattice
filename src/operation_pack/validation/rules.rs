@@ -8,6 +8,9 @@ fn validate_analyzers(manifest: &super::model::Manifest) -> Result<(), super::Er
         if !ids.insert(&analyzer.id) || analyzer.data_view.is_empty() {
             return Err(super::Error::Invalid("analyzer declaration"));
         }
+        if analyzer.required && analyzer.scope == super::model::AnalyzerScope::Workflow {
+            return Err(super::Error::Invalid("required workflow-scope analyzer unsupported"));
+        }
         let runtime = runtimes.get(&analyzer.runtime_id).ok_or(super::Error::Invalid("analyzer runtime"))?;
         if runtime.kind == super::wasm::RUNTIME_KIND {
             return Err(super::Error::Invalid("component analyzer unsupported"));

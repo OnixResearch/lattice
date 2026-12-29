@@ -260,6 +260,7 @@
           pkgs.lib.hasPrefix "${sourceRoot}/examples/" (toString path)
           || pkgs.lib.hasPrefix "${sourceRoot}/tests/" (toString path)
           || pkgs.lib.hasPrefix "${sourceRoot}/fixtures/" (toString path)
+          || pkgs.lib.hasPrefix "${sourceRoot}/crates/lattice-compose-binding/fixtures/" (toString path)
           || pkgs.lib.hasPrefix "${sourceRoot}/.cairn/specs/" (toString path)
           || pkgs.lib.hasPrefix "${sourceRoot}/cairn-policy/" (toString path)
           || toString path == "${sourceRoot}/vendor-cargo-deps/basalt/tests/fixtures/oidc/github-claims.json";
@@ -312,7 +313,24 @@
           path: pkgs.lib.hasPrefix "${sourceRoot}/builtins/operations/" (toString path);
         isRepositoryValidationAssetPath =
           path: toString path == "${sourceRoot}/.gitignore" || toString path == "${sourceRoot}/.gitattributes";
-        isVendorSnapshotPath = path: pkgs.lib.hasPrefix "${sourceRoot}/vendor-cargo-deps/" (toString path);
+        vendorSnapshotRoots = [
+          "animus"
+          "aspen-render"
+          "basalt"
+          "bounded-exec"
+          "hardened-wasmtime-runtime"
+          "host-control"
+          "mantle"
+        ];
+        isVendorSnapshotPath =
+          path:
+          let candidate = toString path; in
+          candidate == "${sourceRoot}/vendor-cargo-deps/README.md"
+          || candidate == "${sourceRoot}/vendor-cargo-deps/animus/UPSTREAM-FILES.b3"
+          || candidate == "${sourceRoot}/vendor-cargo-deps/rats/Cargo.toml"
+          || builtins.any (
+            root: pkgs.lib.hasPrefix "${sourceRoot}/vendor-cargo-deps/${root}/" candidate
+          ) vendorSnapshotRoots;
         isWorkflowContractAssetPath =
           path:
           pkgs.lib.hasInfix "/crates/lattice-workflow-contract/" (toString path)

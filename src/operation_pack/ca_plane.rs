@@ -2,9 +2,12 @@
 //! and cryptographically verified cross-machine `CaStepCache` for Operation Packs.
 //!
 //! Bit-exact with the cross-repo `ca-bao.16k.v1` 16 KiB Merkle tree specification:
-//! - Leaf: `BLAKE3(b"ca-bao.16k.leaf.v1\0" || chunk_index_u64_le || chunk_len_u64_le || chunk_bytes)`
-//! - Parent (promote-unpaired): `BLAKE3(b"ca-bao.16k.parent.v1\0" || tree_level_u32_le || pair_index_u64_le || left_32 || right_32)`
-//! - Root: `BLAKE3(b"ca-bao.16k.root.v1\0" || total_bytes_u64_le || chunk_count_u64_le || [top_32 if chunk_count > 0])`
+//! - Leaf: `BLAKE3(b"ca-bao.16k.leaf.v1\0" || chunk_index_u64_le || chunk_len_u64_le ||
+//!   chunk_bytes)`
+//! - Parent (promote-unpaired): `BLAKE3(b"ca-bao.16k.parent.v1\0" || tree_level_u32_le ||
+//!   pair_index_u64_le || left_32 || right_32)`
+//! - Root: `BLAKE3(b"ca-bao.16k.root.v1\0" || total_bytes_u64_le || chunk_count_u64_le || [top_32
+//!   if chunk_count > 0])`
 
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
@@ -20,6 +23,8 @@ use std::sync::atomic::Ordering;
 use base64::Engine as _;
 use serde::Deserialize;
 use serde::Serialize;
+
+use crate::pre_commit_mesh::HostSigningKey;
 
 /// Fixed chunk size (16 KiB) for `ca-bao.16k.v1` Merkle trees.
 pub const BAO_CHUNK_BYTES: usize = 16_384;
@@ -45,6 +50,8 @@ pub const MAX_MANIFEST_BYTES: usize = 4 * 1024 * 1024;
 pub const MAX_STEP_ENTRY_BYTES: usize = 256 * 1024;
 /// Maximum chunks permitted inside a single imported `VerifiedCacheBundle`.
 pub const MAX_BUNDLE_CHUNKS: usize = 65_536;
+/// Maximum total decoded chunk bytes permitted inside a single imported `VerifiedCacheBundle`.
+pub const MAX_BUNDLE_TOTAL_BYTES: usize = 64 * 1024 * 1024;
 /// Maximum manifests permitted inside a single imported `VerifiedCacheBundle`.
 pub const MAX_BUNDLE_MANIFESTS: usize = 4_096;
 /// Maximum step entries permitted inside a single imported `VerifiedCacheBundle`.
@@ -54,6 +61,11 @@ const BAO_LEAF_DOMAIN: &[u8] = b"ca-bao.16k.leaf.v1\0";
 const BAO_PARENT_DOMAIN: &[u8] = b"ca-bao.16k.parent.v1\0";
 const BAO_ROOT_DOMAIN: &[u8] = b"ca-bao.16k.root.v1\0";
 const STEP_KEY_DOMAIN: &[u8] = b"lattice.ca-step-cache-key.v1\0";
+const CACHE_BUNDLE_SIGNATURE_DOMAIN: &[u8] = b"lattice.ca-cache-bundle-signature.v1\0";
+/// Schema identifier for Ed25519 signatures carried by `VerifiedCacheBundle`.
+pub const CA_CACHE_BUNDLE_SIGNATURE_SCHEMA: &str = "lattice.ca-cache-bundle-signature.v1";
+/// Signature algorithm identifier for signed CA step-cache bundles.
+pub const CA_CACHE_BUNDLE_SIGNATURE_ALG: &str = "ed25519-blake3-v1";
 
 const CHUNKS_DIR_NAME: &str = "chunks";
 const MANIFESTS_DIR_NAME: &str = "manifests";
@@ -187,8 +199,19 @@ pub struct CaStepCacheEntry {
     pub recorded_at_unix_secs: u64,
 }
 
-/// Portable delta bundle carrying verified step-cache entries, manifests, and only the missing
-/// 16 KiB chunks (base64-encoded, keyed by `blake3(chunk_bytes)`).
+/// Ed25519 signature binding a [`VerifiedCacheBundle`] payload to a trusted producer.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct CaCacheBundleSignature {
+    pub schema: String,
+    pub bundle_blake3: String,
+    pub signature_alg: String,
+    pub signer_pubkey_hex: String,
+    pub ed25519_signature_hex: String,
+}
+
+/// Portable delta bundle carrying verified step-cache entries, manifests, only the missing
+/// 16 KiB chunks (base64-encoded, keyed by `blake3(chunk_bytes)`), and a producer signature.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct VerifiedCacheBundle {
@@ -196,6 +219,28 @@ pub struct VerifiedCacheBundle {
     pub entries: Vec<CaStepCacheEntry>,
     pub manifests: BTreeMap<String, CaBlobManifest>,
     pub chunks: BTreeMap<String, String>,
+    pub signature: CaCacheBundleSignature,
+}
+
+#[derive(Serialize)]
+struct CacheBundleSigningPayload<'a> {
+    schema: &'a str,
+    entries: &'a [CaStepCacheEntry],
+    manifests: &'a BTreeMap<String, CaBlobManifest>,
+    chunks: &'a BTreeMap<String, String>,
+}
+
+struct Blake3Writer(blake3::Hasher);
+
+impl std::io::Write for Blake3Writer {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.update(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
 }
 
 /// Summary returned after fail-closed admission of a [`VerifiedCacheBundle`].
@@ -297,7 +342,11 @@ fn expected_chunk_len(target: ChunkTarget, chunk_count: u64) -> Result<usize, Ca
         return Ok(BAO_CHUNK_BYTES);
     }
     let remainder = target.total_bytes % (BAO_CHUNK_BYTES as u64);
-    let len = if remainder == 0 { BAO_CHUNK_BYTES as u64 } else { remainder };
+    let len = if remainder == 0 {
+        BAO_CHUNK_BYTES as u64
+    } else {
+        remainder
+    };
     usize::try_from(len).map_err(|_| CaPlaneError::LimitExceeded("chunk length exceeds usize".to_string()))
 }
 
@@ -418,8 +467,8 @@ pub fn validate_bao_blob_ref(blob_ref: &BaoBlobRef) -> Result<(), CaPlaneError> 
 
 /// Construct a validated canonical 16 KiB [`BaoBlobRef`] for `bytes`.
 pub fn build_bao_blob_ref(bytes: &[u8], metadata: BaoBlobRefMetadata) -> Result<BaoBlobRef, CaPlaneError> {
-    let total_bytes =
-        u64::try_from(bytes.len()).map_err(|_| CaPlaneError::LimitExceeded("payload length exceeds u64".to_string()))?;
+    let total_bytes = u64::try_from(bytes.len())
+        .map_err(|_| CaPlaneError::LimitExceeded("payload length exceeds u64".to_string()))?;
     let blob_ref = BaoBlobRef {
         bao_root_blake3: compute_canonical_bao_root_hex(bytes),
         content_blake3: blake3::hash(bytes).to_hex().to_string(),
@@ -435,8 +484,8 @@ pub fn build_bao_blob_ref(bytes: &[u8], metadata: BaoBlobRefMetadata) -> Result<
 /// Cryptographically verify in-memory `bytes` against a [`BaoBlobRef`].
 pub fn verify_bao_blob_ref_bytes(blob_ref: &BaoBlobRef, bytes: &[u8]) -> Result<(), CaPlaneError> {
     validate_bao_blob_ref(blob_ref)?;
-    let actual_len =
-        u64::try_from(bytes.len()).map_err(|_| CaPlaneError::LimitExceeded("payload length exceeds u64".to_string()))?;
+    let actual_len = u64::try_from(bytes.len())
+        .map_err(|_| CaPlaneError::LimitExceeded("payload length exceeds u64".to_string()))?;
     if actual_len != blob_ref.total_bytes {
         return Err(CaPlaneError::VerificationFailed(format!(
             "byte length mismatch: expected {}, got {actual_len}",
@@ -511,8 +560,8 @@ pub fn build_inclusion_proof(
 
 /// Build an `O(log N)` [`BaoInclusionProof`] directly from raw payload `bytes`.
 pub fn build_inclusion_proof_from_bytes(bytes: &[u8], chunk_index: usize) -> Result<BaoInclusionProof, CaPlaneError> {
-    let total_bytes =
-        u64::try_from(bytes.len()).map_err(|_| CaPlaneError::LimitExceeded("payload length exceeds u64".to_string()))?;
+    let total_bytes = u64::try_from(bytes.len())
+        .map_err(|_| CaPlaneError::LimitExceeded("payload length exceeds u64".to_string()))?;
     let chunk_hashes = compute_bao_chunk_hashes(bytes);
     build_inclusion_proof(&chunk_hashes, total_bytes, chunk_index)
 }
@@ -562,7 +611,11 @@ pub fn verify_inclusion_proof(proof: &BaoInclusionProof, chunk_bytes: &[u8]) -> 
                 )));
             }
             let sibling_hash = parse_hash_hex(&step.sibling_hash_blake3, "sibling_hash_blake3 must be 64 hex chars")?;
-            let children = if expected_left { [sibling_hash, current] } else { [current, sibling_hash] };
+            let children = if expected_left {
+                [sibling_hash, current]
+            } else {
+                [current, sibling_hash]
+            };
             let pos = ParentPosition {
                 tree_level,
                 pair_index: expected_pair,
@@ -574,7 +627,9 @@ pub fn verify_inclusion_proof(proof: &BaoInclusionProof, chunk_bytes: &[u8]) -> 
         tree_level = tree_level.saturating_add(1);
     }
     if sibling_iter.next().is_some() {
-        return Err(CaPlaneError::InvalidProof("inclusion proof contains unexpected trailing sibling steps".to_string()));
+        return Err(CaPlaneError::InvalidProof(
+            "inclusion proof contains unexpected trailing sibling steps".to_string(),
+        ));
     }
     let computed_root = compute_bao_root_hash(proof.total_bytes, proof.chunk_count, Some(&current));
     if computed_root.to_hex().as_str() != proof.bao_root_blake3 {
@@ -627,9 +682,7 @@ fn scan_json_for_ca_refs(
     out: &mut Vec<CaJsonRef>,
 ) -> Result<(), CaPlaneError> {
     if depth > MAX_CA_JSON_DEPTH {
-        return Err(CaPlaneError::LimitExceeded(format!(
-            "JSON nesting depth exceeds maximum of {MAX_CA_JSON_DEPTH}"
-        )));
+        return Err(CaPlaneError::LimitExceeded(format!("JSON nesting depth exceeds maximum of {MAX_CA_JSON_DEPTH}")));
     }
     match value {
         serde_json::Value::String(text) => {
@@ -673,48 +726,66 @@ pub fn extract_ca_refs(value: &serde_json::Value) -> Result<Vec<CaJsonRef>, CaPl
     Ok(out)
 }
 
-/// Recursively extract all embedded [`BaoBlobRef`] objects and `ca://<64-hex>` URIs as
-/// [`BaoBlobRef`] descriptors (bounded depth `<= 32`).
+/// Recursively extract all embedded [`BaoBlobRef`] objects and `ca://<64-hex>` URIs from `value`
+/// as validated [`BaoBlobRef`] descriptors (bounded depth `<= 32`).
 ///
-/// For `ca://<64-hex>` URIs that carry only the root digest, `bao_root_blake3` is populated and
-/// `chunk_bytes` is set to `16_384`.
-pub fn extract_bao_blob_refs(value: &serde_json::Value) -> Result<Vec<BaoBlobRef>, CaPlaneError> {
+/// Root-only `ca://<64-hex>` URIs are resolved against `store` and verified fail-closed so the
+/// returned descriptors never contain fabricated placeholder metadata. Every returned descriptor
+/// passes [`validate_bao_blob_ref`].
+pub fn extract_bao_blob_refs(
+    store: &LatticeCaBaoStore,
+    value: &serde_json::Value,
+) -> Result<Vec<BaoBlobRef>, CaPlaneError> {
     let refs = extract_ca_refs(value)?;
-    Ok(refs
-        .into_iter()
-        .map(|item| match item {
-            CaJsonRef::BlobRef(blob_ref) => blob_ref,
-            CaJsonRef::UriRoot(root) => {
-                let content_blake3 = if root == EMPTY_BAO_ROOT_BLAKE3 {
-                    EMPTY_CONTENT_BLAKE3.to_string()
-                } else {
-                    String::new()
-                };
-                BaoBlobRef {
-                    bao_root_blake3: root,
-                    content_blake3,
-                    total_bytes: 0,
-                    chunk_bytes: BAO_CHUNK_BYTES_U32,
-                    iroh_blob_ticket: None,
-                    redaction_proof_blake3: None,
-                }
+    let mut out = Vec::with_capacity(refs.len());
+    for item in refs {
+        match item {
+            CaJsonRef::BlobRef(blob_ref) => {
+                validate_bao_blob_ref(&blob_ref)?;
+                out.push(blob_ref);
             }
-        })
-        .collect())
+            CaJsonRef::UriRoot(root) => out.push(store.verify_root(&root)?),
+        }
+    }
+    Ok(out)
 }
 
 /// Verify that every [`BaoBlobRef`] object and `ca://<64-hex>` URI in `value` exists in `store`
 /// and passes full `ca-bao.16k.v1` verification fail-closed.
 ///
-/// Returns the total number of verified CA references found in `value`.
+/// Verification is deduplicated per root within one call: a JSON value containing many copies
+/// of the same root still verifies that root's manifest and chunks only once. Returns the total
+/// number of CA references found in `value`.
 pub fn verify_json_ca_refs(store: &LatticeCaBaoStore, value: &serde_json::Value) -> Result<usize, CaPlaneError> {
     let refs = extract_ca_refs(value)?;
+    let mut manifests: BTreeMap<String, CaBlobManifest> = BTreeMap::new();
+    let mut verified_roots: BTreeSet<String> = BTreeSet::new();
     for item in &refs {
-        match item {
-            CaJsonRef::BlobRef(blob_ref) => store.verify_ref(blob_ref)?,
-            CaJsonRef::UriRoot(root) => {
-                let _ = store.verify_root(root)?;
+        let (root, blob_ref) = match item {
+            CaJsonRef::BlobRef(blob_ref) => {
+                validate_bao_blob_ref(blob_ref)?;
+                (blob_ref.bao_root_blake3.as_str(), Some(blob_ref))
             }
+            CaJsonRef::UriRoot(root) => (root.as_str(), None),
+        };
+        if !manifests.contains_key(root) {
+            let manifest = store.read_manifest(root)?;
+            manifests.insert(root.to_string(), manifest);
+        }
+        let manifest = manifests
+            .get(root)
+            .ok_or_else(|| CaPlaneError::VerificationFailed("verified manifest cache miss".to_string()))?;
+        if let Some(blob_ref) = blob_ref
+            && (manifest.content_blake3 != blob_ref.content_blake3
+                || manifest.total_bytes != blob_ref.total_bytes
+                || manifest.chunk_bytes != blob_ref.chunk_bytes)
+        {
+            return Err(CaPlaneError::VerificationFailed(
+                "stored CA manifest metadata does not match BaoBlobRef".to_string(),
+            ));
+        }
+        if verified_roots.insert(root.to_string()) {
+            store.verify_manifest_chunks_on_disk(manifest, None)?;
         }
     }
     Ok(refs.len())
@@ -725,7 +796,9 @@ pub fn verify_json_ca_refs(store: &LatticeCaBaoStore, value: &serde_json::Value)
 // ---------------------------------------------------------------------------
 
 fn validate_clean_abs_path(path: &Path) -> Result<&str, CaPlaneError> {
-    let raw = path.to_str().ok_or_else(|| CaPlaneError::UnsafePath("CA store path must be valid UTF-8".to_string()))?;
+    let raw = path
+        .to_str()
+        .ok_or_else(|| CaPlaneError::UnsafePath("CA store path must be valid UTF-8".to_string()))?;
     if !crate::operation::runtime::is_clean_absolute_path(raw) {
         return Err(CaPlaneError::UnsafePath(format!(
             "CA store path '{raw}' must be a clean absolute path without traversal"
@@ -755,8 +828,8 @@ fn check_ancestors_no_symlinks(path: &Path, require_all_exist: bool) -> Result<(
         }
     }
     if require_all_exist {
-        let canonical =
-            fs::canonicalize(path).map_err(|_| CaPlaneError::NotFound("CA store directory is unavailable".to_string()))?;
+        let canonical = fs::canonicalize(path)
+            .map_err(|_| CaPlaneError::NotFound("CA store directory is unavailable".to_string()))?;
         if canonical != path {
             return Err(CaPlaneError::UnsafePath("CA store directory path is not canonical".to_string()));
         }
@@ -807,6 +880,35 @@ fn verify_existing_private_dir(path: &Path) -> Result<(), CaPlaneError> {
     check_dir_mode_0700(&meta)
 }
 
+fn verify_optional_private_dir(path: &Path) -> Result<(), CaPlaneError> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return Err(CaPlaneError::UnsafePath("CA store directory must be a non-symlink directory".to_string()));
+            }
+            check_dir_mode_0700(&meta)
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(CaPlaneError::Io(format!("failed to inspect CA directory: {error}"))),
+    }
+}
+
+fn sync_directory(path: &Path) -> Result<(), CaPlaneError> {
+    #[cfg(unix)]
+    {
+        let directory = fs::File::open(path)
+            .map_err(|error| CaPlaneError::Io(format!("failed to open CA directory for sync: {error}")))?;
+        directory
+            .sync_all()
+            .map_err(|error| CaPlaneError::Io(format!("failed to sync CA directory: {error}")))?;
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+    }
+    Ok(())
+}
+
 fn ensure_private_dir(path: &Path) -> Result<(), CaPlaneError> {
     match fs::symlink_metadata(path) {
         Ok(meta) => {
@@ -832,7 +934,11 @@ fn ensure_private_dir(path: &Path) -> Result<(), CaPlaneError> {
                 fs::create_dir(path)
                     .map_err(|err| CaPlaneError::Io(format!("failed to create CA directory: {err}")))?;
             }
-            verify_existing_private_dir(path)
+            verify_existing_private_dir(path)?;
+            if let Some(parent) = path.parent() {
+                sync_directory(parent)?;
+            }
+            Ok(())
         }
         Err(error) => Err(CaPlaneError::Io(format!("failed to inspect CA directory: {error}"))),
     }
@@ -909,32 +1015,70 @@ fn write_private_file_atomic(dir: &Path, filename: &str, bytes: &[u8]) -> Result
         use std::os::unix::fs::OpenOptionsExt as _;
         options.mode(0o600).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     }
-    let mut file =
-        options.open(&tmp_path).map_err(|err| CaPlaneError::Io(format!("failed to stage private CA file: {err}")))?;
+    let mut file = options
+        .open(&tmp_path)
+        .map_err(|err| CaPlaneError::Io(format!("failed to stage private CA file: {err}")))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        if let Err(err) = file.set_permissions(fs::Permissions::from_mode(0o600)) {
+            drop(file);
+            let _ = fs::remove_file(&tmp_path);
+            return Err(CaPlaneError::Io(format!("failed to set 0600 permissions: {err}")));
+        }
+    }
     let write_res = file.write_all(bytes).and_then(|()| file.sync_all());
     drop(file);
     if let Err(err) = write_res {
         let _ = fs::remove_file(&tmp_path);
         return Err(CaPlaneError::Io(format!("failed to write staged CA file: {err}")));
     }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        if let Err(err) = fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600)) {
-            let _ = fs::remove_file(&tmp_path);
-            return Err(CaPlaneError::Io(format!("failed to set 0600 permissions: {err}")));
-        }
-    }
     if let Err(err) = fs::rename(&tmp_path, &final_path) {
         let _ = fs::remove_file(&tmp_path);
         return Err(CaPlaneError::Io(format!("failed to atomically commit CA file: {err}")));
     }
-    Ok(())
+    sync_directory(dir)
 }
 
 // ---------------------------------------------------------------------------
 // LatticeCaBaoStore implementation
 // ---------------------------------------------------------------------------
+
+fn serialize_manifest_bounded(manifest: &CaBlobManifest) -> Result<Vec<u8>, CaPlaneError> {
+    if manifest.chunk_hashes.len() > MAX_MANIFEST_BYTES / 64
+        || manifest.chunk_content_hashes.len() > MAX_MANIFEST_BYTES / 64
+    {
+        return Err(CaPlaneError::LimitExceeded(format!(
+            "CA manifest exceeds maximum chunk count for {MAX_MANIFEST_BYTES} bytes"
+        )));
+    }
+    let bytes = serde_json::to_vec(manifest)
+        .map_err(|err| CaPlaneError::Encoding(format!("failed to serialize CA manifest: {err}")))?;
+    if bytes.len() > MAX_MANIFEST_BYTES {
+        return Err(CaPlaneError::LimitExceeded(format!(
+            "CA manifest serialized size {} exceeds limit of {MAX_MANIFEST_BYTES} bytes",
+            bytes.len()
+        )));
+    }
+    Ok(bytes)
+}
+
+fn serialize_step_entry_bounded(entry: &CaStepCacheEntry) -> Result<Vec<u8>, CaPlaneError> {
+    if entry.output_artifact_roots.len() > MAX_STEP_ENTRY_BYTES / 64 {
+        return Err(CaPlaneError::LimitExceeded(format!(
+            "CA step cache entry exceeds maximum artifact root count for {MAX_STEP_ENTRY_BYTES} bytes"
+        )));
+    }
+    let bytes = serde_json::to_vec(entry)
+        .map_err(|err| CaPlaneError::Encoding(format!("failed to serialize step cache entry: {err}")))?;
+    if bytes.len() > MAX_STEP_ENTRY_BYTES {
+        return Err(CaPlaneError::LimitExceeded(format!(
+            "CA step cache entry serialized size {} exceeds limit of {MAX_STEP_ENTRY_BYTES} bytes",
+            bytes.len()
+        )));
+    }
+    Ok(bytes)
+}
 
 impl LatticeCaBaoStore {
     /// Open or create a private `0700` content-addressed 16 KiB Bao store at `root`.
@@ -958,6 +1102,7 @@ impl LatticeCaBaoStore {
         verify_existing_private_dir(root_path)?;
         verify_existing_private_dir(&root_path.join(CHUNKS_DIR_NAME))?;
         verify_existing_private_dir(&root_path.join(MANIFESTS_DIR_NAME))?;
+        verify_optional_private_dir(&root_path.join(STEP_CACHE_DIR_NAME))?;
         Ok(Self {
             root: root_path.to_path_buf(),
         })
@@ -1020,7 +1165,6 @@ impl LatticeCaBaoStore {
             let chunk_index = u64::try_from(idx).unwrap_or(u64::MAX);
             let leaf_hex = compute_bao_leaf_hash(chunk_index, chunk).to_hex().to_string();
             let content_hex = blake3::hash(chunk).to_hex().to_string();
-            let _ = self.write_dedup_chunk(&content_hex, chunk)?;
             content_hasher.update(chunk);
             chunk_hashes.push(leaf_hex);
             chunk_content_hashes.push(content_hex);
@@ -1035,10 +1179,12 @@ impl LatticeCaBaoStore {
             total_bytes,
             chunk_bytes: BAO_CHUNK_BYTES_U32,
             chunk_hashes,
-            chunk_content_hashes,
+            chunk_content_hashes: chunk_content_hashes.clone(),
         };
-        let manifest_bytes = serde_json::to_vec(&manifest)
-            .map_err(|err| CaPlaneError::Encoding(format!("failed to serialize CA manifest: {err}")))?;
+        let manifest_bytes = serialize_manifest_bounded(&manifest)?;
+        for (chunk, content_hex) in bytes.chunks(BAO_CHUNK_BYTES).zip(&chunk_content_hashes) {
+            let _ = self.write_dedup_chunk(content_hex, chunk)?;
+        }
         let manifest_name = format!("{bao_root_blake3}.json");
         write_private_file_atomic(&self.manifests_dir(), &manifest_name, &manifest_bytes)?;
 
@@ -1226,7 +1372,9 @@ fn validate_manifest_structure(manifest: &CaBlobManifest, expected_bao_root: &st
         return Err(CaPlaneError::InvalidManifest("manifest bao_root_blake3 mismatch".to_string()));
     }
     if !is_canonical_blake3_hex(&manifest.content_blake3) {
-        return Err(CaPlaneError::InvalidManifest("manifest content_blake3 must be 64 lowercase hex chars".to_string()));
+        return Err(CaPlaneError::InvalidManifest(
+            "manifest content_blake3 must be 64 lowercase hex chars".to_string(),
+        ));
     }
     if manifest.chunk_bytes != BAO_CHUNK_BYTES_U32 {
         return Err(CaPlaneError::InvalidManifest(format!("manifest chunk_bytes must equal {BAO_CHUNK_BYTES_U32}")));
@@ -1281,7 +1429,9 @@ impl CaStepCache {
         }
         for root in &entry.output_artifact_roots {
             if !is_canonical_blake3_hex(root) {
-                return Err(CaPlaneError::InvalidDigest("output_artifact_roots entries must be 64 lowercase hex chars"));
+                return Err(CaPlaneError::InvalidDigest(
+                    "output_artifact_roots entries must be 64 lowercase hex chars",
+                ));
             }
         }
         Ok(())
@@ -1290,13 +1440,12 @@ impl CaStepCache {
     /// Persist a step-cache entry after verifying every referenced output blob in the local store.
     pub fn put_entry(&self, entry: &CaStepCacheEntry) -> Result<(), CaPlaneError> {
         Self::validate_step_entry_digests(entry)?;
+        let bytes = serialize_step_entry_bounded(entry)?;
         let _ = self.store.verify_root(&entry.output_json_bao_root)?;
         for root in &entry.output_artifact_roots {
             let _ = self.store.verify_root(root)?;
         }
         ensure_private_dir(&self.store.step_cache_dir())?;
-        let bytes = serde_json::to_vec(entry)
-            .map_err(|err| CaPlaneError::Encoding(format!("failed to serialize step cache entry: {err}")))?;
         let filename = format!("{}.json", entry.step_key);
         write_private_file_atomic(&self.store.step_cache_dir(), &filename, &bytes)
     }
@@ -1310,6 +1459,14 @@ impl CaStepCache {
         recorded_at_unix_secs: u64,
     ) -> Result<CaStepCacheEntry, CaPlaneError> {
         let step_key = compute_step_key(input)?;
+        let provisional = CaStepCacheEntry {
+            step_key: step_key.clone(),
+            output_json_bao_root: "0".repeat(64),
+            output_artifact_roots: output_artifact_roots.clone(),
+            recorded_at_unix_secs,
+        };
+        Self::validate_step_entry_digests(&provisional)?;
+        let _ = serialize_step_entry_bounded(&provisional)?;
         let encoded_output = serde_json::to_vec(output_json)
             .map_err(|err| CaPlaneError::Encoding(format!("failed to encode step output JSON: {err}")))?;
         let output_ref = self.store.put_bytes(&encoded_output)?;
@@ -1326,6 +1483,7 @@ impl CaStepCache {
     /// Look up `step_key` and cryptographically verify its output JSON and artifact blobs on disk.
     pub fn get_verified_entry(&self, step_key: &str) -> Result<Option<CaStepCacheEntry>, CaPlaneError> {
         let path = self.step_entry_path(step_key)?;
+        verify_optional_private_dir(&self.store.step_cache_dir())?;
         let bytes = match read_private_file_bounded(&path, MAX_STEP_ENTRY_BYTES) {
             Ok(bytes) => bytes,
             Err(CaPlaneError::NotFound(_)) => return Ok(None),
@@ -1334,6 +1492,7 @@ impl CaStepCache {
         let entry: CaStepCacheEntry = serde_json::from_slice(&bytes)
             .map_err(|err| CaPlaneError::InvalidBundle(format!("malformed step cache entry: {err}")))?;
         Self::validate_step_entry_digests(&entry)?;
+        let _ = serialize_step_entry_bounded(&entry)?;
         if entry.step_key != step_key {
             return Err(CaPlaneError::VerificationFailed("step_cache entry key mismatch".to_string()));
         }
@@ -1359,16 +1518,26 @@ impl CaStepCache {
         Ok(Some((entry, output_value)))
     }
 
-    /// Export a portable delta [`VerifiedCacheBundle`] containing the requested step entries,
-    /// their manifests, and ONLY the 16 KiB chunks not already present in `have_chunks`.
+    /// Export a signed portable delta [`VerifiedCacheBundle`] containing the requested step
+    /// entries, their manifests, and ONLY the 16 KiB chunks not already present in `have_chunks`.
     pub fn export_cache_bundle(
         &self,
         step_keys: &[String],
         have_chunks: &BTreeSet<String>,
+        signing_key: &HostSigningKey,
     ) -> Result<VerifiedCacheBundle, CaPlaneError> {
+        if step_keys.len() > MAX_BUNDLE_ENTRIES {
+            return Err(CaPlaneError::LimitExceeded("cache bundle exceeds maximum entry count".to_string()));
+        }
         let mut entries = Vec::with_capacity(step_keys.len());
+        let mut seen_keys = BTreeSet::new();
         let mut required_roots = BTreeSet::new();
         for step_key in step_keys {
+            if !seen_keys.insert(step_key.as_str()) {
+                return Err(CaPlaneError::InvalidBundle(format!(
+                    "duplicate step_key '{step_key}' in cache bundle export"
+                )));
+            }
             let entry = self
                 .get_verified_entry(step_key)?
                 .ok_or_else(|| CaPlaneError::NotFound(format!("step cache key '{step_key}' not found")))?;
@@ -1378,17 +1547,21 @@ impl CaStepCache {
             }
             entries.push(entry);
         }
+        if required_roots.len() > MAX_BUNDLE_MANIFESTS {
+            return Err(CaPlaneError::LimitExceeded("cache bundle exceeds maximum manifest count".to_string()));
+        }
 
         let mut manifests = BTreeMap::new();
         let mut chunks = BTreeMap::new();
+        let mut total_chunk_bytes: usize = 0;
         for root in required_roots {
             let manifest = self.store.read_manifest(&root)?;
-            for (leaf_hash, content_hash) in manifest.chunk_hashes.iter().zip(&manifest.chunk_content_hashes) {
-                if have_chunks.contains(content_hash) || have_chunks.contains(leaf_hash) {
+            for content_hash in &manifest.chunk_content_hashes {
+                if have_chunks.contains(content_hash) || chunks.contains_key(content_hash) {
                     continue;
                 }
-                if chunks.contains_key(content_hash) {
-                    continue;
+                if chunks.len() >= MAX_BUNDLE_CHUNKS {
+                    return Err(CaPlaneError::LimitExceeded("cache bundle exceeds maximum chunk count".to_string()));
                 }
                 let chunk_path = self.store.chunk_file_path(content_hash)?;
                 let chunk_bytes = read_private_file_bounded(&chunk_path, BAO_CHUNK_BYTES)?;
@@ -1397,31 +1570,61 @@ impl CaStepCache {
                         "local chunk failed verification during bundle export".to_string(),
                     ));
                 }
+                total_chunk_bytes = total_chunk_bytes.checked_add(chunk_bytes.len()).ok_or_else(|| {
+                    CaPlaneError::LimitExceeded("cache bundle total chunk bytes overflow".to_string())
+                })?;
+                if total_chunk_bytes > MAX_BUNDLE_TOTAL_BYTES {
+                    return Err(CaPlaneError::LimitExceeded(format!(
+                        "cache bundle decoded chunks exceed limit of {MAX_BUNDLE_TOTAL_BYTES} bytes"
+                    )));
+                }
                 let encoded = base64::engine::general_purpose::STANDARD.encode(&chunk_bytes);
                 chunks.insert(content_hash.clone(), encoded);
             }
             manifests.insert(root, manifest);
         }
 
-        Ok(VerifiedCacheBundle {
+        let mut bundle = VerifiedCacheBundle {
             schema: CA_STEP_CACHE_BUNDLE_SCHEMA.to_string(),
             entries,
             manifests,
             chunks,
-        })
+            signature: CaCacheBundleSignature {
+                schema: CA_CACHE_BUNDLE_SIGNATURE_SCHEMA.to_string(),
+                bundle_blake3: String::new(),
+                signature_alg: CA_CACHE_BUNDLE_SIGNATURE_ALG.to_string(),
+                signer_pubkey_hex: String::new(),
+                ed25519_signature_hex: String::new(),
+            },
+        };
+        sign_cache_bundle(&mut bundle, signing_key)?;
+        Ok(bundle)
     }
 
-    /// Cryptographically verify EVERY chunk leaf hash, Merkle root, and `content_blake3` inside
-    /// `bundle` BEFORE admitting a single byte into the local store.
+    /// Verify an authenticated, cryptographically self-consistent cache bundle and admit its
+    /// objects into the local store. `trusted_pubkeys_hex` must be non-empty and contain the
+    /// producer's 64-char lowercase hex Ed25519 public key.
     pub fn import_verified_cache_bundle(
         &self,
         bundle: &VerifiedCacheBundle,
+        trusted_pubkeys_hex: &[String],
     ) -> Result<CacheImportReport, CaPlaneError> {
+        verify_cache_bundle_signature(bundle, trusted_pubkeys_hex)?;
         let decoded_chunks = decode_and_verify_bundle_chunks(bundle)?;
+        verify_bundle_reference_closure(bundle)?;
         for (bao_root, manifest) in &bundle.manifests {
             verify_bundle_manifest(self.store(), bao_root, manifest, &decoded_chunks)?;
         }
         verify_bundle_entries(self.store(), bundle)?;
+
+        let mut manifest_bytes = BTreeMap::new();
+        for (bao_root, manifest) in &bundle.manifests {
+            manifest_bytes.insert(bao_root.clone(), serialize_manifest_bounded(manifest)?);
+        }
+        let mut entry_bytes = BTreeMap::new();
+        for entry in &bundle.entries {
+            entry_bytes.insert(entry.step_key.clone(), serialize_step_entry_bounded(entry)?);
+        }
 
         ensure_private_dir(&self.store.step_cache_dir())?;
         let mut chunks_imported: usize = 0;
@@ -1433,19 +1636,11 @@ impl CaStepCache {
                 chunks_reused = chunks_reused.saturating_add(1);
             }
         }
-        for (bao_root, manifest) in &bundle.manifests {
-            let manifest_bytes = serde_json::to_vec(manifest)
-                .map_err(|err| CaPlaneError::Encoding(format!("failed to serialize manifest: {err}")))?;
-            write_private_file_atomic(&self.store.manifests_dir(), &format!("{bao_root}.json"), &manifest_bytes)?;
+        for (bao_root, bytes) in &manifest_bytes {
+            write_private_file_atomic(&self.store.manifests_dir(), &format!("{bao_root}.json"), bytes)?;
         }
-        for entry in &bundle.entries {
-            let entry_bytes = serde_json::to_vec(entry)
-                .map_err(|err| CaPlaneError::Encoding(format!("failed to serialize step entry: {err}")))?;
-            write_private_file_atomic(
-                &self.store.step_cache_dir(),
-                &format!("{}.json", entry.step_key),
-                &entry_bytes,
-            )?;
+        for (step_key, bytes) in &entry_bytes {
+            write_private_file_atomic(&self.store.step_cache_dir(), &format!("{step_key}.json"), bytes)?;
         }
         Ok(CacheImportReport {
             entries_imported: bundle.entries.len(),
@@ -1456,9 +1651,99 @@ impl CaStepCache {
     }
 }
 
-fn decode_and_verify_bundle_chunks(
+fn cache_bundle_blake3(bundle: &VerifiedCacheBundle) -> Result<String, CaPlaneError> {
+    let payload = CacheBundleSigningPayload {
+        schema: &bundle.schema,
+        entries: &bundle.entries,
+        manifests: &bundle.manifests,
+        chunks: &bundle.chunks,
+    };
+    let mut writer = Blake3Writer(blake3::Hasher::new());
+    serde_json::to_writer(&mut writer, &payload)
+        .map_err(|err| CaPlaneError::Encoding(format!("failed to serialize CA cache bundle payload: {err}")))?;
+    Ok(writer.0.finalize().to_hex().to_string())
+}
+
+fn cache_bundle_signature_message(bundle_blake3: &str) -> Vec<u8> {
+    let mut message = Vec::with_capacity(CACHE_BUNDLE_SIGNATURE_DOMAIN.len().saturating_add(bundle_blake3.len()));
+    message.extend_from_slice(CACHE_BUNDLE_SIGNATURE_DOMAIN);
+    message.extend_from_slice(bundle_blake3.as_bytes());
+    message
+}
+
+fn decode_lower_hex_fixed(hex_value: &str, expected_len: usize, field: &'static str) -> Result<Vec<u8>, CaPlaneError> {
+    let bytes = hex_value.as_bytes();
+    if bytes.len() != expected_len.saturating_mul(2)
+        || !bytes.iter().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+    {
+        return Err(CaPlaneError::InvalidBundle(format!("{field} must be {expected_len} bytes of lowercase hex")));
+    }
+    hex::decode(hex_value).map_err(|_| CaPlaneError::InvalidBundle(format!("{field} is not valid hex")))
+}
+
+/// Sign `bundle` with `signing_key`, binding its canonical payload hash and signer identity.
+pub fn sign_cache_bundle(bundle: &mut VerifiedCacheBundle, signing_key: &HostSigningKey) -> Result<(), CaPlaneError> {
+    let bundle_blake3 = cache_bundle_blake3(bundle)?;
+    let message = cache_bundle_signature_message(&bundle_blake3);
+    let signature = signing_key
+        .sign_bytes(&message)
+        .map_err(|err| CaPlaneError::Encoding(format!("failed to sign CA cache bundle: {err}")))?;
+    bundle.signature = CaCacheBundleSignature {
+        schema: CA_CACHE_BUNDLE_SIGNATURE_SCHEMA.to_string(),
+        bundle_blake3,
+        signature_alg: CA_CACHE_BUNDLE_SIGNATURE_ALG.to_string(),
+        signer_pubkey_hex: signing_key.public_key_hex(),
+        ed25519_signature_hex: hex::encode(signature),
+    };
+    Ok(())
+}
+
+/// Verify the producer signature on `bundle` against a non-empty trusted Ed25519 key allowlist.
+pub fn verify_cache_bundle_signature(
     bundle: &VerifiedCacheBundle,
-) -> Result<BTreeMap<String, Vec<u8>>, CaPlaneError> {
+    trusted_pubkeys_hex: &[String],
+) -> Result<(), CaPlaneError> {
+    if trusted_pubkeys_hex.is_empty() {
+        return Err(CaPlaneError::VerificationFailed(
+            "cache bundle import requires at least one trusted Ed25519 public key".to_string(),
+        ));
+    }
+    let signature = &bundle.signature;
+    if signature.schema != CA_CACHE_BUNDLE_SIGNATURE_SCHEMA || signature.signature_alg != CA_CACHE_BUNDLE_SIGNATURE_ALG
+    {
+        return Err(CaPlaneError::InvalidBundle("unexpected cache bundle signature schema or alg".to_string()));
+    }
+    if !is_canonical_blake3_hex(&signature.bundle_blake3) {
+        return Err(CaPlaneError::InvalidBundle(
+            "cache bundle signature bundle_blake3 must be 64 lowercase hex chars".to_string(),
+        ));
+    }
+    let actual_bundle_blake3 = cache_bundle_blake3(bundle)?;
+    if signature.bundle_blake3 != actual_bundle_blake3 {
+        return Err(CaPlaneError::VerificationFailed(
+            "cache bundle payload does not match signed bundle_blake3".to_string(),
+        ));
+    }
+    let pubkey = decode_lower_hex_fixed(&signature.signer_pubkey_hex, 32, "signer_pubkey_hex")?;
+    let signature_bytes = decode_lower_hex_fixed(&signature.ed25519_signature_hex, 64, "ed25519_signature_hex")?;
+    if !trusted_pubkeys_hex
+        .iter()
+        .any(|candidate| candidate.trim().eq_ignore_ascii_case(&signature.signer_pubkey_hex))
+    {
+        return Err(CaPlaneError::VerificationFailed(
+            "cache bundle signer is not in the trusted public key allowlist".to_string(),
+        ));
+    }
+    let message = cache_bundle_signature_message(&signature.bundle_blake3);
+    let verified =
+        basalt::ucan::verified::verify_ed25519_signature(&pubkey, &message, &signature_bytes).unwrap_or(false);
+    if !verified {
+        return Err(CaPlaneError::VerificationFailed("cache bundle Ed25519 signature verification failed".to_string()));
+    }
+    Ok(())
+}
+
+fn decode_and_verify_bundle_chunks(bundle: &VerifiedCacheBundle) -> Result<BTreeMap<String, Vec<u8>>, CaPlaneError> {
     if bundle.schema != CA_STEP_CACHE_BUNDLE_SCHEMA {
         return Err(CaPlaneError::InvalidBundle(format!("unexpected bundle schema '{}'", bundle.schema)));
     }
@@ -1468,16 +1753,32 @@ fn decode_and_verify_bundle_chunks(
     {
         return Err(CaPlaneError::LimitExceeded("cache bundle exceeds maximum object count".to_string()));
     }
+    let max_base64_len = BAO_CHUNK_BYTES.div_ceil(3).saturating_mul(4);
     let mut decoded = BTreeMap::new();
+    let mut total_decoded_bytes: usize = 0;
     for (content_hash, b64) in &bundle.chunks {
         if !is_canonical_blake3_hex(content_hash) {
             return Err(CaPlaneError::InvalidBundle("bundle chunk key must be 64 lowercase hex chars".to_string()));
+        }
+        if b64.len() > max_base64_len {
+            return Err(CaPlaneError::LimitExceeded(format!(
+                "bundle chunk base64 length {} exceeds encoded 16 KiB limit {max_base64_len}",
+                b64.len()
+            )));
         }
         let bytes = base64::engine::general_purpose::STANDARD
             .decode(b64)
             .map_err(|err| CaPlaneError::InvalidBundle(format!("invalid base64 chunk in bundle: {err}")))?;
         if bytes.len() > BAO_CHUNK_BYTES {
             return Err(CaPlaneError::LimitExceeded("bundle chunk exceeds 16 KiB limit".to_string()));
+        }
+        total_decoded_bytes = total_decoded_bytes
+            .checked_add(bytes.len())
+            .ok_or_else(|| CaPlaneError::LimitExceeded("cache bundle total byte count overflow".to_string()))?;
+        if total_decoded_bytes > MAX_BUNDLE_TOTAL_BYTES {
+            return Err(CaPlaneError::LimitExceeded(format!(
+                "cache bundle decoded chunks exceed limit of {MAX_BUNDLE_TOTAL_BYTES} bytes"
+            )));
         }
         if blake3::hash(&bytes).to_hex().as_str() != content_hash {
             return Err(CaPlaneError::VerificationFailed(
@@ -1489,12 +1790,43 @@ fn decode_and_verify_bundle_chunks(
     Ok(decoded)
 }
 
+fn verify_bundle_reference_closure(bundle: &VerifiedCacheBundle) -> Result<(), CaPlaneError> {
+    let mut referenced_roots = BTreeSet::new();
+    for entry in &bundle.entries {
+        CaStepCache::validate_step_entry_digests(entry)?;
+        referenced_roots.insert(entry.output_json_bao_root.as_str());
+        for root in &entry.output_artifact_roots {
+            referenced_roots.insert(root.as_str());
+        }
+    }
+    for root in bundle.manifests.keys() {
+        if !referenced_roots.contains(root.as_str()) {
+            return Err(CaPlaneError::InvalidBundle(format!("cache bundle contains unreferenced manifest '{root}'")));
+        }
+    }
+    let mut referenced_chunks = BTreeSet::new();
+    for manifest in bundle.manifests.values() {
+        for content_hash in &manifest.chunk_content_hashes {
+            referenced_chunks.insert(content_hash.as_str());
+        }
+    }
+    for content_hash in bundle.chunks.keys() {
+        if !referenced_chunks.contains(content_hash.as_str()) {
+            return Err(CaPlaneError::InvalidBundle(format!(
+                "cache bundle contains unreferenced chunk '{content_hash}'"
+            )));
+        }
+    }
+    Ok(())
+}
+
 fn verify_bundle_manifest(
     store: &LatticeCaBaoStore,
     bao_root: &str,
     manifest: &CaBlobManifest,
     bundle_chunks: &BTreeMap<String, Vec<u8>>,
 ) -> Result<(), CaPlaneError> {
+    let _ = serialize_manifest_bounded(manifest)?;
     validate_manifest_structure(manifest, bao_root)?;
     let chunk_count = expected_chunk_count(manifest.total_bytes);
     let mut content_hasher = blake3::Hasher::new();
@@ -1523,9 +1855,7 @@ fn verify_bundle_manifest(
             local_bytes.as_slice()
         };
         if chunk_slice.len() != expected_len {
-            return Err(CaPlaneError::VerificationFailed(format!(
-                "bundle chunk {chunk_index} byte length mismatch"
-            )));
+            return Err(CaPlaneError::VerificationFailed(format!("bundle chunk {chunk_index} byte length mismatch")));
         }
         let actual_leaf = compute_bao_leaf_hash(chunk_index, chunk_slice).to_hex().to_string();
         if actual_leaf != *expected_leaf {
@@ -1550,6 +1880,7 @@ fn verify_bundle_entries(store: &LatticeCaBaoStore, bundle: &VerifiedCacheBundle
     let mut seen_keys = BTreeSet::new();
     for entry in &bundle.entries {
         CaStepCache::validate_step_entry_digests(entry)?;
+        let _ = serialize_step_entry_bounded(entry)?;
         if !seen_keys.insert(entry.step_key.as_str()) {
             return Err(CaPlaneError::InvalidBundle("duplicate step_key in cache bundle".to_string()));
         }
@@ -1616,8 +1947,10 @@ mod tests {
 
     #[test]
     fn extract_ca_refs_finds_embedded_refs_and_uris_and_rejects_malformed() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let store = LatticeCaBaoStore::open_or_create(temp.path().join("ca")).expect("store");
         let data = b"hello ca plane";
-        let blob_ref = build_bao_blob_ref(data, BaoBlobRefMetadata::default()).expect("blob_ref");
+        let blob_ref = store.put_bytes(data).expect("blob_ref");
         let uri = format!("ca://{}", blob_ref.bao_root_blake3);
         let doc = serde_json::json!({
             "nested": {
@@ -1626,12 +1959,58 @@ mod tests {
             },
             "unrelated": "plain text"
         });
-        let extracted = extract_bao_blob_refs(&doc).expect("extract");
+        let extracted = extract_bao_blob_refs(&store, &doc).expect("extract");
         assert_eq!(extracted.len(), 2);
-        assert_eq!(extracted[0].bao_root_blake3, blob_ref.bao_root_blake3);
-        assert_eq!(extracted[1].bao_root_blake3, blob_ref.bao_root_blake3);
+        assert_eq!(extracted[0], blob_ref);
+        assert_eq!(extracted[1], blob_ref);
+        for item in &extracted {
+            validate_bao_blob_ref(item).expect("extracted descriptors must be structurally valid");
+        }
 
         let bad_uri = serde_json::json!({ "pointer": "ca://not-a-valid-hex" });
-        assert!(extract_bao_blob_refs(&bad_uri).is_err());
+        assert!(extract_bao_blob_refs(&store, &bad_uri).is_err());
+        let missing_uri = serde_json::json!({ "pointer": format!("ca://{}", "0".repeat(64)) });
+        assert!(extract_bao_blob_refs(&store, &missing_uri).is_err());
+    }
+
+    #[test]
+    fn verify_json_ca_refs_deduplicates_repeated_roots_and_preserves_count() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let store = LatticeCaBaoStore::open_or_create(temp.path().join("ca")).expect("store");
+        let blob_ref = store.put_bytes(b"duplicate ref payload").expect("put");
+        let uri = format!("ca://{}", blob_ref.bao_root_blake3);
+        let doc = serde_json::json!({
+            "copies": [blob_ref.clone(), blob_ref.clone(), uri, blob_ref],
+        });
+        assert_eq!(verify_json_ca_refs(&store, &doc).expect("verify duplicates"), 4);
+
+        let mut mismatch = blob_ref;
+        mismatch.total_bytes = mismatch.total_bytes.saturating_add(1);
+        let invalid = serde_json::json!({ "blob": mismatch });
+        assert!(verify_json_ca_refs(&store, &invalid).is_err());
+    }
+
+    #[test]
+    fn metadata_writers_enforce_read_side_size_limits() {
+        let too_many_hashes = MAX_MANIFEST_BYTES / 64 + 1;
+        let manifest = CaBlobManifest {
+            schema: CA_MANIFEST_SCHEMA.to_string(),
+            bao_root_blake3: EMPTY_BAO_ROOT_BLAKE3.to_string(),
+            content_blake3: EMPTY_CONTENT_BLAKE3.to_string(),
+            total_bytes: 0,
+            chunk_bytes: BAO_CHUNK_BYTES_U32,
+            chunk_hashes: vec!["0".repeat(64); too_many_hashes],
+            chunk_content_hashes: vec!["0".repeat(64); too_many_hashes],
+        };
+        assert!(matches!(serialize_manifest_bounded(&manifest), Err(CaPlaneError::LimitExceeded(_))));
+
+        let too_many_roots = MAX_STEP_ENTRY_BYTES / 64 + 1;
+        let entry = CaStepCacheEntry {
+            step_key: "0".repeat(64),
+            output_json_bao_root: "0".repeat(64),
+            output_artifact_roots: vec!["0".repeat(64); too_many_roots],
+            recorded_at_unix_secs: 0,
+        };
+        assert!(matches!(serialize_step_entry_bounded(&entry), Err(CaPlaneError::LimitExceeded(_))));
     }
 }

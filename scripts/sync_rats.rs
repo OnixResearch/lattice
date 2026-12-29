@@ -180,12 +180,17 @@ fn stage_snapshot(worktree_root: &Path, staging_root: &Path) -> Result<(), Strin
     for relative in SNAPSHOT_PATHS {
         let source = worktree_root.join(relative);
         let destination = staging_root.join(relative);
-        if source.is_dir() {
+        let metadata = fs::symlink_metadata(&source)
+            .map_err(|error| format!("required Rats snapshot path is unavailable: {}: {error}", source.display()))?;
+        if metadata.file_type().is_symlink() {
+            return Err(format!("refusing symlinked Rats snapshot path: {}", source.display()));
+        }
+        if metadata.is_dir() {
             copy_directory(&source, &destination)?;
-        } else if source.is_file() {
+        } else if metadata.is_file() {
             copy_file(&source, &destination)?;
         } else {
-            return Err(format!("required Rats snapshot path is missing: {}", source.display()));
+            return Err(format!("required Rats snapshot path has unsupported type: {}", source.display()));
         }
     }
     fs::write(staging_root.join(SOURCE_METADATA_FILE_NAME), source_metadata())
@@ -195,35 +200,66 @@ fn stage_snapshot(worktree_root: &Path, staging_root: &Path) -> Result<(), Strin
 
 fn write_import_workspace(destination_parent: &Path) -> Result<(), String> {
     let manifest_path = destination_parent.join("Cargo.toml");
-    if manifest_path.exists() {
-        let existing =
-            fs::read_to_string(&manifest_path).map_err(|error| format!("read Rats import workspace: {error}"))?;
-        if existing != IMPORT_WORKSPACE_MANIFEST {
-            return Err(format!("refusing to overwrite unrelated workspace {}", manifest_path.display()));
+    match fs::symlink_metadata(&manifest_path) {
+        Ok(metadata) => {
+            if metadata.file_type().is_symlink() || !metadata.is_file() {
+                return Err(format!(
+                    "refusing symlinked or non-file Rats import workspace {}",
+                    manifest_path.display()
+                ));
+            }
+            let existing =
+                fs::read_to_string(&manifest_path).map_err(|error| format!("read Rats import workspace: {error}"))?;
+            if existing != IMPORT_WORKSPACE_MANIFEST {
+                return Err(format!("refusing to overwrite unrelated workspace {}", manifest_path.display()));
+            }
+            Ok(())
         }
-        return Ok(());
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            fs::write(&manifest_path, IMPORT_WORKSPACE_MANIFEST)
+                .map_err(|error| format!("write Rats import workspace: {error}"))
+        }
+        Err(error) => Err(format!("inspect Rats import workspace {}: {error}", manifest_path.display())),
     }
-    fs::write(&manifest_path, IMPORT_WORKSPACE_MANIFEST)
-        .map_err(|error| format!("write Rats import workspace: {error}"))
 }
 
 fn replace_destination(staging_root: &Path, destination_root: &Path) -> Result<(), String> {
-    if destination_root.exists() {
-        fs::remove_dir_all(destination_root)
-            .map_err(|error| format!("remove {}: {error}", destination_root.display()))?;
+    match fs::symlink_metadata(destination_root) {
+        Ok(metadata) => {
+            if metadata.file_type().is_symlink() || !metadata.is_dir() {
+                return Err(format!("refusing to replace symlink or non-directory {}", destination_root.display()));
+            }
+            fs::remove_dir_all(destination_root)
+                .map_err(|error| format!("remove {}: {error}", destination_root.display()))?;
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(format!("inspect {}: {error}", destination_root.display())),
     }
     fs::rename(staging_root, destination_root)
         .map_err(|error| format!("move staged Rats snapshot into {}: {error}", destination_root.display()))
 }
 
 fn clean_path(path: &Path) -> Result<(), String> {
-    if path.exists() {
-        fs::remove_dir_all(path).map_err(|error| format!("remove {}: {error}", path.display()))?;
+    match fs::symlink_metadata(path) {
+        Ok(metadata) => {
+            if metadata.file_type().is_symlink() || metadata.is_file() {
+                fs::remove_file(path).map_err(|error| format!("remove {}: {error}", path.display()))
+            } else if metadata.is_dir() {
+                fs::remove_dir_all(path).map_err(|error| format!("remove {}: {error}", path.display()))
+            } else {
+                Err(format!("unsupported path type: {}", path.display()))
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(format!("inspect {}: {error}", path.display())),
     }
-    Ok(())
 }
 
 fn copy_directory(source: &Path, destination: &Path) -> Result<(), String> {
+    let metadata = fs::symlink_metadata(source).map_err(|error| format!("inspect {}: {error}", source.display()))?;
+    if metadata.file_type().is_symlink() || !metadata.is_dir() {
+        return Err(format!("refusing symlinked or non-directory snapshot path {}", source.display()));
+    }
     fs::create_dir_all(destination).map_err(|error| format!("create {}: {error}", destination.display()))?;
     for entry in fs::read_dir(source).map_err(|error| format!("read {}: {error}", source.display()))? {
         let entry = entry.map_err(|error| format!("read directory entry: {error}"))?;
@@ -242,6 +278,10 @@ fn copy_directory(source: &Path, destination: &Path) -> Result<(), String> {
 }
 
 fn copy_file(source: &Path, destination: &Path) -> Result<(), String> {
+    let metadata = fs::symlink_metadata(source).map_err(|error| format!("inspect {}: {error}", source.display()))?;
+    if metadata.file_type().is_symlink() || !metadata.is_file() {
+        return Err(format!("refusing symlinked or non-regular snapshot file {}", source.display()));
+    }
     if let Some(parent) = destination.parent() {
         fs::create_dir_all(parent).map_err(|error| format!("create {}: {error}", parent.display()))?;
     }

@@ -89,6 +89,13 @@ const INVENTORY_SCRIPT_SMOKE_ARGS: &[&str] = &[
     "hash",
     "tests/fixtures/traceability-inventory-coverage.json",
 ];
+const INVENTORY_SCRIPT_CHECK_ARGS: &[&str] = &[
+    "-q",
+    "-Zscript",
+    "scripts/traceability-inventory.rs",
+    "check",
+    "cairn-policy/generated/traceability-coverage.json",
+];
 const TOON_SYNC_SCRIPT_TEST_ARGS: &[&str] = &[
     "-q",
     "-Zscript",
@@ -288,6 +295,12 @@ const COMMAND_STEPS: &[CheckStep] = &[
         name: "inventory script smoke",
         program: CARGO_PROGRAM,
         args: INVENTORY_SCRIPT_SMOKE_ARGS,
+        use_repo_local_target: true,
+    },
+    CheckStep {
+        name: "traceability inventory freshness",
+        program: CARGO_PROGRAM,
+        args: INVENTORY_SCRIPT_CHECK_ARGS,
         use_repo_local_target: true,
     },
     CheckStep {

@@ -58,7 +58,8 @@ pub(super) fn run_with_store(
         .and_then(|size| u64::try_from(size).ok())
         .ok_or(crate::operation_pack::Error::Invalid("component input bound"))?;
     let prepared = verification::prepare(request, runtime, operation, &admitted_plan.plan, input_bytes)?;
-    let effective_deadline_millis = match request.timeout_secs_override {
+    let plan_deadline_millis = admitted_plan.plan.bounds.timeout_seconds.saturating_mul(1_000);
+    let requested_deadline_millis = match request.timeout_secs_override {
         Some(0) => {
             return Err(crate::operation_pack::Error::Invalid("component timeout_secs must be greater than zero"));
         }
@@ -68,6 +69,7 @@ pub(super) fn run_with_store(
             .min(override_secs.min(runtime.timeout_seconds).saturating_mul(1_000)),
         None => descriptor.resources.deadline_millis,
     };
+    let effective_deadline_millis = requested_deadline_millis.min(plan_deadline_millis);
     let deadline = Instant::now()
         .checked_add(Duration::from_millis(effective_deadline_millis))
         .ok_or(crate::operation_pack::Error::Invalid("component deadline"))?;

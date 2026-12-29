@@ -33,6 +33,7 @@ const REQUIRED_OWNED_RULES: &[&str] = &[
     "vendor-cargo-deps/aspen-render/source/Cargo.toml !whitespace",
     "vendor-cargo-deps/host-control/crates/host-control-core/Cargo.toml !whitespace",
     "vendor-cargo-deps/animus/source.ncl !whitespace",
+    "vendor-cargo-deps/animus/UPSTREAM-FILES.b3 !whitespace",
     "vendor-cargo-deps/animus/Cargo.toml !whitespace",
     "vendor-cargo-deps/animus/crates/*/Cargo.toml !whitespace",
     "vendor-cargo-deps/rats/Cargo.toml !whitespace",
@@ -54,10 +55,16 @@ fn collect_files(root: &Path, directory: &Path, files: &mut Vec<PathBuf>) -> Res
         let entry = entry?;
         let path = entry.path();
         let relative = path.strip_prefix(root)?.to_path_buf();
-        if entry.file_type()?.is_dir() {
+        let file_type = entry.file_type()?;
+        if file_type.is_symlink() {
+            return Err(format!("snapshot contains forbidden symlink entry: {}", path.display()).into());
+        }
+        if file_type.is_dir() {
             collect_files(root, &path, files)?;
-        } else {
+        } else if file_type.is_file() {
             files.push(relative);
+        } else {
+            return Err(format!("snapshot contains unsupported entry type: {}", path.display()).into());
         }
     }
     Ok(())
@@ -118,47 +125,76 @@ fn parse_source_paths(source_path: &Path) -> Result<Vec<String>, Box<dyn Error>>
     Ok(paths)
 }
 
+fn validate_snapshot_source_root(snapshot_root: &Path, label: &str) -> Result<(), Box<dyn Error>> {
+    let source_path = snapshot_root.join("SOURCE");
+    let source_meta = fs::symlink_metadata(&source_path)?;
+    if source_meta.file_type().is_symlink() || !source_meta.is_file() {
+        return Err(format!("{label}: SOURCE must be a non-symlink regular file").into());
+    }
+    let paths = parse_source_paths(&source_path).map_err(|error| format!("{label}: {error}"))?;
+    let mut unique = BTreeSet::new();
+    for path in &paths {
+        if !unique.insert(path.clone()) {
+            return Err(format!("{label}: duplicate SOURCE path {path}").into());
+        }
+    }
+
+    let mut files = Vec::new();
+    collect_files(snapshot_root, snapshot_root, &mut files)?;
+    for path in &paths {
+        let relative = Path::new(path);
+        let target = snapshot_root.join(relative);
+        let metadata = fs::symlink_metadata(&target)
+            .map_err(|error| format!("{label}: SOURCE path is missing from snapshot: {path}: {error}"))?;
+        if metadata.file_type().is_symlink() {
+            return Err(format!("{label}: SOURCE path is a symlink: {path}").into());
+        }
+        if !metadata.is_dir() && !metadata.is_file() {
+            return Err(format!("{label}: SOURCE path has unsupported type: {path}").into());
+        }
+        if metadata.is_dir() && !files.iter().any(|file| file.starts_with(relative)) {
+            return Err(format!("{label}: SOURCE directory is empty: {path}").into());
+        }
+    }
+    for file in files {
+        if file == Path::new("SOURCE") {
+            continue;
+        }
+        let covered = paths.iter().any(|path| {
+            let relative = Path::new(path);
+            file == relative || file.starts_with(relative)
+        });
+        if !covered {
+            return Err(format!("{label}: snapshot file is not covered by SOURCE paths: {}", file.display()).into());
+        }
+    }
+    Ok(())
+}
+
 #[test]
 fn vendor_source_selections_cover_snapshot_inventory() -> TestResult {
     let root = repository_root();
     for source_root in SNAPSHOT_SOURCE_ROOTS {
         let snapshot_root = root.join(source_root);
-        let paths =
-            parse_source_paths(&snapshot_root.join("SOURCE")).map_err(|error| format!("{source_root}: {error}"))?;
-        let mut unique = BTreeSet::new();
-        for path in &paths {
-            if !unique.insert(path.clone()) {
-                return Err(format!("{source_root}: duplicate SOURCE path {path}").into());
-            }
-        }
-
-        let mut files = Vec::new();
-        collect_files(&snapshot_root, &snapshot_root, &mut files)?;
-        for path in &paths {
-            let relative = Path::new(path);
-            let target = snapshot_root.join(relative);
-            if !target.exists() {
-                return Err(format!("{source_root}: SOURCE path is missing from snapshot: {path}").into());
-            }
-            if target.is_dir() && !files.iter().any(|file| file.starts_with(relative)) {
-                return Err(format!("{source_root}: SOURCE directory is empty: {path}").into());
-            }
-        }
-        for file in files {
-            if file == Path::new("SOURCE") {
-                continue;
-            }
-            let covered = paths.iter().any(|path| {
-                let relative = Path::new(path);
-                file == relative || file.starts_with(relative)
-            });
-            if !covered {
-                return Err(
-                    format!("{source_root}: snapshot file is not covered by SOURCE paths: {}", file.display()).into()
-                );
-            }
-        }
+        validate_snapshot_source_root(&snapshot_root, source_root)?;
     }
+    validate_animus_file_inventory(&root.join("vendor-cargo-deps/animus"))?;
+    Ok(())
+}
+
+#[test]
+fn vendor_snapshot_inventory_rejects_symlinked_selected_paths() -> TestResult {
+    let temp = tempfile::tempdir()?;
+    let snapshot_root = temp.path().join("snapshot");
+    fs::create_dir_all(&snapshot_root)?;
+    fs::write(
+        snapshot_root.join("SOURCE"),
+        "name: fixture\nrepository: fixture://source\nrevision: fixture\npaths:\n- linked\n",
+    )?;
+    let outside = temp.path().join("outside.txt");
+    fs::write(&outside, "outside")?;
+    std::os::unix::fs::symlink(&outside, snapshot_root.join("linked"))?;
+    assert!(validate_snapshot_source_root(&snapshot_root, "fixture").is_err());
     Ok(())
 }
 
@@ -546,6 +582,39 @@ fn toon_snapshot_matches_upstream_manifest_and_keeps_owned_files_separate() -> T
     Ok(())
 }
 
+fn validate_animus_file_inventory(root: &Path) -> TestResult {
+    let manifest = fs::read_to_string(root.join("UPSTREAM-FILES.b3"))?;
+    let mut listed = BTreeSet::new();
+    for line in manifest.lines() {
+        let (expected, relative) = line.split_once("  ./").ok_or("malformed Animus file inventory line")?;
+        validate_source_path(relative).map_err(|error| format!("Animus file inventory: {error}"))?;
+        if !listed.insert(relative.to_owned()) {
+            return Err(format!("duplicate Animus file inventory path: {relative}").into());
+        }
+        let bytes = fs::read(root.join(relative)).map_err(|error| format!("read {relative}: {error}"))?;
+        let actual = blake3::hash(&bytes).to_hex();
+        if actual.as_str() != expected {
+            return Err(
+                format!("Animus snapshot hash mismatch for {relative}: expected {expected}, got {actual}").into()
+            );
+        }
+    }
+    let mut files_on_disk = Vec::new();
+    collect_files(root, root, &mut files_on_disk)?;
+    let mut actual = BTreeSet::new();
+    for relative in files_on_disk {
+        let relative = relative.to_str().ok_or("Animus snapshot file path is not UTF-8")?.replace('\\', "/");
+        if relative == "UPSTREAM-FILES.b3" {
+            continue;
+        }
+        actual.insert(relative);
+    }
+    if actual != listed {
+        return Err(format!("Animus file inventory mismatch: listed={} actual={}", listed.len(), actual.len()).into());
+    }
+    Ok(())
+}
+
 #[test]
 fn animus_snapshot_metadata_matches_crate_inventory() -> TestResult {
     let root = repository_root().join("vendor-cargo-deps/animus");
@@ -597,7 +666,7 @@ fn animus_snapshot_metadata_matches_crate_inventory() -> TestResult {
             return Err(format!("animus workspace manifest omits crate {name}").into());
         }
     }
-    Ok(())
+    validate_animus_file_inventory(&root)
 }
 
 #[test]
@@ -668,5 +737,23 @@ fn lattice_owned_vendor_metadata_stays_under_whitespace_checks() -> TestResult {
     for path in metadata {
         check_no_trailing_whitespace(&path)?;
     }
+    Ok(())
+}
+
+#[test]
+fn animus_file_inventory_rejects_extra_or_symlinked_files() -> TestResult {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path();
+    fs::write(root.join("source.ncl"), "{}")?;
+    let hash = blake3::hash(&fs::read(root.join("source.ncl"))?).to_hex();
+    fs::write(root.join("UPSTREAM-FILES.b3"), format!("{hash}  ./source.ncl\n"))?;
+    validate_animus_file_inventory(root)?;
+    fs::write(root.join("build.rs"), "fn main() {}")?;
+    assert!(validate_animus_file_inventory(root).is_err());
+    fs::remove_file(root.join("build.rs"))?;
+    let outside = temp.path().join("outside");
+    fs::write(&outside, "outside")?;
+    std::os::unix::fs::symlink(&outside, root.join("linked"))?;
+    assert!(validate_animus_file_inventory(root).is_err());
     Ok(())
 }

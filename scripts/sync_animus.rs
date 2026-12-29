@@ -1,4 +1,4 @@
-#!/usr/bin/env -S CARGO_TARGET_DIR=/tmp/lattice-sync-animus-target nix shell "github:nix-community/fenix?rev=092bd452904e749efa39907aa4a20a42678ac31e#minimal.toolchain" nixpkgs#gcc nixpkgs#clang nixpkgs#mold -c cargo -q -Zscript
+#!/usr/bin/env -S CARGO_TARGET_DIR=/tmp/lattice-sync-animus-target nix shell "github:nix-community/fenix?rev=092bd452904e749efa39907aa4a20a42678ac31e#minimal.toolchain" nixpkgs#gcc nixpkgs#clang nixpkgs#mold nixpkgs#b3sum -c cargo -q -Zscript
 
 use std::fs;
 use std::path::Path;
@@ -24,6 +24,7 @@ const CONFIG_DIRECTORY_NAME: &str = "config";
 const POLICY_DIRECTORY_NAME: &str = "policy";
 const CARGO_MANIFEST_FILE_NAME: &str = "Cargo.toml";
 const SOURCE_METADATA_FILE_NAME: &str = "source.ncl";
+const FILE_MANIFEST_NAME: &str = "UPSTREAM-FILES.b3";
 const CRATES_DIRECTORY_NAME: &str = "crates";
 const ANIMUS_ADAPTERS_CRATE_NAME: &str = "animus-adapters";
 const SECRET_SPEC_CRATE_NAME: &str = "animus-std-secretspec";
@@ -202,9 +203,29 @@ fn verify_revision_exists(source_root: &Path) -> Result<(), String> {
     run_git(source_root, &["cat-file", "-e", &format!("{EXPECTED_REVISION}^{{commit}}")])
 }
 
+fn require_non_symlink_file(path: &Path, label: &str) -> Result<(), String> {
+    let metadata =
+        fs::symlink_metadata(path).map_err(|error| format!("inspect {label} {}: {error}", path.display()))?;
+    if metadata.file_type().is_symlink() || !metadata.is_file() {
+        return Err(format!("{label} must be a non-symlink regular file: {}", path.display()));
+    }
+    Ok(())
+}
+
+fn require_non_symlink_dir(path: &Path, label: &str) -> Result<(), String> {
+    let metadata =
+        fs::symlink_metadata(path).map_err(|error| format!("inspect {label} {}: {error}", path.display()))?;
+    if metadata.file_type().is_symlink() || !metadata.is_dir() {
+        return Err(format!("{label} must be a non-symlink directory: {}", path.display()));
+    }
+    Ok(())
+}
+
 fn verify_host_control_snapshot(destination_parent: &Path) -> Result<(), String> {
     let host_control_root = destination_parent.join(HOST_CONTROL_DIRECTORY_NAME);
+    require_non_symlink_dir(&host_control_root, "Host Control snapshot root")?;
     let source_path = host_control_root.join(HOST_CONTROL_SOURCE_FILE_NAME);
+    require_non_symlink_file(&source_path, "Host Control source identity")?;
     let source = fs::read_to_string(&source_path)
         .map_err(|error| format!("read Host Control source identity {}: {error}", source_path.display()))?;
     let expected_revision = format!("revision: {HOST_CONTROL_REVISION}");
@@ -212,27 +233,30 @@ fn verify_host_control_snapshot(destination_parent: &Path) -> Result<(), String>
         return Err(format!("Host Control snapshot must use revision {HOST_CONTROL_REVISION}"));
     }
     let manifest = host_control_root.join(HOST_CONTROL_CORE_MANIFEST);
-    if !manifest.is_file() {
-        return Err(format!("Host Control core manifest is missing: {}", manifest.display()));
-    }
+    require_non_symlink_file(&manifest, "Host Control core manifest")?;
     Ok(())
 }
 
 fn normalize_host_control_snapshot(destination_parent: &Path) -> Result<(), String> {
     let host_control_root = destination_parent.join(HOST_CONTROL_DIRECTORY_NAME);
+    require_non_symlink_dir(&host_control_root, "Host Control snapshot root")?;
     let manifest_path = host_control_root.join(HOST_CONTROL_CORE_MANIFEST);
+    require_non_symlink_file(&manifest_path, "Host Control manifest")?;
     let source = fs::read_to_string(&manifest_path)
         .map_err(|error| format!("read Host Control manifest {}: {error}", manifest_path.display()))?;
     let normalized = normalize_host_control_manifest(&source)?;
+    require_non_symlink_file(&manifest_path, "Host Control manifest")?;
     fs::write(&manifest_path, normalized)
         .map_err(|error| format!("write Host Control manifest {}: {error}", manifest_path.display()))?;
 
     let source_path = host_control_root.join(HOST_CONTROL_SOURCE_FILE_NAME);
+    require_non_symlink_file(&source_path, "Host Control source identity")?;
     let mut identity = fs::read_to_string(&source_path)
         .map_err(|error| format!("read Host Control source identity {}: {error}", source_path.display()))?;
     if !identity.lines().any(|line| line == HOST_CONTROL_NORMALIZATION_MARKER) {
         identity.push_str(HOST_CONTROL_NORMALIZATION_MARKER);
         identity.push('\n');
+        require_non_symlink_file(&source_path, "Host Control source identity")?;
         fs::write(&source_path, identity)
             .map_err(|error| format!("write Host Control source identity {}: {error}", source_path.display()))?;
     }
@@ -309,6 +333,65 @@ fn stage_snapshot(worktree_root: &Path, staging_root: &Path) -> Result<(), Strin
         .map_err(|error| format!("write normalized Animus workspace manifest: {error}"))?;
     fs::write(staging_root.join(SOURCE_METADATA_FILE_NAME), source_metadata())
         .map_err(|error| format!("write Animus source metadata: {error}"))?;
+    write_file_manifest(staging_root)?;
+    Ok(())
+}
+
+fn write_file_manifest(root: &Path) -> Result<(), String> {
+    let mut files = Vec::new();
+    collect_inventory_files(root, root, &mut files)?;
+    files.sort();
+    let mut manifest = String::new();
+    for relative in files {
+        if relative == FILE_MANIFEST_NAME {
+            continue;
+        }
+        let path = root.join(&relative);
+        let output = Command::new("b3sum")
+            .arg("--no-names")
+            .arg(&path)
+            .output()
+            .map_err(|error| format!("hash Animus snapshot file {}: {error}", path.display()))?;
+        if !output.status.success() {
+            return Err(format!("b3sum failed for {}: {}", path.display(), String::from_utf8_lossy(&output.stderr)));
+        }
+        let digest = String::from_utf8(output.stdout)
+            .map_err(|_| format!("b3sum output for {} is not UTF-8", path.display()))?
+            .trim()
+            .to_string();
+        if digest.len() != 64 || !digest.bytes().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f')) {
+            return Err(format!("b3sum returned invalid digest for {}", path.display()));
+        }
+        manifest.push_str(&digest);
+        manifest.push_str("  ./");
+        manifest.push_str(&relative);
+        manifest.push('\n');
+    }
+    fs::write(root.join(FILE_MANIFEST_NAME), manifest).map_err(|error| format!("write Animus file inventory: {error}"))
+}
+
+fn collect_inventory_files(root: &Path, directory: &Path, files: &mut Vec<String>) -> Result<(), String> {
+    for entry in fs::read_dir(directory).map_err(|error| format!("read {}: {error}", directory.display()))? {
+        let entry = entry.map_err(|error| format!("read directory entry: {error}"))?;
+        let path = entry.path();
+        let relative = path
+            .strip_prefix(root)
+            .map_err(|error| format!("Animus inventory relative path: {error}"))?
+            .to_str()
+            .ok_or_else(|| format!("Animus inventory path is not UTF-8: {}", path.display()))?
+            .replace('\\', "/");
+        let metadata = fs::symlink_metadata(&path).map_err(|error| format!("inspect {}: {error}", path.display()))?;
+        if metadata.file_type().is_symlink() {
+            return Err(format!("refusing symlinked Animus snapshot entry: {}", path.display()));
+        }
+        if metadata.is_dir() {
+            collect_inventory_files(root, &path, files)?;
+        } else if metadata.is_file() {
+            files.push(relative);
+        } else {
+            return Err(format!("unsupported Animus snapshot entry: {}", path.display()));
+        }
+    }
     Ok(())
 }
 
@@ -359,9 +442,16 @@ fn normalize_manifest(crate_name: &str, source: &str) -> Result<String, String> 
 }
 
 fn replace_destination(staging_root: &Path, destination_root: &Path) -> Result<(), String> {
-    if destination_root.exists() {
-        fs::remove_dir_all(destination_root)
-            .map_err(|error| format!("remove {}: {error}", destination_root.display()))?;
+    match fs::symlink_metadata(destination_root) {
+        Ok(metadata) => {
+            if metadata.file_type().is_symlink() || !metadata.is_dir() {
+                return Err(format!("refusing to replace symlink or non-directory {}", destination_root.display()));
+            }
+            fs::remove_dir_all(destination_root)
+                .map_err(|error| format!("remove {}: {error}", destination_root.display()))?;
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(format!("inspect {}: {error}", destination_root.display())),
     }
     fs::rename(staging_root, destination_root).map_err(|error| {
         format!(
@@ -373,13 +463,23 @@ fn replace_destination(staging_root: &Path, destination_root: &Path) -> Result<(
 }
 
 fn clean_path(path: &Path) -> Result<(), String> {
-    if path.exists() {
-        fs::remove_dir_all(path).map_err(|error| format!("remove {}: {error}", path.display()))?;
+    match fs::symlink_metadata(path) {
+        Ok(metadata) => {
+            if metadata.file_type().is_symlink() || metadata.is_file() {
+                fs::remove_file(path).map_err(|error| format!("remove {}: {error}", path.display()))
+            } else if metadata.is_dir() {
+                fs::remove_dir_all(path).map_err(|error| format!("remove {}: {error}", path.display()))
+            } else {
+                Err(format!("unsupported path type: {}", path.display()))
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(format!("inspect {}: {error}", path.display())),
     }
-    Ok(())
 }
 
 fn copy_directory(source: &Path, destination: &Path) -> Result<(), String> {
+    require_non_symlink_dir(source, "snapshot directory")?;
     fs::create_dir_all(destination).map_err(|error| format!("create {}: {error}", destination.display()))?;
     let entries = fs::read_dir(source).map_err(|error| format!("read {}: {error}", source.display()))?;
     for entry in entries {
@@ -399,6 +499,10 @@ fn copy_directory(source: &Path, destination: &Path) -> Result<(), String> {
 }
 
 fn copy_file(source: &Path, destination: &Path) -> Result<(), String> {
+    require_non_symlink_file(source, "snapshot file")?;
+    if let Some(parent) = destination.parent() {
+        fs::create_dir_all(parent).map_err(|error| format!("create {}: {error}", parent.display()))?;
+    }
     fs::copy(source, destination)
         .map(|_bytes_copied| ())
         .map_err(|error| format!("copy {} to {}: {error}", source.display(), destination.display()))
