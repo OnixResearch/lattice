@@ -5411,7 +5411,7 @@ fn matching_workflow_dir<'a>(rel_path: &str, dirs: &'a [String]) -> Option<&'a s
 fn source_needs_filesystem_context(source: &str) -> bool {
     static IMPORT_RE: OnceLock<Regex> = OnceLock::new();
     let import_re = IMPORT_RE.get_or_init(|| Regex::new(r#"\bimport\s*""#).expect("valid import regex"));
-    import_re.is_match(source) || source.contains("agent_prompt_file")
+    import_re.is_match(source) || source.contains("agent_prompt_file") || source.contains("operation_pack")
 }
 
 fn elapsed_millis(started: Instant) -> u64 {
@@ -6111,6 +6111,7 @@ fi
         assert!(source_needs_filesystem_context("let s = import\n  \"./shared.ncl\" in s"));
         assert!(source_needs_filesystem_context("let s = import\t\"./shared.ncl\" in s"));
         assert!(source_needs_filesystem_context("agent_prompt_file = \"prompt.md\""));
+        assert!(source_needs_filesystem_context("kind = \"operation_pack\", operation_pack = { pack_path = \"packs/demo\" }"));
         assert!(!source_needs_filesystem_context("let reimport = \"x\" in reimport"));
         assert!(!source_needs_filesystem_context("{ meta = { name = \"simple\" } }"));
     }
