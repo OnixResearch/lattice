@@ -1,0 +1,3 @@
+# Vendored snapshots are byte-exact upstream imports; do not flag their upstream
+# whitespace during local diff checks.
+vendor-cargo-deps/** whitespace=-trailing-space
