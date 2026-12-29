@@ -2923,15 +2923,13 @@ fn pre_commit_v4_hardening_cas_isolation_keyed_receipts_fix_mode_and_fleet_loop_
     let attest_imp_json: serde_json::Value = serde_json::from_slice(&attest_imported.stdout).unwrap();
     assert_eq!(attest_imp_json["proof_blake3"], attest_json["proof_blake3"]);
 
-    // 4. `--fix` mode MUST disable shadow worktree so auto-fixers edit the real working tree!
+    // 4. `--fix` mode suppresses global `--staged-sandbox` for non-annotated auto-fixers so
+    // they still edit the real working tree (while explicit `LATTICE_STAGED_WORKTREE=1`
+    // read-only verification nodes stay isolated in the shadow worktree).
     let fix_repo = temp.path().join("fix-repo");
     fs::create_dir_all(fix_repo.join("workflows")).unwrap();
     git(&fix_repo, &["init", "-q"]);
-    let fix_wf = make_wf(
-        "fix-shadow-test",
-        "echo fixed > healed.txt",
-        r#"{ key = "LATTICE_STAGED_WORKTREE", value = "1" }"#,
-    );
+    let fix_wf = make_wf("fix-shadow-test", "echo fixed > healed.txt", "");
     fs::write(fix_repo.join("workflows/pre-commit.ncl"), &fix_wf).unwrap();
     git(&fix_repo, &["add", "workflows/pre-commit.ncl"]);
     let fix_run = lattice_cmd()
@@ -2947,7 +2945,7 @@ fn pre_commit_v4_hardening_cas_isolation_keyed_receipts_fix_mode_and_fleet_loop_
     );
     assert!(
         fix_repo.join("healed.txt").is_file(),
-        "--fix must execute in real working tree, never hidden inside shadow worktree"
+        "--fix must suppress global --staged-sandbox for non-annotated fixers so they edit the real working tree"
     );
 
     // 5. Partial staging with built-in index-only commands MUST keep `worktree_clean = true`!
@@ -4084,5 +4082,219 @@ fn pre_commit_v5_h3_concurrent_shadow_nodes_isolated_and_cleaned() {
         "H3: concurrent shadow nodes must be serialized & cleaned between runs: stdout={} stderr={}",
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
+fn pre_commit_fix_preserves_explicit_node_staged_worktree_and_blocks_toctou() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let repo = temp.path().join("repo");
+    let state_home = temp.path().join("state");
+    fs::create_dir_all(repo.join("workflows")).unwrap();
+    fs::create_dir_all(repo.join("src")).unwrap();
+    fs::create_dir_all(&state_home).unwrap();
+    git(&repo, &["init", "-q"]);
+    git(&repo, &["config", "user.email", "test@example.com"]);
+    git(&repo, &["config", "user.name", "Test User"]);
+
+    // Part A: Read-only verification node with `LATTICE_STAGED_WORKTREE=1` under `--fix` when
+    // `T_old == T_new` (Pass 2 does not run). Stage `BAD`, overwrite working tree with `GOOD`
+    // without `git add`, and assert `--fix` FAILS CLOSED by observing staged `BAD`.
+    let observed_path = temp.path().join("observed-staged.txt");
+    let wf_toctou = format!(
+        r#"{{
+  meta = {{
+    name = "r2-p0-1-fix-shadow-toctou",
+    description = "Read-only LATTICE_STAGED_WORKTREE=1 node must inspect staged index even under --fix",
+    created = "2026-12-29T00:00:00Z",
+    modified = "2026-12-29T00:00:00Z",
+  }},
+  nodes = [
+    {{
+      id = 1,
+      label = "verify_staged",
+      x = 0,
+      y = 0,
+      input_ports = [],
+      output_ports = [
+        {{ id = 11, label = "stdout", type_tag = "string" }},
+        {{ id = 12, label = "stderr", type_tag = "string" }},
+        {{ id = 13, label = "exit", type_tag = "exitcode" }},
+      ],
+    }},
+  ],
+  edges = [],
+  configs = [
+    {{
+      node_id = 1,
+      kind = "shell",
+      command = "cp src/target.txt '{observed}' && grep -qx 'GOOD' src/target.txt",
+      cwd = [],
+      env = [
+        {{ key = "LATTICE_STAGED_WORKTREE", value = "1" }},
+      ],
+      secret_env = [],
+      http_method = "",
+      url = "",
+      headers = [],
+      body = [],
+      file_operation = "",
+      file_path = "",
+      file_content = [],
+      overwrite = false,
+      allowed_roots = [],
+      timeout_secs = 30,
+      pipe_stdin = false,
+    }},
+  ],
+}}
+"#,
+        observed = observed_path.display()
+    );
+    fs::write(repo.join("workflows/pre-commit.ncl"), &wf_toctou).unwrap();
+    fs::write(repo.join("src/target.txt"), "BAD\n").unwrap();
+    git(&repo, &["add", "workflows/pre-commit.ncl", "src/target.txt"]);
+    // Overwrite working tree with GOOD without staging (classic staged-vs-worktree TOCTOU).
+    fs::write(repo.join("src/target.txt"), "GOOD\n").unwrap();
+
+    let toctou_out = lattice_cmd()
+        .env("XDG_STATE_HOME", &state_home)
+        .args(["pre-commit", "--repo"])
+        .arg(&repo)
+        .args(["--fix", "--no-shared-cas", "--no-daemon", "--json"])
+        .output()
+        .expect("run pre-commit --fix with staged BAD and worktree GOOD");
+    assert!(
+        !toctou_out.status.success(),
+        "R2-P0-1: --fix with T_old==T_new must fail closed when staged blob is BAD even if worktree is GOOD: stdout={} stderr={}",
+        String::from_utf8_lossy(&toctou_out.stdout),
+        String::from_utf8_lossy(&toctou_out.stderr)
+    );
+    let toctou_json: serde_json::Value = serde_json::from_slice(&toctou_out.stdout).unwrap();
+    assert_eq!(toctou_json["status"], "fail");
+    assert_eq!(
+        toctou_json["files"][0]["passed"], true,
+        "Step 1 static validation must pass so failure is strictly from verify_staged: {toctou_json}"
+    );
+    assert_eq!(toctou_json["workflow_run"]["succeeded"], false);
+    assert_eq!(toctou_json["workflow_run"]["failed_nodes"][0]["label"], "verify_staged");
+    assert_eq!(
+        fs::read_to_string(&observed_path).expect("verify_staged must have executed and recorded observed file"),
+        "BAD\n",
+        "verify_staged must observe staged BAD blob (not worktree GOOD)"
+    );
+
+    // Part B: Mixed workflow with non-annotated fixer + explicit `LATTICE_STAGED_WORKTREE=1`
+    // read-only verifier under `--fix --staged-sandbox`.
+    // Pass 1: fixer runs in real working tree, heals & restages `src/target.txt` (`T_old -> T_new`),
+    // and writes untracked `healed.txt` in the real working tree.
+    // Pass 2: re-syncs shadow worktree to `T_new`, verifier observes staged `GOOD` and does NOT
+    // see untracked `healed.txt` from the live working tree.
+    let wf_mixed = r#"{
+  meta = {
+    name = "r2-p0-1-fix-mixed-shadow",
+    description = "Fixer edits real repo while LATTICE_STAGED_WORKTREE=1 verifier stays shadow-isolated across Pass 1 and Pass 2",
+    created = "2026-12-29T00:00:00Z",
+    modified = "2026-12-29T00:00:00Z",
+  },
+  nodes = [
+    {
+      id = 1,
+      label = "auto_fixer",
+      x = 0,
+      y = 0,
+      input_ports = [],
+      output_ports = [
+        { id = 11, label = "stdout", type_tag = "string" },
+        { id = 12, label = "stderr", type_tag = "string" },
+        { id = 13, label = "exit", type_tag = "exitcode" },
+      ],
+    },
+    {
+      id = 2,
+      label = "shadow_verifier",
+      x = 200,
+      y = 0,
+      input_ports = [
+        { id = 20, label = "trigger", type_tag = "string" },
+      ],
+      output_ports = [
+        { id = 21, label = "stdout", type_tag = "string" },
+        { id = 22, label = "stderr", type_tag = "string" },
+        { id = 23, label = "exit", type_tag = "exitcode" },
+      ],
+    },
+  ],
+  edges = [
+    { source = 11, target = 20 },
+  ],
+  configs = [
+    {
+      node_id = 1,
+      kind = "shell",
+      command = "if [ \"$LATTICE_PRE_COMMIT_FIX\" = \"1\" ]; then printf 'GOOD\\n' > src/target.txt && git add src/target.txt && printf 'healed\\n' > healed.txt; fi",
+      cwd = [],
+      env = [],
+      secret_env = [],
+      http_method = "",
+      url = "",
+      headers = [],
+      body = [],
+      file_operation = "",
+      file_path = "",
+      file_content = [],
+      overwrite = false,
+      allowed_roots = [],
+      timeout_secs = 30,
+      pipe_stdin = false,
+    },
+    {
+      node_id = 2,
+      kind = "shell",
+      command = "test ! -e healed.txt && grep -qx 'GOOD' src/target.txt",
+      cwd = [],
+      env = [
+        { key = "LATTICE_STAGED_WORKTREE", value = "1" },
+      ],
+      secret_env = [],
+      http_method = "",
+      url = "",
+      headers = [],
+      body = [],
+      file_operation = "",
+      file_path = "",
+      file_content = [],
+      overwrite = false,
+      allowed_roots = [],
+      timeout_secs = 30,
+      pipe_stdin = false,
+    },
+  ],
+}
+"#;
+    fs::write(repo.join("workflows/pre-commit.ncl"), wf_mixed).unwrap();
+    fs::write(repo.join("src/target.txt"), "BAD\n").unwrap();
+    git(&repo, &["add", "workflows/pre-commit.ncl", "src/target.txt"]);
+
+    let mixed_out = lattice_cmd()
+        .env("XDG_STATE_HOME", &state_home)
+        .args(["pre-commit", "--repo"])
+        .arg(&repo)
+        .args(["--fix", "--staged-sandbox", "--no-shared-cas", "--no-daemon", "--json"])
+        .output()
+        .expect("run mixed --fix --staged-sandbox");
+    assert!(
+        mixed_out.status.success(),
+        "mixed fixer + LATTICE_STAGED_WORKTREE=1 verifier must pass after restaging T_old -> T_new: stdout={} stderr={}",
+        String::from_utf8_lossy(&mixed_out.stdout),
+        String::from_utf8_lossy(&mixed_out.stderr)
+    );
+    assert!(
+        repo.join("healed.txt").is_file(),
+        "non-annotated fixer must execute in real repo working tree even with --fix --staged-sandbox"
+    );
+    assert_eq!(
+        fs::read_to_string(repo.join("src/target.txt")).unwrap(),
+        "GOOD\n"
     );
 }

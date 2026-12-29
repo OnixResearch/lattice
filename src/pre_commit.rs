@@ -1929,22 +1929,18 @@ fn command_targets_cargo(command: &str) -> bool {
         })
 }
 
+fn node_uses_shadow_worktree(env: &HashMap<String, String>, staged_sandbox: bool, fix_mode: bool) -> bool {
+    // Suppress global `--staged-sandbox` during `--fix` so non-annotated fixer nodes still
+    // run in the real working tree and can mutate/re-stage files, while ALWAYS honoring
+    // explicit per-node `LATTICE_STAGED_WORKTREE=1` isolation in both fix and verify passes.
+    (!fix_mode && staged_sandbox) || StagedShadowWorktree::node_requests_shadow(env)
+}
+
 fn workflow_needs_shadow_worktree(workflow: &Workflow, staged_sandbox: bool, fix_mode: bool) -> bool {
-    // Never run `--fix` auto-healers inside the shadow worktree while the developer's working
-    // tree remains unedited!
-    if fix_mode {
-        return false;
-    }
-    if staged_sandbox {
-        return workflow
-            .graph
-            .nodes()
-            .any(|n| matches!(workflow.node_config(n.id), Some(NodeConfig::Shell { .. })));
-    }
     workflow.graph.nodes().any(|n| {
         matches!(
             workflow.node_config(n.id),
-            Some(NodeConfig::Shell { env, .. }) if StagedShadowWorktree::node_requests_shadow(env)
+            Some(NodeConfig::Shell { env, .. }) if node_uses_shadow_worktree(env, staged_sandbox, fix_mode)
         )
     })
 }
@@ -2013,8 +2009,7 @@ fn inject_pre_commit_shell_context(
             pipe_stdin,
         }) = workflow.node_config(node_id).cloned()
         {
-            let use_shadow = !fix_mode
-                && (input.staged_sandbox || StagedShadowWorktree::node_requests_shadow(&env));
+            let use_shadow = node_uses_shadow_worktree(&env, input.staged_sandbox, fix_mode);
             let is_clean_index_only = use_shadow || node_is_index_only(&command, &env);
 
             let node_staged_key = match env.get(PRE_COMMIT_CACHE_SCOPE_ENV).cloned() {
@@ -2625,7 +2620,9 @@ async fn execute_pre_commit_workflow(
     // deterministically compare against the committed workflow blob in `<tree_oid>`.
     let raw_workflow_revision = check.workflow_revision.unwrap_or_default();
 
-    // Prepare a LAZY on-demand staged-index shadow worktree guard (never in `--fix` mode).
+    // Prepare a LAZY on-demand staged-index shadow worktree guard whenever any node runs in
+    // shadow mode (global `--staged-sandbox` when `!fix_mode`, or explicit per-node
+    // `LATTICE_STAGED_WORKTREE=1` in both `--fix` and verify passes).
     // ZERO disk I/O or git commands happen unless a shadow-isolated shell node actually misses
     // cache and is about to spawn!
     let lazy_shadow = if workflow_needs_shadow_worktree(&workflow, args.staged_sandbox, fix_mode) {
@@ -2700,10 +2697,10 @@ async fn execute_pre_commit_workflow(
         let staged_sandbox = args.staged_sandbox;
         executor = executor
             .with_exclusive_shell_predicate(Arc::new(move |env| {
-                staged_sandbox || StagedShadowWorktree::node_requests_shadow(env)
+                node_uses_shadow_worktree(env, staged_sandbox, fix_mode)
             }))
             .with_pre_spawn_shell_hook(Arc::new(move |cwd, env| {
-                if !(staged_sandbox || StagedShadowWorktree::node_requests_shadow(env)) {
+                if !node_uses_shadow_worktree(env, staged_sandbox, fix_mode) {
                     return Ok(None);
                 }
                 let paths = lazy.ensure_synced_and_clean()?;
@@ -7037,5 +7034,111 @@ fi
         assert!(scrubbed.contains("[REDACTED_JWT]"), "{scrubbed}");
         assert!(scrubbed.contains("[REDACTED_SECRET]"), "{scrubbed}");
         assert!(scrubbed.contains("[REDACTED_PRIVATE_KEY]"), "{scrubbed}");
+    }
+
+    #[test]
+    fn fix_mode_suppresses_global_staged_sandbox_but_preserves_explicit_node_shadow() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let repo = tmp.path().join("repo");
+        fs::create_dir_all(&repo).expect("mkdir repo");
+
+        let mut wf = Workflow::new(
+            "fix-shadow-mix",
+            crate::engine::workflow::WorkflowTimestamp::epoch(),
+        );
+        let fixer_id = wf.add_shell_node("fixer", "./scripts/fix.sh");
+        wf.set_node_config(
+            fixer_id,
+            NodeConfig::Shell {
+                command: "./scripts/fix.sh".to_owned(),
+                cwd: None,
+                env: HashMap::new(),
+                timeout_secs: 30,
+                pipe_stdin: false,
+            },
+        );
+        let verify_id = wf.add_shell_node("verify", "./scripts/verify.sh");
+        let mut verify_env = HashMap::new();
+        verify_env.insert("LATTICE_STAGED_WORKTREE".to_owned(), "1".to_owned());
+        wf.set_node_config(
+            verify_id,
+            NodeConfig::Shell {
+                command: "./scripts/verify.sh".to_owned(),
+                cwd: None,
+                env: verify_env,
+                timeout_secs: 30,
+                pipe_stdin: false,
+            },
+        );
+
+        let mut fixer_only = Workflow::new(
+            "fixer-only",
+            crate::engine::workflow::WorkflowTimestamp::epoch(),
+        );
+        let fixer_only_id = fixer_only.add_shell_node("fixer", "./scripts/fix.sh");
+        fixer_only.set_node_config(
+            fixer_only_id,
+            NodeConfig::Shell {
+                command: "./scripts/fix.sh".to_owned(),
+                cwd: None,
+                env: HashMap::new(),
+                timeout_secs: 30,
+                pipe_stdin: false,
+            },
+        );
+
+        // Global `--staged-sandbox` is suppressed during `fix_mode` for non-annotated fixer nodes.
+        assert!(!workflow_needs_shadow_worktree(&fixer_only, true, true));
+        assert!(workflow_needs_shadow_worktree(&fixer_only, true, false));
+        assert!(!workflow_needs_shadow_worktree(&fixer_only, false, false));
+
+        // Explicit per-node `LATTICE_STAGED_WORKTREE=1` is ALWAYS honored in `fix_mode`.
+        assert!(workflow_needs_shadow_worktree(&wf, false, true));
+        assert!(workflow_needs_shadow_worktree(&wf, true, true));
+        assert!(workflow_needs_shadow_worktree(&wf, false, false));
+
+        // Context injection marks ONLY the explicit shadow node with `LATTICE_REAL_REPO_ROOT`
+        // during `fix_mode = true` even when global `staged_sandbox = true`.
+        let empty_env = BTreeMap::new();
+        inject_pre_commit_shell_context(
+            &mut wf,
+            &ShellContextInput {
+                repo_root: &repo,
+                staged_key: "head:tree",
+                staged_files: &[],
+                fix_mode: true,
+                staged_sandbox: true,
+                caller_env: &empty_env,
+                git_env: &empty_env,
+            },
+        )
+        .expect("inject fix+sandbox context");
+
+        let NodeConfig::Shell { env: injected_fixer_env, .. } = wf.node_config(fixer_id).unwrap() else {
+            panic!("expected shell fixer");
+        };
+        let NodeConfig::Shell { env: injected_verify_env, .. } = wf.node_config(verify_id).unwrap() else {
+            panic!("expected shell verifier");
+        };
+        assert!(
+            !injected_fixer_env.contains_key(PRE_COMMIT_REAL_REPO_ROOT_ENV),
+            "non-annotated fixer must stay in real working tree under --fix --staged-sandbox"
+        );
+        assert!(
+            !node_uses_shadow_worktree(injected_fixer_env, true, true),
+            "non-annotated fixer must NOT match shadow predicate under --fix --staged-sandbox"
+        );
+        assert!(
+            injected_verify_env.contains_key(PRE_COMMIT_REAL_REPO_ROOT_ENV),
+            "explicit LATTICE_STAGED_WORKTREE=1 node must keep shadow isolation under --fix"
+        );
+        assert!(
+            node_uses_shadow_worktree(injected_verify_env, true, true),
+            "explicit LATTICE_STAGED_WORKTREE=1 node must match shadow predicate under --fix"
+        );
+        assert!(
+            node_uses_shadow_worktree(injected_verify_env, false, true),
+            "explicit LATTICE_STAGED_WORKTREE=1 node must match shadow predicate under --fix without --staged-sandbox"
+        );
     }
 }
