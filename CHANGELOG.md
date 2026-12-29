@@ -21,8 +21,8 @@ interfaces.
   Tree revision `4d5e4edd56d33427f3530a65e55c4fa62a73c354` so consumers on
   `cap-std` 4.0.3 unify cleanly). The snapshot is trimmed to the Cargo build
   closure and verifier contract while retaining referenced test/fixture evidence,
-  excluding upstream `.cairn/` historical archive logs and unrelated change
-  archives.
+  excluding upstream `.cairn/` historical logs outside referenced test fixtures
+  and unrelated change archives.
 - Refreshed the vendored Aspen render snapshot to
   `b36c83e3fb32d94bb2494bf6db6e50f9519a17e5`, updating producer job/execution
   contracts to v2, the worker compute binding to the latest Aspen/Molten
