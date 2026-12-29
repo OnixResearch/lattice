@@ -53,6 +53,16 @@ pub struct Report {
     pub private_paths_omitted: bool,
 }
 
+/// Combined outcome returned by `execute` / `execute_with_store` so workflow
+/// nodes can publish the admitted operation's structured JSON output while
+/// preserving the redacted CLI `Report`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ExecutionOutcome {
+    pub report: Report,
+    pub output: Option<serde_json::Value>,
+    pub diagnostic: Option<String>,
+}
+
 pub struct Request<'a> {
     pub app_config: &'a crate::config::AppConfig,
     pub pack_root: &'a std::path::Path,
@@ -70,6 +80,17 @@ pub struct Request<'a> {
 // r[impl lattice.operation_packs.runtime.executable]
 // r[impl lattice.operation_packs.registry.offline]
 pub fn run(request: Request<'_>) -> Result<Report, super::super::Error> {
+    execute(request).map(|outcome| outcome.report)
+}
+
+pub fn execute(request: Request<'_>) -> Result<ExecutionOutcome, super::super::Error> {
+    execute_with_store(request, None)
+}
+
+pub fn execute_with_store(
+    request: Request<'_>,
+    existing_store: Option<&crate::store::Store>,
+) -> Result<ExecutionOutcome, super::super::Error> {
     super::super::admission::validate_lock(&request.admitted.candidate, &request.admitted.lock)?;
     let operation = select_operation(&request)?;
     let runtime = select_runtime(&request, operation)?;
@@ -77,7 +98,7 @@ pub fn run(request: Request<'_>) -> Result<Report, super::super::Error> {
         if request.mutation_approval_digest.is_some() {
             return Err(super::super::Error::Invalid("component runtime does not accept mutation approval authority"));
         }
-        return super::component::run(&request, operation, runtime);
+        return super::component::run_with_store(&request, operation, runtime, existing_store);
     }
     if let Some(approval_digest) = request.mutation_approval_digest
         && !crate::operation::identity::validate(approval_digest)
@@ -110,9 +131,14 @@ pub fn run(request: Request<'_>) -> Result<Report, super::super::Error> {
     let authority = build_authority_provider(&admitted_plan, &pack_bindings, request.mutation_approval_digest)?;
     let data_root = absolute_data_root(&request.app_config.data_dir)?;
     std::fs::create_dir_all(&data_root).map_err(|_| super::super::Error::Io("operation pack data directory create"))?;
-    let store_path = crate::config::store_path(&data_root);
-    let store =
-        crate::store::Store::new(&store_path).map_err(|error| super::super::Error::Diagnostic(error.to_string()))?;
+    let store = match existing_store {
+        Some(store) => store.clone(),
+        None => {
+            let store_path = crate::config::store_path(&data_root);
+            crate::store::Store::new(&store_path)
+                .map_err(|error| super::super::Error::Diagnostic(error.to_string()))?
+        }
+    };
     let credentials = crate::operation::shell::environment_provider_for_plan(&admitted_plan.plan);
     let direct = crate::operation::shell::run_direct(crate::operation::shell::DirectRunRequest {
         store: &store,
@@ -124,13 +150,15 @@ pub fn run(request: Request<'_>) -> Result<Report, super::super::Error> {
         cancellation: request.cancellation,
         pack_bindings: &pack_bindings,
     })?;
-    drop(store);
     let run_id = direct.record.run_id.0;
     let operation_state = direct.record.state;
+    let diagnostic = direct.record.diagnostic.clone();
     let mut operation_data_version = None;
     let mut references = Vec::new();
+    let mut published_output = None;
     if let Some(output) = direct.output {
-        let plane = crate::operation_data::Plane::open(&store_path, &data_root)?;
+        let plane = crate::operation_data::Plane::open_with_store(store.clone(), &data_root)?;
+        let retained_output = (operation_state == crate::operation::RunState::Completed).then(|| output.clone());
         let mut draft = operation_record_draft(
             &request.admitted.candidate.pack_identity,
             &admitted_plan.plan,
@@ -152,10 +180,10 @@ pub fn run(request: Request<'_>) -> Result<Report, super::super::Error> {
             version_identity: metadata.version_identity,
             content_identity: metadata.payload.content_identity,
         });
-        drop(plane);
+        published_output = retained_output;
     }
     let analyzer_outcomes =
-        run_analyzers(&request, &process, run_id, operation_state, &references, &store_path, &data_root)?;
+        run_analyzers(&request, &process, run_id, operation_state, &references, &store, &data_root)?;
     let is_operation_completed =
         operation_state == crate::operation::RunState::Completed && operation_data_version.is_some();
     let is_parent_completed = super::super::analyzer::parent_succeeded(is_operation_completed, &analyzer_outcomes);
@@ -166,20 +194,25 @@ pub fn run(request: Request<'_>) -> Result<Report, super::super::Error> {
     } else {
         Status::Failed
     };
-    Ok(Report {
-        pack_identity: request.admitted.candidate.pack_identity.clone(),
-        lock_identity: request.admitted.lock.identity.clone(),
-        invocation_identity: admitted_plan.plan.identity,
-        run_id,
-        operation_state,
-        status,
-        operation_data_version,
-        analyzer_outcomes,
-        component: None,
-        effect_run_ids: Vec::new(),
-        output_content_omitted: true,
-        credentials_omitted: true,
-        private_paths_omitted: true,
+    let output = (status == Status::Completed).then_some(published_output).flatten();
+    Ok(ExecutionOutcome {
+        report: Report {
+            pack_identity: request.admitted.candidate.pack_identity.clone(),
+            lock_identity: request.admitted.lock.identity.clone(),
+            invocation_identity: admitted_plan.plan.identity,
+            run_id,
+            operation_state,
+            status,
+            operation_data_version,
+            analyzer_outcomes,
+            component: None,
+            effect_run_ids: Vec::new(),
+            output_content_omitted: true,
+            credentials_omitted: true,
+            private_paths_omitted: true,
+        },
+        output,
+        diagnostic: (!diagnostic.is_empty()).then_some(diagnostic),
     })
 }
 

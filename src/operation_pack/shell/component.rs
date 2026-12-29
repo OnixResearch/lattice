@@ -30,11 +30,12 @@ impl Drop for ActiveComponent {
 // r[impl lattice.operation_packs_wasm.shell]
 // r[impl lattice.operation_packs_wasm.lifecycle]
 // r[impl lattice.operation_packs_wasm.fallback]
-pub(super) fn run(
+pub(super) fn run_with_store(
     request: &super::execution::Request<'_>,
     operation: &crate::operation_pack::model::OperationBinding,
     runtime: &crate::operation_pack::model::RuntimeArtifact,
-) -> Result<super::execution::Report, crate::operation_pack::Error> {
+    existing_store: Option<&crate::store::Store>,
+) -> Result<super::execution::ExecutionOutcome, crate::operation_pack::Error> {
     // The first Lattice profile admits one active component pack in this
     // process. Producers additionally enforce each runtime object's limit.
     ACTIVE_COMPONENT
@@ -63,9 +64,14 @@ pub(super) fn run(
     let data_root = super::execution::absolute_data_root(&request.app_config.data_dir)?;
     std::fs::create_dir_all(&data_root)
         .map_err(|_| crate::operation_pack::Error::Io("component operation data directory"))?;
-    let store_path = crate::config::store_path(&data_root);
-    let store = crate::store::Store::new(&store_path)
-        .map_err(|error| crate::operation_pack::Error::Diagnostic(error.to_string()))?;
+    let store = match existing_store {
+        Some(store) => store.clone(),
+        None => {
+            let store_path = crate::config::store_path(&data_root);
+            crate::store::Store::new(&store_path)
+                .map_err(|error| crate::operation_pack::Error::Diagnostic(error.to_string()))?
+        }
+    };
     if let Some(previous) = store
         .load_operation_run(&admitted_plan.plan.identity)
         .map_err(|error| crate::operation_pack::Error::Diagnostic(error.to_string()))?
@@ -75,20 +81,24 @@ pub(super) fn run(
         {
             // An observed Started record may belong to a still-live invocation.
             // Report uncertainty without changing evidence or dispatching again.
-            return Ok(super::execution::Report {
-                pack_identity: request.admitted.candidate.pack_identity.clone(),
-                lock_identity: request.admitted.lock.identity.clone(),
-                invocation_identity: admitted_plan.plan.identity,
-                run_id: previous.run_id.0,
-                operation_state: crate::operation::RunState::Unknown,
-                status: super::execution::Status::Unknown,
-                operation_data_version: None,
-                analyzer_outcomes: Vec::new(),
-                component: None,
-                effect_run_ids: Vec::new(),
-                output_content_omitted: true,
-                credentials_omitted: true,
-                private_paths_omitted: true,
+            return Ok(super::execution::ExecutionOutcome {
+                report: super::execution::Report {
+                    pack_identity: request.admitted.candidate.pack_identity.clone(),
+                    lock_identity: request.admitted.lock.identity.clone(),
+                    invocation_identity: admitted_plan.plan.identity,
+                    run_id: previous.run_id.0,
+                    operation_state: crate::operation::RunState::Unknown,
+                    status: super::execution::Status::Unknown,
+                    operation_data_version: None,
+                    analyzer_outcomes: Vec::new(),
+                    component: None,
+                    effect_run_ids: Vec::new(),
+                    output_content_omitted: true,
+                    credentials_omitted: true,
+                    private_paths_omitted: true,
+                },
+                output: None,
+                diagnostic: Some("component invocation outcome is unknown".to_string()),
             });
         }
         return Err(crate::operation_pack::Error::Invalid(
@@ -116,13 +126,14 @@ pub(super) fn run(
     store
         .finish_operation_run(&terminal)
         .map_err(|error| crate::operation_pack::Error::Diagnostic(error.to_string()))?;
-    drop(store);
     let run_id = terminal.run_id.0;
     let operation_state = terminal.state;
     let mut operation_data_version = None;
     let mut references = Vec::new();
+    let mut published_output = None;
     if let Some(output) = observation.output {
-        let plane = crate::operation_data::Plane::open(&store_path, &data_root)?;
+        let plane = crate::operation_data::Plane::open_with_store(store.clone(), &data_root)?;
+        let retained_output = (operation_state == crate::operation::RunState::Completed).then(|| output.clone());
         let draft = super::execution::operation_record_draft(
             &request.admitted.candidate.pack_identity,
             &admitted_plan.plan,
@@ -139,6 +150,7 @@ pub(super) fn run(
             version_identity: metadata.version_identity,
             content_identity: metadata.payload.content_identity,
         });
+        published_output = retained_output;
     }
     let process = request.app_config.effective_agent_runtime().local_process;
     let analyzer_outcomes = super::execution::run_analyzers(
@@ -147,7 +159,7 @@ pub(super) fn run(
         run_id,
         operation_state,
         &references,
-        &store_path,
+        &store,
         &data_root,
     )?;
     let is_completed = operation_state == crate::operation::RunState::Completed && operation_data_version.is_some();
@@ -158,20 +170,25 @@ pub(super) fn run(
     } else {
         super::execution::Status::Failed
     };
-    Ok(super::execution::Report {
-        pack_identity: request.admitted.candidate.pack_identity.clone(),
-        lock_identity: request.admitted.lock.identity.clone(),
-        invocation_identity: admitted_plan.plan.identity,
-        run_id,
-        operation_state,
-        status,
-        operation_data_version,
-        analyzer_outcomes,
-        component: receipt,
-        effect_run_ids,
-        output_content_omitted: true,
-        credentials_omitted: true,
-        private_paths_omitted: true,
+    let output = (status == super::execution::Status::Completed).then_some(published_output).flatten();
+    Ok(super::execution::ExecutionOutcome {
+        report: super::execution::Report {
+            pack_identity: request.admitted.candidate.pack_identity.clone(),
+            lock_identity: request.admitted.lock.identity.clone(),
+            invocation_identity: admitted_plan.plan.identity,
+            run_id,
+            operation_state,
+            status,
+            operation_data_version,
+            analyzer_outcomes,
+            component: receipt,
+            effect_run_ids,
+            output_content_omitted: true,
+            credentials_omitted: true,
+            private_paths_omitted: true,
+        },
+        output,
+        diagnostic: (!terminal.diagnostic.is_empty()).then(|| terminal.diagnostic.clone()),
     })
 }
 

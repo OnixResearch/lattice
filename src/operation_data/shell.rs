@@ -80,11 +80,15 @@ impl Drop for MutationFileGuard<'_> {
 
 impl Plane {
     pub fn open(store_path: &std::path::Path, payload_root: &std::path::Path) -> Result<Self, Error> {
+        let store = crate::store::Store::new(store_path)?;
+        Self::open_with_store(store, payload_root)
+    }
+
+    pub fn open_with_store(store: crate::store::Store, payload_root: &std::path::Path) -> Result<Self, Error> {
         validate_root(payload_root)?;
         let root = cap_std::fs::Dir::open_ambient_dir(payload_root, cap_std::ambient_authority())
             .map_err(|_| Error::Io("payload root authority"))?;
         root.create_dir_all(PAYLOAD_DIRECTORY).map_err(|_| Error::Io("payload directory create"))?;
-        let store = crate::store::Store::new(store_path)?;
         Ok(Self {
             store,
             root,

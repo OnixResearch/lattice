@@ -51,8 +51,12 @@ impl Grant {
             return Some("lattice-process");
         }
         let (resource_prefix, contract) = match (self.operation.as_str(), self.ability.as_str()) {
-            ("lattice/shell" | "lattice/operation", "process/execute") => (PROCESS_RESOURCE_PREFIX, "lattice-process"),
-            ("lattice/operation", "process/mutate") => (PROCESS_RESOURCE_PREFIX, "lattice-process"),
+            ("lattice/shell" | "lattice/operation" | "lattice/operation_pack", "process/execute") => {
+                (PROCESS_RESOURCE_PREFIX, "lattice-process")
+            }
+            ("lattice/operation" | "lattice/operation_pack", "process/mutate") => {
+                (PROCESS_RESOURCE_PREFIX, "lattice-process")
+            }
             ("lattice/http", "network/request") => (NETWORK_RESOURCE_PREFIX, "lattice-network"),
             ("lattice/file", "file/read" | "file/write" | "file/append") => (FILE_RESOURCE_PREFIX, "lattice-file"),
             ("lattice/agent", "agent/execute") => (AGENT_RESOURCE_PREFIX, "lattice-agent"),

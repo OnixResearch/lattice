@@ -4,7 +4,7 @@ pub(super) fn run_analyzers(
     run_id: u64,
     operation_state: crate::operation::RunState,
     references: &[super::super::analyzer::DataReference],
-    store_path: &std::path::Path,
+    store: &crate::store::Store,
     data_root: &std::path::Path,
 ) -> Result<Vec<super::super::analyzer::Outcome>, super::super::Error> {
     let selected = super::super::analyzer::select_for_direct(&request.admitted.candidate.manifest.analyzers);
@@ -16,7 +16,7 @@ pub(super) fn run_analyzers(
             run_id,
             operation_state,
             references,
-            store_path,
+            store,
             data_root,
             analyzer,
         )?);
@@ -30,7 +30,7 @@ fn run_analyzer(
     run_id: u64,
     operation_state: crate::operation::RunState,
     references: &[super::super::analyzer::DataReference],
-    store_path: &std::path::Path,
+    store: &crate::store::Store,
     data_root: &std::path::Path,
     analyzer: &super::super::model::AnalyzerManifest,
 ) -> Result<super::super::analyzer::Outcome, super::super::Error> {
@@ -113,7 +113,7 @@ fn run_analyzer(
                 );
             }
         };
-    let plane = crate::operation_data::Plane::open(store_path, data_root)?;
+    let plane = crate::operation_data::Plane::open_with_store(store.clone(), data_root)?;
     let output_value = serde_json::to_value(&classified).map_err(|_| super::super::Error::Encoding)?;
     let mut tags = std::collections::BTreeMap::new();
     tags.insert("pack_identity".to_string(), request.admitted.candidate.pack_identity.clone());

@@ -82,6 +82,10 @@ impl ExpressionContext {
         self.values.is_empty()
     }
 
+    pub fn get_value(&self, node_id: u64, port_id: ExpressionPortId) -> Option<&Value> {
+        self.values.get(&(node_id, port_id))
+    }
+
     fn get(&self, reference: &ExpressionReference) -> Option<&Value> {
         self.values.get(&(reference.node_id, reference.port_id))
     }
