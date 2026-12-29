@@ -1,3 +1,7 @@
-# Vendored snapshots are byte-exact upstream imports; do not flag their upstream
-# whitespace during local diff checks.
-vendor-cargo-deps/** whitespace=-trailing-space
+# Imported snapshot contents are byte-exact upstream sources; do not flag their
+# upstream whitespace during local diff checks. Keep SOURCE/README metadata under
+# normal whitespace checks.
+vendor-cargo-deps/*/** whitespace=-trailing-space
+vendor-cargo-deps/README.md !whitespace
+vendor-cargo-deps/*/SOURCE !whitespace
+vendor-cargo-deps/*/SOURCE.json !whitespace
