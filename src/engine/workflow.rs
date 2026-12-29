@@ -108,6 +108,7 @@ pub enum NodeConfig {
     },
     Agent(crate::agent_node::Settings),
     Operation(Box<crate::operation::InvocationPlan>),
+    OperationPack(crate::operation_pack::OperationPackNodeConfig),
     Condition(ConditionNodeConfig),
     Merge(MergeNodeConfig),
     Subworkflow(SubworkflowNodeConfig),
@@ -165,6 +166,10 @@ impl NodeConfig {
         Self::Operation(Box::new(plan))
     }
 
+    pub fn operation_pack(config: crate::operation_pack::OperationPackNodeConfig) -> Self {
+        Self::OperationPack(config)
+    }
+
     pub fn condition(config: ConditionNodeConfig) -> Self {
         Self::Condition(config)
     }
@@ -189,6 +194,7 @@ impl NodeConfig {
             Self::ImageInput { .. } => "Image Input",
             Self::Agent(_) => "Agent",
             Self::Operation(_) => "Operation",
+            Self::OperationPack(_) => "Operation Pack",
             Self::Condition(_) => "Condition",
             Self::Merge(_) => "Merge",
             Self::Subworkflow(_) => "Subworkflow",
@@ -401,6 +407,15 @@ impl Workflow {
         self.add_configured_node(label, NodeConfig::operation(plan))
     }
 
+    /// Add an admitted operation-pack node with one optional JSON input and one validated JSON result.
+    pub fn add_operation_pack_node(
+        &mut self,
+        label: impl Into<String>,
+        config: crate::operation_pack::OperationPackNodeConfig,
+    ) -> NodeId {
+        self.add_configured_node(label, NodeConfig::operation_pack(config))
+    }
+
     /// Add a condition node with one input and one output per branch.
     pub fn add_condition_node(&mut self, label: impl Into<String>, config: ConditionNodeConfig) -> NodeId {
         self.add_configured_node(label, NodeConfig::condition(config))
@@ -488,6 +503,11 @@ impl Workflow {
                 NodeConfig::Operation(_) => {
                     self.graph.try_add_node(label, &[], &[PortSpec::new("result", TypeTag::Json.as_str())])
                 }
+                NodeConfig::OperationPack(_) => self.graph.try_add_node(
+                    label,
+                    &[PortSpec::new("input", TypeTag::Json.as_str())],
+                    &[PortSpec::new("result", TypeTag::Json.as_str())],
+                ),
                 NodeConfig::Condition(config) => {
                     let outputs = config
                         .branches

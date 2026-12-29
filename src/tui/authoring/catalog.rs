@@ -29,7 +29,10 @@ pub struct Capability {
 pub fn capabilities() -> Vec<Capability> {
     let mut rows = Vec::new();
     for (provider, id) in crate::node_kind_provider::authoring_capabilities() {
-        let admitted = provider.kind() == crate::node_kind_provider::NodeKind::Operation;
+        let admitted = matches!(
+            provider.kind(),
+            crate::node_kind_provider::NodeKind::Operation | crate::node_kind_provider::NodeKind::OperationPack
+        );
         rows.push(Capability {
             id: id.into(),
             portable: vec![node_path(id)],
@@ -106,6 +109,7 @@ fn node_path(id: &str) -> String {
         "subworkflow" => format!("subworkflow_{field}"),
         "approval" => format!("approval[].{field}"),
         "operation" => format!("operation_plan[].{field}"),
+        "operation_pack" => format!("operation_pack.{field}"),
         _ => format!("unknown:{kind}.{field}"),
     };
     format!("configs[].{field}")

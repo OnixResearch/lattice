@@ -75,7 +75,7 @@ fn effect_binding(slot: &str, source: String) -> choregraph_nickel::model::proje
     }
 }
 
-pub(crate) fn effect_contract(config: &super::PortableNodeConfig) -> Option<(&'static str, &'static str)> {
+pub fn effect_contract(config: &super::PortableNodeConfig) -> Option<(&'static str, &'static str)> {
     match config.kind.as_str() {
         "shell" => Some((RESOURCE_PROCESS_PREFIX, "process/execute")),
         "operation" => {
@@ -85,6 +85,18 @@ pub(crate) fn effect_contract(config: &super::PortableNodeConfig) -> Option<(&'s
                         crate::operation::runtime::mantle::MantleMethod::parse(&spec.method)
                             .is_ok_and(crate::operation::runtime::mantle::MantleMethod::is_mutating)
                     });
+            let ability = if is_mutating {
+                "process/mutate"
+            } else {
+                "process/execute"
+            };
+            Some((RESOURCE_PROCESS_PREFIX, ability))
+        }
+        "operation_pack" => {
+            let is_mutating = config
+                .operation_pack
+                .as_ref()
+                .is_some_and(|spec| spec.side_effect == crate::operation::model::SideEffectClass::Mutation);
             let ability = if is_mutating {
                 "process/mutate"
             } else {

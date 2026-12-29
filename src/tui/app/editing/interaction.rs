@@ -164,6 +164,7 @@ fn command_text(config: &NodeConfig) -> Option<String> {
         | NodeConfig::ImageInput { .. }
         | NodeConfig::Agent(_)
         | NodeConfig::Operation(_)
+        | NodeConfig::OperationPack(_)
         | NodeConfig::Condition(_)
         | NodeConfig::Merge(_)
         | NodeConfig::Subworkflow(_)
@@ -180,6 +181,7 @@ fn timeout_text(config: &NodeConfig) -> Option<String> {
         | NodeConfig::ImageInput { .. }
         | NodeConfig::Agent(_)
         | NodeConfig::Operation(_)
+        | NodeConfig::OperationPack(_)
         | NodeConfig::Condition(_)
         | NodeConfig::Merge(_)
         | NodeConfig::Subworkflow(_)

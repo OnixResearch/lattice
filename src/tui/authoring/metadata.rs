@@ -50,7 +50,7 @@ struct OwnerRule {
 
 const OWNER_RULES: &[OwnerRule] = &[
     OwnerRule {
-        prefixes: &["config.operation.", "operation."],
+        prefixes: &["config.operation.", "config.operation_pack.", "operation."],
         owner: Owner::Operation,
         parser: "operation::Builder::apply",
         validator: "operation::planning::validate_plan_admission",

@@ -84,6 +84,7 @@ fn fields_for_config(
         }
         crate::engine::workflow::NodeConfig::Agent(settings) => agent_fields(consumer_node, settings),
         crate::engine::workflow::NodeConfig::Operation(_)
+        | crate::engine::workflow::NodeConfig::OperationPack(_)
         | crate::engine::workflow::NodeConfig::Condition(_)
         | crate::engine::workflow::NodeConfig::Merge(_)
         | crate::engine::workflow::NodeConfig::Subworkflow(_)

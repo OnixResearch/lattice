@@ -47,6 +47,7 @@ pub enum WorkflowDiagnosticCode {
     InvalidImageByteBudget,
     EmptyAgentPrompt,
     InvalidOperationConfig,
+    InvalidOperationPackConfig,
     InvalidConditionConfig,
     InvalidMergeConfig,
     InvalidSubworkflowConfig,
@@ -222,6 +223,7 @@ fn workflow_code_from_provider_code(code: NodeKindValidationCode) -> WorkflowDia
         NodeKindValidationCode::InvalidImageByteBudget => WorkflowDiagnosticCode::InvalidImageByteBudget,
         NodeKindValidationCode::EmptyAgentPrompt => WorkflowDiagnosticCode::EmptyAgentPrompt,
         NodeKindValidationCode::InvalidOperation => WorkflowDiagnosticCode::InvalidOperationConfig,
+        NodeKindValidationCode::InvalidOperationPack => WorkflowDiagnosticCode::InvalidOperationPackConfig,
         NodeKindValidationCode::InvalidCondition => WorkflowDiagnosticCode::InvalidConditionConfig,
         NodeKindValidationCode::InvalidMerge => WorkflowDiagnosticCode::InvalidMergeConfig,
         NodeKindValidationCode::InvalidSubworkflow => WorkflowDiagnosticCode::InvalidSubworkflowConfig,
@@ -377,6 +379,7 @@ fn validate_control_flow_topology(workflow: &Workflow, diagnostics: &mut Vec<Wor
                 | NodeConfig::ImageInput { .. }
                 | NodeConfig::Agent(_)
                 | NodeConfig::Operation(_)
+                | NodeConfig::OperationPack(_)
                 | NodeConfig::Approval(_),
             )
             | None => {}

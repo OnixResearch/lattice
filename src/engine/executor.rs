@@ -55,6 +55,7 @@ const EFFECT_OPERATION_SHELL: &str = "lattice/shell";
 const EFFECT_OPERATION_HTTP: &str = "lattice/http";
 const EFFECT_OPERATION_FILE: &str = "lattice/file";
 const EFFECT_OPERATION_TYPED: &str = "lattice/operation";
+const EFFECT_OPERATION_PACK: &str = "lattice/operation_pack";
 const EFFECT_OPERATION_AGENT: &str = "lattice/agent";
 const EFFECT_ABILITY_PROCESS: &str = "process/execute";
 const EFFECT_ABILITY_PROCESS_MUTATE: &str = "process/mutate";
@@ -110,6 +111,7 @@ const HASH_TAG_FILE_CONFIG: &[u8] = b"file-config";
 const HASH_TAG_IMAGE_INPUT_CONFIG: &[u8] = b"image-input-config";
 const HASH_TAG_AGENT_CONFIG: &[u8] = b"agent-config";
 const HASH_TAG_OPERATION_CONFIG: &[u8] = b"operation-config";
+const HASH_TAG_OPERATION_PACK_CONFIG: &[u8] = b"operation-pack-config";
 const HASH_TAG_CONDITION_CONFIG: &[u8] = b"condition-config";
 const HASH_TAG_MERGE_CONFIG: &[u8] = b"merge-config";
 const HASH_TAG_SUBWORKFLOW_CONFIG: &[u8] = b"subworkflow-config";
@@ -459,6 +461,22 @@ fn update_node_config_hash(hasher: &mut blake3::Hasher, config: &NodeConfig) {
         NodeConfig::Operation(plan) => {
             hasher.update(HASH_TAG_OPERATION_CONFIG);
             update_str(hasher, HASH_TAG_OPERATION_CONFIG, &plan.identity);
+        }
+        NodeConfig::OperationPack(pack_config) => {
+            hasher.update(HASH_TAG_OPERATION_PACK_CONFIG);
+            update_str(hasher, HASH_TAG_OPERATION_PACK_CONFIG, &pack_config.pack_path);
+            update_str(hasher, HASH_TAG_OPERATION_PACK_CONFIG, &pack_config.lock_path);
+            update_str(hasher, HASH_TAG_OPERATION_PACK_CONFIG, &pack_config.instances_path);
+            update_str(hasher, HASH_TAG_OPERATION_PACK_CONFIG, &pack_config.instance_id);
+            update_str(hasher, HASH_TAG_OPERATION_PACK_CONFIG, &pack_config.method);
+            let args_text = serde_json::to_string(&pack_config.arguments).unwrap_or_default();
+            update_str(hasher, HASH_TAG_OPERATION_PACK_CONFIG, &args_text);
+            update_bool(
+                hasher,
+                HASH_TAG_OPERATION_PACK_CONFIG,
+                pack_config.side_effect == crate::operation::model::SideEffectClass::Mutation,
+            );
+            update_u64(hasher, HASH_TAG_OPERATION_PACK_CONFIG, pack_config.sequence);
         }
         NodeConfig::Condition(config) => {
             hasher.update(HASH_TAG_CONDITION_CONFIG);
@@ -840,6 +858,7 @@ pub(super) fn effect_operation(config: &NodeConfig) -> Option<&'static str> {
         NodeConfig::Http { .. } => Some(EFFECT_OPERATION_HTTP),
         NodeConfig::File { .. } => Some(EFFECT_OPERATION_FILE),
         NodeConfig::Operation(_) => Some(EFFECT_OPERATION_TYPED),
+        NodeConfig::OperationPack(_) => Some(EFFECT_OPERATION_PACK),
         NodeConfig::Agent(_) => Some(EFFECT_OPERATION_AGENT),
         NodeConfig::ImageInput { .. }
         | NodeConfig::Condition(_)
@@ -863,6 +882,13 @@ fn effect_ability(config: &NodeConfig) -> Option<&'static str> {
         } else {
             EFFECT_ABILITY_PROCESS
         }),
+        NodeConfig::OperationPack(pack_config) => {
+            Some(if pack_config.side_effect == crate::operation::model::SideEffectClass::Mutation {
+                EFFECT_ABILITY_PROCESS_MUTATE
+            } else {
+                EFFECT_ABILITY_PROCESS
+            })
+        }
         NodeConfig::Agent(_) => Some(EFFECT_ABILITY_AGENT),
         NodeConfig::ImageInput { .. }
         | NodeConfig::Condition(_)
@@ -877,7 +903,7 @@ fn effect_resource(config: &NodeConfig, node_id: crate::engine::workflow::NodeId
         NodeConfig::Shell { .. } => EFFECT_RESOURCE_PROCESS_PREFIX,
         NodeConfig::Http { .. } => EFFECT_RESOURCE_NETWORK_PREFIX,
         NodeConfig::File { .. } => EFFECT_RESOURCE_FILE_PREFIX,
-        NodeConfig::Operation(_) => EFFECT_RESOURCE_PROCESS_PREFIX,
+        NodeConfig::Operation(_) | NodeConfig::OperationPack(_) => EFFECT_RESOURCE_PROCESS_PREFIX,
         NodeConfig::Agent(_) => EFFECT_RESOURCE_AGENT_PREFIX,
         NodeConfig::ImageInput { .. }
         | NodeConfig::Condition(_)
@@ -1506,6 +1532,8 @@ pub struct Executor {
     shell_env_remove: Vec<String>,
     cache_fallback: Option<NodeCacheFallback>,
     failed_shell_outputs: parking_lot::Mutex<HashMap<crate::engine::workflow::NodeId, (String, String)>>,
+    operation_pack_app_config: Option<crate::config::AppConfig>,
+    operation_pack_store: Option<crate::store::Store>,
 }
 
 // r[impl n8nclone.workflow_execution.image_input_nodes.production_io.default_executor]
@@ -1555,6 +1583,8 @@ impl Executor {
             shell_env_remove: Vec::new(),
             cache_fallback: None,
             failed_shell_outputs: parking_lot::Mutex::new(HashMap::new()),
+            operation_pack_app_config: None,
+            operation_pack_store: None,
         }
     }
 
@@ -1739,7 +1769,18 @@ impl Executor {
             workflow.node_config(node_id),
             Some(NodeConfig::Operation(plan)) if crate::operation::runtime::mantle::uses_runtime(plan)
         );
-        is_policy_disabled || is_mantle_operation
+        let is_operation_pack = matches!(workflow.node_config(node_id), Some(NodeConfig::OperationPack(_)));
+        is_policy_disabled || is_mantle_operation || is_operation_pack
+    }
+
+    pub fn with_operation_pack_app_config(mut self, app_config: crate::config::AppConfig) -> Self {
+        self.operation_pack_app_config = Some(app_config);
+        self
+    }
+
+    pub fn with_operation_pack_store(mut self, store: crate::store::Store) -> Self {
+        self.operation_pack_store = Some(store);
+        self
     }
 
     /// Drains redacted `(stdout, stderr)` captured from shell nodes that failed
@@ -2576,6 +2617,24 @@ impl Executor {
                     }
                     _ => Err(observation.diagnostic),
                 }
+            }
+            NodeConfig::OperationPack(pack_config) => {
+                let output_port = node
+                    .output_ports
+                    .iter()
+                    .find(|port| port.label == crate::operation_pack::node::DEFAULT_SOURCE_PORT)
+                    .or_else(|| node.output_ports.first())
+                    .map(|port| port.id)
+                    .ok_or_else(|| "operation pack node output port is missing".to_string())?;
+                let resolved = crate::operation_pack::node::resolve_runtime_inputs(
+                    workflow,
+                    pack_config,
+                    expression_context,
+                )?;
+                let output = self.dispatch_operation_pack(effect, node_id, pack_config, resolved).await?;
+                let mut outputs = HashMap::new();
+                outputs.insert(output_port, crate::engine::value::Value::from_json(output));
+                Ok(completed_step_result(node_id, input_hash, node, outputs, false))
             }
             NodeConfig::Condition(config) => {
                 let value = first_input_value(inputs);

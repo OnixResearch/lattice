@@ -632,6 +632,22 @@ fn summarize_node_authorities(workflow: &Workflow, node: &Node) -> NodeAuthority
                         allowed_roots.insert(target.effective_build_state_dir());
                     }
                 }
+                NodeConfig::OperationPack(pack_config) => {
+                    categories.insert("operation_pack".to_owned());
+                    if pack_config.side_effect == crate::operation::model::SideEffectClass::Mutation {
+                        categories.insert("local_mutation".to_owned());
+                        categories.insert("filesystem_write".to_owned());
+                        abilities.insert("process/mutate".to_owned());
+                        abilities.insert("local_mutation".to_owned());
+                        abilities.insert("filesystem_write".to_owned());
+                    } else {
+                        categories.insert("shell".to_owned());
+                        abilities.insert("process/execute".to_owned());
+                    }
+                    if !pack_config.pack_path.trim().is_empty() {
+                        allowed_roots.insert(pack_config.pack_path.clone());
+                    }
+                }
                 NodeConfig::Condition(_)
                 | NodeConfig::Merge(_)
                 | NodeConfig::Subworkflow(_)
@@ -854,6 +870,7 @@ fn check_shell_and_timeout_hazards(workflow: &Workflow, strict: bool, diagnostic
             | NodeConfig::ImageInput { .. }
             | NodeConfig::Agent(_)
             | NodeConfig::Operation(_)
+            | NodeConfig::OperationPack(_)
             | NodeConfig::Condition(_)
             | NodeConfig::Merge(_)
             | NodeConfig::Subworkflow(_)
@@ -1053,6 +1070,9 @@ fn estimated_node_timeout_ms(workflow: &Workflow, node_id: NodeId) -> u64 {
         NodeConfig::Shell { timeout_secs, .. } | NodeConfig::Http { timeout_secs, .. } => {
             timeout_secs.saturating_mul(MILLIS_PER_SECOND)
         }
+        NodeConfig::OperationPack(pack_config) => pack_config
+            .timeout_secs
+            .map_or(DEFAULT_ACTIVE_NODE_ESTIMATE_MS, |secs| secs.saturating_mul(MILLIS_PER_SECOND)),
         NodeConfig::Agent(_) | NodeConfig::Operation(_) | NodeConfig::Subworkflow(_) => DEFAULT_ACTIVE_NODE_ESTIMATE_MS,
         NodeConfig::File { .. }
         | NodeConfig::ImageInput { .. }

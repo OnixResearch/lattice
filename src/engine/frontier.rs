@@ -153,7 +153,7 @@ fn lane(config: Option<&NodeConfig>) -> &'static str {
         Some(NodeConfig::File { .. }) => FILESYSTEM_LANE,
         Some(NodeConfig::ImageInput { .. }) => IMAGE_LANE,
         Some(NodeConfig::Agent(_)) => AGENT_LANE,
-        Some(NodeConfig::Operation(_)) => OPERATION_LANE,
+        Some(NodeConfig::Operation(_) | NodeConfig::OperationPack(_)) => OPERATION_LANE,
         Some(NodeConfig::Condition(_) | NodeConfig::Merge(_)) => PURE_LANE,
         Some(NodeConfig::Subworkflow(_)) => SUBWORKFLOW_LANE,
         Some(NodeConfig::Approval(_)) => APPROVAL_LANE,

@@ -152,6 +152,11 @@ fn node_timeout_bound_ms(workflow: &Workflow, node_id: NodeId) -> (u64, bool) {
                 (plan.bounds.timeout_seconds.saturating_mul(1_000), false)
             }
         }
+        NodeConfig::OperationPack(pack_config) => match pack_config.timeout_secs {
+            Some(0) => (0, true),
+            Some(secs) => (secs.saturating_mul(1_000), false),
+            None => (crate::operation_pack::node::DEFAULT_ESTIMATED_TIMEOUT_MS, false),
+        },
         NodeConfig::Approval(approval) => (approval.expiry.decision_ttl_millis, false),
         NodeConfig::Agent(settings) => {
             if let Some(secs) = extract_timeout_secs_annotation(&settings.prompt) {
@@ -224,6 +229,17 @@ fn node_required_authorities(workflow: &Workflow, node_id: NodeId) -> Vec<String
             if crate::operation::runtime::is_mutating_plan(plan) {
                 authorities.insert("local_mutation".to_string());
                 authorities.insert("filesystem_write".to_string());
+            }
+        }
+        NodeConfig::OperationPack(pack_config) => {
+            authorities.insert("typed_operation".to_string());
+            authorities.insert("operation_pack".to_string());
+            if pack_config.side_effect == crate::operation::model::SideEffectClass::Mutation {
+                authorities.insert("process/mutate".to_string());
+                authorities.insert("local_mutation".to_string());
+                authorities.insert("filesystem_write".to_string());
+            } else {
+                authorities.insert("process/execute".to_string());
             }
         }
         NodeConfig::Subworkflow(_) => {

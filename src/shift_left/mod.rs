@@ -153,6 +153,26 @@ impl WorkflowTopology {
                 }
             }
         }
+        for &target_node in &node_ids {
+            let Some(crate::engine::workflow::NodeConfig::OperationPack(pack_config)) =
+                workflow.node_config(target_node)
+            else {
+                continue;
+            };
+            if let Ok(bindings) = crate::operation_pack::node::collect_binding_refs(pack_config) {
+                for (_, binding) in bindings {
+                    let source_node = NodeId(binding.source_node_id);
+                    if source_node != target_node && display_names.contains_key(&source_node) {
+                        if let Some(preds) = predecessors.get_mut(&target_node) {
+                            preds.insert(source_node);
+                        }
+                        if let Some(succs) = successors.get_mut(&source_node) {
+                            succs.insert(target_node);
+                        }
+                    }
+                }
+            }
+        }
 
         Self {
             node_ids,

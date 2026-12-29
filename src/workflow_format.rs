@@ -225,6 +225,8 @@ pub struct PortableNodeConfig {
     pub operation_plan: Vec<crate::operation::InvocationPlan>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mantle_operation: Option<crate::operation::runtime::mantle::PortableMantleOperation>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub operation_pack: Option<crate::operation_pack::OperationPackNodeConfig>,
     #[serde(default = "default_timeout_secs")]
     pub timeout_secs: u64,
     #[serde(default = "default_pipe_stdin")]
@@ -687,6 +689,7 @@ fn empty_portable_node_config(
         approval: Vec::new(),
         operation_plan: Vec::new(),
         mantle_operation: None,
+        operation_pack: None,
         timeout_secs: 0,
         pipe_stdin: false,
         retry: None,
@@ -767,6 +770,7 @@ fn node_config_to_portable(
                 approval: Vec::new(),
                 operation_plan: Vec::new(),
                 mantle_operation: None,
+            operation_pack: None,
                 timeout_secs: *timeout_secs,
                 pipe_stdin: *pipe_stdin,
                 retry: None,
@@ -835,6 +839,7 @@ fn node_config_to_portable(
                 approval: Vec::new(),
                 operation_plan: Vec::new(),
                 mantle_operation: None,
+            operation_pack: None,
                 timeout_secs: *timeout_secs,
                 pipe_stdin: false,
                 retry: None,
@@ -893,6 +898,7 @@ fn node_config_to_portable(
             approval: Vec::new(),
             operation_plan: Vec::new(),
             mantle_operation: None,
+            operation_pack: None,
             timeout_secs: 0,
             pipe_stdin: false,
             retry: None,
@@ -948,6 +954,7 @@ fn node_config_to_portable(
             approval: Vec::new(),
             operation_plan: Vec::new(),
             mantle_operation: None,
+            operation_pack: None,
             timeout_secs: 0,
             pipe_stdin: false,
             retry: None,
@@ -999,6 +1006,7 @@ fn node_config_to_portable(
             approval: Vec::new(),
             operation_plan: Vec::new(),
             mantle_operation: None,
+            operation_pack: None,
             timeout_secs: 0,
             pipe_stdin: false,
             retry: None,
@@ -1015,6 +1023,16 @@ fn node_config_to_portable(
                 secret_env,
             );
             portable.operation_plan.push((**plan).clone());
+            portable
+        }
+        NodeConfig::OperationPack(pack_config) => {
+            let mut portable = empty_portable_node_config(
+                node_id,
+                node_kind_provider::portable_kind_for_config(config).to_string(),
+                portable_runner,
+                secret_env,
+            );
+            portable.operation_pack = Some(pack_config.clone());
             portable
         }
         NodeConfig::Condition(condition) => PortableNodeConfig {
@@ -1060,6 +1078,7 @@ fn node_config_to_portable(
             approval: Vec::new(),
             operation_plan: Vec::new(),
             mantle_operation: None,
+            operation_pack: None,
             timeout_secs: 0,
             pipe_stdin: false,
             retry: None,
@@ -1111,6 +1130,7 @@ fn node_config_to_portable(
             approval: Vec::new(),
             operation_plan: Vec::new(),
             mantle_operation: None,
+            operation_pack: None,
             timeout_secs: 0,
             pipe_stdin: false,
             retry: None,
@@ -1170,6 +1190,7 @@ fn node_config_to_portable(
             approval: Vec::new(),
             operation_plan: Vec::new(),
             mantle_operation: None,
+            operation_pack: None,
             timeout_secs: 0,
             pipe_stdin: false,
             retry: None,
@@ -1513,7 +1534,8 @@ pub fn portable_to_workflow_from_file(
     workflow_path: &Path,
     portable: PortableWorkflow,
 ) -> Result<Workflow, WorkflowFormatError> {
-    let portable = admit_portable_workflow_shape(portable)?;
+    let mut portable = admit_portable_workflow_shape(portable)?;
+    resolve_portable_operation_pack_paths(workflow_path, &mut portable)?;
     let resolved_agent_prompts = load_markdown_agent_prompts(workflow_path, &portable)?;
     portable_to_runtime_admitted(portable, &resolved_agent_prompts)
 }
@@ -1573,11 +1595,37 @@ pub(crate) fn admit_portable_workflow_from_file(
     workflow_path: &Path,
     portable: PortableWorkflow,
 ) -> Result<Workflow, WorkflowFormatError> {
-    let portable = admit_portable_workflow_shape(portable)?;
+    let mut portable = admit_portable_workflow_shape(portable)?;
+    resolve_portable_operation_pack_paths(workflow_path, &mut portable)?;
     let resolved_agent_prompts = load_markdown_agent_prompts(workflow_path, &portable)?;
     let mut workflow = portable_to_runtime_admitted(portable, &resolved_agent_prompts)?;
     admit_imported(&mut workflow)?;
     Ok(workflow)
+}
+
+fn resolve_portable_operation_pack_paths(
+    workflow_path: &Path,
+    portable: &mut PortableWorkflow,
+) -> Result<(), WorkflowFormatError> {
+    let workflow_root = workflow_root_dir(workflow_path);
+    for config in &mut portable.configs {
+        let Some(pack_config) = config.operation_pack.as_mut() else {
+            continue;
+        };
+        if config.kind != "operation_pack" {
+            return Err(WorkflowFormatError::InvalidOperationConfig {
+                node_id: config.node_id,
+                message: "operation_pack configuration is only valid on operation_pack nodes".to_string(),
+            });
+        }
+        crate::operation_pack::node::resolve_config_paths_against_root(workflow_root, pack_config).map_err(
+            |message| WorkflowFormatError::InvalidOperationConfig {
+                node_id: config.node_id,
+                message,
+            },
+        )?;
+    }
+    Ok(())
 }
 
 fn portable_to_runtime_admitted(
@@ -1764,6 +1812,9 @@ fn remap_node_config_expressions(
                 remap_text(session);
             }
         }
+        NodeConfig::OperationPack(pack_config) => {
+            crate::operation_pack::node::remap_node_ids(pack_config, node_id_map, missing_node_id);
+        }
         NodeConfig::Operation(_)
         | NodeConfig::Condition(_)
         | NodeConfig::Merge(_)
@@ -1929,6 +1980,12 @@ fn portable_config_to_node_config(
             message: "operation plan is present on another node kind".to_string(),
         });
     }
+    if provider.portable_kind() != "operation_pack" && config.operation_pack.is_some() {
+        return Err(WorkflowFormatError::InvalidOperationConfig {
+            node_id: config.node_id,
+            message: "operation_pack configuration is present on another node kind".to_string(),
+        });
+    }
     if config.mantle_operation.is_some() {
         return Err(WorkflowFormatError::InvalidOperationConfig {
             node_id: config.node_id,
@@ -1944,6 +2001,7 @@ fn portable_config_to_node_config(
         "image_input" => Ok(portable_image_input_config_to_node_config(config)),
         "agent" => portable_agent_config_to_node_config(config, resolved_agent_prompt),
         "operation" => portable_operation_config_to_node_config(config),
+        "operation_pack" => portable_operation_pack_config_to_node_config(config),
         "condition" => portable_condition_config_to_node_config(config),
         "merge" => portable_merge_config_to_node_config(config),
         "subworkflow" => portable_subworkflow_config_to_node_config(config),
@@ -1983,6 +2041,18 @@ fn portable_operation_config_to_node_config(config: &PortableNodeConfig) -> Resu
         }
     }
     Ok(NodeConfig::operation(plan.clone()))
+}
+
+fn portable_operation_pack_config_to_node_config(
+    config: &PortableNodeConfig,
+) -> Result<NodeConfig, WorkflowFormatError> {
+    let Some(pack_config) = &config.operation_pack else {
+        return Err(WorkflowFormatError::InvalidOperationConfig {
+            node_id: config.node_id,
+            message: "operation_pack node requires an operation_pack configuration block".to_string(),
+        });
+    };
+    Ok(NodeConfig::operation_pack(pack_config.clone()))
 }
 
 fn portable_shell_config_to_node_config(config: &PortableNodeConfig) -> Result<NodeConfig, WorkflowFormatError> {
@@ -2416,7 +2486,7 @@ fn has_temporal_declarations(portable: &PortableWorkflow) -> bool {
 }
 
 fn nickel_contract_prelude() -> &'static str {
-    "let Port = { id | Number, label | String, type_tag | String } in\nlet Node = { id | Number, label | String, x | Number, y | Number, input_ports | Array Port, output_ports | Array Port } in\nlet Edge = { source | Number, target | Number } in\nlet EnvVar = { key | String, value | String } in\nlet SecretEnvVar = { name | String, provider | String, key | String, field | Array String, value | optional | Dyn } in\nlet ConditionBranch = { label | String, predicate | String } in\nlet SubworkflowInputMapping = { parent_input | String, child_input | String } in\nlet SubworkflowOutputMapping = { child_output | String, parent_output | String } in\nlet ApprovalAuthority = { profile | String, local_actors | Array String, accepted_abilities | Array String, prohibit_self_approval | Bool, delegated_policy_reference | Dyn } in\nlet ApprovalExpiry = { decision_ttl_millis | Number, resume_ttl_millis | Number, approval_must_be_fresh_at_resume | Bool, clock_source | String } in\nlet ApprovalReason = { required | Bool, identity_bound | Bool, max_bytes | Number } in\nlet ApprovalResumeValue = { name | String, type_tag | String } in\nlet ApprovalResume = { values | Array ApprovalResumeValue, credential_bindings | Array String } in\nlet ApprovalTerminal = { on_rejection | String, on_expiry | String } in\nlet ApprovalNodeConfig = { gate_id | String, safe_summary | String, selected_input_ports | Array String, required_artifacts | Array String, authority | ApprovalAuthority, expiry | ApprovalExpiry, reason | ApprovalReason, resume | ApprovalResume, terminal | ApprovalTerminal, required_non_claims | Array String } in\nlet OperationBounds = { timeout_seconds | Number, input_bytes | Number, output_bytes | Number, artifact_bytes | Number } in\nlet OperationField = { name | String, value_type | String, required | Bool, max_bytes | Number } in\nlet OperationRecord = { fields | Array OperationField, deny_unknown_fields | Bool } in\nlet OperationRuntime = { kind | String, key | String, executor_identity | String, executable_path | String, available | Bool, maximum_bounds | OperationBounds } in\nlet OperationBackendResources = { memory_bytes | Number, storage_bytes | Number, cpu_milliseconds | Number, wall_milliseconds | Number } in\nlet OperationExecutionRequirements = { format | String, filesystem | String, network | String, process | String, terminal | String, peripheral | String, persistence | String, isolation | String, resources | OperationBackendResources } in\nlet OperationBackendRoute = { schema | String, planner_cohort | String, planner_schema | String, planner_plan_identity | String, requirement_profile_identity | String, backend_class | String, backend_identity | String, adapter_identity | String, application_host_binding_identity | String, runtime_authority_identity | String, credential_reference_identity | String, effect_permission_identity | String, budget_identity | String, resource_profile_identity | String, enforcement_profile_identity | String, persistence_policy_identity | String, recovery_policy_identity | String, policy_identity | String, resources | OperationBackendResources } in\nlet OperationSecretRef = { provider | String, key | String, field | optional | String } in\nlet OperationPlan = { schema | String, identity | String, catalog_identity | String, type_id | String, type_revision | String, instance_id | String, instance_identity | String, method | String, method_identity | String, arguments | { _ | Dyn }, arguments_identity | String, output_contract | OperationRecord, output_contract_identity | String, runtime | OperationRuntime, execution_requirements | OperationExecutionRequirements, backend_route | OperationBackendRoute, capabilities | Array String, target | { _ | Dyn }, credentials | { _ | OperationSecretRef }, bounds | OperationBounds, side_effect | String | default = \"read_only\", required_non_claims | Array String } in\nlet MantleOperationSpec = { method | String, repository_root | String, arguments | { _ | Dyn } | default = {}, store_dir | optional | String, state_dir | optional | String, allow_mutation | Bool | default = false } in\nlet NodeConfig = { node_id | Number, kind | String, runtime_kind | String, runtime_key | String, effect_policy | String, cache_policy | String, retry_policy | String, artifact_policy | String, command | String, cwd | Array String, env | Array EnvVar, secret_env | Array SecretEnvVar, http_method | String, url | String, headers | Array EnvVar, body | Array String, file_operation | String, file_path | String, file_content | Array String, overwrite | Bool, allowed_roots | Array String, image_path | String, image_allowed_roots | Array String, image_max_bytes | Number, agent_target | String, agent_prompt | String, agent_prompt_file | Array String, agent_output_mode | String, agent_model_hint | Array String, agent_tool_policy | String, agent_context_refs | Array String, agent_cwd | Array String, agent_session | Array String, condition_branches | Array ConditionBranch | default = [], merge_policy | String | default = \"\", merge_required_inputs | Array String | default = [], subworkflow_name | String | default = \"\", subworkflow_input_mappings | Array SubworkflowInputMapping | default = [], subworkflow_output_mappings | Array SubworkflowOutputMapping | default = [], approval | Array ApprovalNodeConfig | default = [], operation_plan | Array OperationPlan | default = [], mantle_operation | optional | MantleOperationSpec, timeout_secs | Number, pipe_stdin | Bool } in\nlet TriggerInputBinding = { input_label | String, source_kind | String, source_name | String, type_tag | String, required | Bool } in\nlet Trigger = { id | String, workflow_name | String, enabled | Bool, kind | String, webhook_method | String, webhook_path | String, webhook_content_types | Array String, auth_kind | String, auth_provider | String, auth_key | String, auth_field | Array String, auth_header | String, schedule_interval_secs | Number, schedule_next_run_epoch_ms | Number, schedule_missed_run_policy | String, input_bindings | Array TriggerInputBinding, overlap_policy | String, idempotency_policy | String, idempotency_json_pointer | String } in\nlet Meta = { name | String, description | String, created | String, modified | String } in\nlet Workflow = { meta | Meta, nodes | Array Node, edges | Array Edge, configs | Array NodeConfig, triggers | Array Trigger } in\n"
+    "let Port = { id | Number, label | String, type_tag | String } in\nlet Node = { id | Number, label | String, x | Number, y | Number, input_ports | Array Port, output_ports | Array Port } in\nlet Edge = { source | Number, target | Number } in\nlet EnvVar = { key | String, value | String } in\nlet SecretEnvVar = { name | String, provider | String, key | String, field | Array String, value | optional | Dyn } in\nlet ConditionBranch = { label | String, predicate | String } in\nlet SubworkflowInputMapping = { parent_input | String, child_input | String } in\nlet SubworkflowOutputMapping = { child_output | String, parent_output | String } in\nlet ApprovalAuthority = { profile | String, local_actors | Array String, accepted_abilities | Array String, prohibit_self_approval | Bool, delegated_policy_reference | Dyn } in\nlet ApprovalExpiry = { decision_ttl_millis | Number, resume_ttl_millis | Number, approval_must_be_fresh_at_resume | Bool, clock_source | String } in\nlet ApprovalReason = { required | Bool, identity_bound | Bool, max_bytes | Number } in\nlet ApprovalResumeValue = { name | String, type_tag | String } in\nlet ApprovalResume = { values | Array ApprovalResumeValue, credential_bindings | Array String } in\nlet ApprovalTerminal = { on_rejection | String, on_expiry | String } in\nlet ApprovalNodeConfig = { gate_id | String, safe_summary | String, selected_input_ports | Array String, required_artifacts | Array String, authority | ApprovalAuthority, expiry | ApprovalExpiry, reason | ApprovalReason, resume | ApprovalResume, terminal | ApprovalTerminal, required_non_claims | Array String } in\nlet OperationBounds = { timeout_seconds | Number, input_bytes | Number, output_bytes | Number, artifact_bytes | Number } in\nlet OperationField = { name | String, value_type | String, required | Bool, max_bytes | Number } in\nlet OperationRecord = { fields | Array OperationField, deny_unknown_fields | Bool } in\nlet OperationRuntime = { kind | String, key | String, executor_identity | String, executable_path | String, available | Bool, maximum_bounds | OperationBounds } in\nlet OperationBackendResources = { memory_bytes | Number, storage_bytes | Number, cpu_milliseconds | Number, wall_milliseconds | Number } in\nlet OperationExecutionRequirements = { format | String, filesystem | String, network | String, process | String, terminal | String, peripheral | String, persistence | String, isolation | String, resources | OperationBackendResources } in\nlet OperationBackendRoute = { schema | String, planner_cohort | String, planner_schema | String, planner_plan_identity | String, requirement_profile_identity | String, backend_class | String, backend_identity | String, adapter_identity | String, application_host_binding_identity | String, runtime_authority_identity | String, credential_reference_identity | String, effect_permission_identity | String, budget_identity | String, resource_profile_identity | String, enforcement_profile_identity | String, persistence_policy_identity | String, recovery_policy_identity | String, policy_identity | String, resources | OperationBackendResources } in\nlet OperationSecretRef = { provider | String, key | String, field | optional | String } in\nlet OperationPlan = { schema | String, identity | String, catalog_identity | String, type_id | String, type_revision | String, instance_id | String, instance_identity | String, method | String, method_identity | String, arguments | { _ | Dyn }, arguments_identity | String, output_contract | OperationRecord, output_contract_identity | String, runtime | OperationRuntime, execution_requirements | OperationExecutionRequirements, backend_route | OperationBackendRoute, capabilities | Array String, target | { _ | Dyn }, credentials | { _ | OperationSecretRef }, bounds | OperationBounds, side_effect | String | default = \"read_only\", required_non_claims | Array String } in\nlet MantleOperationSpec = { method | String, repository_root | String, arguments | { _ | Dyn } | default = {}, store_dir | optional | String, state_dir | optional | String, allow_mutation | Bool | default = false } in\nlet OperationPackInputBinding = { source_node_id | Number, source_port | String | default = \"result\", json_pointer | optional | String } in\nlet OperationPackNodeConfig = { pack_path | String, lock_path | String, instances_path | String, instance_id | String, method | String, arguments | { _ | Dyn } | default = {}, input_bindings | { _ | OperationPackInputBinding } | default = {}, allow_licenses | Array String | default = [], confirm_trust_local | Bool | default = false, confirm_read_only | Bool | default = false, mutation_approval_digest | optional | String, mutation_approval_binding | optional | OperationPackInputBinding, side_effect | String | default = \"read_only\", timeout_secs | optional | Number, sequence | Number | default = 1 } in\nlet NodeConfig = { node_id | Number, kind | String, runtime_kind | String, runtime_key | String, effect_policy | String, cache_policy | String, retry_policy | String, artifact_policy | String, command | String, cwd | Array String, env | Array EnvVar, secret_env | Array SecretEnvVar, http_method | String, url | String, headers | Array EnvVar, body | Array String, file_operation | String, file_path | String, file_content | Array String, overwrite | Bool, allowed_roots | Array String, image_path | String, image_allowed_roots | Array String, image_max_bytes | Number, agent_target | String, agent_prompt | String, agent_prompt_file | Array String, agent_output_mode | String, agent_model_hint | Array String, agent_tool_policy | String, agent_context_refs | Array String, agent_cwd | Array String, agent_session | Array String, condition_branches | Array ConditionBranch | default = [], merge_policy | String | default = \"\", merge_required_inputs | Array String | default = [], subworkflow_name | String | default = \"\", subworkflow_input_mappings | Array SubworkflowInputMapping | default = [], subworkflow_output_mappings | Array SubworkflowOutputMapping | default = [], approval | Array ApprovalNodeConfig | default = [], operation_plan | Array OperationPlan | default = [], mantle_operation | optional | MantleOperationSpec, operation_pack | optional | OperationPackNodeConfig, timeout_secs | Number, pipe_stdin | Bool } in\nlet TriggerInputBinding = { input_label | String, source_kind | String, source_name | String, type_tag | String, required | Bool } in\nlet Trigger = { id | String, workflow_name | String, enabled | Bool, kind | String, webhook_method | String, webhook_path | String, webhook_content_types | Array String, auth_kind | String, auth_provider | String, auth_key | String, auth_field | Array String, auth_header | String, schedule_interval_secs | Number, schedule_next_run_epoch_ms | Number, schedule_missed_run_policy | String, input_bindings | Array TriggerInputBinding, overlap_policy | String, idempotency_policy | String, idempotency_json_pointer | String } in\nlet Meta = { name | String, description | String, created | String, modified | String } in\nlet Workflow = { meta | Meta, nodes | Array Node, edges | Array Edge, configs | Array NodeConfig, triggers | Array Trigger } in\n"
 }
 
 fn render_portable_workflow(output: &mut String, portable: &PortableWorkflow) {
@@ -2679,6 +2749,15 @@ fn render_config(output: &mut String, config: &PortableNodeConfig) {
         output.push_str(&rendered);
         output.push_str(",\n");
     }
+    if let Some(pack_config) = &config.operation_pack {
+        let rendered = serde_json::to_value(pack_config)
+            .ok()
+            .and_then(|value| crate::orchestration::format::render_nickel_value(&value, 0).ok())
+            .unwrap_or_else(|| "{ invalid_operation_pack = true }".to_string());
+        output.push_str("      operation_pack = ");
+        output.push_str(&rendered);
+        output.push_str(",\n");
+    }
     output.push_str(&format!("      timeout_secs = {},\n", config.timeout_secs));
     output.push_str(&format!("      pipe_stdin = {},\n", config.pipe_stdin));
     output.push_str("    },\n");
@@ -2864,7 +2943,8 @@ pub fn load_workflow_nickel_file(path: &Path) -> Result<Workflow, WorkflowFormat
     let evaluated_output = crate::authoring::identity("lattice.author-evaluation-json.v1", &json)
         .map_err(|message| WorkflowFormatError::Nickel(message.into()))?;
     let portable = serde_json::from_value(json).map_err(|error| WorkflowFormatError::Json(error.to_string()))?;
-    let portable = admit_portable_workflow_shape(portable)?;
+    let mut portable = admit_portable_workflow_shape(portable)?;
+    resolve_portable_operation_pack_paths(path, &mut portable)?;
     let resolved_agent_prompts = load_markdown_agent_prompts(path, &portable)?;
     let captured = captured.and_then(|program| capture_prompt_assets(program, &portable, &resolved_agent_prompts));
     let mut workflow = portable_to_runtime_admitted(portable, &resolved_agent_prompts)?;

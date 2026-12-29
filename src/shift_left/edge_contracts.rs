@@ -272,6 +272,13 @@ fn extract_from_node_config(config: &NodeConfig, spec: &mut EdgeContractSpec) {
             extract_from_json_map(&plan.arguments, spec);
             extract_from_json_map(&plan.target, spec);
         }
+        NodeConfig::OperationPack(pack_config) => {
+            if let Some(entries) = pack_config.arguments.as_object() {
+                let map: std::collections::BTreeMap<String, serde_json::Value> =
+                    entries.iter().map(|(key, value)| (key.clone(), value.clone())).collect();
+                extract_from_json_map(&map, spec);
+            }
+        }
         NodeConfig::Approval(approval) => {
             parse_text_or_json(&approval.safe_summary, spec);
         }

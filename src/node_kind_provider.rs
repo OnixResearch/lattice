@@ -18,6 +18,7 @@ const KIND_FILE: &str = "file";
 const KIND_IMAGE_INPUT: &str = "image_input";
 const KIND_AGENT: &str = "agent";
 const KIND_OPERATION: &str = "operation";
+const KIND_OPERATION_PACK: &str = "operation_pack";
 const KIND_CONDITION: &str = "condition";
 const KIND_MERGE: &str = "merge";
 const KIND_SUBWORKFLOW: &str = "subworkflow";
@@ -28,6 +29,7 @@ const DISPLAY_FILE: &str = "File";
 const DISPLAY_IMAGE_INPUT: &str = "Image Input";
 const DISPLAY_AGENT: &str = "Agent";
 const DISPLAY_OPERATION: &str = "Operation";
+const DISPLAY_OPERATION_PACK: &str = "Operation Pack";
 const DISPLAY_CONDITION: &str = "Condition";
 const DISPLAY_MERGE: &str = "Merge";
 const DISPLAY_SUBWORKFLOW: &str = "Subworkflow";
@@ -44,6 +46,7 @@ pub enum NodeKind {
     ImageInput,
     Agent,
     Operation,
+    OperationPack,
     Condition,
     Merge,
     Subworkflow,
@@ -61,6 +64,7 @@ pub enum NodeKindValidationCode {
     InvalidImageByteBudget,
     EmptyAgentPrompt,
     InvalidOperation,
+    InvalidOperationPack,
     InvalidCondition,
     InvalidMerge,
     InvalidSubworkflow,
@@ -105,6 +109,9 @@ static IMAGE_INPUT_PROVIDER: BuiltinNodeKindProvider = BuiltinNodeKindProvider {
 static AGENT_PROVIDER: BuiltinNodeKindProvider = BuiltinNodeKindProvider { kind: NodeKind::Agent };
 static OPERATION_PROVIDER: BuiltinNodeKindProvider = BuiltinNodeKindProvider {
     kind: NodeKind::Operation,
+};
+static OPERATION_PACK_PROVIDER: BuiltinNodeKindProvider = BuiltinNodeKindProvider {
+    kind: NodeKind::OperationPack,
 };
 static CONDITION_PROVIDER: BuiltinNodeKindProvider = BuiltinNodeKindProvider {
     kind: NodeKind::Condition,
@@ -160,6 +167,7 @@ pub fn authoring_capabilities() -> impl Iterator<Item = (&'static dyn NodeKindPr
         NodeKind::Subworkflow,
         NodeKind::Approval,
         NodeKind::Operation,
+        NodeKind::OperationPack,
     ]
     .into_iter()
     .flat_map(|kind| {
@@ -176,6 +184,7 @@ pub fn node_kind_for_config(config: &NodeConfig) -> NodeKind {
         NodeConfig::ImageInput { .. } => NodeKind::ImageInput,
         NodeConfig::Agent(_) => NodeKind::Agent,
         NodeConfig::Operation(_) => NodeKind::Operation,
+        NodeConfig::OperationPack(_) => NodeKind::OperationPack,
         NodeConfig::Condition(_) => NodeKind::Condition,
         NodeConfig::Merge(_) => NodeKind::Merge,
         NodeConfig::Subworkflow(_) => NodeKind::Subworkflow,
@@ -235,6 +244,7 @@ pub fn property_lines_for_config(config: &NodeConfig) -> Vec<NodePropertyLine> {
             lines
         }
         NodeConfig::Operation(plan) => operation_property_lines(plan),
+        NodeConfig::OperationPack(config) => operation_pack_property_lines(config),
         NodeConfig::Condition(config) => vec![
             property_line("Type", DISPLAY_CONDITION),
             property_line(
@@ -266,6 +276,16 @@ fn operation_property_lines(plan: &crate::operation::InvocationPlan) -> Vec<Node
         property_line("Instance", &plan.instance_id),
         property_line("Method", &plan.method),
         property_line("Plan", &plan.identity),
+    ]
+}
+
+fn operation_pack_property_lines(config: &crate::operation_pack::OperationPackNodeConfig) -> Vec<NodePropertyLine> {
+    vec![
+        property_line("Type", DISPLAY_OPERATION_PACK),
+        property_line("Pack", &config.pack_path),
+        property_line("Instance", &config.instance_id),
+        property_line("Method", &config.method),
+        property_line("Side effect", format!("{:?}", config.side_effect).to_lowercase()),
     ]
 }
 
@@ -391,6 +411,14 @@ pub fn validate_config_for_kind(node_label: &str, config: &NodeConfig) -> Vec<No
                 ));
             }
         }
+        NodeConfig::OperationPack(config) => {
+            issues.extend(
+                crate::operation_pack::node::validate_node_config(config)
+                    .into_iter()
+                    .take(MAX_NODE_KIND_VALIDATION_ISSUES)
+                    .map(|message| issue(NodeKindValidationCode::InvalidOperationPack, format!("operation pack node '{node_label}': {message}"))),
+            );
+        }
         NodeConfig::Condition(config) => {
             if let Err(error) = control_flow::validate_condition_config(config) {
                 issues.push(issue(NodeKindValidationCode::InvalidCondition, error.to_string()));
@@ -431,6 +459,7 @@ fn node_kind_for_portable_kind(kind: &str) -> Option<NodeKind> {
         KIND_IMAGE_INPUT => Some(NodeKind::ImageInput),
         KIND_AGENT => Some(NodeKind::Agent),
         KIND_OPERATION => Some(NodeKind::Operation),
+        KIND_OPERATION_PACK => Some(NodeKind::OperationPack),
         KIND_CONDITION => Some(NodeKind::Condition),
         KIND_MERGE => Some(NodeKind::Merge),
         KIND_SUBWORKFLOW => Some(NodeKind::Subworkflow),
@@ -447,6 +476,7 @@ fn provider_for_kind(kind: NodeKind) -> &'static dyn NodeKindProvider {
         NodeKind::ImageInput => &IMAGE_INPUT_PROVIDER,
         NodeKind::Agent => &AGENT_PROVIDER,
         NodeKind::Operation => &OPERATION_PROVIDER,
+        NodeKind::OperationPack => &OPERATION_PACK_PROVIDER,
         NodeKind::Condition => &CONDITION_PROVIDER,
         NodeKind::Merge => &MERGE_PROVIDER,
         NodeKind::Subworkflow => &SUBWORKFLOW_PROVIDER,
@@ -462,6 +492,7 @@ fn portable_kind_for_node_kind(kind: NodeKind) -> &'static str {
         NodeKind::ImageInput => KIND_IMAGE_INPUT,
         NodeKind::Agent => KIND_AGENT,
         NodeKind::Operation => KIND_OPERATION,
+        NodeKind::OperationPack => KIND_OPERATION_PACK,
         NodeKind::Condition => KIND_CONDITION,
         NodeKind::Merge => KIND_MERGE,
         NodeKind::Subworkflow => KIND_SUBWORKFLOW,
@@ -477,6 +508,7 @@ fn display_label_for_node_kind(kind: NodeKind) -> &'static str {
         NodeKind::ImageInput => DISPLAY_IMAGE_INPUT,
         NodeKind::Agent => DISPLAY_AGENT,
         NodeKind::Operation => DISPLAY_OPERATION,
+        NodeKind::OperationPack => DISPLAY_OPERATION_PACK,
         NodeKind::Condition => DISPLAY_CONDITION,
         NodeKind::Merge => DISPLAY_MERGE,
         NodeKind::Subworkflow => DISPLAY_SUBWORKFLOW,

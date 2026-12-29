@@ -243,7 +243,7 @@ pub fn fields(workflow: &Workflow, node_id: u64) -> Vec<Field> {
             scalar(&mut out, &prefix, "output_mappings.add", "+ output mapping", "child-output=parent-output", "");
         }
         NodeConfig::Approval(config) => approval_fields(&mut out, &prefix, config),
-        NodeConfig::Operation(_) => {}
+        NodeConfig::Operation(_) | NodeConfig::OperationPack(_) => {}
     }
     out
 }
@@ -594,7 +594,7 @@ fn edit_config(config: &mut NodeConfig, key: &str, value: &str) -> Result<(), St
         },
         NodeConfig::Subworkflow(config) => edit_subworkflow(config, key, value)?,
         NodeConfig::Approval(config) => edit_approval(config, key, value)?,
-        NodeConfig::Operation(_) => {
+        NodeConfig::Operation(_) | NodeConfig::OperationPack(_) => {
             return Err(
                 "Accepted operation plans are immutable; select a newly admitted plan outside the pure editor".into()
             );

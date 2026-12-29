@@ -52,6 +52,10 @@ pub fn classify_node(config: &crate::engine::workflow::NodeConfig) -> EffectClas
         | NodeConfig::Agent(_)
         | NodeConfig::Operation(_)
         | NodeConfig::Subworkflow(_) => EffectClass::Mutating,
+        NodeConfig::OperationPack(pack_config) => match pack_config.side_effect {
+            crate::operation::model::SideEffectClass::ReadOnly => EffectClass::ReadOnly,
+            crate::operation::model::SideEffectClass::Mutation => EffectClass::Mutating,
+        },
     }
 }
 

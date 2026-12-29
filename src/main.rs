@@ -2125,6 +2125,7 @@ fn build_headless_snapshot_executor(
     Ok(executor
         .with_credential_provider(Box::new(registry))
         .with_required_shell_success()
+        .with_operation_pack_app_config(app_config.clone())
         .with_cancellation(cancellation))
 }
 
@@ -2157,7 +2158,8 @@ async fn run_headless_snapshot_with_app_config(
         subworkflow_shell = subworkflow_shell.with_root_bindings(profile_roots);
     }
     let executor = build_headless_snapshot_executor(app_config, &workflow, cancellation)?
-        .with_subworkflow_runner_shell(Box::new(subworkflow_shell));
+        .with_subworkflow_runner_shell(Box::new(subworkflow_shell))
+        .with_operation_pack_store(store.clone());
     let mut executor = match progress {
         Some(sender) => executor.with_progress_sender(sender),
         None => executor,
@@ -2796,6 +2798,7 @@ fn node_config_kind_label(config: &lattice::engine::workflow::NodeConfig) -> &'s
         lattice::engine::workflow::NodeConfig::ImageInput { .. } => "image_input",
         lattice::engine::workflow::NodeConfig::Agent(_) => "agent",
         lattice::engine::workflow::NodeConfig::Operation(_) => "operation",
+        lattice::engine::workflow::NodeConfig::OperationPack(_) => "operation_pack",
         lattice::engine::workflow::NodeConfig::Condition(_) => "condition",
         lattice::engine::workflow::NodeConfig::Merge(_) => "merge",
         lattice::engine::workflow::NodeConfig::Subworkflow(_) => "subworkflow",

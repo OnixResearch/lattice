@@ -935,6 +935,7 @@ fn workflow_security_boundaries_close_high3_high4_medium4_low3_nit1() {
             state_dir: None,
             allow_mutation: false,
         }),
+        operation_pack: None,
         timeout_secs: 300,
         pipe_stdin: false,
         retry: None,

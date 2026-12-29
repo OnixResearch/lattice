@@ -389,6 +389,7 @@ fn extract_pattern_from_node_config(config: &NodeConfig) -> Option<String> {
             (!trimmed.is_empty()).then(|| trimmed.to_owned())
         }
         NodeConfig::Operation(plan) => Some(format!("{}.{}", plan.type_id, plan.method)),
+        NodeConfig::OperationPack(pack_config) => Some(format!("{}.{}", pack_config.instance_id, pack_config.method)),
         NodeConfig::Agent(_)
         | NodeConfig::Condition(_)
         | NodeConfig::Merge(_)

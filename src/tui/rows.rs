@@ -127,6 +127,7 @@ pub fn node_kind_label(config: Option<&NodeConfig>) -> &'static str {
         Some(NodeConfig::ImageInput { .. }) => "image",
         Some(NodeConfig::Agent(_)) => "agent",
         Some(NodeConfig::Operation(_)) => "operation",
+        Some(NodeConfig::OperationPack(_)) => "operation_pack",
         Some(NodeConfig::Condition(_)) => "condition",
         Some(NodeConfig::Merge(_)) => "merge",
         Some(NodeConfig::Subworkflow(_)) => "subworkflow",

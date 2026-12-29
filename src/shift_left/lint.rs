@@ -791,6 +791,7 @@ fn collect_template_fields(config: &NodeConfig) -> Vec<(String, String)> {
             }
         }
         NodeConfig::Operation(_)
+        | NodeConfig::OperationPack(_)
         | NodeConfig::Condition(_)
         | NodeConfig::Merge(_)
         | NodeConfig::Subworkflow(_)
@@ -957,6 +958,27 @@ fn check_unbounded_execution(
                         &node_name,
                         format!("operation node '{node_name}' has no explicit timeout bound (timeout_seconds = 0)"),
                         "set a positive finite bounds.timeout_seconds",
+                    ));
+                }
+            }
+            NodeConfig::OperationPack(pack_config) => {
+                if pack_config.timeout_secs == Some(0) {
+                    diagnostics.push(unbounded_warning(
+                        node_id,
+                        &node_name,
+                        format!("operation pack node '{node_name}' has timeout_secs = 0"),
+                        "omit timeout_secs to inherit admitted pack bounds or set a positive finite timeout_secs",
+                    ));
+                } else if let Some(timeout_secs) = pack_config.timeout_secs
+                    && timeout_secs > MAX_RECOMMENDED_TIMEOUT_SECS
+                {
+                    diagnostics.push(unbounded_warning(
+                        node_id,
+                        &node_name,
+                        format!(
+                            "operation pack node '{node_name}' timeout_secs ({timeout_secs}s) exceeds recommended bound ({MAX_RECOMMENDED_TIMEOUT_SECS}s)"
+                        ),
+                        "reduce timeout_secs to a bounded duration <= 86400s",
                     ));
                 }
             }
