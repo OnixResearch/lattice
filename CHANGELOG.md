@@ -41,6 +41,11 @@ interfaces.
 
 ### Fixed
 
+- Resynced `vendor-cargo-deps/bounded-exec/Cargo.lock` to the declared upstream
+  revision, declared it in Bounded Exec's `SOURCE` path selection, and added
+  `tests/test_vendor_snapshot_integrity.rs` to guard vendor SOURCE inventories,
+  compile-time `include_str!`/`include_bytes!` inputs, Aspen snapshot hashes,
+  and Lattice-owned vendor whitespace metadata.
 - Component operation-pack source-closure admission now walks the actual
   capability-relative tree and requires an exact manifest file path, byte
   length, and BLAKE3 match; Vein remediation severity prefers
