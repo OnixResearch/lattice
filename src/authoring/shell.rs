@@ -183,6 +183,17 @@ pub fn read_source_archive(path: &std::path::Path) -> Result<CapturedProgram, &'
     Ok(std::sync::Arc::unwrap_or_clone(archive.association.program))
 }
 
+pub fn try_expanded_export(workflow: &crate::engine::Workflow) -> Result<String, &'static str> {
+    let source = workflow
+        .authoring
+        .as_ref()
+        .map(|association| association.source_revision.as_str())
+        .unwrap_or("none");
+    let nickel = crate::workflow_format::try_workflow_to_nickel(workflow)
+        .map_err(|_| "expanded workflow export failed Nickel serialization")?;
+    Ok(format!("# Artifact: lattice.expanded-workflow.v1; retained source revision: {source}\n{nickel}"))
+}
+
 pub fn expanded_export(workflow: &crate::engine::Workflow) -> String {
     let source = workflow
         .authoring
@@ -198,7 +209,7 @@ pub fn expanded_export(workflow: &crate::engine::Workflow) -> String {
 /// Normal export preserves associated source. Flattening always requires an explicit flag.
 pub fn default_export(workflow: &crate::engine::Workflow, expanded: bool) -> Result<Vec<u8>, &'static str> {
     if expanded || workflow.authoring.is_none() {
-        Ok(expanded_export(workflow).into_bytes())
+        try_expanded_export(workflow).map(String::into_bytes)
     } else {
         source_export(workflow)
     }

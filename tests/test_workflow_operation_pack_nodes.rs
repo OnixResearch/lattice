@@ -1337,3 +1337,860 @@ fn dynamic_mutation_approval_binding_from_upstream_node_executes_and_burns_diges
         .expect("second run");
     assert!(!second_run.status.success(), "replayed dynamically bound approval digest must fail closed");
 }
+
+#[test]
+fn export_expanded_escapes_nickel_interpolation_and_special_keys_round_trip() {
+    let fixture = WorkflowPackFixture::build();
+    let workflow_path = fixture.root.path().join("special-keys-and-interp.ncl");
+    // Include Nickel interpolation syntax `%{import "/etc/hosts"}` as literal data AND
+    // special record keys (`first-name`, `in`, `a = 1`) in `arguments`.
+    let source = r#"{
+  meta = {
+    name = "special-keys-and-interp-dag",
+    description = "Verifies LAT-H1 Nickel interpolation and special key escaping on export --expanded",
+    created = "2026-12-29T00:00:00Z",
+    modified = "2026-12-29T00:00:00Z",
+  },
+  nodes = [
+    {
+      id = 1,
+      label = "inspect-tricky",
+      x = 0,
+      y = 0,
+      input_ports = [],
+      output_ports = [{ id = 101, label = "result", type_tag = "json" }],
+    },
+  ],
+  edges = [],
+  configs = [
+    {
+      node_id = 1,
+      kind = "operation_pack",
+      operation_pack = {
+        pack_path = "pack",
+        lock_path = "pack.lock.json",
+        instances_path = "instances.ncl",
+        instance_id = "acme-ro-instance",
+        method = "inspect_state",
+        arguments = {
+          query = "prefix \%{import \"/etc/hosts\"} suffix",
+          "first-name" = "Ada",
+          "in" = "keyword-key",
+          "a = 1" = "equals-key",
+        },
+        allow_licenses = ["Apache-2.0"],
+        confirm_trust_local = true,
+        confirm_read_only = true,
+        side_effect = "read_only",
+        sequence = 1,
+      },
+    },
+  ],
+  triggers = [],
+}
+"#;
+    std::fs::write(&workflow_path, source).expect("write special keys workflow");
+
+    let import_out = fixture.lattice_cmd().arg("import").arg(&workflow_path).output().expect("import");
+    assert!(
+        import_out.status.success(),
+        "import failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&import_out.stdout),
+        String::from_utf8_lossy(&import_out.stderr),
+    );
+
+    let exported_path = fixture.root.path().join("special-keys-exported.ncl");
+    let export_out = fixture
+        .lattice_cmd()
+        .args(["export", "--expanded", "special-keys-and-interp-dag"])
+        .arg(&exported_path)
+        .output()
+        .expect("export --expanded");
+    assert!(
+        export_out.status.success(),
+        "export --expanded failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&export_out.stdout),
+        String::from_utf8_lossy(&export_out.stderr),
+    );
+    let exported_text = std::fs::read_to_string(&exported_path).expect("read exported");
+    assert!(!exported_text.contains("invalid_operation_pack"), "exported={exported_text}");
+
+    let rt_check = fixture
+        .lattice_cmd()
+        .args(["import", "--check"])
+        .arg(&exported_path)
+        .output()
+        .expect("round-trip import --check");
+    assert!(
+        rt_check.status.success(),
+        "round-trip import --check failed:\nstdout={}\nstderr={}\nexported={exported_text}",
+        String::from_utf8_lossy(&rt_check.stdout),
+        String::from_utf8_lossy(&rt_check.stderr),
+    );
+
+    let reloaded = load_workflow_from_nickel_file(&exported_path).expect("reload exported workflow");
+    let node_id = reloaded.graph.nodes().next().expect("node").id;
+    let Some(lattice::engine::workflow::NodeConfig::OperationPack(pack_cfg)) = reloaded.node_config(node_id) else {
+        panic!("expected OperationPack config");
+    };
+    assert_eq!(pack_cfg.arguments["query"], serde_json::json!("prefix %{import \"/etc/hosts\"} suffix"));
+    assert_eq!(pack_cfg.arguments["first-name"], serde_json::json!("Ada"));
+    assert_eq!(pack_cfg.arguments["in"], serde_json::json!("keyword-key"));
+    assert_eq!(pack_cfg.arguments["a = 1"], serde_json::json!("equals-key"));
+}
+
+#[test]
+fn operation_pack_node_config_hash_covers_all_fields() {
+    use lattice::engine::executor::node_execution_cache_key;
+    use lattice::engine::workflow::NodeConfig;
+    use lattice::engine::workflow::NodeId;
+    use std::collections::HashMap;
+
+    let base_pack = pack::OperationPackNodeConfig {
+        pack_path: "/tmp/pack".to_string(),
+        lock_path: "/tmp/pack.lock.json".to_string(),
+        instances_path: "/tmp/instances.ncl".to_string(),
+        instance_id: "acme-ro".to_string(),
+        method: "inspect_state".to_string(),
+        arguments: serde_json::json!({ "query": "seed" }),
+        input_bindings: BTreeMap::from([(
+            "extra".to_string(),
+            pack::OperationPackInputBinding {
+                source_node_id: 1,
+                source_port: "result".to_string(),
+                json_pointer: Some("/a".to_string()),
+            },
+        )]),
+        allow_licenses: vec!["Apache-2.0".to_string()],
+        confirm_trust_local: true,
+        confirm_read_only: true,
+        mutation_approval_digest: None,
+        mutation_approval_binding: None,
+        side_effect: operation::model::SideEffectClass::ReadOnly,
+        timeout_secs: Some(30),
+        sequence: 1,
+    };
+    let inputs = HashMap::new();
+    let hash_of = |cfg: &pack::OperationPackNodeConfig| {
+        node_execution_cache_key(NodeId(1), &NodeConfig::operation_pack(cfg.clone()), &inputs)
+    };
+    let base_hash = hash_of(&base_pack);
+
+    let mut changed_pointer = base_pack.clone();
+    changed_pointer.input_bindings.get_mut("extra").unwrap().json_pointer = Some("/b".to_string());
+    assert_ne!(base_hash, hash_of(&changed_pointer), "input_bindings json_pointer must affect hash");
+
+    let mut changed_timeout = base_pack.clone();
+    changed_timeout.timeout_secs = Some(10);
+    assert_ne!(base_hash, hash_of(&changed_timeout), "timeout_secs must affect hash");
+
+    let mut changed_licenses = base_pack.clone();
+    changed_licenses.allow_licenses = vec!["MIT".to_string()];
+    assert_ne!(base_hash, hash_of(&changed_licenses), "allow_licenses must affect hash");
+
+    let mut changed_approval_binding = base_pack.clone();
+    changed_approval_binding.mutation_approval_binding = Some(pack::OperationPackInputBinding {
+        source_node_id: 2,
+        source_port: "result".to_string(),
+        json_pointer: Some("/approval".to_string()),
+    });
+    assert_ne!(
+        base_hash,
+        hash_of(&changed_approval_binding),
+        "mutation_approval_binding must affect hash"
+    );
+
+    let mut changed_approval_digest = base_pack.clone();
+    changed_approval_digest.mutation_approval_digest =
+        Some(operation::identity::hash_bytes("test.h2.v1", b"approval"));
+    assert_ne!(
+        base_hash,
+        hash_of(&changed_approval_digest),
+        "mutation_approval_digest must affect hash"
+    );
+
+    let mut changed_trust = base_pack.clone();
+    changed_trust.confirm_trust_local = false;
+    assert_ne!(base_hash, hash_of(&changed_trust), "confirm_trust_local must affect hash");
+
+    let mut changed_ro = base_pack.clone();
+    changed_ro.confirm_read_only = false;
+    assert_ne!(base_hash, hash_of(&changed_ro), "confirm_read_only must affect hash");
+}
+
+#[test]
+fn read_only_operation_pack_workflow_reruns_and_identical_siblings_succeed() {
+    let fixture = WorkflowPackFixture::build();
+    let workflow_path = fixture.root.path().join("readonly-siblings.ncl");
+    // Two IDENTICAL read-only sibling OperationPack nodes in the same DAG, run TWICE against the same Store!
+    let source = r#"{
+  meta = {
+    name = "readonly-siblings-dag",
+    description = "Two identical read-only sibling operation-pack nodes run twice against the same Store",
+    created = "2026-12-29T00:00:00Z",
+    modified = "2026-12-29T00:00:00Z",
+  },
+  nodes = [
+    {
+      id = 1,
+      label = "sibling-a",
+      x = 0,
+      y = 0,
+      input_ports = [],
+      output_ports = [{ id = 101, label = "result", type_tag = "json" }],
+    },
+    {
+      id = 2,
+      label = "sibling-b",
+      x = 0,
+      y = 120,
+      input_ports = [],
+      output_ports = [{ id = 201, label = "result", type_tag = "json" }],
+    },
+  ],
+  edges = [],
+  configs = [
+    {
+      node_id = 1,
+      kind = "operation_pack",
+      operation_pack = {
+        pack_path = "pack",
+        lock_path = "pack.lock.json",
+        instances_path = "instances.ncl",
+        instance_id = "acme-ro-instance",
+        method = "inspect_state",
+        arguments = { query = "identical-ro-call" },
+        allow_licenses = ["Apache-2.0"],
+        confirm_trust_local = true,
+        confirm_read_only = true,
+        side_effect = "read_only",
+        sequence = 1,
+      },
+    },
+    {
+      node_id = 2,
+      kind = "operation_pack",
+      operation_pack = {
+        pack_path = "pack",
+        lock_path = "pack.lock.json",
+        instances_path = "instances.ncl",
+        instance_id = "acme-ro-instance",
+        method = "inspect_state",
+        arguments = { query = "identical-ro-call" },
+        allow_licenses = ["Apache-2.0"],
+        confirm_trust_local = true,
+        confirm_read_only = true,
+        side_effect = "read_only",
+        sequence = 1,
+      },
+    },
+  ],
+  triggers = [],
+}
+"#;
+    std::fs::write(&workflow_path, source).expect("write sibling workflow");
+
+    let import_out = fixture.lattice_cmd().arg("import").arg(&workflow_path).output().expect("import");
+    assert!(import_out.status.success(), "stderr={}", String::from_utf8_lossy(&import_out.stderr));
+
+    for attempt in 1..=2 {
+        let run_out = fixture
+            .lattice_cmd()
+            .args(["run", "--allow-local-effects", "--output", "json", "readonly-siblings-dag"])
+            .output()
+            .expect("run");
+        assert!(
+            run_out.status.success(),
+            "read-only run #{attempt} must succeed:\nstdout={}\nstderr={}",
+            String::from_utf8_lossy(&run_out.stdout),
+            String::from_utf8_lossy(&run_out.stderr),
+        );
+        let run_json: serde_json::Value = serde_json::from_slice(&run_out.stdout).expect("parse json");
+        assert_eq!(run_json["failures"], serde_json::json!(0), "attempt #{attempt}: {run_json}");
+        assert_eq!(run_json["node_count"], serde_json::json!(2), "attempt #{attempt}: {run_json}");
+    }
+}
+
+#[test]
+fn operation_pack_timeout_secs_enforced_and_persists_unknown_after_dispatch() {
+    use redb::ReadableDatabase as _;
+    use redb::ReadableTable as _;
+
+    let fixture = WorkflowPackFixture::build();
+    // Replace the read-only runtime script with a pure-shell infinite loop (works under cleared env) and re-lock the pack.
+    let slow_script = "#!/bin/sh\nset -eu\nwhile :; do :; done\n";
+    let ro_exec = fixture.pack_root.join("acme-read-only-runtime");
+    write_executable(&ro_exec, slow_script);
+    let ro_bytes = std::fs::read(&ro_exec).expect("read slow exec");
+    let ro_exec_id = operation::identity::executor_file(&ro_exec).expect("slow exec id");
+
+    // Update catalog + manifest + lock cleanly so the pack is admitted with 30s/60s bounds.
+    let catalog_path = fixture.pack_root.join("operation-catalog.ncl");
+    let catalog_val = lattice::nickel::evaluate_file(&catalog_path).expect("eval catalog");
+    let mut catalog: operation::Catalog = serde_json::from_value(catalog_val).expect("parse catalog");
+    let ro_type = catalog.types.iter_mut().find(|t| t.id == "acme.inspect").expect("ro type");
+    ro_type.runtime.executor_identity = ro_exec_id;
+    ro_type.revision = operation::identity::type_revision(ro_type).expect("rev");
+    let new_ro_rev = ro_type.revision.clone();
+    let catalog_bytes = nickel(&catalog).into_bytes();
+    std::fs::write(&catalog_path, &catalog_bytes).expect("rewrite catalog");
+
+    let manifest_path = fixture.pack_root.join("manifest.ncl");
+    let manifest_val = lattice::nickel::evaluate_file(&manifest_path).expect("eval manifest");
+    let mut manifest: pack::Manifest = serde_json::from_value(manifest_val).expect("parse manifest");
+    for item in &mut manifest.contents {
+        if item.id == "operation-catalog" {
+            item.content_identity = pack::content_identity(&catalog_bytes);
+            item.byte_length = catalog_bytes.len() as u64;
+        } else if item.id == "runtime-read-only" {
+            item.content_identity = pack::content_identity(&ro_bytes);
+            item.byte_length = ro_bytes.len() as u64;
+        }
+    }
+    for op in &mut manifest.operations {
+        if op.type_id == "acme.inspect" {
+            op.type_revision = new_ro_rev.clone();
+        }
+    }
+    std::fs::write(&manifest_path, nickel(&manifest)).expect("rewrite manifest");
+
+    let inst_val = lattice::nickel::evaluate_file(&fixture.instances_path).expect("eval instances");
+    let mut instances: operation::InstanceFile = serde_json::from_value(inst_val).expect("parse instances");
+    for inst in &mut instances.instances {
+        if inst.type_id == "acme.inspect" {
+            inst.type_revision = new_ro_rev.clone();
+        }
+    }
+    std::fs::write(&fixture.instances_path, nickel(&instances)).expect("rewrite instances");
+
+    std::fs::remove_file(&fixture.lock_path).expect("rm old lock");
+    let candidate = pack::shell::load(&fixture.pack_root).expect("load slow candidate");
+    let facts = pack::AdmissionFacts {
+        trusted_pack_identity: candidate.pack_identity.clone(),
+        platform: pack::shell::platform_label(),
+        dependency_identities: BTreeMap::new(),
+        allowed_licenses: vec![PACK_LICENSE.to_string()],
+        allowed_capabilities: candidate.manifest.admission.allowed_capabilities.clone(),
+        evidence: BTreeMap::new(),
+    };
+    let lock = pack::create_lock(&candidate, &facts).expect("create lock");
+    pack::shell::installation::write_lock_create_only(&fixture.lock_path, &lock).expect("write lock");
+
+    let workflow_path = fixture.root.path().join("tight-timeout.ncl");
+    let source = r#"{
+  meta = {
+    name = "tight-timeout-dag",
+    description = "Enforces tighter node timeout_secs = 1 over 30s pack bound and records UnknownAfterDispatch",
+    created = "2026-12-29T00:00:00Z",
+    modified = "2026-12-29T00:00:00Z",
+  },
+  nodes = [
+    {
+      id = 1,
+      label = "slow-inspect",
+      x = 0,
+      y = 0,
+      input_ports = [],
+      output_ports = [{ id = 101, label = "result", type_tag = "json" }],
+    },
+  ],
+  edges = [],
+  configs = [
+    {
+      node_id = 1,
+      kind = "operation_pack",
+      operation_pack = {
+        pack_path = "pack",
+        lock_path = "pack.lock.json",
+        instances_path = "instances.ncl",
+        instance_id = "acme-ro-instance",
+        method = "inspect_state",
+        arguments = { query = "slow" },
+        allow_licenses = ["Apache-2.0"],
+        confirm_trust_local = true,
+        confirm_read_only = true,
+        side_effect = "read_only",
+        timeout_secs = 1,
+        sequence = 1,
+      },
+    },
+  ],
+  triggers = [],
+}
+"#;
+    std::fs::write(&workflow_path, source).expect("write slow workflow");
+    let import_out = fixture.lattice_cmd().arg("import").arg(&workflow_path).output().expect("import");
+    assert!(import_out.status.success(), "stderr={}", String::from_utf8_lossy(&import_out.stderr));
+
+    let started = std::time::Instant::now();
+    let run_out = fixture
+        .lattice_cmd()
+        .args(["run", "--allow-local-effects", "--output", "json", "tight-timeout-dag"])
+        .output()
+        .expect("run");
+    let elapsed = started.elapsed();
+    assert!(!run_out.status.success(), "timed-out pack node must fail");
+    assert!(
+        elapsed.as_secs() < 4,
+        "tighter timeout_secs = 1 must enforce timeout well before 5s sleep (elapsed={elapsed:?})"
+    );
+
+    // Verify effect_outcomes_v1 persisted UnknownAfterDispatch (LAT-H5) rather than ObservedFailure!
+    let db = redb::Database::open(lattice::config::store_path(&fixture.data_dir)).expect("open redb");
+    let txn = db.begin_read().expect("begin read");
+    let outcomes_table: redb::TableDefinition<&str, &[u8]> = redb::TableDefinition::new("effect_outcomes_v1");
+    let table = txn.open_table(outcomes_table).expect("open effect_outcomes_v1");
+    let mut saw_unknown_after_dispatch = false;
+    for entry in table.iter().expect("iter outcomes") {
+        let (_, value) = entry.expect("entry");
+        let event: lattice::engine::effect::authority::AuthorizationOutcomeEvent =
+            serde_json::from_slice(value.value()).expect("decode outcome event");
+        if event.state == lattice::engine::effect::authority::OutcomeState::UnknownAfterDispatch {
+            saw_unknown_after_dispatch = true;
+        }
+    }
+    assert!(
+        saw_unknown_after_dispatch,
+        "timed-out operation pack node must persist OutcomeState::UnknownAfterDispatch"
+    );
+}
+
+#[test]
+fn binding_only_edges_participate_in_sim_plan_lint_and_mcp_analysis() {
+    use lattice::mcp_server::SimulationRequest;
+    use lattice::mcp_server::default_lint_hook;
+    use lattice::mcp_server::default_plan_hook;
+    use lattice::mcp_server::default_sim_hook;
+
+    let fixture = WorkflowPackFixture::build();
+    let workflow_path = fixture.root.path().join("binding-only-analysis.ncl");
+    let source = r#"{
+  meta = {
+    name = "binding-only-analysis-dag",
+    description = "Binding-only OperationPack edge with edges = [] for LAT-M2 verification",
+    created = "2026-12-29T00:00:00Z",
+    modified = "2026-12-29T00:00:00Z",
+  },
+  nodes = [
+    {
+      id = 10,
+      label = "producer",
+      x = 0,
+      y = 0,
+      input_ports = [],
+      output_ports = [{ id = 1001, label = "result", type_tag = "json" }],
+    },
+    {
+      id = 20,
+      label = "consumer",
+      x = 260,
+      y = 0,
+      input_ports = [],
+      output_ports = [{ id = 2001, label = "result", type_tag = "json" }],
+    },
+  ],
+  edges = [],
+  configs = [
+    {
+      node_id = 10,
+      kind = "operation_pack",
+      operation_pack = {
+        pack_path = "pack",
+        lock_path = "pack.lock.json",
+        instances_path = "instances.ncl",
+        instance_id = "acme-ro-instance",
+        method = "inspect_state",
+        arguments = { query = "seed" },
+        allow_licenses = ["Apache-2.0"],
+        confirm_trust_local = true,
+        confirm_read_only = true,
+        side_effect = "read_only",
+        sequence = 1,
+      },
+    },
+    {
+      node_id = 20,
+      kind = "operation_pack",
+      operation_pack = {
+        pack_path = "pack",
+        lock_path = "pack.lock.json",
+        instances_path = "instances.ncl",
+        instance_id = "acme-ro-instance",
+        method = "inspect_state",
+        arguments = {},
+        input_bindings = {
+          query = {
+            source_node_id = 10,
+            source_port = "result",
+            json_pointer = "/next_key",
+          },
+        },
+        allow_licenses = ["Apache-2.0"],
+        confirm_trust_local = true,
+        confirm_read_only = true,
+        side_effect = "read_only",
+        sequence = 2,
+      },
+    },
+  ],
+  triggers = [],
+}
+"#;
+    std::fs::write(&workflow_path, source).expect("write binding-only workflow");
+    let workflow = load_workflow_from_nickel_file(&workflow_path).expect("load workflow");
+
+    // 1. shift_left::simulate_workflow --fail-node producer must skip consumer!
+    let sim = simulate_workflow(
+        &workflow,
+        SimulationMode::FailAtNode {
+            node_id: "producer".to_string(),
+        },
+    );
+    assert_eq!(sim.scenarios.len(), 1, "sim={sim:?}");
+    let trace = &sim.scenarios[0];
+    assert!(trace.failed_nodes.iter().any(|n| n == "producer"), "trace={trace:?}");
+    assert!(trace.skipped_nodes.iter().any(|n| n == "consumer"), "consumer must be skipped: trace={trace:?}");
+    assert!(!trace.executed_nodes.iter().any(|n| n == "consumer"), "consumer must not execute: trace={trace:?}");
+
+    // 2. shift_left::explain_workflow_plan sees edge_count >= 1, 2 waves, critical path of 2 nodes!
+    let plan = explain_workflow_plan(&workflow);
+    assert!(plan.edge_count >= 1, "plan={plan:?}");
+    assert_eq!(plan.waves.len(), 2, "plan={plan:?}");
+    assert_eq!(plan.critical_path_nodes, vec!["producer".to_string(), "consumer".to_string()]);
+
+    // 3. mcp_server default_lint_hook reports zero orphan_node diagnostics!
+    let mcp_lint = default_lint_hook(&workflow, true).expect("mcp lint");
+    let diags = mcp_lint["diagnostics"].as_array().expect("diagnostics array");
+    assert!(
+        !diags.iter().any(|d| d["code"] == "orphan_node"),
+        "binding-only nodes must not be flagged as orphans: {mcp_lint}"
+    );
+
+    // 4. mcp_server default_plan_hook reports edge_count >= 1, 2 waves, and 2-node critical path!
+    let mcp_plan = default_plan_hook(&workflow).expect("mcp plan");
+    assert!(mcp_plan["edge_count"].as_u64().unwrap_or(0) >= 1, "mcp_plan={mcp_plan}");
+    assert_eq!(mcp_plan["waves"].as_array().map(Vec::len), Some(2), "mcp_plan={mcp_plan}");
+    assert_eq!(mcp_plan["critical_path_nodes"].as_array().map(Vec::len), Some(2), "mcp_plan={mcp_plan}");
+
+    // 5. mcp_server default_sim_hook fail_at producer skips consumer!
+    let mcp_sim = default_sim_hook(&workflow, &SimulationRequest::fail_at("producer", 8)).expect("mcp sim");
+    let mcp_trace = &mcp_sim["traces"][0];
+    let skipped = mcp_trace["skipped_nodes"].as_array().expect("skipped_nodes");
+    assert!(
+        skipped.iter().any(|n| n.as_str().is_some_and(|s| s.contains("consumer"))),
+        "mcp sim fail_at producer must skip consumer: {mcp_sim}"
+    );
+}
+
+#[test]
+fn missing_authority_fails_before_reserving_store_run_and_ancestor_symlink_fails_closed() {
+    let fixture = WorkflowPackFixture::build();
+    let workflow_path = fixture.root.path().join("preflight-auth.ncl");
+    let source = r#"{
+  meta = {
+    name = "preflight-auth-dag",
+    description = "Verifies LAT-M5 preflight authority check before reserving a run in Store",
+    created = "2026-12-29T00:00:00Z",
+    modified = "2026-12-29T00:00:00Z",
+  },
+  nodes = [
+    {
+      id = 1,
+      label = "ro-node",
+      x = 0,
+      y = 0,
+      input_ports = [],
+      output_ports = [{ id = 101, label = "result", type_tag = "json" }],
+    },
+  ],
+  edges = [],
+  configs = [
+    {
+      node_id = 1,
+      kind = "operation_pack",
+      operation_pack = {
+        pack_path = "pack",
+        lock_path = "pack.lock.json",
+        instances_path = "instances.ncl",
+        instance_id = "acme-ro-instance",
+        method = "inspect_state",
+        arguments = { query = "auth-check" },
+        allow_licenses = ["Apache-2.0"],
+        confirm_trust_local = true,
+        confirm_read_only = true,
+        side_effect = "read_only",
+        sequence = 1,
+      },
+    },
+  ],
+  triggers = [],
+}
+"#;
+    std::fs::write(&workflow_path, source).expect("write workflow");
+    let import_out = fixture.lattice_cmd().arg("import").arg(&workflow_path).output().expect("import");
+    assert!(import_out.status.success());
+
+    // LAT-M5: running with --input without --allow-local-effects fails in preflight BEFORE reserving any run in Store!
+    let inputs_path = fixture.root.path().join("empty-inputs.json");
+    std::fs::write(&inputs_path, "{}\n").expect("write empty inputs");
+    let denied = fixture
+        .lattice_cmd()
+        .args(["run", "--input"])
+        .arg(&inputs_path)
+        .args(["--output", "json", "preflight-auth-dag"])
+        .output()
+        .expect("run denied");
+    assert!(!denied.status.success(), "must fail without --allow-local-effects");
+    let store = Store::new(lattice::config::store_path(&fixture.data_dir)).expect("open store");
+    let runs = store.list_runs(10).expect("list runs");
+    assert!(
+        runs.is_empty(),
+        "LAT-M5: missing effect authority must fail before reserving a run in Store, got: {runs:?}"
+    );
+    drop(store);
+
+    // LAT-M1: ancestor symlink in instances_path fails closed!
+    let real_inst_dir = fixture.root.path().join("real-inst-dir");
+    std::fs::create_dir(&real_inst_dir).expect("mkdir");
+    std::fs::copy(&fixture.instances_path, real_inst_dir.join("instances.ncl")).expect("copy instances");
+    let symlink_dir = fixture.root.path().join("sym-inst-dir");
+    symlink(&real_inst_dir, &symlink_dir).expect("symlink dir");
+    let sym_instances_path = symlink_dir.join("instances.ncl");
+    let candidate = pack::shell::load(&fixture.pack_root).expect("load candidate");
+    let lock = pack::shell::load_lock(&fixture.lock_path).expect("load lock");
+    let facts = pack::AdmissionFacts {
+        trusted_pack_identity: candidate.pack_identity.clone(),
+        platform: pack::shell::platform_label(),
+        dependency_identities: BTreeMap::new(),
+        allowed_licenses: vec![PACK_LICENSE.to_string()],
+        allowed_capabilities: candidate.manifest.admission.allowed_capabilities.clone(),
+        evidence: BTreeMap::new(),
+    };
+    let admitted = pack::admit(&candidate, &lock, &facts).expect("admit");
+    let app_config = lattice::config::AppConfig {
+        data_dir: fixture.data_dir.clone(),
+        ..lattice::config::AppConfig::default()
+    };
+    let err = pack::shell::execution::execute(pack::shell::execution::Request {
+        app_config: &app_config,
+        pack_root: &fixture.pack_root,
+        admitted: &admitted,
+        instances_path: &sym_instances_path,
+        instance_id: "acme-ro-instance",
+        method: "inspect_state",
+        arguments_json: r#"{"query":"ancestor-symlink"}"#,
+        sequence: 1,
+        prohibited_fragments: &[],
+        cancellation: None,
+        mutation_approval_digest: None,
+        timeout_secs_override: None,
+        execution_attempt_key: None,
+    })
+    .expect_err("ancestor symlink in instances_path must fail closed");
+    assert!(err.to_string().contains("symlink") || err.to_string().contains("canonical"), "err={err}");
+}
+
+#[test]
+fn subworkflow_with_operation_pack_node_executes_end_to_end() {
+    let fixture = WorkflowPackFixture::build();
+    let child_path = fixture.root.path().join("child-pack-wf.ncl");
+    let child_source = r#"{
+  meta = {
+    name = "child-pack-wf",
+    description = "Child workflow containing an OperationPack node",
+    created = "2026-12-29T00:00:00Z",
+    modified = "2026-12-29T00:00:00Z",
+  },
+  nodes = [
+    {
+      id = 1,
+      label = "child-inspect",
+      x = 0,
+      y = 0,
+      input_ports = [],
+      output_ports = [{ id = 101, label = "result", type_tag = "json" }],
+    },
+  ],
+  edges = [],
+  configs = [
+    {
+      node_id = 1,
+      kind = "operation_pack",
+      operation_pack = {
+        pack_path = "pack",
+        lock_path = "pack.lock.json",
+        instances_path = "instances.ncl",
+        instance_id = "acme-ro-instance",
+        method = "inspect_state",
+        arguments = { query = "from-child-subworkflow" },
+        allow_licenses = ["Apache-2.0"],
+        confirm_trust_local = true,
+        confirm_read_only = true,
+        side_effect = "read_only",
+        sequence = 1,
+      },
+    },
+  ],
+  triggers = [],
+}
+"#;
+    std::fs::write(&child_path, child_source).expect("write child workflow");
+    let parent_path = fixture.root.path().join("parent-subwf.ncl");
+    let parent_source = r#"{
+  meta = {
+    name = "parent-subwf",
+    description = "Parent workflow invoking child-pack-wf subworkflow",
+    created = "2026-12-29T00:00:00Z",
+    modified = "2026-12-29T00:00:00Z",
+  },
+  nodes = [
+    {
+      id = 1,
+      label = "call-child",
+      x = 0,
+      y = 0,
+      input_ports = [],
+      output_ports = [{ id = 101, label = "result", type_tag = "json" }],
+    },
+  ],
+  edges = [],
+  configs = [
+    {
+      node_id = 1,
+      kind = "subworkflow",
+      subworkflow_name = "child-pack-wf",
+      subworkflow_input_mappings = [],
+      subworkflow_output_mappings = [
+        { child_output = "result", parent_output = "result" },
+      ],
+    },
+  ],
+  triggers = [],
+}
+"#;
+    std::fs::write(&parent_path, parent_source).expect("write parent workflow");
+
+    let import_child = fixture.lattice_cmd().arg("import").arg(&child_path).output().expect("import child");
+    assert!(import_child.status.success(), "stderr={}", String::from_utf8_lossy(&import_child.stderr));
+    let import_parent = fixture.lattice_cmd().arg("import").arg(&parent_path).output().expect("import parent");
+    assert!(import_parent.status.success(), "stderr={}", String::from_utf8_lossy(&import_parent.stderr));
+
+    let run_out = fixture
+        .lattice_cmd()
+        .args(["run", "--allow-local-effects", "--output", "json", "parent-subwf"])
+        .output()
+        .expect("run parent");
+    assert!(
+        run_out.status.success(),
+        "LAT-M6 subworkflow with OperationPack must succeed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&run_out.stdout),
+        String::from_utf8_lossy(&run_out.stderr),
+    );
+    let run_json: serde_json::Value = serde_json::from_slice(&run_out.stdout).expect("parse json");
+    assert_eq!(run_json["failures"], serde_json::json!(0), "run_json={run_json}");
+}
+
+#[test]
+fn l1_relative_paths_rejected_without_root_and_l4_duplicate_ports_and_edge_contracts() {
+    use lattice::engine::workflow::NodeConfig;
+    use lattice::engine::workflow::PortSpec;
+    use lattice::engine::workflow::Workflow;
+    use lattice::engine::workflow::WorkflowTimestamp;
+
+    // 1. LAT-L1: portable_to_workflow and from_nickel_value reject relative OperationPack paths!
+    let mut rel_wf = Workflow::new("relative-no-root", WorkflowTimestamp::epoch());
+    let n1_id = rel_wf.graph.add_node("rel-pack", &[], &[PortSpec::new("result", "json")]);
+    rel_wf.set_node_config(
+        n1_id,
+        NodeConfig::operation_pack(pack::OperationPackNodeConfig {
+            pack_path: "pack".to_string(),
+            lock_path: "pack.lock.json".to_string(),
+            instances_path: "instances.ncl".to_string(),
+            instance_id: "acme-ro".to_string(),
+            method: "inspect_state".to_string(),
+            arguments: serde_json::json!({}),
+            input_bindings: BTreeMap::new(),
+            allow_licenses: vec!["Apache-2.0".to_string()],
+            confirm_trust_local: true,
+            confirm_read_only: true,
+            mutation_approval_digest: None,
+            mutation_approval_binding: None,
+            side_effect: operation::model::SideEffectClass::ReadOnly,
+            timeout_secs: None,
+            sequence: 1,
+        }),
+    );
+    let portable = workflow_to_portable(&rel_wf);
+    assert!(
+        lattice::workflow_format::portable_to_workflow(portable.clone()).is_err(),
+        "LAT-L1: portable_to_workflow must reject unresolved relative OperationPack paths"
+    );
+    let portable_val = serde_json::to_value(&portable).expect("portable value");
+    assert!(
+        lattice::workflow_format::from_nickel_value(portable_val, &BTreeMap::new()).is_err(),
+        "LAT-L1: from_nickel_value must reject unresolved relative OperationPack paths"
+    );
+
+    // 2. LAT-L4a: duplicate output port labels resolve first-match consistently with runtime `.find()`.
+    let mut dup_wf = Workflow::new("dup-port-wf", WorkflowTimestamp::epoch());
+    let producer_id = dup_wf.graph.add_node(
+        "producer @output_schema[/next_key]:schema.alpha.v1",
+        &[],
+        &[PortSpec::new("result", "json")],
+    );
+    let consumer_id = dup_wf.graph.add_node(
+        "consumer @input_schema[query]:schema.beta.v1",
+        &[],
+        &[PortSpec::new("result", "json")],
+    );
+    dup_wf.set_node_config(
+        consumer_id,
+        NodeConfig::operation_pack(pack::OperationPackNodeConfig {
+            pack_path: "/tmp/pack".to_string(),
+            lock_path: "/tmp/pack.lock.json".to_string(),
+            instances_path: "/tmp/instances.ncl".to_string(),
+            instance_id: "acme-ro".to_string(),
+            method: "inspect_state".to_string(),
+            arguments: serde_json::json!({}),
+            input_bindings: BTreeMap::from([(
+                "query".to_string(),
+                pack::OperationPackInputBinding {
+                    source_node_id: producer_id.0,
+                    source_port: "result".to_string(),
+                    json_pointer: Some("/next_key".to_string()),
+                },
+            )]),
+            allow_licenses: vec!["Apache-2.0".to_string()],
+            confirm_trust_local: true,
+            confirm_read_only: true,
+            mutation_approval_digest: None,
+            mutation_approval_binding: None,
+            side_effect: operation::model::SideEffectClass::ReadOnly,
+            timeout_secs: None,
+            sequence: 1,
+        }),
+    );
+    let mut dup_portable = workflow_to_portable(&dup_wf);
+    let first_port_id = dup_portable.nodes[0].output_ports[0].id;
+    dup_portable.nodes[0].output_ports.push(lattice::workflow_format::PortablePort {
+        id: first_port_id + 99,
+        label: "result".to_string(),
+        type_tag: "json".to_string(),
+    });
+    let proj = lattice::expression_dependencies::portable_projection(&dup_portable).expect("projection");
+    assert_eq!(proj.expression_dependencies.len(), 1);
+    assert_eq!(
+        proj.expression_dependencies[0].producer_output_port,
+        lattice::expressions::ExpressionPortId(first_port_id),
+        "LAT-L4: duplicate output port labels must select the first port, matching runtime .find()"
+    );
+
+    // 3. LAT-L4b: check_edge_contracts detects pointer-level schema mismatch on binding-only OperationPack edge!
+    let contract_diags = lattice::shift_left::check_edge_contracts(&dup_wf);
+    assert!(
+        contract_diags
+            .iter()
+            .any(|d| d.code == lattice::shift_left::ShiftLeftDiagnosticCode::EdgeContractMismatch),
+        "LAT-L4: pointer-level schema mismatch on OperationPack binding edge must be flagged: {contract_diags:?}"
+    );
+}

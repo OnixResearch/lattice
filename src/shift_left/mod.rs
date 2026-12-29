@@ -58,12 +58,24 @@ pub(crate) struct ResolvedEdge {
     pub target_port_label: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct ImplicitBindingEdge {
+    pub source_node: NodeId,
+    pub source_port: Option<PortId>,
+    pub source_port_label: String,
+    pub target_node: NodeId,
+    pub target_field_path: String,
+    pub json_pointer: Option<String>,
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct WorkflowTopology {
     pub node_ids: Vec<NodeId>,
     pub display_names: BTreeMap<NodeId, String>,
     pub data_edges: Vec<ResolvedEdge>,
     pub incoming_edges: BTreeMap<NodeId, Vec<ResolvedEdge>>,
+    pub implicit_binding_edges: Vec<ImplicitBindingEdge>,
+    pub incoming_bindings: BTreeMap<NodeId, Vec<ImplicitBindingEdge>>,
     pub control_dependencies: BTreeSet<(NodeId, NodeId)>,
     pub predecessors: BTreeMap<NodeId, BTreeSet<NodeId>>,
     pub successors: BTreeMap<NodeId, BTreeSet<NodeId>>,
@@ -83,6 +95,7 @@ impl WorkflowTopology {
 
         let mut display_names = BTreeMap::new();
         let mut incoming_edges: BTreeMap<NodeId, Vec<ResolvedEdge>> = BTreeMap::new();
+        let mut incoming_bindings: BTreeMap<NodeId, Vec<ImplicitBindingEdge>> = BTreeMap::new();
         let mut predecessors: BTreeMap<NodeId, BTreeSet<NodeId>> = BTreeMap::new();
         let mut successors: BTreeMap<NodeId, BTreeSet<NodeId>> = BTreeMap::new();
 
@@ -97,6 +110,7 @@ impl WorkflowTopology {
             };
             display_names.insert(node.id, display);
             incoming_edges.insert(node.id, Vec::new());
+            incoming_bindings.insert(node.id, Vec::new());
             predecessors.insert(node.id, BTreeSet::new());
             successors.insert(node.id, BTreeSet::new());
         }
@@ -153,6 +167,7 @@ impl WorkflowTopology {
                 }
             }
         }
+        let mut implicit_binding_edges = Vec::new();
         for &target_node in &node_ids {
             let Some(crate::engine::workflow::NodeConfig::OperationPack(pack_config)) =
                 workflow.node_config(target_node)
@@ -160,9 +175,24 @@ impl WorkflowTopology {
                 continue;
             };
             if let Ok(bindings) = crate::operation_pack::node::collect_binding_refs(pack_config) {
-                for (_, binding) in bindings {
+                for (field_path, binding) in bindings {
                     let source_node = NodeId(binding.source_node_id);
                     if source_node != target_node && display_names.contains_key(&source_node) {
+                        let source_port = workflow.graph.node(source_node).and_then(|node| {
+                            node.output_ports
+                                .iter()
+                                .find(|port| port.label == binding.source_port)
+                                .map(|port| port.id)
+                        });
+                        let edge = ImplicitBindingEdge {
+                            source_node,
+                            source_port,
+                            source_port_label: binding.source_port,
+                            target_node,
+                            target_field_path: field_path,
+                            json_pointer: binding.json_pointer,
+                        };
+                        implicit_binding_edges.push(edge);
                         if let Some(preds) = predecessors.get_mut(&target_node) {
                             preds.insert(source_node);
                         }
@@ -173,12 +203,21 @@ impl WorkflowTopology {
                 }
             }
         }
+        implicit_binding_edges.sort();
+        implicit_binding_edges.dedup();
+        for edge in &implicit_binding_edges {
+            if let Some(list) = incoming_bindings.get_mut(&edge.target_node) {
+                list.push(edge.clone());
+            }
+        }
 
         Self {
             node_ids,
             display_names,
             data_edges,
             incoming_edges,
+            implicit_binding_edges,
+            incoming_bindings,
             control_dependencies,
             predecessors,
             successors,

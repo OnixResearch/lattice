@@ -102,12 +102,47 @@ pub(crate) fn render_nickel_value(
         serde_json::Value::Null => Ok("null".to_string()),
         serde_json::Value::Bool(value) => Ok(value.to_string()),
         serde_json::Value::Number(value) => Ok(value.to_string()),
-        serde_json::Value::String(value) => {
-            serde_json::to_string(value).map_err(|error| OrchestrationFormatError::Render(error.to_string()))
-        }
+        serde_json::Value::String(value) => Ok(crate::nickel::string_literal(value)),
         serde_json::Value::Array(values) => render_array(values, indent),
         serde_json::Value::Object(fields) => render_object(fields, indent),
     }
+}
+
+fn is_safe_unquoted_nickel_key(key: &str) -> bool {
+    if key.is_empty()
+        || matches!(
+            key,
+            "if" | "then"
+                | "else"
+                | "forall"
+                | "in"
+                | "let"
+                | "rec"
+                | "match"
+                | "fun"
+                | "import"
+                | "merge"
+                | "default"
+                | "doc"
+                | "optional"
+                | "priority"
+                | "force"
+                | "not_exported"
+                | "true"
+                | "false"
+                | "null"
+                | "array"
+                | "number"
+                | "string"
+                | "bool"
+                | "dyn"
+        )
+    {
+        return false;
+    }
+    let bytes = key.as_bytes();
+    (bytes[0].is_ascii_alphabetic() || bytes[0] == b'_')
+        && bytes[1..].iter().all(|byte| byte.is_ascii_alphanumeric() || *byte == b'_')
 }
 
 fn render_array(values: &[serde_json::Value], indent: usize) -> Result<String, OrchestrationFormatError> {
@@ -141,7 +176,11 @@ fn render_object(
     let mut output = String::from("{\n");
     for (name, value) in entries {
         output.push_str(&padding);
-        output.push_str(name);
+        if is_safe_unquoted_nickel_key(name) {
+            output.push_str(name);
+        } else {
+            output.push_str(&crate::nickel::string_literal(name));
+        }
         output.push_str(" = ");
         output.push_str(&render_nickel_value(value, child_indent)?);
         output.push_str(",\n");

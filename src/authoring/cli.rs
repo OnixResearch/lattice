@@ -258,7 +258,7 @@ fn preview(store: &crate::store::Store, id: &str, output: Option<&std::path::Pat
         )?
     );
     if let Some(path) = output {
-        std::fs::write(path, shell::expanded_export(candidate)).map_err(|_| "expanded preview could not be written")?;
+        std::fs::write(path, shell::try_expanded_export(candidate)?).map_err(|_| "expanded preview could not be written")?;
     }
     Ok(())
 }

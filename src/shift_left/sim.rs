@@ -343,6 +343,7 @@ fn explore_scenarios(
 /// Evaluate whether `node_id` is skipped, deadlocked, or ready (`None` means ready to run).
 fn evaluate_node_readiness(ctx: &SimContext<'_>, node_id: NodeId, state: &SimState) -> Option<SimNodeOutcome> {
     let incoming_edges = ctx.topology.incoming_edges.get(&node_id).map(Vec::as_slice).unwrap_or(&[]);
+    let incoming_bindings = ctx.topology.incoming_bindings.get(&node_id).map(Vec::as_slice).unwrap_or(&[]);
     let incoming_ctrl: Vec<NodeId> = ctx
         .topology
         .control_dependencies
@@ -350,11 +351,16 @@ fn evaluate_node_readiness(ctx: &SimContext<'_>, node_id: NodeId, state: &SimSta
         .filter_map(|&(src, dst)| (dst == node_id).then_some(src))
         .collect();
 
-    if incoming_edges.is_empty() && incoming_ctrl.is_empty() {
+    if incoming_edges.is_empty() && incoming_ctrl.is_empty() && incoming_bindings.is_empty() {
         return None;
     }
 
-    let mut tokens = Vec::with_capacity(incoming_edges.len().saturating_add(incoming_ctrl.len()));
+    let mut tokens = Vec::with_capacity(
+        incoming_edges
+            .len()
+            .saturating_add(incoming_ctrl.len())
+            .saturating_add(incoming_bindings.len()),
+    );
     for edge in incoming_edges {
         let token = if state.failed_ports.contains(&edge.source_port) {
             SimToken::Failed
@@ -364,6 +370,27 @@ fn evaluate_node_readiness(ctx: &SimContext<'_>, node_id: NodeId, state: &SimSta
             SimToken::Active
         } else {
             SimToken::Skipped
+        };
+        tokens.push(token);
+    }
+    for binding in incoming_bindings {
+        let token = if let Some(source_port) = binding.source_port {
+            if state.failed_ports.contains(&source_port) {
+                SimToken::Failed
+            } else if state.deadlocked_ports.contains(&source_port) {
+                SimToken::Deadlocked
+            } else if state.active_ports.contains(&source_port) {
+                SimToken::Active
+            } else {
+                SimToken::Skipped
+            }
+        } else {
+            match state.node_outcomes.get(&binding.source_node).copied() {
+                Some(SimNodeOutcome::Executed) => SimToken::Active,
+                Some(SimNodeOutcome::Failed) => SimToken::Failed,
+                Some(SimNodeOutcome::Deadlocked) => SimToken::Deadlocked,
+                Some(SimNodeOutcome::Skipped) | None => SimToken::Skipped,
+            }
         };
         tokens.push(token);
     }

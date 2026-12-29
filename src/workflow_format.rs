@@ -1521,6 +1521,7 @@ fn invalid_trigger(config: &PortableTrigger, message: &str) -> WorkflowFormatErr
 // r[impl n8nclone.workflow_format.nickel.import]
 pub fn portable_to_workflow(portable: PortableWorkflow) -> Result<Workflow, WorkflowFormatError> {
     let portable = admit_portable_workflow_shape(portable)?;
+    reject_relative_operation_pack_paths(&portable)?;
     portable_to_runtime_admitted(portable, &HashMap::new())
 }
 
@@ -1601,6 +1602,35 @@ pub(crate) fn admit_portable_workflow_from_file(
     let mut workflow = portable_to_runtime_admitted(portable, &resolved_agent_prompts)?;
     admit_imported(&mut workflow)?;
     Ok(workflow)
+}
+
+fn reject_relative_operation_pack_paths(portable: &PortableWorkflow) -> Result<(), WorkflowFormatError> {
+    for config in &portable.configs {
+        let Some(pack_config) = &config.operation_pack else {
+            continue;
+        };
+        if config.kind != "operation_pack" {
+            return Err(WorkflowFormatError::InvalidOperationConfig {
+                node_id: config.node_id,
+                message: "operation_pack configuration is only valid on operation_pack nodes".to_string(),
+            });
+        }
+        for (field, raw) in [
+            ("pack_path", pack_config.pack_path.as_str()),
+            ("lock_path", pack_config.lock_path.as_str()),
+            ("instances_path", pack_config.instances_path.as_str()),
+        ] {
+            if !crate::operation::runtime::is_clean_absolute_path(raw) {
+                return Err(WorkflowFormatError::InvalidOperationConfig {
+                    node_id: config.node_id,
+                    message: format!(
+                        "operation_pack {field} '{raw}' must be a clean absolute path when admitting without a workflow file root"
+                    ),
+                });
+            }
+        }
+    }
+    Ok(())
 }
 
 fn resolve_portable_operation_pack_paths(
@@ -2444,11 +2474,16 @@ fn parse_timestamp(value: &str) -> Result<chrono::DateTime<chrono::Utc>, Workflo
 }
 
 // r[impl n8nclone.workflow_format.nickel.export]
+pub fn try_workflow_to_nickel(workflow: &Workflow) -> Result<String, WorkflowFormatError> {
+    try_portable_to_nickel(&workflow_to_portable(workflow))
+}
+
+// r[impl n8nclone.workflow_format.nickel.export]
 pub fn workflow_to_nickel(workflow: &Workflow) -> String {
     portable_to_nickel(&workflow_to_portable(workflow))
 }
 
-pub fn portable_to_nickel(portable: &PortableWorkflow) -> String {
+pub fn try_portable_to_nickel(portable: &PortableWorkflow) -> Result<String, WorkflowFormatError> {
     let mut output = String::new();
     output.push_str(NICKEL_FILE_HEADER);
     output.push_str("\n\n");
@@ -2466,11 +2501,21 @@ pub fn portable_to_nickel(portable: &PortableWorkflow) -> String {
         contract = "WorkflowWithTemporal";
     }
     output.push_str("(\n");
-    render_portable_workflow(&mut output, portable);
+    render_portable_workflow(&mut output, portable)?;
     output.push_str(") | ");
     output.push_str(contract);
     output.push('\n');
-    output
+    Ok(output)
+}
+
+pub fn portable_to_nickel(portable: &PortableWorkflow) -> String {
+    match try_portable_to_nickel(portable) {
+        Ok(rendered) => rendered,
+        Err(error) => {
+            tracing::error!(?error, "workflow Nickel export serialization failed");
+            format!("# Export error: {error}\n")
+        }
+    }
 }
 
 /// Legacy workflows keep the committed export text; only control or v3 facts need the extended
@@ -2489,7 +2534,7 @@ fn nickel_contract_prelude() -> &'static str {
     "let Port = { id | Number, label | String, type_tag | String } in\nlet Node = { id | Number, label | String, x | Number, y | Number, input_ports | Array Port, output_ports | Array Port } in\nlet Edge = { source | Number, target | Number } in\nlet EnvVar = { key | String, value | String } in\nlet SecretEnvVar = { name | String, provider | String, key | String, field | Array String, value | optional | Dyn } in\nlet ConditionBranch = { label | String, predicate | String } in\nlet SubworkflowInputMapping = { parent_input | String, child_input | String } in\nlet SubworkflowOutputMapping = { child_output | String, parent_output | String } in\nlet ApprovalAuthority = { profile | String, local_actors | Array String, accepted_abilities | Array String, prohibit_self_approval | Bool, delegated_policy_reference | Dyn } in\nlet ApprovalExpiry = { decision_ttl_millis | Number, resume_ttl_millis | Number, approval_must_be_fresh_at_resume | Bool, clock_source | String } in\nlet ApprovalReason = { required | Bool, identity_bound | Bool, max_bytes | Number } in\nlet ApprovalResumeValue = { name | String, type_tag | String } in\nlet ApprovalResume = { values | Array ApprovalResumeValue, credential_bindings | Array String } in\nlet ApprovalTerminal = { on_rejection | String, on_expiry | String } in\nlet ApprovalNodeConfig = { gate_id | String, safe_summary | String, selected_input_ports | Array String, required_artifacts | Array String, authority | ApprovalAuthority, expiry | ApprovalExpiry, reason | ApprovalReason, resume | ApprovalResume, terminal | ApprovalTerminal, required_non_claims | Array String } in\nlet OperationBounds = { timeout_seconds | Number, input_bytes | Number, output_bytes | Number, artifact_bytes | Number } in\nlet OperationField = { name | String, value_type | String, required | Bool, max_bytes | Number } in\nlet OperationRecord = { fields | Array OperationField, deny_unknown_fields | Bool } in\nlet OperationRuntime = { kind | String, key | String, executor_identity | String, executable_path | String, available | Bool, maximum_bounds | OperationBounds } in\nlet OperationBackendResources = { memory_bytes | Number, storage_bytes | Number, cpu_milliseconds | Number, wall_milliseconds | Number } in\nlet OperationExecutionRequirements = { format | String, filesystem | String, network | String, process | String, terminal | String, peripheral | String, persistence | String, isolation | String, resources | OperationBackendResources } in\nlet OperationBackendRoute = { schema | String, planner_cohort | String, planner_schema | String, planner_plan_identity | String, requirement_profile_identity | String, backend_class | String, backend_identity | String, adapter_identity | String, application_host_binding_identity | String, runtime_authority_identity | String, credential_reference_identity | String, effect_permission_identity | String, budget_identity | String, resource_profile_identity | String, enforcement_profile_identity | String, persistence_policy_identity | String, recovery_policy_identity | String, policy_identity | String, resources | OperationBackendResources } in\nlet OperationSecretRef = { provider | String, key | String, field | optional | String } in\nlet OperationPlan = { schema | String, identity | String, catalog_identity | String, type_id | String, type_revision | String, instance_id | String, instance_identity | String, method | String, method_identity | String, arguments | { _ | Dyn }, arguments_identity | String, output_contract | OperationRecord, output_contract_identity | String, runtime | OperationRuntime, execution_requirements | OperationExecutionRequirements, backend_route | OperationBackendRoute, capabilities | Array String, target | { _ | Dyn }, credentials | { _ | OperationSecretRef }, bounds | OperationBounds, side_effect | String | default = \"read_only\", required_non_claims | Array String } in\nlet MantleOperationSpec = { method | String, repository_root | String, arguments | { _ | Dyn } | default = {}, store_dir | optional | String, state_dir | optional | String, allow_mutation | Bool | default = false } in\nlet OperationPackInputBinding = { source_node_id | Number, source_port | String | default = \"result\", json_pointer | optional | String } in\nlet OperationPackNodeConfig = { pack_path | String, lock_path | String, instances_path | String, instance_id | String, method | String, arguments | { _ | Dyn } | default = {}, input_bindings | { _ | OperationPackInputBinding } | default = {}, allow_licenses | Array String | default = [], confirm_trust_local | Bool | default = false, confirm_read_only | Bool | default = false, mutation_approval_digest | optional | String, mutation_approval_binding | optional | OperationPackInputBinding, side_effect | String | default = \"read_only\", timeout_secs | optional | Number, sequence | Number | default = 1 } in\nlet NodeConfig = { node_id | Number, kind | String, runtime_kind | String, runtime_key | String, effect_policy | String, cache_policy | String, retry_policy | String, artifact_policy | String, command | String, cwd | Array String, env | Array EnvVar, secret_env | Array SecretEnvVar, http_method | String, url | String, headers | Array EnvVar, body | Array String, file_operation | String, file_path | String, file_content | Array String, overwrite | Bool, allowed_roots | Array String, image_path | String, image_allowed_roots | Array String, image_max_bytes | Number, agent_target | String, agent_prompt | String, agent_prompt_file | Array String, agent_output_mode | String, agent_model_hint | Array String, agent_tool_policy | String, agent_context_refs | Array String, agent_cwd | Array String, agent_session | Array String, condition_branches | Array ConditionBranch | default = [], merge_policy | String | default = \"\", merge_required_inputs | Array String | default = [], subworkflow_name | String | default = \"\", subworkflow_input_mappings | Array SubworkflowInputMapping | default = [], subworkflow_output_mappings | Array SubworkflowOutputMapping | default = [], approval | Array ApprovalNodeConfig | default = [], operation_plan | Array OperationPlan | default = [], mantle_operation | optional | MantleOperationSpec, operation_pack | optional | OperationPackNodeConfig, timeout_secs | Number, pipe_stdin | Bool } in\nlet TriggerInputBinding = { input_label | String, source_kind | String, source_name | String, type_tag | String, required | Bool } in\nlet Trigger = { id | String, workflow_name | String, enabled | Bool, kind | String, webhook_method | String, webhook_path | String, webhook_content_types | Array String, auth_kind | String, auth_provider | String, auth_key | String, auth_field | Array String, auth_header | String, schedule_interval_secs | Number, schedule_next_run_epoch_ms | Number, schedule_missed_run_policy | String, input_bindings | Array TriggerInputBinding, overlap_policy | String, idempotency_policy | String, idempotency_json_pointer | String } in\nlet Meta = { name | String, description | String, created | String, modified | String } in\nlet Workflow = { meta | Meta, nodes | Array Node, edges | Array Edge, configs | Array NodeConfig, triggers | Array Trigger } in\n"
 }
 
-fn render_portable_workflow(output: &mut String, portable: &PortableWorkflow) {
+fn render_portable_workflow(output: &mut String, portable: &PortableWorkflow) -> Result<(), WorkflowFormatError> {
     output.push_str("{\n");
     output.push_str("  meta = {\n");
     output.push_str(&format!("    name = {},\n", quoted(&portable.meta.name)));
@@ -2527,7 +2572,7 @@ fn render_portable_workflow(output: &mut String, portable: &PortableWorkflow) {
     }
     output.push_str("  configs = [\n");
     for config in &portable.configs {
-        render_config(output, config);
+        render_config(output, config)?;
     }
     output.push_str("  ],\n");
     output.push_str("  triggers = [\n");
@@ -2560,6 +2605,7 @@ fn render_portable_workflow(output: &mut String, portable: &PortableWorkflow) {
         output.push_str("  },\n");
     }
     output.push_str("}\n");
+    Ok(())
 }
 
 fn render_node(output: &mut String, node: &PortableNode) {
@@ -2590,7 +2636,7 @@ fn render_port(output: &mut String, port: &PortablePort) {
     ));
 }
 
-fn render_config(output: &mut String, config: &PortableNodeConfig) {
+fn render_config(output: &mut String, config: &PortableNodeConfig) -> Result<(), WorkflowFormatError> {
     output.push_str("    {\n");
     output.push_str(&format!("      node_id = {},\n", config.node_id));
     output.push_str(&format!("      kind = {},\n", quoted(&config.kind)));
@@ -2731,29 +2777,26 @@ fn render_config(output: &mut String, config: &PortableNodeConfig) {
     output.push_str("      ],\n");
     output.push_str("      operation_plan = [\n");
     for plan in &config.operation_plan {
-        let rendered = serde_json::to_value(plan)
-            .ok()
-            .and_then(|value| crate::orchestration::format::render_nickel_value(&value, 0).ok())
-            .unwrap_or_else(|| "{ invalid_operation_plan = true }".to_string());
+        let value = serde_json::to_value(plan).map_err(|error| WorkflowFormatError::Json(error.to_string()))?;
+        let rendered = crate::nickel::value_literal(&value)
+            .map_err(|error| WorkflowFormatError::Nickel(format!("failed to render operation_plan: {error:?}")))?;
         output.push_str("        ");
         output.push_str(&rendered);
         output.push_str(",\n");
     }
     output.push_str("      ],\n");
     if let Some(mantle_op) = &config.mantle_operation {
-        let rendered = serde_json::to_value(mantle_op)
-            .ok()
-            .and_then(|value| crate::orchestration::format::render_nickel_value(&value, 0).ok())
-            .unwrap_or_else(|| "{ invalid_mantle_operation = true }".to_string());
+        let value = serde_json::to_value(mantle_op).map_err(|error| WorkflowFormatError::Json(error.to_string()))?;
+        let rendered = crate::nickel::value_literal(&value)
+            .map_err(|error| WorkflowFormatError::Nickel(format!("failed to render mantle_operation: {error:?}")))?;
         output.push_str("      mantle_operation = ");
         output.push_str(&rendered);
         output.push_str(",\n");
     }
     if let Some(pack_config) = &config.operation_pack {
-        let rendered = serde_json::to_value(pack_config)
-            .ok()
-            .and_then(|value| crate::orchestration::format::render_nickel_value(&value, 0).ok())
-            .unwrap_or_else(|| "{ invalid_operation_pack = true }".to_string());
+        let value = serde_json::to_value(pack_config).map_err(|error| WorkflowFormatError::Json(error.to_string()))?;
+        let rendered = crate::nickel::value_literal(&value)
+            .map_err(|error| WorkflowFormatError::Nickel(format!("failed to render operation_pack: {error:?}")))?;
         output.push_str("      operation_pack = ");
         output.push_str(&rendered);
         output.push_str(",\n");
@@ -2761,6 +2804,7 @@ fn render_config(output: &mut String, config: &PortableNodeConfig) {
     output.push_str(&format!("      timeout_secs = {},\n", config.timeout_secs));
     output.push_str(&format!("      pipe_stdin = {},\n", config.pipe_stdin));
     output.push_str("    },\n");
+    Ok(())
 }
 
 const APPROVAL_FIELD_INDENT: usize = 10;
@@ -3005,6 +3049,7 @@ pub fn from_nickel_value(
     let portable: PortableWorkflow =
         serde_json::from_value(value).map_err(|error| WorkflowFormatError::Json(error.to_string()))?;
     let portable = admit_portable_workflow_shape(portable)?;
+    reject_relative_operation_pack_paths(&portable)?;
     let resolved_agent_prompts = captured_markdown_agent_prompts(&portable, assets)?;
     let mut workflow = portable_to_runtime_admitted(portable, &resolved_agent_prompts)?;
     admit_imported(&mut workflow)?;

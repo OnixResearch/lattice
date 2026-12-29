@@ -400,13 +400,17 @@ fn forced_skips_when_port_disabled(
 
     for &node_id in topo_order {
         let incoming_data = topology.incoming_edges.get(&node_id).map(Vec::as_slice).unwrap_or(&[]);
+        let incoming_bindings = topology.incoming_bindings.get(&node_id).map(Vec::as_slice).unwrap_or(&[]);
         let incoming_ctrl: Vec<NodeId> = topology
             .control_dependencies
             .iter()
             .filter_map(|&(src, dst)| (dst == node_id).then_some(src))
             .collect();
 
-        let total_inputs = incoming_data.len().saturating_add(incoming_ctrl.len());
+        let total_inputs = incoming_data
+            .len()
+            .saturating_add(incoming_ctrl.len())
+            .saturating_add(incoming_bindings.len());
         if total_inputs == 0 {
             continue;
         }
@@ -414,6 +418,13 @@ fn forced_skips_when_port_disabled(
         let mut skipped_input_count = 0usize;
         for edge in incoming_data {
             if skipped_ports.contains(&edge.source_port) || skipped_nodes.contains(&edge.source_node) {
+                skipped_input_count = skipped_input_count.saturating_add(1);
+            }
+        }
+        for binding in incoming_bindings {
+            if binding.source_port.is_some_and(|port| skipped_ports.contains(&port))
+                || skipped_nodes.contains(&binding.source_node)
+            {
                 skipped_input_count = skipped_input_count.saturating_add(1);
             }
         }
@@ -1070,7 +1081,12 @@ fn check_dead_branches_and_orphans(
     deadlocked_merges: &BTreeSet<NodeId>,
     diagnostics: &mut Vec<ShiftLeftDiagnostic>,
 ) {
-    let connected_source_ports: BTreeSet<PortId> = topology.data_edges.iter().map(|edge| edge.source_port).collect();
+    let connected_source_ports: BTreeSet<PortId> = topology
+        .data_edges
+        .iter()
+        .map(|edge| edge.source_port)
+        .chain(topology.implicit_binding_edges.iter().filter_map(|edge| edge.source_port))
+        .collect();
 
     for &node_id in &topology.node_ids {
         if !matches!(workflow.node_config(node_id), Some(NodeConfig::Condition(_))) {

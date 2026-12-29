@@ -53,15 +53,12 @@ pub fn workflow_projection(
         &output_ports,
         &data_dependencies,
     );
-    let named_output_ports = workflow
-        .graph
-        .nodes()
-        .flat_map(|node| {
-            node.output_ports
-                .iter()
-                .map(move |port| ((node.id.0, port.label.as_str()), port.id.0))
-        })
-        .collect::<std::collections::BTreeMap<_, _>>();
+    let mut named_output_ports = std::collections::BTreeMap::new();
+    for node in workflow.graph.nodes() {
+        for port in &node.output_ports {
+            named_output_ports.entry((node.id.0, port.label.as_str())).or_insert(port.id.0);
+        }
+    }
     let pack_configs = workflow
         .graph
         .nodes()
@@ -141,15 +138,12 @@ pub fn portable_projection(
         &output_ports,
         &data_dependencies,
     );
-    let named_output_ports = portable
-        .nodes
-        .iter()
-        .flat_map(|node| {
-            node.output_ports
-                .iter()
-                .map(move |port| ((node.id, port.label.as_str()), port.id))
-        })
-        .collect::<std::collections::BTreeMap<_, _>>();
+    let mut named_output_ports = std::collections::BTreeMap::new();
+    for node in &portable.nodes {
+        for port in &node.output_ports {
+            named_output_ports.entry((node.id, port.label.as_str())).or_insert(port.id);
+        }
+    }
     let pack_configs = portable
         .configs
         .iter()

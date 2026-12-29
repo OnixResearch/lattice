@@ -64,11 +64,28 @@ pub fn explain_workflow_plan(workflow: &Workflow) -> WorkflowPlanReport {
     let (critical_path_ids, estimated_max_timeout_ms) = compute_critical_path(&topology, &topo_order, &node_weights);
     let critical_path_nodes = critical_path_ids.into_iter().map(|id| topology.display_name(id)).collect();
 
+    let existing_pairs: BTreeSet<(NodeId, NodeId)> = topology
+        .data_edges
+        .iter()
+        .map(|edge| (edge.source_node, edge.target_node))
+        .chain(topology.control_dependencies.iter().copied())
+        .collect();
+    let implicit_only_pairs: BTreeSet<(NodeId, NodeId)> = topology
+        .implicit_binding_edges
+        .iter()
+        .map(|edge| (edge.source_node, edge.target_node))
+        .filter(|pair| !existing_pairs.contains(pair))
+        .collect();
+
     WorkflowPlanReport {
         schema: PLAN_REPORT_SCHEMA.to_string(),
         workflow_name: workflow.meta.name.clone(),
         node_count: topology.node_ids.len(),
-        edge_count: topology.data_edges.len().saturating_add(topology.control_dependencies.len()),
+        edge_count: topology
+            .data_edges
+            .len()
+            .saturating_add(topology.control_dependencies.len())
+            .saturating_add(implicit_only_pairs.len()),
         has_cycle,
         waves,
         critical_path_nodes,

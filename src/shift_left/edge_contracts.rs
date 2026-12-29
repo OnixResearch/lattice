@@ -176,65 +176,166 @@ pub(crate) fn check_edge_contracts_with_topology(
 
     let mut diagnostics = Vec::new();
     for edge in &topology.data_edges {
-        let Some(src_contract) = contracts.get(&edge.source_node) else {
-            continue;
-        };
-        let Some(dst_contract) = contracts.get(&edge.target_node) else {
-            continue;
-        };
-        let src_name = topology.display_name(edge.source_node);
-        let dst_name = topology.display_name(edge.target_node);
-
-        if let (Some(src_schema), Some(dst_schema)) = (
-            src_contract.output_schema_for_port(&edge.source_port_label),
-            dst_contract.input_schema_for_port(&edge.target_port_label),
-        ) && src_schema != dst_schema
-        {
-            diagnostics.push(ShiftLeftDiagnostic {
-                severity: ShiftLeftSeverity::Fatal,
-                code: ShiftLeftDiagnosticCode::EdgeContractMismatch,
-                node_id: Some(edge.target_node),
-                node_label: Some(dst_name.clone()),
-                edge_source: Some(edge.source_node),
-                edge_target: Some(edge.target_node),
-                message: format!(
-                    "edge '{src_name}' ({}) -> '{dst_name}' ({}) has incompatible schemas: producer emits '{src_schema}' but consumer expects '{dst_schema}'",
-                    edge.source_port_label, edge.target_port_label
-                ),
-                remediation: Some(format!(
-                    "align @output_schema/@input_schema on '{src_name}' -> '{dst_name}' or insert a typed adapter node converting '{src_schema}' to '{dst_schema}'"
-                )),
-            });
-        }
-
-        if let (Some(src_unit), Some(dst_unit)) = (
-            src_contract.output_unit_for_port(&edge.source_port_label),
-            dst_contract.input_unit_for_port(&edge.target_port_label),
-        ) && src_unit != dst_unit
-            && !src_contract.has_conversion(src_unit, dst_unit)
-            && !dst_contract.has_conversion(src_unit, dst_unit)
-        {
-            let src_text = src_unit.canonical_text();
-            let dst_text = dst_unit.canonical_text();
-            diagnostics.push(ShiftLeftDiagnostic {
-                severity: ShiftLeftSeverity::Fatal,
-                code: ShiftLeftDiagnosticCode::EdgeUnitMismatch,
-                node_id: Some(edge.target_node),
-                node_label: Some(dst_name.clone()),
-                edge_source: Some(edge.source_node),
-                edge_target: Some(edge.target_node),
-                message: format!(
-                    "edge '{src_name}' ({}) -> '{dst_name}' ({}) has incompatible quantity units: producer emits '{src_text}' but consumer expects '{dst_text}' without a declared conversion",
-                    edge.source_port_label, edge.target_port_label
-                ),
-                remediation: Some(format!(
-                    "insert a unit-conversion step or declare '@convert_unit:{src_text}->{dst_text}' on an explicit conversion boundary"
-                )),
-            });
-        }
+        check_data_edge_contract(topology, &contracts, edge, &mut diagnostics);
+    }
+    for binding in &topology.implicit_binding_edges {
+        check_implicit_binding_contract(topology, &contracts, binding, &mut diagnostics);
     }
 
     diagnostics
+}
+
+struct EdgeEndpointPair<'a> {
+    source_node: NodeId,
+    target_node: NodeId,
+    src_name: &'a str,
+    src_port: &'a str,
+    dst_name: &'a str,
+    dst_port: &'a str,
+}
+
+fn check_data_edge_contract(
+    topology: &WorkflowTopology,
+    contracts: &BTreeMap<NodeId, EdgeContractSpec>,
+    edge: &super::ResolvedEdge,
+    diagnostics: &mut Vec<ShiftLeftDiagnostic>,
+) {
+    let (Some(src_contract), Some(dst_contract)) = (contracts.get(&edge.source_node), contracts.get(&edge.target_node))
+    else {
+        return;
+    };
+    let src_name = topology.display_name(edge.source_node);
+    let dst_name = topology.display_name(edge.target_node);
+    let pair = EdgeEndpointPair {
+        source_node: edge.source_node,
+        target_node: edge.target_node,
+        src_name: &src_name,
+        src_port: &edge.source_port_label,
+        dst_name: &dst_name,
+        dst_port: &edge.target_port_label,
+    };
+    if let (Some(src_schema), Some(dst_schema)) = (
+        src_contract.output_schema_for_port(&edge.source_port_label),
+        dst_contract.input_schema_for_port(&edge.target_port_label),
+    ) && src_schema != dst_schema
+    {
+        diagnostics.push(schema_mismatch_diagnostic(&pair, src_schema, dst_schema));
+    }
+    if let (Some(src_unit), Some(dst_unit)) = (
+        src_contract.output_unit_for_port(&edge.source_port_label),
+        dst_contract.input_unit_for_port(&edge.target_port_label),
+    ) && src_unit != dst_unit
+        && !src_contract.has_conversion(src_unit, dst_unit)
+        && !dst_contract.has_conversion(src_unit, dst_unit)
+    {
+        diagnostics.push(unit_mismatch_diagnostic(&pair, src_unit, dst_unit));
+    }
+}
+
+fn check_implicit_binding_contract(
+    topology: &WorkflowTopology,
+    contracts: &BTreeMap<NodeId, EdgeContractSpec>,
+    binding: &super::ImplicitBindingEdge,
+    diagnostics: &mut Vec<ShiftLeftDiagnostic>,
+) {
+    let (Some(src_contract), Some(dst_contract)) =
+        (contracts.get(&binding.source_node), contracts.get(&binding.target_node))
+    else {
+        return;
+    };
+    let src_name = topology.display_name(binding.source_node);
+    let dst_name = topology.display_name(binding.target_node);
+    let target_arg = binding
+        .target_field_path
+        .strip_prefix("operation_pack.input_bindings.")
+        .or_else(|| binding.target_field_path.strip_prefix("operation_pack.arguments."))
+        .unwrap_or(&binding.target_field_path);
+    let src_label = match binding.json_pointer.as_deref() {
+        Some(pointer) if !pointer.is_empty() => format!("{}:{pointer}", binding.source_port_label),
+        _ => binding.source_port_label.clone(),
+    };
+    let pair = EdgeEndpointPair {
+        source_node: binding.source_node,
+        target_node: binding.target_node,
+        src_name: &src_name,
+        src_port: &src_label,
+        dst_name: &dst_name,
+        dst_port: target_arg,
+    };
+    let src_schema = binding
+        .json_pointer
+        .as_deref()
+        .and_then(|ptr| src_contract.port_output_schemas.get(ptr).map(String::as_str))
+        .or_else(|| src_contract.output_schema_for_port(&binding.source_port_label));
+    let dst_schema = dst_contract
+        .port_input_schemas
+        .get(target_arg)
+        .map(String::as_str)
+        .or_else(|| dst_contract.input_schema_for_port(&binding.target_field_path));
+    if let (Some(src_schema), Some(dst_schema)) = (src_schema, dst_schema)
+        && src_schema != dst_schema
+    {
+        diagnostics.push(schema_mismatch_diagnostic(&pair, src_schema, dst_schema));
+    }
+    let src_unit = binding
+        .json_pointer
+        .as_deref()
+        .and_then(|ptr| src_contract.port_output_units.get(ptr))
+        .or_else(|| src_contract.output_unit_for_port(&binding.source_port_label));
+    let dst_unit = dst_contract
+        .port_input_units
+        .get(target_arg)
+        .or_else(|| dst_contract.input_unit_for_port(&binding.target_field_path));
+    if let (Some(src_unit), Some(dst_unit)) = (src_unit, dst_unit)
+        && src_unit != dst_unit
+        && !src_contract.has_conversion(src_unit, dst_unit)
+        && !dst_contract.has_conversion(src_unit, dst_unit)
+    {
+        diagnostics.push(unit_mismatch_diagnostic(&pair, src_unit, dst_unit));
+    }
+}
+
+fn schema_mismatch_diagnostic(pair: &EdgeEndpointPair<'_>, src_schema: &str, dst_schema: &str) -> ShiftLeftDiagnostic {
+    ShiftLeftDiagnostic {
+        severity: ShiftLeftSeverity::Fatal,
+        code: ShiftLeftDiagnosticCode::EdgeContractMismatch,
+        node_id: Some(pair.target_node),
+        node_label: Some(pair.dst_name.to_string()),
+        edge_source: Some(pair.source_node),
+        edge_target: Some(pair.target_node),
+        message: format!(
+            "edge '{}' ({}) -> '{}' ({}) has incompatible schemas: producer emits '{src_schema}' but consumer expects '{dst_schema}'",
+            pair.src_name, pair.src_port, pair.dst_name, pair.dst_port
+        ),
+        remediation: Some(format!(
+            "align @output_schema/@input_schema on '{}' -> '{}' or insert a typed adapter node converting '{src_schema}' to '{dst_schema}'",
+            pair.src_name, pair.dst_name
+        )),
+    }
+}
+
+fn unit_mismatch_diagnostic(
+    pair: &EdgeEndpointPair<'_>,
+    src_unit: &QuantitySpec,
+    dst_unit: &QuantitySpec,
+) -> ShiftLeftDiagnostic {
+    let src_text = src_unit.canonical_text();
+    let dst_text = dst_unit.canonical_text();
+    ShiftLeftDiagnostic {
+        severity: ShiftLeftSeverity::Fatal,
+        code: ShiftLeftDiagnosticCode::EdgeUnitMismatch,
+        node_id: Some(pair.target_node),
+        node_label: Some(pair.dst_name.to_string()),
+        edge_source: Some(pair.source_node),
+        edge_target: Some(pair.target_node),
+        message: format!(
+            "edge '{}' ({}) -> '{}' ({}) has incompatible quantity units: producer emits '{src_text}' but consumer expects '{dst_text}' without a declared conversion",
+            pair.src_name, pair.src_port, pair.dst_name, pair.dst_port
+        ),
+        remediation: Some(format!(
+            "insert a unit-conversion step or declare '@convert_unit:{src_text}->{dst_text}' on an explicit conversion boundary"
+        )),
+    }
 }
 
 fn extract_from_node_config(config: &NodeConfig, spec: &mut EdgeContractSpec) {
@@ -277,6 +378,13 @@ fn extract_from_node_config(config: &NodeConfig, spec: &mut EdgeContractSpec) {
                 let map: std::collections::BTreeMap<String, serde_json::Value> =
                     entries.iter().map(|(key, value)| (key.clone(), value.clone())).collect();
                 extract_from_json_map(&map, spec);
+                for (key, value) in &map {
+                    if let Some(text) = value.as_str()
+                        && !text.starts_with(crate::operation_pack::node::NODE_OUTPUT_REF_PREFIX)
+                    {
+                        extract_from_kv_binding(key, text, spec);
+                    }
+                }
             }
         }
         NodeConfig::Approval(approval) => {

@@ -298,12 +298,31 @@ pub fn default_plan_hook(workflow: &Workflow) -> Result<Value, String> {
         required_authorities.insert(node_display_key(workflow, node.id), authorities.into_iter().collect());
     }
 
+    let existing_pairs: BTreeSet<(NodeId, NodeId)> = workflow
+        .graph
+        .edges()
+        .iter()
+        .filter_map(|edge| Some((workflow.graph.port_owner(edge.source)?, workflow.graph.port_owner(edge.target)?)))
+        .chain(workflow.control_dependencies.iter().map(|&(src, dst)| (NodeId(src), NodeId(dst))))
+        .collect();
+    let implicit_only_count = operation_pack_binding_edges(workflow)
+        .into_iter()
+        .map(|(src, _, dst)| (src, dst))
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .filter(|pair| !existing_pairs.contains(pair))
+        .count();
+
     let report = DefaultPlanReport {
         schema: "lattice.plan.v1",
         workflow_name: workflow.meta.name.clone(),
         workflow_revision: compute_workflow_revision(workflow),
         node_count: workflow.graph.node_count(),
-        edge_count: workflow.graph.edge_count(),
+        edge_count: workflow
+            .graph
+            .edge_count()
+            .saturating_add(workflow.control_dependencies.len())
+            .saturating_add(implicit_only_count),
         waves,
         critical_path_nodes,
         estimated_max_timeout_ms,
@@ -790,6 +809,33 @@ fn count_mutually_exclusive_incoming_arms(
     distinct_exclusive_arms.len()
 }
 
+fn operation_pack_binding_edges(workflow: &Workflow) -> Vec<(NodeId, Option<PortId>, NodeId)> {
+    let mut edges = BTreeSet::new();
+    for node in workflow.graph.nodes() {
+        let Some(NodeConfig::OperationPack(pack_config)) = workflow.node_config(node.id) else {
+            continue;
+        };
+        if let Ok(bindings) = crate::operation_pack::node::collect_binding_refs(pack_config) {
+            for (_, binding) in bindings {
+                let src = NodeId(binding.source_node_id);
+                if src == node.id {
+                    continue;
+                }
+                let Some(src_node) = workflow.graph.node(src) else {
+                    continue;
+                };
+                let src_port = src_node
+                    .output_ports
+                    .iter()
+                    .find(|port| port.label == binding.source_port)
+                    .map(|port| port.id);
+                edges.insert((src, src_port, node.id));
+            }
+        }
+    }
+    edges.into_iter().collect()
+}
+
 fn reachable_from_port(
     workflow: &Workflow,
     adj: &BTreeMap<NodeId, BTreeSet<NodeId>>,
@@ -802,6 +848,11 @@ fn reachable_from_port(
             && let Some(dst_node) = workflow.graph.port_owner(edge.target)
             && visited.insert(dst_node)
         {
+            queue.push_back(dst_node);
+        }
+    }
+    for (_, binding_src_port, dst_node) in operation_pack_binding_edges(workflow) {
+        if binding_src_port == Some(source_port) && visited.insert(dst_node) {
             queue.push_back(dst_node);
         }
     }
@@ -905,6 +956,13 @@ fn check_dead_branches_and_orphans(workflow: &Workflow, strict: bool, diagnostic
         connected_nodes.insert(NodeId(src_id));
         connected_nodes.insert(NodeId(dst_id));
     }
+    for (src_id, src_port, dst_id) in operation_pack_binding_edges(workflow) {
+        connected_nodes.insert(src_id);
+        connected_nodes.insert(dst_id);
+        if let Some(port_id) = src_port {
+            connected_ports.insert(port_id);
+        }
+    }
 
     for node in workflow.graph.nodes() {
         if matches!(workflow.node_config(node.id), Some(NodeConfig::Condition(_))) {
@@ -950,6 +1008,11 @@ fn build_node_adjacency(workflow: &Workflow) -> BTreeMap<NodeId, BTreeSet<NodeId
     for &(src_raw, dst_raw) in &workflow.control_dependencies {
         let src = NodeId(src_raw);
         let dst = NodeId(dst_raw);
+        if src != dst && workflow.graph.node(src).is_some() && workflow.graph.node(dst).is_some() {
+            adj.entry(src).or_default().insert(dst);
+        }
+    }
+    for (src, _, dst) in operation_pack_binding_edges(workflow) {
         if src != dst && workflow.graph.node(src).is_some() && workflow.graph.node(dst).is_some() {
             adj.entry(src).or_default().insert(dst);
         }
@@ -1154,13 +1217,22 @@ fn simulate_one_scenario(
 
     let mut edge_signals: BTreeMap<(PortId, PortId), EdgeSignal> = BTreeMap::new();
     let mut control_signals: BTreeMap<(u64, u64), EdgeSignal> = BTreeMap::new();
+    let mut binding_signals: BTreeMap<(NodeId, Option<PortId>, NodeId), EdgeSignal> = BTreeMap::new();
+    let binding_edges = operation_pack_binding_edges(workflow);
     let mut executed_nodes = Vec::new();
     let mut skipped_nodes = Vec::new();
     let mut failed_nodes = Vec::new();
     let mut deadlocked_nodes = Vec::new();
 
     for &node_id in topo_order {
-        let incoming = collect_incoming_signals(workflow, node_id, &edge_signals, &control_signals);
+        let incoming = collect_incoming_signals(
+            workflow,
+            node_id,
+            &edge_signals,
+            &control_signals,
+            &binding_edges,
+            &binding_signals,
+        );
         let outcome = evaluate_node_admission(workflow, node_id, &incoming, fail_target);
         let key = node_display_key(workflow, node_id);
         match outcome {
@@ -1174,6 +1246,8 @@ fn simulate_one_scenario(
                         *chosen_port,
                         &mut edge_signals,
                         &mut control_signals,
+                        &binding_edges,
+                        &mut binding_signals,
                     );
                 } else {
                     propagate_uniform_outputs(
@@ -1182,6 +1256,8 @@ fn simulate_one_scenario(
                         EdgeSignal::Active,
                         &mut edge_signals,
                         &mut control_signals,
+                        &binding_edges,
+                        &mut binding_signals,
                     );
                 }
             }
@@ -1193,6 +1269,8 @@ fn simulate_one_scenario(
                     EdgeSignal::Skipped,
                     &mut edge_signals,
                     &mut control_signals,
+                    &binding_edges,
+                    &mut binding_signals,
                 );
             }
             NodeSimOutcome::Failed => {
@@ -1203,6 +1281,8 @@ fn simulate_one_scenario(
                     EdgeSignal::Failed,
                     &mut edge_signals,
                     &mut control_signals,
+                    &binding_edges,
+                    &mut binding_signals,
                 );
             }
             NodeSimOutcome::Deadlocked => {
@@ -1213,6 +1293,8 @@ fn simulate_one_scenario(
                     EdgeSignal::Skipped,
                     &mut edge_signals,
                     &mut control_signals,
+                    &binding_edges,
+                    &mut binding_signals,
                 );
             }
         }
@@ -1250,6 +1332,8 @@ fn collect_incoming_signals(
     node_id: NodeId,
     edge_signals: &BTreeMap<(PortId, PortId), EdgeSignal>,
     control_signals: &BTreeMap<(u64, u64), EdgeSignal>,
+    binding_edges: &[(NodeId, Option<PortId>, NodeId)],
+    binding_signals: &BTreeMap<(NodeId, Option<PortId>, NodeId), EdgeSignal>,
 ) -> Vec<EdgeSignal> {
     let mut signals = Vec::new();
     for edge in workflow.graph.edges() {
@@ -1261,6 +1345,12 @@ fn collect_incoming_signals(
     for &(src, dst) in &workflow.control_dependencies {
         if dst == node_id.0 {
             let signal = control_signals.get(&(src, dst)).copied().unwrap_or(EdgeSignal::Skipped);
+            signals.push(signal);
+        }
+    }
+    for &(src, src_port, dst) in binding_edges {
+        if dst == node_id {
+            let signal = binding_signals.get(&(src, src_port, dst)).copied().unwrap_or(EdgeSignal::Skipped);
             signals.push(signal);
         }
     }
@@ -1312,6 +1402,8 @@ fn propagate_condition_outputs(
     chosen_port: PortId,
     edge_signals: &mut BTreeMap<(PortId, PortId), EdgeSignal>,
     control_signals: &mut BTreeMap<(u64, u64), EdgeSignal>,
+    binding_edges: &[(NodeId, Option<PortId>, NodeId)],
+    binding_signals: &mut BTreeMap<(NodeId, Option<PortId>, NodeId), EdgeSignal>,
 ) {
     for edge in workflow.graph.edges() {
         if workflow.graph.port_owner(edge.source) == Some(node_id) {
@@ -1328,6 +1420,16 @@ fn propagate_condition_outputs(
             control_signals.insert((src, dst), EdgeSignal::Active);
         }
     }
+    for &(src, src_port, dst) in binding_edges {
+        if src == node_id {
+            let signal = if src_port == Some(chosen_port) {
+                EdgeSignal::Active
+            } else {
+                EdgeSignal::Skipped
+            };
+            binding_signals.insert((src, src_port, dst), signal);
+        }
+    }
 }
 
 fn propagate_uniform_outputs(
@@ -1336,6 +1438,8 @@ fn propagate_uniform_outputs(
     signal: EdgeSignal,
     edge_signals: &mut BTreeMap<(PortId, PortId), EdgeSignal>,
     control_signals: &mut BTreeMap<(u64, u64), EdgeSignal>,
+    binding_edges: &[(NodeId, Option<PortId>, NodeId)],
+    binding_signals: &mut BTreeMap<(NodeId, Option<PortId>, NodeId), EdgeSignal>,
 ) {
     for edge in workflow.graph.edges() {
         if workflow.graph.port_owner(edge.source) == Some(node_id) {
@@ -1345,6 +1449,11 @@ fn propagate_uniform_outputs(
     for &(src, dst) in &workflow.control_dependencies {
         if src == node_id.0 {
             control_signals.insert((src, dst), signal);
+        }
+    }
+    for &(src, src_port, dst) in binding_edges {
+        if src == node_id {
+            binding_signals.insert((src, src_port, dst), signal);
         }
     }
 }
