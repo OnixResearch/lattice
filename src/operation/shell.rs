@@ -563,7 +563,7 @@ pub fn run_direct_with_options(
     request
         .store
         .finish_operation_run_for_key(storage_key, &terminal)
-        .map_err(|error| super::Error::Store(error.to_string()))?;
+        .map_err(|error| super::Error::PostDispatchStore(error.to_string()))?;
     Ok(super::run_model::DirectRunResult {
         record: terminal,
         output: observation.output,

@@ -121,7 +121,7 @@ impl Receipt {
 }
 
 pub(super) fn failed(class: Class) -> crate::operation::runtime::Observation {
-    let observation_class = if class == Class::Unknown {
+    let observation_class = if matches!(class, Class::Unknown | Class::DeadlineExceeded | Class::Cancelled) {
         crate::operation::runtime::ObservationClass::Unknown
     } else {
         crate::operation::runtime::ObservationClass::DeterministicFailure
@@ -152,4 +152,33 @@ pub(super) fn completed(
         diagnostic: "component result admitted after separately observed effects".to_string(),
         redacted: true,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn deadline_exceeded_and_cancelled_map_to_unknown_observation() {
+        assert_eq!(
+            failed(Class::DeadlineExceeded).class,
+            crate::operation::runtime::ObservationClass::Unknown
+        );
+        assert_eq!(
+            failed(Class::Cancelled).class,
+            crate::operation::runtime::ObservationClass::Unknown
+        );
+        assert_eq!(
+            failed(Class::Unknown).class,
+            crate::operation::runtime::ObservationClass::Unknown
+        );
+        assert_eq!(
+            failed(Class::Trapped).class,
+            crate::operation::runtime::ObservationClass::DeterministicFailure
+        );
+        assert_eq!(
+            failed(Class::Denied).class,
+            crate::operation::runtime::ObservationClass::DeterministicFailure
+        );
+    }
 }

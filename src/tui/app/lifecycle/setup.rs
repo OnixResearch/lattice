@@ -78,7 +78,7 @@ impl State {
                 {
                     executor = executor.with_credential_provider(Box::new(registry));
                 }
-                executor
+                executor.with_operation_pack_app_config(executor_config.clone())
             }),
             #[cfg(test)]
             custom_executor_factory: false,

@@ -2232,3 +2232,738 @@ fn l1_relative_paths_rejected_without_root_and_l4_duplicate_ports_and_edge_contr
         "LAT-L4: pointer-level schema mismatch on OperationPack binding edge must be flagged: {contract_diags:?}"
     );
 }
+
+#[tokio::test]
+async fn approval_gate_resume_with_downstream_operation_pack_node_succeeds() {
+    use lattice::engine::RunId;
+    use lattice::engine::value::Value;
+    use lattice::engine::workflow::NodeConfig;
+    use lattice::engine::workflow::PortSpec;
+    use lattice::engine::workflow::Workflow;
+    use lattice::engine::workflow::WorkflowTimestamp;
+    use lattice::headless::HeadlessRunStatus;
+    use lattice::headless::local_authority::LocalExactWorkflowAuthorityProvider;
+    use lattice::workflow::gate::*;
+
+    let fixture = WorkflowPackFixture::build();
+    let app_config = lattice::config::AppConfig {
+        data_dir: fixture.data_dir.clone(),
+        ..lattice::config::AppConfig::default()
+    };
+    let store_path = lattice::config::store_path(&fixture.data_dir);
+    let store = Store::new(&store_path).expect("open store");
+    let approval_digest = operation::identity::hash_bytes("test.approval.lat2_h1.v1", b"approved-resume-mutation");
+
+    let mut workflow = Workflow::new("approval-then-pack-dag", WorkflowTimestamp::epoch());
+    let gate_node = workflow.add_approval_node(
+        "release-approval",
+        ApprovalNodeConfig {
+            gate_id: GateId::try_from_text("release-gate").expect("gate id"),
+            safe_summary: "Approve downstream mutating operation pack node".to_string(),
+            selected_input_ports: Vec::new(),
+            required_artifacts: Vec::new(),
+            authority: ApprovalAuthorityPolicy {
+                profile: AuthorityProfile::LocalOperator,
+                local_actors: vec![ActorId::try_from_text("reviewer").expect("actor")],
+                accepted_abilities: vec![DecisionAbility::Approve, DecisionAbility::Reject],
+                prohibit_self_approval: true,
+                delegated_policy_reference: None,
+            },
+            expiry: ApprovalExpiryPolicy {
+                decision_ttl_millis: 60_000,
+                resume_ttl_millis: 60_000,
+                approval_must_be_fresh_at_resume: true,
+                clock_source: ClockSourceClass::UtcWallClock,
+            },
+            reason: ApprovalReasonPolicy {
+                required: false,
+                identity_bound: true,
+                max_bytes: 256,
+            },
+            resume: ApprovalResumeSchema {
+                values: vec![ResumeValueField {
+                    name: ResumeBindingName::try_from_text("approval_digest").expect("binding"),
+                    type_tag: "string".to_string(),
+                }],
+                credential_bindings: Vec::new(),
+            },
+            terminal: ApprovalTerminalPolicy {
+                on_rejection: TerminalOutcome::FailWorkflow,
+                on_expiry: TerminalOutcome::CancelWorkflow,
+            },
+            required_non_claims: REQUIRED_APPROVAL_NON_CLAIMS.map(str::to_owned).to_vec(),
+        },
+    );
+    let pack_node = workflow.graph.add_node(
+        "apply-after-approval",
+        &[PortSpec::new("trigger", "string")],
+        &[PortSpec::new("result", "json")],
+    );
+    workflow.set_node_config(
+        pack_node,
+        NodeConfig::operation_pack(pack::OperationPackNodeConfig {
+            pack_path: fixture.pack_root.to_string_lossy().into_owned(),
+            lock_path: fixture.lock_path.to_string_lossy().into_owned(),
+            instances_path: fixture.instances_path.to_string_lossy().into_owned(),
+            instance_id: "acme-mut-instance".to_string(),
+            method: "apply_change".to_string(),
+            arguments: serde_json::json!({
+                "target_key": "post-approval-target",
+                "approval_token_digest": approval_digest,
+            }),
+            input_bindings: BTreeMap::new(),
+            allow_licenses: vec![PACK_LICENSE.to_string()],
+            confirm_trust_local: true,
+            confirm_read_only: false,
+            mutation_approval_digest: Some(approval_digest.clone()),
+            mutation_approval_binding: None,
+            side_effect: operation::model::SideEffectClass::Mutation,
+            timeout_secs: Some(15),
+            sequence: 1,
+        }),
+    );
+    let gate_out = workflow.graph.node(gate_node).expect("gate").output_ports[0].id;
+    let pack_in = workflow.graph.node(pack_node).expect("pack").input_ports[0].id;
+    workflow.graph.add_edge(gate_out, pack_in).expect("connect gate to pack");
+    store.save_workflow(&workflow).expect("save workflow");
+
+    let authority_provider =
+        LocalExactWorkflowAuthorityProvider::for_workflow(&workflow, RunId(1)).expect("local authority");
+    let suspended = lattice::headless::run_saved_workflow_with_authority_provider(
+        &store,
+        "approval-then-pack-dag",
+        RunId(1),
+        &authority_provider,
+    )
+    .await
+    .expect("workflow suspends at approval gate");
+    assert_eq!(suspended.status, HeadlessRunStatus::Suspended);
+
+    let request = store
+        .load_workflow_approval_for_run(RunId(1))
+        .expect("load approval request")
+        .expect("approval request exists");
+    let decide_out = lattice::workflow::gate::shell::decide(
+        &store,
+        &DecisionCommand {
+            request_id: request.id.clone(),
+            expected_workflow_revision: request.workflow_revision.clone(),
+            actor: ActorId::try_from_text("reviewer").expect("actor"),
+            decision: DecisionClass::Approve,
+            reason: Some("approved for LAT2-H1 test".to_string()),
+            observed_epoch_millis: request.requested_epoch_millis + 1_000,
+            evidence: DecisionAuthorityEvidence::LocalOperator,
+        },
+    )
+    .expect("approve gate");
+    assert!(matches!(decide_out, DecisionOutcome::Recorded { .. }));
+
+    let approved_request = store
+        .load_workflow_approval(&request.id)
+        .expect("reload approved request")
+        .expect("approved request exists");
+    let resumed = lattice::workflow::gate::shell::resume_with_app_config_and_authority_provider(
+        &store,
+        &ResumeCommand {
+            request_id: approved_request.id.clone(),
+            expected_workflow_revision: approved_request.workflow_revision.clone(),
+            expected_event_head: approved_request.events.last().expect("event head").id.clone(),
+            owner: ResumeOwnerId::try_from_text("resume-worker").expect("owner"),
+            observed_epoch_millis: approved_request.requested_epoch_millis + 2_000,
+            values: vec![ResumeValue {
+                name: ResumeBindingName::try_from_text("approval_digest").expect("binding"),
+                value: Value::from_string(approval_digest.clone()),
+            }],
+            credentials: Vec::new(),
+        },
+        &app_config,
+        &authority_provider,
+    )
+    .await
+    .expect("LAT2-H1: approval gate resume with downstream OperationPack node must succeed");
+    assert_eq!(
+        resumed.summary.failures, 0,
+        "LAT2-H1: downstream OperationPack node must complete cleanly after approval resume: {:?}",
+        resumed.summary
+    );
+    assert!(
+        fixture.repository_root.join("mutation-envelope.json").exists(),
+        "LAT2-H1: mutating operation pack must have executed after approval resume"
+    );
+}
+
+#[test]
+fn post_dispatch_publication_failure_records_unknown_after_dispatch() {
+    use redb::ReadableDatabase as _;
+    use redb::ReadableTable as _;
+
+    let fixture = WorkflowPackFixture::build();
+    let workflow_path = fixture.root.path().join("post-dispatch-fail.ncl");
+    let source = r#"{
+  meta = {
+    name = "post-dispatch-fail-dag",
+    description = "Post-dispatch operation_data publication failure records UnknownAfterDispatch (LAT2-H2)",
+    created = "2026-12-29T00:00:00Z",
+    modified = "2026-12-29T00:00:00Z",
+  },
+  nodes = [
+    {
+      id = 1,
+      label = "inspect-publish-blocked",
+      x = 0,
+      y = 0,
+      input_ports = [],
+      output_ports = [{ id = 101, label = "result", type_tag = "json" }],
+    },
+  ],
+  edges = [],
+  configs = [
+    {
+      node_id = 1,
+      kind = "operation_pack",
+      operation_pack = {
+        pack_path = "pack",
+        lock_path = "pack.lock.json",
+        instances_path = "instances.ncl",
+        instance_id = "acme-ro-instance",
+        method = "inspect_state",
+        arguments = { query = "publish-blocked" },
+        allow_licenses = ["Apache-2.0"],
+        confirm_trust_local = true,
+        confirm_read_only = true,
+        side_effect = "read_only",
+        sequence = 1,
+      },
+    },
+  ],
+  triggers = [],
+}
+"#;
+    std::fs::write(&workflow_path, source).expect("write post-dispatch workflow");
+    let import_out = fixture.lattice_cmd().arg("import").arg(&workflow_path).output().expect("import");
+    assert!(import_out.status.success(), "stderr={}", String::from_utf8_lossy(&import_out.stderr));
+
+    // Pre-create a stale operation-data mutation lock so the primary operation succeeds, then
+    // post-dispatch `plane.publish` fails with Conflict("mutation owner is active or uncertain").
+    let lock_file = fixture.data_dir.join(".operation-data-mutation.lock");
+    std::fs::write(&lock_file, b"active\n").expect("create stale lock");
+
+    let run_out = fixture
+        .lattice_cmd()
+        .args(["run", "--allow-local-effects", "--output", "json", "post-dispatch-fail-dag"])
+        .output()
+        .expect("run");
+    assert!(!run_out.status.success(), "post-dispatch publication failure must fail workflow");
+
+    let db = redb::Database::open(lattice::config::store_path(&fixture.data_dir)).expect("open redb");
+    let txn = db.begin_read().expect("begin read");
+    let outcomes_table: redb::TableDefinition<&str, &[u8]> = redb::TableDefinition::new("effect_outcomes_v1");
+    let table = txn.open_table(outcomes_table).expect("open effect_outcomes_v1");
+    let mut saw_unknown_after_dispatch = false;
+    for entry in table.iter().expect("iter outcomes") {
+        let (_, value) = entry.expect("entry");
+        let event: lattice::engine::effect::authority::AuthorizationOutcomeEvent =
+            serde_json::from_slice(value.value()).expect("decode outcome event");
+        if event.state == lattice::engine::effect::authority::OutcomeState::UnknownAfterDispatch {
+            saw_unknown_after_dispatch = true;
+        }
+    }
+    assert!(
+        saw_unknown_after_dispatch,
+        "LAT2-H2: post-dispatch plane.publish error must persist OutcomeState::UnknownAfterDispatch"
+    );
+}
+
+#[test]
+fn analyzer_timeout_clamped_by_timeout_secs_and_persists_unknown_after_dispatch() {
+    use redb::ReadableDatabase as _;
+    use redb::ReadableTable as _;
+
+    let fixture = WorkflowPackFixture::build();
+    // Replace only the analyzer script with a busy loop while keeping primary operation fast & successful.
+    let slow_analyzer = "#!/bin/sh\nset -eu\nwhile :; do :; done\n";
+    let analyzer_exec = fixture.pack_root.join("acme-analyzer");
+    write_executable(&analyzer_exec, slow_analyzer);
+    let analyzer_bytes = std::fs::read(&analyzer_exec).expect("read slow analyzer");
+
+    let manifest_path = fixture.pack_root.join("manifest.ncl");
+    let manifest_val = lattice::nickel::evaluate_file(&manifest_path).expect("eval manifest");
+    let mut manifest: pack::Manifest = serde_json::from_value(manifest_val).expect("parse manifest");
+    for item in &mut manifest.contents {
+        if item.id == "runtime-analyzer" {
+            item.content_identity = pack::content_identity(&analyzer_bytes);
+            item.byte_length = analyzer_bytes.len() as u64;
+        }
+    }
+    manifest.analyzers[0].timeout_seconds = 15;
+    std::fs::write(&manifest_path, nickel(&manifest)).expect("rewrite manifest");
+
+    std::fs::remove_file(&fixture.lock_path).expect("rm old lock");
+    let candidate = pack::shell::load(&fixture.pack_root).expect("load slow-analyzer candidate");
+    let facts = pack::AdmissionFacts {
+        trusted_pack_identity: candidate.pack_identity.clone(),
+        platform: pack::shell::platform_label(),
+        dependency_identities: BTreeMap::new(),
+        allowed_licenses: vec![PACK_LICENSE.to_string()],
+        allowed_capabilities: candidate.manifest.admission.allowed_capabilities.clone(),
+        evidence: BTreeMap::new(),
+    };
+    let lock = pack::create_lock(&candidate, &facts).expect("create lock");
+    pack::shell::installation::write_lock_create_only(&fixture.lock_path, &lock).expect("write lock");
+
+    let workflow_path = fixture.root.path().join("slow-analyzer-timeout.ncl");
+    let source = r#"{
+  meta = {
+    name = "slow-analyzer-timeout-dag",
+    description = "Clamps 30s analyzer timeout to timeout_secs = 1 and records UnknownAfterDispatch (LAT2-H3)",
+    created = "2026-12-29T00:00:00Z",
+    modified = "2026-12-29T00:00:00Z",
+  },
+  nodes = [
+    {
+      id = 1,
+      label = "fast-op-slow-analyzer",
+      x = 0,
+      y = 0,
+      input_ports = [],
+      output_ports = [{ id = 101, label = "result", type_tag = "json" }],
+    },
+  ],
+  edges = [],
+  configs = [
+    {
+      node_id = 1,
+      kind = "operation_pack",
+      operation_pack = {
+        pack_path = "pack",
+        lock_path = "pack.lock.json",
+        instances_path = "instances.ncl",
+        instance_id = "acme-ro-instance",
+        method = "inspect_state",
+        arguments = { query = "slow-analyzer" },
+        allow_licenses = ["Apache-2.0"],
+        confirm_trust_local = true,
+        confirm_read_only = true,
+        side_effect = "read_only",
+        timeout_secs = 1,
+        sequence = 1,
+      },
+    },
+  ],
+  triggers = [],
+}
+"#;
+    std::fs::write(&workflow_path, source).expect("write slow-analyzer workflow");
+    let import_out = fixture.lattice_cmd().arg("import").arg(&workflow_path).output().expect("import");
+    assert!(import_out.status.success(), "stderr={}", String::from_utf8_lossy(&import_out.stderr));
+
+    let started = std::time::Instant::now();
+    let run_out = fixture
+        .lattice_cmd()
+        .args(["run", "--allow-local-effects", "--output", "json", "slow-analyzer-timeout-dag"])
+        .output()
+        .expect("run");
+    let elapsed = started.elapsed();
+    assert!(!run_out.status.success(), "timed-out required analyzer must fail node");
+    assert!(
+        elapsed.as_secs() < 5,
+        "LAT2-H3: analyzer timeout must be clamped by timeout_secs = 1 (elapsed={elapsed:?})"
+    );
+
+    let db = redb::Database::open(lattice::config::store_path(&fixture.data_dir)).expect("open redb");
+    let txn = db.begin_read().expect("begin read");
+    let outcomes_table: redb::TableDefinition<&str, &[u8]> = redb::TableDefinition::new("effect_outcomes_v1");
+    let table = txn.open_table(outcomes_table).expect("open effect_outcomes_v1");
+    let mut saw_unknown_after_dispatch = false;
+    for entry in table.iter().expect("iter outcomes") {
+        let (_, value) = entry.expect("entry");
+        let event: lattice::engine::effect::authority::AuthorizationOutcomeEvent =
+            serde_json::from_slice(value.value()).expect("decode outcome event");
+        if event.state == lattice::engine::effect::authority::OutcomeState::UnknownAfterDispatch {
+            saw_unknown_after_dispatch = true;
+        }
+    }
+    assert!(
+        saw_unknown_after_dispatch,
+        "LAT2-H3: required analyzer timeout after primary operation completed must persist UnknownAfterDispatch"
+    );
+}
+
+#[test]
+fn unsettled_read_only_workflow_run_blocks_subsequent_workflow_and_cli_runs_symmetrically() {
+    let fixture = WorkflowPackFixture::build();
+    let app_config = lattice::config::AppConfig {
+        data_dir: fixture.data_dir.clone(),
+        ..lattice::config::AppConfig::default()
+    };
+    let store = Store::new(lattice::config::store_path(&fixture.data_dir)).expect("open store");
+
+    // 1. Replace read-only script with a busy-loop so workflow attempt #1 ends in `RunState::Unknown`.
+    let slow_script = "#!/bin/sh\nset -eu\nwhile :; do :; done\n";
+    let ro_exec = fixture.pack_root.join("acme-read-only-runtime");
+    write_executable(&ro_exec, slow_script);
+    let ro_bytes = std::fs::read(&ro_exec).expect("read slow exec");
+    let ro_exec_id = operation::identity::executor_file(&ro_exec).expect("slow exec id");
+
+    let catalog_path = fixture.pack_root.join("operation-catalog.ncl");
+    let catalog_val = lattice::nickel::evaluate_file(&catalog_path).expect("eval catalog");
+    let mut catalog: operation::Catalog = serde_json::from_value(catalog_val).expect("parse catalog");
+    let ro_type = catalog.types.iter_mut().find(|t| t.id == "acme.inspect").expect("ro type");
+    ro_type.runtime.executor_identity = ro_exec_id;
+    ro_type.revision = operation::identity::type_revision(ro_type).expect("rev");
+    let new_ro_rev = ro_type.revision.clone();
+    let catalog_bytes = nickel(&catalog).into_bytes();
+    std::fs::write(&catalog_path, &catalog_bytes).expect("rewrite catalog");
+
+    let manifest_path = fixture.pack_root.join("manifest.ncl");
+    let manifest_val = lattice::nickel::evaluate_file(&manifest_path).expect("eval manifest");
+    let mut manifest: pack::Manifest = serde_json::from_value(manifest_val).expect("parse manifest");
+    for item in &mut manifest.contents {
+        if item.id == "operation-catalog" {
+            item.content_identity = pack::content_identity(&catalog_bytes);
+            item.byte_length = catalog_bytes.len() as u64;
+        } else if item.id == "runtime-read-only" {
+            item.content_identity = pack::content_identity(&ro_bytes);
+            item.byte_length = ro_bytes.len() as u64;
+        }
+    }
+    for op in &mut manifest.operations {
+        if op.type_id == "acme.inspect" {
+            op.type_revision = new_ro_rev.clone();
+        }
+    }
+    std::fs::write(&manifest_path, nickel(&manifest)).expect("rewrite manifest");
+
+    let inst_val = lattice::nickel::evaluate_file(&fixture.instances_path).expect("eval instances");
+    let mut instances: operation::InstanceFile = serde_json::from_value(inst_val).expect("parse instances");
+    for inst in &mut instances.instances {
+        if inst.type_id == "acme.inspect" {
+            inst.type_revision = new_ro_rev.clone();
+        }
+    }
+    std::fs::write(&fixture.instances_path, nickel(&instances)).expect("rewrite instances");
+
+    std::fs::remove_file(&fixture.lock_path).expect("rm old lock");
+    let candidate = pack::shell::load(&fixture.pack_root).expect("load slow candidate");
+    let facts = pack::AdmissionFacts {
+        trusted_pack_identity: candidate.pack_identity.clone(),
+        platform: pack::shell::platform_label(),
+        dependency_identities: BTreeMap::new(),
+        allowed_licenses: vec![PACK_LICENSE.to_string()],
+        allowed_capabilities: candidate.manifest.admission.allowed_capabilities.clone(),
+        evidence: BTreeMap::new(),
+    };
+    let lock = pack::create_lock(&candidate, &facts).expect("create lock");
+    pack::shell::installation::write_lock_create_only(&fixture.lock_path, &lock).expect("write lock");
+    let admitted = pack::admit(&candidate, &lock, &facts).expect("admit slow pack");
+
+    // Workflow attempt #1 times out -> RunState::Unknown, recorded in unsettled index.
+    let first = pack::shell::execution::execute_with_store(
+        pack::shell::execution::Request {
+            app_config: &app_config,
+            pack_root: &fixture.pack_root,
+            admitted: &admitted,
+            instances_path: &fixture.instances_path,
+            instance_id: "acme-ro-instance",
+            method: "inspect_state",
+            arguments_json: r#"{"query":"unsettled-symmetry"}"#,
+            sequence: 1,
+            prohibited_fragments: &[],
+            cancellation: None,
+            mutation_approval_digest: None,
+            timeout_secs_override: Some(1),
+            execution_attempt_key: Some("wf-attempt-1"),
+        },
+        Some(&store),
+    )
+    .expect("first attempt produces Unknown outcome");
+    assert_eq!(first.report.operation_state, operation::RunState::Unknown);
+    assert_eq!(
+        store
+            .load_unsettled_operation_run(&first.report.invocation_identity)
+            .expect("load unsettled")
+            .map(|r| r.state),
+        Some(operation::RunState::Unknown),
+        "LAT2-H4: workflow Unknown run must be indexed as unsettled"
+    );
+
+    // Workflow attempt #2 with a fresh attempt key MUST be blocked symmetrically!
+    let wf_retry_err = pack::shell::execution::execute_with_store(
+        pack::shell::execution::Request {
+            app_config: &app_config,
+            pack_root: &fixture.pack_root,
+            admitted: &admitted,
+            instances_path: &fixture.instances_path,
+            instance_id: "acme-ro-instance",
+            method: "inspect_state",
+            arguments_json: r#"{"query":"unsettled-symmetry"}"#,
+            sequence: 1,
+            prohibited_fragments: &[],
+            cancellation: None,
+            mutation_approval_digest: None,
+            timeout_secs_override: Some(1),
+            execution_attempt_key: Some("wf-attempt-2"),
+        },
+        Some(&store),
+    )
+    .expect_err("LAT2-H4: unsettled workflow Run #1 must block workflow Run #2");
+    assert!(
+        wf_retry_err.to_string().contains("unsettled"),
+        "expected unsettled conflict error, got: {wf_retry_err}"
+    );
+
+    // CLI attempt (`execution_attempt_key: None`) MUST ALSO be blocked symmetrically!
+    let cli_retry_err = pack::shell::execution::execute_with_store(
+        pack::shell::execution::Request {
+            app_config: &app_config,
+            pack_root: &fixture.pack_root,
+            admitted: &admitted,
+            instances_path: &fixture.instances_path,
+            instance_id: "acme-ro-instance",
+            method: "inspect_state",
+            arguments_json: r#"{"query":"unsettled-symmetry"}"#,
+            sequence: 1,
+            prohibited_fragments: &[],
+            cancellation: None,
+            mutation_approval_digest: None,
+            timeout_secs_override: Some(1),
+            execution_attempt_key: None,
+        },
+        Some(&store),
+    )
+    .expect_err("LAT2-H4: unsettled workflow Run #1 must block CLI run");
+    assert!(
+        cli_retry_err.to_string().contains("unsettled"),
+        "expected unsettled conflict error for CLI run, got: {cli_retry_err}"
+    );
+
+    // 2. On a normal fast fixture, completing workflow attempt #1 clears the unsettled index so attempt #2 succeeds!
+    let fast_fixture = WorkflowPackFixture::build();
+    let fast_config = lattice::config::AppConfig {
+        data_dir: fast_fixture.data_dir.clone(),
+        ..lattice::config::AppConfig::default()
+    };
+    let fast_store = Store::new(lattice::config::store_path(&fast_fixture.data_dir)).expect("open fast store");
+    let fast_candidate = pack::shell::load(&fast_fixture.pack_root).expect("load fast pack");
+    let fast_lock = pack::shell::load_lock(&fast_fixture.lock_path).expect("load fast lock");
+    let fast_facts = pack::AdmissionFacts {
+        trusted_pack_identity: fast_candidate.pack_identity.clone(),
+        platform: pack::shell::platform_label(),
+        dependency_identities: BTreeMap::new(),
+        allowed_licenses: vec![PACK_LICENSE.to_string()],
+        allowed_capabilities: fast_candidate.manifest.admission.allowed_capabilities.clone(),
+        evidence: BTreeMap::new(),
+    };
+    let fast_admitted = pack::admit(&fast_candidate, &fast_lock, &fast_facts).expect("admit fast pack");
+
+    let ok1 = pack::shell::execution::execute_with_store(
+        pack::shell::execution::Request {
+            app_config: &fast_config,
+            pack_root: &fast_fixture.pack_root,
+            admitted: &fast_admitted,
+            instances_path: &fast_fixture.instances_path,
+            instance_id: "acme-ro-instance",
+            method: "inspect_state",
+            arguments_json: r#"{"query":"settled-ok"}"#,
+            sequence: 1,
+            prohibited_fragments: &[],
+            cancellation: None,
+            mutation_approval_digest: None,
+            timeout_secs_override: None,
+            execution_attempt_key: Some("wf-ok-1"),
+        },
+        Some(&fast_store),
+    )
+    .expect("fast attempt #1 succeeds");
+    assert_eq!(ok1.report.status, pack::shell::execution::Status::Completed);
+    assert!(
+        fast_store
+            .load_unsettled_operation_run(&ok1.report.invocation_identity)
+            .expect("load unsettled after complete")
+            .is_none(),
+        "LAT2-H4: completed workflow run must clear unsettled marker"
+    );
+
+    let ok2 = pack::shell::execution::execute_with_store(
+        pack::shell::execution::Request {
+            app_config: &fast_config,
+            pack_root: &fast_fixture.pack_root,
+            admitted: &fast_admitted,
+            instances_path: &fast_fixture.instances_path,
+            instance_id: "acme-ro-instance",
+            method: "inspect_state",
+            arguments_json: r#"{"query":"settled-ok"}"#,
+            sequence: 1,
+            prohibited_fragments: &[],
+            cancellation: None,
+            mutation_approval_digest: None,
+            timeout_secs_override: None,
+            execution_attempt_key: Some("wf-ok-2"),
+        },
+        Some(&fast_store),
+    )
+    .expect("LAT2-H4: fast attempt #2 succeeds after attempt #1 settled");
+    assert_eq!(ok2.report.status, pack::shell::execution::Status::Completed);
+}
+
+#[test]
+fn pass2_topology_self_cycle_edge_dedup_condition_sim_parity_and_lossy_bindings() {
+    use lattice::control_flow::ConditionBranch;
+    use lattice::control_flow::ConditionNodeConfig;
+    use lattice::control_flow::ConditionPredicate;
+    use lattice::engine::workflow::NodeConfig;
+    use lattice::engine::workflow::PortSpec;
+    use lattice::engine::workflow::Workflow;
+    use lattice::engine::workflow::WorkflowTimestamp;
+    use lattice::mcp_server::SimulationRequest;
+    use lattice::mcp_server::default_lint_hook;
+    use lattice::mcp_server::default_sim_hook;
+
+    let sample_pack = |arguments: serde_json::Value,
+                       input_bindings: BTreeMap<String, pack::OperationPackInputBinding>| {
+        NodeConfig::operation_pack(pack::OperationPackNodeConfig {
+            pack_path: "/tmp/pack".to_string(),
+            lock_path: "/tmp/pack.lock.json".to_string(),
+            instances_path: "/tmp/instances.ncl".to_string(),
+            instance_id: "acme-ro".to_string(),
+            method: "inspect_state".to_string(),
+            arguments,
+            input_bindings,
+            allow_licenses: vec!["Apache-2.0".to_string()],
+            confirm_trust_local: true,
+            confirm_read_only: true,
+            mutation_approval_digest: None,
+            mutation_approval_binding: None,
+            side_effect: operation::model::SideEffectClass::ReadOnly,
+            timeout_secs: None,
+            sequence: 1,
+        })
+    };
+
+    // 1. LAT2-M4: Self-referencing OperationPack binding sets has_cycle = true in WorkflowTopology and MCP sim!
+    let mut self_cycle_wf = Workflow::new("self-cycle-pack", WorkflowTimestamp::epoch());
+    let n1 = self_cycle_wf.graph.add_node("self-pack", &[], &[PortSpec::new("result", "json")]);
+    self_cycle_wf.set_node_config(
+        n1,
+        sample_pack(serde_json::json!({ "query": format!("$ref:node_output:{}", n1.0) }), BTreeMap::new()),
+    );
+    let self_plan = explain_workflow_plan(&self_cycle_wf);
+    assert!(self_plan.has_cycle, "LAT2-M4: self-referencing OperationPack binding must set has_cycle = true");
+    let mcp_cycle_sim = default_sim_hook(&self_cycle_wf, &SimulationRequest::all_branches(8));
+    assert!(
+        mcp_cycle_sim.is_err(),
+        "LAT2-M4: MCP analysis must detect self-referencing OperationPack binding cycle"
+    );
+
+    // 2. LAT2-M5: Explicit edge + implicit binding sharing node-wide schema/unit mismatch emits no duplicates!
+    let mut dedup_wf = Workflow::new("dedup-contracts", WorkflowTimestamp::epoch());
+    let src = dedup_wf.graph.add_node(
+        "src @output_schema:schema.a.v1 @output_unit:time:seconds",
+        &[],
+        &[PortSpec::new("result", "json")],
+    );
+    let dst = dedup_wf.graph.add_node(
+        "dst @input_schema:schema.b.v1 @input_unit:time:milliseconds",
+        &[PortSpec::new("in", "json")],
+        &[PortSpec::new("result", "json")],
+    );
+    let src_out = dedup_wf.graph.node(src).unwrap().output_ports[0].id;
+    let dst_in = dedup_wf.graph.node(dst).unwrap().input_ports[0].id;
+    dedup_wf.graph.add_edge(src_out, dst_in).expect("connect explicit edge");
+    dedup_wf.set_node_config(
+        dst,
+        sample_pack(serde_json::json!({ "query": format!("$ref:node_output:{}", src.0) }), BTreeMap::new()),
+    );
+    let diags = lattice::shift_left::check_edge_contracts(&dedup_wf);
+    let schema_count = diags
+        .iter()
+        .filter(|d| d.code == lattice::shift_left::ShiftLeftDiagnosticCode::EdgeContractMismatch)
+        .count();
+    let unit_count = diags
+        .iter()
+        .filter(|d| d.code == lattice::shift_left::ShiftLeftDiagnosticCode::EdgeUnitMismatch)
+        .count();
+    assert_eq!(schema_count, 1, "LAT2-M5: duplicate EdgeContractMismatch must be deduplicated: {diags:?}");
+    assert_eq!(unit_count, 1, "LAT2-M5: duplicate EdgeUnitMismatch must be deduplicated: {diags:?}");
+
+    // 3. LAT2-L2: Condition node + nonexistent source_port binding simulates as Skipped in BOTH shift_left and MCP!
+    let mut cond_wf = Workflow::new("cond-nonexistent-port", WorkflowTimestamp::epoch());
+    let cond = cond_wf.graph.add_node(
+        "gate-cond",
+        &[],
+        &[PortSpec::new("yes", "json"), PortSpec::new("no", "json")],
+    );
+    cond_wf.set_node_config(
+        cond,
+        NodeConfig::Condition(ConditionNodeConfig {
+            branches: vec![
+                ConditionBranch {
+                    label: "yes".to_string(),
+                    predicate: ConditionPredicate::StringEquals("yes".to_string()),
+                },
+                ConditionBranch {
+                    label: "no".to_string(),
+                    predicate: ConditionPredicate::StringEquals("no".to_string()),
+                },
+            ],
+        }),
+    );
+    let downstream = cond_wf.graph.add_node("downstream-pack", &[], &[PortSpec::new("result", "json")]);
+    cond_wf.set_node_config(
+        downstream,
+        sample_pack(
+            serde_json::json!({ "query": format!("$ref:node_output:{}:missing_branch", cond.0) }),
+            BTreeMap::new(),
+        ),
+    );
+    let shift_sim = simulate_workflow(&cond_wf, SimulationMode::AllBranches { max_scenarios: 8 });
+    assert!(!shift_sim.scenarios.is_empty());
+    for trace in &shift_sim.scenarios {
+        assert!(
+            trace.skipped_nodes.iter().any(|n| n == "downstream-pack"),
+            "LAT2-L2: nonexistent Condition source_port binding must simulate as Skipped in shift_left::sim: {trace:?}"
+        );
+        assert!(
+            !trace.executed_nodes.iter().any(|n| n == "downstream-pack"),
+            "LAT2-L2: nonexistent Condition source_port binding must not execute in shift_left::sim: {trace:?}"
+        );
+    }
+    let mcp_sim = default_sim_hook(&cond_wf, &SimulationRequest::all_branches(8)).expect("mcp sim");
+    let mcp_traces = mcp_sim["traces"].as_array().expect("mcp traces");
+    assert!(!mcp_traces.is_empty());
+    for trace in mcp_traces {
+        let skipped = trace["skipped_nodes"].as_array().expect("skipped_nodes");
+        assert!(
+            skipped.iter().any(|n| n.as_str().is_some_and(|s| s.contains("downstream-pack"))),
+            "LAT2-L2: nonexistent Condition source_port binding must simulate as Skipped in MCP analysis: {mcp_sim}"
+        );
+    }
+
+    // 4. LAT2-L3: Malformed sibling binding must NOT drop valid sibling binding edge in topology or MCP!
+    let mut lossy_wf = Workflow::new("lossy-sibling-bindings", WorkflowTimestamp::epoch());
+    let upstream = lossy_wf.graph.add_node("upstream-src", &[], &[PortSpec::new("result", "json")]);
+    let consumer = lossy_wf.graph.add_node("consumer-pack", &[], &[PortSpec::new("result", "json")]);
+    lossy_wf.set_node_config(
+        consumer,
+        sample_pack(
+            serde_json::json!({
+                "valid_arg": format!("$ref:node_output:{}", upstream.0),
+                "broken_arg": "$ref:node_output:not-a-number",
+            }),
+            BTreeMap::new(),
+        ),
+    );
+    let lossy_plan = explain_workflow_plan(&lossy_wf);
+    assert_eq!(
+        lossy_plan.waves.len(),
+        2,
+        "LAT2-L3: valid sibling binding must keep upstream -> consumer in 2 sequential waves despite malformed sibling: {:?}",
+        lossy_plan.waves
+    );
+    let mcp_lint = default_lint_hook(&lossy_wf, false).expect("mcp lint");
+    let mcp_diags = mcp_lint["diagnostics"].as_array().expect("diagnostics array");
+    assert!(
+        !mcp_diags.iter().any(|d| d["code"] == "orphan_node"),
+        "LAT2-L3: valid sibling binding must connect nodes in MCP analysis despite malformed sibling: {mcp_lint}"
+    );
+}

@@ -165,6 +165,12 @@ pub fn check_edge_contracts(workflow: &Workflow) -> Vec<ShiftLeftDiagnostic> {
     check_edge_contracts_with_topology(workflow, &topology)
 }
 
+#[derive(Default)]
+struct ReportedEdgeMismatches {
+    schemas: BTreeSet<(NodeId, NodeId, String, String)>,
+    units: BTreeSet<(NodeId, NodeId, QuantitySpec, QuantitySpec)>,
+}
+
 pub(crate) fn check_edge_contracts_with_topology(
     workflow: &Workflow,
     topology: &WorkflowTopology,
@@ -175,11 +181,12 @@ pub(crate) fn check_edge_contracts_with_topology(
     }
 
     let mut diagnostics = Vec::new();
+    let mut reported = ReportedEdgeMismatches::default();
     for edge in &topology.data_edges {
-        check_data_edge_contract(topology, &contracts, edge, &mut diagnostics);
+        check_data_edge_contract(topology, &contracts, edge, &mut reported, &mut diagnostics);
     }
     for binding in &topology.implicit_binding_edges {
-        check_implicit_binding_contract(topology, &contracts, binding, &mut diagnostics);
+        check_implicit_binding_contract(topology, &contracts, binding, &mut reported, &mut diagnostics);
     }
 
     diagnostics
@@ -198,6 +205,7 @@ fn check_data_edge_contract(
     topology: &WorkflowTopology,
     contracts: &BTreeMap<NodeId, EdgeContractSpec>,
     edge: &super::ResolvedEdge,
+    reported: &mut ReportedEdgeMismatches,
     diagnostics: &mut Vec<ShiftLeftDiagnostic>,
 ) {
     let (Some(src_contract), Some(dst_contract)) = (contracts.get(&edge.source_node), contracts.get(&edge.target_node))
@@ -219,6 +227,12 @@ fn check_data_edge_contract(
         dst_contract.input_schema_for_port(&edge.target_port_label),
     ) && src_schema != dst_schema
     {
+        reported.schemas.insert((
+            edge.source_node,
+            edge.target_node,
+            src_schema.to_string(),
+            dst_schema.to_string(),
+        ));
         diagnostics.push(schema_mismatch_diagnostic(&pair, src_schema, dst_schema));
     }
     if let (Some(src_unit), Some(dst_unit)) = (
@@ -228,14 +242,62 @@ fn check_data_edge_contract(
         && !src_contract.has_conversion(src_unit, dst_unit)
         && !dst_contract.has_conversion(src_unit, dst_unit)
     {
+        reported.units.insert((
+            edge.source_node,
+            edge.target_node,
+            src_unit.clone(),
+            dst_unit.clone(),
+        ));
         diagnostics.push(unit_mismatch_diagnostic(&pair, src_unit, dst_unit));
     }
+}
+
+fn resolve_implicit_schema_pair<'a>(
+    src_contract: &'a EdgeContractSpec,
+    dst_contract: &'a EdgeContractSpec,
+    binding: &super::ImplicitBindingEdge,
+    target_arg: &str,
+) -> Option<(&'a str, &'a str, bool)> {
+    let src_specific = binding
+        .json_pointer
+        .as_deref()
+        .and_then(|ptr| src_contract.port_output_schemas.get(ptr).map(String::as_str))
+        .or_else(|| src_contract.port_output_schemas.get(&binding.source_port_label).map(String::as_str));
+    let src_schema = src_specific.or(src_contract.output_schema.as_deref())?;
+    let dst_specific = dst_contract
+        .port_input_schemas
+        .get(target_arg)
+        .map(String::as_str)
+        .or_else(|| dst_contract.port_input_schemas.get(&binding.target_field_path).map(String::as_str));
+    let dst_schema = dst_specific.or(dst_contract.input_schema.as_deref())?;
+    Some((src_schema, dst_schema, src_specific.is_none() || dst_specific.is_none()))
+}
+
+fn resolve_implicit_unit_pair<'a>(
+    src_contract: &'a EdgeContractSpec,
+    dst_contract: &'a EdgeContractSpec,
+    binding: &super::ImplicitBindingEdge,
+    target_arg: &str,
+) -> Option<(&'a QuantitySpec, &'a QuantitySpec, bool)> {
+    let src_specific = binding
+        .json_pointer
+        .as_deref()
+        .and_then(|ptr| src_contract.port_output_units.get(ptr))
+        .or_else(|| src_contract.port_output_units.get(&binding.source_port_label));
+    let src_unit = src_specific.or(src_contract.output_unit.as_ref())?;
+    let dst_specific = dst_contract
+        .port_input_units
+        .get(target_arg)
+        .or_else(|| dst_contract.port_input_units.get(&binding.target_field_path));
+    let dst_unit = dst_specific.or(dst_contract.input_unit.as_ref())?;
+    Some((src_unit, dst_unit, src_specific.is_none() || dst_specific.is_none()))
 }
 
 fn check_implicit_binding_contract(
     topology: &WorkflowTopology,
     contracts: &BTreeMap<NodeId, EdgeContractSpec>,
     binding: &super::ImplicitBindingEdge,
+    reported: &mut ReportedEdgeMismatches,
     diagnostics: &mut Vec<ShiftLeftDiagnostic>,
 ) {
     let (Some(src_contract), Some(dst_contract)) =
@@ -262,36 +324,25 @@ fn check_implicit_binding_contract(
         dst_name: &dst_name,
         dst_port: target_arg,
     };
-    let src_schema = binding
-        .json_pointer
-        .as_deref()
-        .and_then(|ptr| src_contract.port_output_schemas.get(ptr).map(String::as_str))
-        .or_else(|| src_contract.output_schema_for_port(&binding.source_port_label));
-    let dst_schema = dst_contract
-        .port_input_schemas
-        .get(target_arg)
-        .map(String::as_str)
-        .or_else(|| dst_contract.input_schema_for_port(&binding.target_field_path));
-    if let (Some(src_schema), Some(dst_schema)) = (src_schema, dst_schema)
+    if let Some((src_schema, dst_schema, used_fallback)) =
+        resolve_implicit_schema_pair(src_contract, dst_contract, binding, target_arg)
         && src_schema != dst_schema
     {
-        diagnostics.push(schema_mismatch_diagnostic(&pair, src_schema, dst_schema));
+        let key = (binding.source_node, binding.target_node, src_schema.to_string(), dst_schema.to_string());
+        if !used_fallback || reported.schemas.insert(key) {
+            diagnostics.push(schema_mismatch_diagnostic(&pair, src_schema, dst_schema));
+        }
     }
-    let src_unit = binding
-        .json_pointer
-        .as_deref()
-        .and_then(|ptr| src_contract.port_output_units.get(ptr))
-        .or_else(|| src_contract.output_unit_for_port(&binding.source_port_label));
-    let dst_unit = dst_contract
-        .port_input_units
-        .get(target_arg)
-        .or_else(|| dst_contract.input_unit_for_port(&binding.target_field_path));
-    if let (Some(src_unit), Some(dst_unit)) = (src_unit, dst_unit)
+    if let Some((src_unit, dst_unit, used_fallback)) =
+        resolve_implicit_unit_pair(src_contract, dst_contract, binding, target_arg)
         && src_unit != dst_unit
         && !src_contract.has_conversion(src_unit, dst_unit)
         && !dst_contract.has_conversion(src_unit, dst_unit)
     {
-        diagnostics.push(unit_mismatch_diagnostic(&pair, src_unit, dst_unit));
+        let key = (binding.source_node, binding.target_node, src_unit.clone(), dst_unit.clone());
+        if !used_fallback || reported.units.insert(key) {
+            diagnostics.push(unit_mismatch_diagnostic(&pair, src_unit, dst_unit));
+        }
     }
 }
 

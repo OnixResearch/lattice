@@ -348,6 +348,9 @@ fn execute_admitted_operation_pack(
         store,
     ) {
         Ok(outcome) => outcome,
+        Err(error) if error.is_post_dispatch() => {
+            return OperationPackExecutionOutcome::UnknownOutcome(error.to_string());
+        }
         Err(error) => return OperationPackExecutionOutcome::DeterministicFailure(error.to_string()),
     };
     let detail = outcome.diagnostic.as_deref().unwrap_or("no diagnostic");
@@ -358,7 +361,7 @@ fn execute_admitted_operation_pack(
     match outcome.report.status {
         crate::operation_pack::shell::execution::Status::Completed => match outcome.output {
             Some(value) => OperationPackExecutionOutcome::Completed(value),
-            None => OperationPackExecutionOutcome::DeterministicFailure(
+            None => OperationPackExecutionOutcome::UnknownOutcome(
                 "operation pack completed without producing structured JSON output".to_string(),
             ),
         },
@@ -372,6 +375,10 @@ fn execute_admitted_operation_pack(
         crate::operation_pack::shell::execution::Status::Failed => {
             if outcome.cancelled {
                 OperationPackExecutionOutcome::Cancelled(formatted_error)
+            } else if outcome.report.operation_state == crate::operation::RunState::Completed {
+                // Primary operation already completed before a post-dispatch analyzer or publication
+                // gate failed/timed out; record UnknownAfterDispatch instead of ObservedFailure.
+                OperationPackExecutionOutcome::UnknownOutcome(formatted_error)
             } else {
                 OperationPackExecutionOutcome::DeterministicFailure(formatted_error)
             }

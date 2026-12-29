@@ -571,3 +571,27 @@ fn conflicting_payload_publication_preserves_existing_evidence() {
     assert_eq!(plane.load_metadata(&metadata.version_identity).expect("exact metadata"), Some(metadata.clone()));
     assert_eq!(plane.list_metadata().expect("metadata index"), vec![metadata]);
 }
+
+#[test]
+fn concurrent_distinct_planes_serialize_mutation_lock_cleanly() {
+    let directory = tempfile::tempdir().expect("temporary directory");
+    let store = lattice::store::Store::new(directory.path().join("lattice.redb")).expect("store");
+    let root = directory.path().to_path_buf();
+    let barrier = std::sync::Arc::new(std::sync::Barrier::new(6));
+    let mut handles = Vec::new();
+    for idx in 1..=6u64 {
+        let store_clone = store.clone();
+        let root_clone = root.clone();
+        let barrier_clone = std::sync::Arc::clone(&barrier);
+        handles.push(std::thread::spawn(move || {
+            let plane = Plane::open_with_store(store_clone, &root_clone).expect("open distinct plane");
+            barrier_clone.wait();
+            plane.publish(&resource_draft(&format!("concurrent-writer-{idx}"), idx), &policy(&[]))
+        }));
+    }
+    for handle in handles {
+        handle.join().expect("thread join").expect("concurrent publication must serialize cleanly");
+    }
+    let plane = Plane::open_with_store(store, &root).expect("verify plane");
+    assert_eq!(plane.list_metadata().expect("metadata count").len(), 6);
+}

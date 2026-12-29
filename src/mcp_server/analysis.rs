@@ -815,19 +815,18 @@ fn operation_pack_binding_edges(workflow: &Workflow) -> Vec<(NodeId, Option<Port
         let Some(NodeConfig::OperationPack(pack_config)) = workflow.node_config(node.id) else {
             continue;
         };
-        if let Ok(bindings) = crate::operation_pack::node::collect_binding_refs(pack_config) {
-            for (_, binding) in bindings {
-                let src = NodeId(binding.source_node_id);
-                if src == node.id {
-                    continue;
-                }
-                let Some(src_node) = workflow.graph.node(src) else {
-                    continue;
-                };
-                let src_port =
-                    src_node.output_ports.iter().find(|port| port.label == binding.source_port).map(|port| port.id);
-                edges.insert((src, src_port, node.id));
-            }
+        let (bindings, _) = crate::operation_pack::node::collect_binding_refs_lossy(pack_config);
+        for (_, binding) in bindings {
+            let src = NodeId(binding.source_node_id);
+            let Some(src_node) = workflow.graph.node(src) else {
+                continue;
+            };
+            let src_port = src_node
+                .output_ports
+                .iter()
+                .find(|port| port.label == binding.source_port)
+                .map(|port| port.id);
+            edges.insert((src, src_port, node.id));
         }
     }
     edges.into_iter().collect()
@@ -1010,7 +1009,7 @@ fn build_node_adjacency(workflow: &Workflow) -> BTreeMap<NodeId, BTreeSet<NodeId
         }
     }
     for (src, _, dst) in operation_pack_binding_edges(workflow) {
-        if src != dst && workflow.graph.node(src).is_some() && workflow.graph.node(dst).is_some() {
+        if workflow.graph.node(src).is_some() && workflow.graph.node(dst).is_some() {
             adj.entry(src).or_default().insert(dst);
         }
     }

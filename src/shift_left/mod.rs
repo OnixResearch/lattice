@@ -174,28 +174,30 @@ impl WorkflowTopology {
             else {
                 continue;
             };
-            if let Ok(bindings) = crate::operation_pack::node::collect_binding_refs(pack_config) {
-                for (field_path, binding) in bindings {
-                    let source_node = NodeId(binding.source_node_id);
-                    if source_node != target_node && display_names.contains_key(&source_node) {
-                        let source_port = workflow.graph.node(source_node).and_then(|node| {
-                            node.output_ports.iter().find(|port| port.label == binding.source_port).map(|port| port.id)
-                        });
-                        let edge = ImplicitBindingEdge {
-                            source_node,
-                            source_port,
-                            source_port_label: binding.source_port,
-                            target_node,
-                            target_field_path: field_path,
-                            json_pointer: binding.json_pointer,
-                        };
-                        implicit_binding_edges.push(edge);
-                        if let Some(preds) = predecessors.get_mut(&target_node) {
-                            preds.insert(source_node);
-                        }
-                        if let Some(succs) = successors.get_mut(&source_node) {
-                            succs.insert(target_node);
-                        }
+            let (bindings, _) = crate::operation_pack::node::collect_binding_refs_lossy(pack_config);
+            for (field_path, binding) in bindings {
+                let source_node = NodeId(binding.source_node_id);
+                if display_names.contains_key(&source_node) {
+                    let source_port = workflow.graph.node(source_node).and_then(|node| {
+                        node.output_ports
+                            .iter()
+                            .find(|port| port.label == binding.source_port)
+                            .map(|port| port.id)
+                    });
+                    let edge = ImplicitBindingEdge {
+                        source_node,
+                        source_port,
+                        source_port_label: binding.source_port,
+                        target_node,
+                        target_field_path: field_path,
+                        json_pointer: binding.json_pointer,
+                    };
+                    implicit_binding_edges.push(edge);
+                    if let Some(preds) = predecessors.get_mut(&target_node) {
+                        preds.insert(source_node);
+                    }
+                    if let Some(succs) = successors.get_mut(&source_node) {
+                        succs.insert(target_node);
                     }
                 }
             }

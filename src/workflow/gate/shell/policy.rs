@@ -32,7 +32,10 @@ impl ResumeRuntime {
             let registry = app_config
                 .workflow_credential_registry(Some(workflow), std::sync::Arc::clone(&cancellation))
                 .map_err(|_| Error::AuthorityUnavailable)?;
-            executor = executor.with_credential_provider(Box::new(registry)).with_cancellation(cancellation);
+            executor = executor
+                .with_credential_provider(Box::new(registry))
+                .with_operation_pack_app_config(app_config.clone())
+                .with_cancellation(cancellation);
         }
         Ok(match self.typed_policy {
             Some(runtime) => executor.with_typed_policy(runtime),

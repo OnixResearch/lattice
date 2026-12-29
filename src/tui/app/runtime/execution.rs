@@ -212,6 +212,9 @@ impl BackgroundRun {
         if let Some(registry) = credential_registry {
             executor = executor.with_credential_provider(Box::new(registry));
         }
+        if let Some(store) = authority_store.as_ref() {
+            executor = executor.with_operation_pack_store(store.clone());
+        }
         let cache = HashMap::new();
         let results = match authority_provider.load(run_id, authority_store) {
             Ok(authority) => executor.run_authorized(&workflow, &cache, &authority).await.1,

@@ -44,6 +44,43 @@ fn extract_plan_approval_digest(plan: &crate::operation::InvocationPlan) -> Resu
     Ok(matched)
 }
 
+fn insert_started_operation_run(
+    transaction: &redb::WriteTransaction,
+    plan: &crate::operation::InvocationPlan,
+    storage_key: &str,
+    bytes: &[u8],
+) -> Result<(), StoreError> {
+    // Symmetric unsettled-run invariant: any invocation (`plan.identity`) with a `Started` or
+    // `Unknown` run — whether dispatched via CLI (`storage_key == plan.identity`) or via a
+    // workflow read-only attempt (`storage_key != plan.identity`) — is indexed in
+    // `OPERATION_UNSETTLED_RUNS` under `plan.identity` and blocks subsequent CLI or workflow
+    // redispatches until that run settles deterministically (`Completed` or `Failed`).
+    let mut table = transaction.open_table(OPERATION_RUNS).map_err(|error| StoreError::Table(error.to_string()))?;
+    let mut unsettled =
+        transaction.open_table(OPERATION_UNSETTLED_RUNS).map_err(|error| StoreError::Table(error.to_string()))?;
+    if table.get(storage_key).map_err(|error| StoreError::Db(error.to_string()))?.is_some() {
+        return Err(StoreError::Conflict("operation invocation already has durable run evidence".to_string()));
+    }
+    if unsettled.get(plan.identity.as_str()).map_err(|error| StoreError::Db(error.to_string()))?.is_some() {
+        return Err(StoreError::Conflict(
+            "operation invocation has an unsettled run and cannot be redispatched".to_string(),
+        ));
+    }
+    if storage_key != plan.identity.as_str()
+        && let Some(existing) = table.get(plan.identity.as_str()).map_err(|error| StoreError::Db(error.to_string()))?
+    {
+        let existing_record: crate::operation::RunRecord = deserialize(existing.value())?;
+        if matches!(existing_record.state, crate::operation::RunState::Started | crate::operation::RunState::Unknown) {
+            return Err(StoreError::Conflict(
+                "operation invocation has an unsettled run and cannot be redispatched".to_string(),
+            ));
+        }
+    }
+    table.insert(storage_key, bytes).map_err(|error| StoreError::Db(error.to_string()))?;
+    unsettled.insert(plan.identity.as_str(), bytes).map_err(|error| StoreError::Db(error.to_string()))?;
+    Ok(())
+}
+
 impl Store {
     pub fn begin_operation_run(
         &self,
@@ -94,31 +131,7 @@ impl Store {
                 .insert(digest, approval_bytes.as_slice())
                 .map_err(|error| StoreError::Db(error.to_string()))?;
         }
-        {
-            let mut table =
-                transaction.open_table(OPERATION_RUNS).map_err(|error| StoreError::Table(error.to_string()))?;
-            if table.get(storage_key).map_err(|error| StoreError::Db(error.to_string()))?.is_some() {
-                return Err(StoreError::Conflict("operation invocation already has durable run evidence".to_string()));
-            }
-            if storage_key != plan.identity.as_str()
-                && let Some(existing) = table
-                    .get(plan.identity.as_str())
-                    .map_err(|error| StoreError::Db(error.to_string()))?
-            {
-                let existing_record: crate::operation::RunRecord = deserialize(existing.value())?;
-                if matches!(
-                    existing_record.state,
-                    crate::operation::RunState::Started | crate::operation::RunState::Unknown
-                ) {
-                    return Err(StoreError::Conflict(
-                        "operation invocation has an unsettled run and cannot be redispatched".to_string(),
-                    ));
-                }
-            }
-            table
-                .insert(storage_key, bytes.as_slice())
-                .map_err(|error| StoreError::Db(error.to_string()))?;
-        }
+        insert_started_operation_run(&transaction, plan, storage_key, bytes.as_slice())?;
         transaction.commit().map_err(|error| StoreError::Db(error.to_string()))?;
         Ok(record)
     }
@@ -183,6 +196,9 @@ impl Store {
         {
             let mut table =
                 transaction.open_table(OPERATION_RUNS).map_err(|error| StoreError::Table(error.to_string()))?;
+            let mut unsettled = transaction
+                .open_table(OPERATION_UNSETTLED_RUNS)
+                .map_err(|error| StoreError::Table(error.to_string()))?;
             let current: crate::operation::RunRecord = {
                 let current = table
                     .get(storage_key)
@@ -198,6 +214,27 @@ impl Store {
             table
                 .insert(storage_key, bytes.as_slice())
                 .map_err(|error| StoreError::Db(error.to_string()))?;
+            if record.state == crate::operation::RunState::Unknown {
+                unsettled
+                    .insert(record.invocation_identity.as_str(), bytes.as_slice())
+                    .map_err(|error| StoreError::Db(error.to_string()))?;
+            } else {
+                let should_clear = match unsettled
+                    .get(record.invocation_identity.as_str())
+                    .map_err(|error| StoreError::Db(error.to_string()))?
+                {
+                    Some(existing) => {
+                        let unsettled_record: crate::operation::RunRecord = deserialize(existing.value())?;
+                        unsettled_record.run_id == record.run_id
+                    }
+                    None => false,
+                };
+                if should_clear {
+                    unsettled
+                        .remove(record.invocation_identity.as_str())
+                        .map_err(|error| StoreError::Db(error.to_string()))?;
+                }
+            }
         }
         insert_standard_operation_run(&transaction, record)?;
         transaction.commit().map_err(|error| StoreError::Db(error.to_string()))?;
@@ -211,6 +248,27 @@ impl Store {
         let transaction = self.db.begin_read().map_err(|error| StoreError::Db(error.to_string()))?;
         let table = transaction.open_table(OPERATION_RUNS).map_err(|error| StoreError::Table(error.to_string()))?;
         deserialize_optional(table.get(invocation_identity).map_err(|error| StoreError::Db(error.to_string()))?)
+    }
+
+    pub fn load_unsettled_operation_run(
+        &self,
+        invocation_identity: &str,
+    ) -> Result<Option<crate::operation::RunRecord>, StoreError> {
+        let transaction = self.db.begin_read().map_err(|error| StoreError::Db(error.to_string()))?;
+        let unsettled =
+            transaction.open_table(OPERATION_UNSETTLED_RUNS).map_err(|error| StoreError::Table(error.to_string()))?;
+        if let Some(record) = deserialize_optional::<crate::operation::RunRecord>(
+            unsettled.get(invocation_identity).map_err(|error| StoreError::Db(error.to_string()))?,
+        )? {
+            return Ok(Some(record));
+        }
+        let table = transaction.open_table(OPERATION_RUNS).map_err(|error| StoreError::Table(error.to_string()))?;
+        let fallback = deserialize_optional::<crate::operation::RunRecord>(
+            table.get(invocation_identity).map_err(|error| StoreError::Db(error.to_string()))?,
+        )?;
+        Ok(fallback.filter(|record| {
+            matches!(record.state, crate::operation::RunState::Started | crate::operation::RunState::Unknown)
+        }))
     }
 }
 

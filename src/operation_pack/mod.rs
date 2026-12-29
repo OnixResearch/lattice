@@ -59,7 +59,27 @@ pub enum Error {
     Operation(crate::operation::Error),
     OperationData(crate::operation_data::shell::Error),
     Process(crate::agent_node::ProcessError),
+    PostDispatch(Box<Self>),
     Encoding,
+}
+
+impl Error {
+    #[must_use]
+    pub fn post_dispatch(self) -> Self {
+        match self {
+            Self::PostDispatch(_) => self,
+            other => Self::PostDispatch(Box::new(other)),
+        }
+    }
+
+    #[must_use]
+    pub fn is_post_dispatch(&self) -> bool {
+        match self {
+            Self::PostDispatch(_) => true,
+            Self::Operation(error) => error.is_post_dispatch(),
+            _ => false,
+        }
+    }
 }
 
 impl std::fmt::Display for Error {
@@ -73,6 +93,7 @@ impl std::fmt::Display for Error {
             Self::Operation(error) => write!(formatter, "operation pack runtime failed: {error}"),
             Self::OperationData(error) => write!(formatter, "operation pack data publication failed: {error}"),
             Self::Process(error) => write!(formatter, "operation pack bounded process failed: {error}"),
+            Self::PostDispatch(error) => write!(formatter, "operation pack post-dispatch failed: {error}"),
             Self::Encoding => write!(formatter, "operation pack encoding failed"),
         }
     }

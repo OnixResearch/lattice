@@ -1,3 +1,8 @@
+pub(super) struct AnalyzerRunResult {
+    pub outcomes: Vec<super::super::analyzer::Outcome>,
+    pub cancelled: bool,
+}
+
 pub(super) fn run_analyzers(
     request: &Request<'_>,
     process: &crate::process::core::RuntimeConfig,
@@ -6,11 +11,12 @@ pub(super) fn run_analyzers(
     references: &[super::super::analyzer::DataReference],
     store: &crate::store::Store,
     data_root: &std::path::Path,
-) -> Result<Vec<super::super::analyzer::Outcome>, super::super::Error> {
+) -> Result<AnalyzerRunResult, super::super::Error> {
     let selected = super::super::analyzer::select_for_direct(&request.admitted.candidate.manifest.analyzers);
     let mut outcomes = Vec::with_capacity(selected.len());
+    let mut any_cancelled = false;
     for analyzer in selected {
-        outcomes.push(run_analyzer(
+        let (outcome, was_cancelled) = run_analyzer(
             request,
             process,
             run_id,
@@ -19,9 +25,17 @@ pub(super) fn run_analyzers(
             store,
             data_root,
             analyzer,
-        )?);
+        )?;
+        outcomes.push(outcome);
+        if was_cancelled {
+            any_cancelled = true;
+            break;
+        }
     }
-    Ok(outcomes)
+    Ok(AnalyzerRunResult {
+        outcomes,
+        cancelled: any_cancelled,
+    })
 }
 
 fn run_analyzer(
@@ -33,7 +47,7 @@ fn run_analyzer(
     store: &crate::store::Store,
     data_root: &std::path::Path,
     analyzer: &super::super::model::AnalyzerManifest,
-) -> Result<super::super::analyzer::Outcome, super::super::Error> {
+) -> Result<(super::super::analyzer::Outcome, bool), super::super::Error> {
     let runtime = request
         .admitted
         .candidate
@@ -52,19 +66,25 @@ fn run_analyzer(
     )?;
     let stdin = serde_json::to_vec(&input).map_err(|_| super::super::Error::Encoding)?;
     if stdin.len() > analyzer.input_bytes {
-        return super::super::analyzer::failed_outcome(
-            analyzer,
-            super::super::analyzer::Status::Invalid,
-            "analyzer input exceeded its bound",
-        );
+        return Ok((
+            super::super::analyzer::failed_outcome(
+                analyzer,
+                super::super::analyzer::Status::Invalid,
+                "analyzer input exceeded its bound",
+            )?,
+            false,
+        ));
     }
+    let timeout_secs = request
+        .timeout_secs_override
+        .map_or(analyzer.timeout_seconds, |override_secs| analyzer.timeout_seconds.min(override_secs));
     let process_request = crate::agent_node::ProcessRequest {
         program: executable.to_string_lossy().into_owned(),
         args: vec![analyzer.launch_label.clone(), analyzer.id.clone()],
         cwd: Some(request.pack_root.to_string_lossy().into_owned()),
         env: std::collections::BTreeMap::new(),
         stdin,
-        timeout_secs: analyzer.timeout_seconds,
+        timeout_secs,
         output_limit_bytes: analyzer.output_bytes,
     };
     let output = match crate::process::shell::run_bounded_clear_environment_with_cancellation(
@@ -74,43 +94,68 @@ fn run_analyzer(
     ) {
         Ok(output) if output.status_code == Some(0) => output,
         Ok(_) => {
-            return super::super::analyzer::failed_outcome(
-                analyzer,
-                super::super::analyzer::Status::Failed,
-                "analyzer returned failure",
-            );
+            return Ok((
+                super::super::analyzer::failed_outcome(
+                    analyzer,
+                    super::super::analyzer::Status::Failed,
+                    "analyzer returned failure",
+                )?,
+                false,
+            ));
+        }
+        Err(crate::agent_node::ProcessError::Cancelled) => {
+            return Ok((
+                super::super::analyzer::failed_outcome(
+                    analyzer,
+                    super::super::analyzer::Status::Failed,
+                    "analyzer was cancelled",
+                )?,
+                true,
+            ));
         }
         Err(crate::agent_node::ProcessError::Timeout) => {
-            return super::super::analyzer::failed_outcome(
-                analyzer,
-                super::super::analyzer::Status::TimedOut,
-                "analyzer timed out",
-            );
+            return Ok((
+                super::super::analyzer::failed_outcome(
+                    analyzer,
+                    super::super::analyzer::Status::TimedOut,
+                    "analyzer timed out",
+                )?,
+                false,
+            ));
         }
         Err(crate::agent_node::ProcessError::OutputLimitExceeded { .. }) => {
-            return super::super::analyzer::failed_outcome(
-                analyzer,
-                super::super::analyzer::Status::Truncated,
-                "analyzer output was truncated",
-            );
+            return Ok((
+                super::super::analyzer::failed_outcome(
+                    analyzer,
+                    super::super::analyzer::Status::Truncated,
+                    "analyzer output was truncated",
+                )?,
+                false,
+            ));
         }
         Err(_) => {
-            return super::super::analyzer::failed_outcome(
-                analyzer,
-                super::super::analyzer::Status::Failed,
-                "analyzer outcome unavailable",
-            );
+            return Ok((
+                super::super::analyzer::failed_outcome(
+                    analyzer,
+                    super::super::analyzer::Status::Failed,
+                    "analyzer outcome unavailable",
+                )?,
+                false,
+            ));
         }
     };
     let classified =
         match super::super::analyzer::classify_output(analyzer, &output.stdout, request.prohibited_fragments) {
             Ok(output) => output,
             Err(_) => {
-                return super::super::analyzer::failed_outcome(
-                    analyzer,
-                    super::super::analyzer::Status::Invalid,
-                    "analyzer output was invalid",
-                );
+                return Ok((
+                    super::super::analyzer::failed_outcome(
+                        analyzer,
+                        super::super::analyzer::Status::Invalid,
+                        "analyzer output was invalid",
+                    )?,
+                    false,
+                ));
             }
         };
     let plane = crate::operation_data::Plane::open_with_store(store.clone(), data_root)?;
@@ -152,13 +197,16 @@ fn run_analyzer(
         allow_sensitive: analyzer.sensitivity == crate::operation_data::SensitivityClass::Sensitive,
         prohibited_fragments: request.prohibited_fragments,
     })?;
-    Ok(super::super::analyzer::Outcome {
-        analyzer_id: analyzer.id.clone(),
-        analyzer_identity: input.analyzer_identity,
-        required: analyzer.required,
-        status: super::super::analyzer::Status::Completed,
-        published_version_identity: Some(metadata.version_identity),
-        diagnostic: "analyzer output passed its declared contract".to_string(),
-        content_omitted: true,
-    })
+    Ok((
+        super::super::analyzer::Outcome {
+            analyzer_id: analyzer.id.clone(),
+            analyzer_identity: input.analyzer_identity,
+            required: analyzer.required,
+            status: super::super::analyzer::Status::Completed,
+            published_version_identity: Some(metadata.version_identity),
+            diagnostic: "analyzer output passed its declared contract".to_string(),
+            content_omitted: true,
+        },
+        false,
+    ))
 }

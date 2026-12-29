@@ -76,15 +76,24 @@ impl Plane {
     }
 
     fn acquire_mutation_file(&self) -> Result<MutationFileGuard<'_>, Error> {
+        const MUTATION_LOCK_BACKOFF_MILLIS: &[u64] = &[2, 4, 8, 16, 25, 25, 25, 25, 25, 50, 50, 50, 50, 50, 50, 50];
         let mut options = cap_std::fs::OpenOptions::new();
         options.write(true).create_new(true);
-        let mut file = self.root.open_with(MUTATION_LOCK_FILE, &options).map_err(|error| {
-            if error.kind() == std::io::ErrorKind::AlreadyExists {
-                Error::Conflict("mutation owner is active or uncertain")
-            } else {
-                Error::Io("mutation owner create")
+        let mut attempt = 0usize;
+        let mut file = loop {
+            match self.root.open_with(MUTATION_LOCK_FILE, &options) {
+                Ok(file) => break file,
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                    if let Some(&delay_millis) = MUTATION_LOCK_BACKOFF_MILLIS.get(attempt) {
+                        attempt = attempt.saturating_add(1);
+                        std::thread::sleep(std::time::Duration::from_millis(delay_millis));
+                        continue;
+                    }
+                    return Err(Error::Conflict("mutation owner is active or uncertain"));
+                }
+                Err(_) => return Err(Error::Io("mutation owner create")),
             }
-        })?;
+        };
         file.write_all(MUTATION_LOCK_CONTENT).map_err(|_| Error::Io("mutation owner write"))?;
         file.sync_all().map_err(|_| Error::Io("mutation owner sync"))?;
         sync_directory(&self.root)?;

@@ -59,9 +59,7 @@ pub(super) fn run_with_store(
         .ok_or(crate::operation_pack::Error::Invalid("component input bound"))?;
     let prepared = verification::prepare(request, runtime, operation, &admitted_plan.plan, input_bytes)?;
     let effective_deadline_millis = match request.timeout_secs_override {
-        Some(0) => {
-            return Err(crate::operation_pack::Error::Invalid("component timeout_secs must be greater than zero"));
-        }
+        Some(0) => return Err(crate::operation_pack::Error::Invalid("component timeout_secs must be greater than zero")),
         Some(override_secs) => descriptor
             .resources
             .deadline_millis
@@ -117,11 +115,9 @@ pub(super) fn run_with_store(
             "component invocation already has durable terminal evidence",
         ));
     }
-    if storage_key != admitted_plan.plan.identity
-        && let Some(previous) = store
-            .load_operation_run(&admitted_plan.plan.identity)
-            .map_err(|error| crate::operation_pack::Error::Diagnostic(error.to_string()))?
-        && matches!(previous.state, crate::operation::RunState::Started | crate::operation::RunState::Unknown)
+    if let Some(previous) = store
+        .load_unsettled_operation_run(&admitted_plan.plan.identity)
+        .map_err(|error| crate::operation_pack::Error::Diagnostic(error.to_string()))?
     {
         return Ok(super::execution::ExecutionOutcome {
             report: super::execution::Report {
@@ -168,14 +164,15 @@ pub(super) fn run_with_store(
     let terminal = started.finished(&observation, crate::operation::shell::SystemClock.observe_epoch_millis());
     store
         .finish_operation_run_for_key(&storage_key, &terminal)
-        .map_err(|error| crate::operation_pack::Error::Diagnostic(error.to_string()))?;
+        .map_err(|error| crate::operation_pack::Error::Diagnostic(error.to_string()).post_dispatch())?;
     let run_id = terminal.run_id.0;
     let operation_state = terminal.state;
     let mut operation_data_version = None;
     let mut references = Vec::new();
     let mut published_output = None;
     if let Some(output) = observation.output {
-        let plane = crate::operation_data::Plane::open_with_store(store.clone(), &data_root)?;
+        let plane = crate::operation_data::Plane::open_with_store(store.clone(), &data_root)
+            .map_err(|error| crate::operation_pack::Error::from(error).post_dispatch())?;
         let retained_output = (operation_state == crate::operation::RunState::Completed).then(|| output.clone());
         let draft = super::execution::operation_record_draft(
             &request.admitted.candidate.pack_identity,
@@ -184,10 +181,12 @@ pub(super) fn run_with_store(
             request.sequence,
             output,
         );
-        let (metadata, _) = plane.publish(&draft, &crate::operation_data::AdmissionPolicy {
-            allow_sensitive: false,
-            prohibited_fragments: request.prohibited_fragments,
-        })?;
+        let (metadata, _) = plane
+            .publish(&draft, &crate::operation_data::AdmissionPolicy {
+                allow_sensitive: false,
+                prohibited_fragments: request.prohibited_fragments,
+            })
+            .map_err(|error| crate::operation_pack::Error::from(error).post_dispatch())?;
         operation_data_version = Some(metadata.version_identity.clone());
         references.push(crate::operation_pack::analyzer::DataReference {
             version_identity: metadata.version_identity,
@@ -196,8 +195,17 @@ pub(super) fn run_with_store(
         published_output = retained_output;
     }
     let process = request.app_config.effective_agent_runtime().local_process;
-    let analyzer_outcomes =
-        super::execution::run_analyzers(request, &process, run_id, operation_state, &references, &store, &data_root)?;
+    let analyzers = super::execution::run_analyzers(
+        request,
+        &process,
+        run_id,
+        operation_state,
+        &references,
+        &store,
+        &data_root,
+    )
+    .map_err(crate::operation_pack::Error::post_dispatch)?;
+    let analyzer_outcomes = analyzers.outcomes;
     let is_completed = operation_state == crate::operation::RunState::Completed && operation_data_version.is_some();
     let status = if crate::operation_pack::analyzer::parent_succeeded(is_completed, &analyzer_outcomes) {
         super::execution::Status::Completed
@@ -207,7 +215,7 @@ pub(super) fn run_with_store(
         super::execution::Status::Failed
     };
     let output = (status == super::execution::Status::Completed).then_some(published_output).flatten();
-    let cancelled = receipt.as_ref().is_some_and(|item| item.outcome == Class::Cancelled);
+    let cancelled = receipt.as_ref().is_some_and(|item| item.outcome == Class::Cancelled) || analyzers.cancelled;
     Ok(super::execution::ExecutionOutcome {
         report: super::execution::Report {
             pack_identity: request.admitted.candidate.pack_identity.clone(),

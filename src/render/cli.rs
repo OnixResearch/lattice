@@ -183,7 +183,7 @@ fn prepare(
     write_new(&out.join("catalog.json"), &serde_json::to_vec_pretty(&catalog)?)?;
     write_new(&out.join("instances.json"), &serde_json::to_vec_pretty(&instances)?)?;
     write_new(&out.join("plan.json"), &serde_json::to_vec_pretty(&plan)?)?;
-    let nickel = crate::workflow_format::workflow_to_nickel(&workflow);
+    let nickel = crate::workflow_format::try_workflow_to_nickel(&workflow)?;
     write_new(&out.join("render.ncl"), nickel.as_bytes())?;
     let prepared = binding.prepare()?;
     write_new(&out.join("manifest.frame"), &binding.manifest.encode()?)?;

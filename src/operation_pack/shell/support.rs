@@ -111,23 +111,71 @@ fn validate_root(root: &std::path::Path) -> Result<(), super::Error> {
     validate_path_no_symlinks(root, true)
 }
 
-pub(super) fn read_bounded_regular(path: &std::path::Path, maximum_bytes: u64) -> Result<Vec<u8>, super::Error> {
-    if path.is_absolute() {
-        validate_path_no_symlinks(path, false)?;
-    } else {
-        let metadata = std::fs::symlink_metadata(path).map_err(|_| super::Error::Io("pack content observation"))?;
-        if metadata.file_type().is_symlink() || !metadata.is_file() {
-            return Err(super::Error::Invalid("pack content file"));
+fn validate_relative_path_no_symlinks_against(
+    base_dir: &std::path::Path,
+    path: &std::path::Path,
+) -> Result<std::path::PathBuf, super::Error> {
+    let mut cursor =
+        std::fs::canonicalize(base_dir).map_err(|_| super::Error::Io("pack working directory canonicalization"))?;
+    let components: Vec<_> = path
+        .components()
+        .filter(|component| !matches!(component, std::path::Component::CurDir))
+        .collect();
+    if components.is_empty() {
+        return Err(super::Error::Invalid("pack content file"));
+    }
+    for (index, component) in components.iter().enumerate() {
+        match component {
+            std::path::Component::Normal(segment) => {
+                cursor.push(segment);
+            }
+            _ => {
+                return Err(super::Error::Invalid(
+                    "pack path must be clean without traversal or control characters",
+                ));
+            }
+        }
+        let metadata =
+            std::fs::symlink_metadata(&cursor).map_err(|_| super::Error::Io("pack content observation"))?;
+        if metadata.file_type().is_symlink() {
+            return Err(super::Error::Invalid("pack path contains symlink"));
+        }
+        let is_last = index + 1 == components.len();
+        if is_last {
+            if !metadata.is_file() {
+                return Err(super::Error::Invalid("pack content file"));
+            }
+        } else if !metadata.is_dir() {
+            return Err(super::Error::Invalid("pack ancestor path is not a directory"));
         }
     }
+    let canonical = std::fs::canonicalize(&cursor).map_err(|_| super::Error::Io("pack path canonicalization"))?;
+    if canonical != cursor {
+        return Err(super::Error::Invalid("pack path is not canonical"));
+    }
+    Ok(cursor)
+}
+
+fn validate_relative_path_no_symlinks(path: &std::path::Path) -> Result<std::path::PathBuf, super::Error> {
+    let cwd = std::env::current_dir().map_err(|_| super::Error::Io("pack working directory observation"))?;
+    validate_relative_path_no_symlinks_against(&cwd, path)
+}
+
+pub(super) fn read_bounded_regular(path: &std::path::Path, maximum_bytes: u64) -> Result<Vec<u8>, super::Error> {
+    let resolved_path = if path.is_absolute() {
+        validate_path_no_symlinks(path, false)?;
+        path.to_path_buf()
+    } else {
+        validate_relative_path_no_symlinks(path)?
+    };
     let mut open_options = std::fs::OpenOptions::new();
     open_options.read(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt as _;
-        open_options.custom_flags(libc::O_NOFOLLOW);
+        open_options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     }
-    let file = open_options.open(path).map_err(|_| super::Error::Io("pack content open"))?;
+    let file = open_options.open(&resolved_path).map_err(|_| super::Error::Io("pack content open"))?;
     let metadata = file.metadata().map_err(|_| super::Error::Io("pack content observation"))?;
     if !metadata.is_file() || metadata.len() > maximum_bytes {
         return Err(super::Error::Invalid("pack content file"));
@@ -174,4 +222,39 @@ fn collect_files(root: &std::path::Path) -> Result<std::collections::BTreeSet<St
         }
     }
     Ok(files)
+}
+
+#[cfg(all(test, unix))]
+mod support_tests {
+    use super::*;
+
+    #[test]
+    fn relative_path_validation_rejects_symlinked_intermediate_directory_and_traversal() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let canonical_root = std::fs::canonicalize(root.path()).expect("canonical root");
+        let real_dir = canonical_root.join("real_dir");
+        std::fs::create_dir(&real_dir).expect("create real_dir");
+        let target_file = real_dir.join("pack.lock.json");
+        std::fs::write(&target_file, "{}").expect("write file");
+        let link_dir = canonical_root.join("link_dir");
+        std::os::unix::fs::symlink(&real_dir, &link_dir).expect("create dir symlink");
+
+        let ok = validate_relative_path_no_symlinks_against(
+            &canonical_root,
+            std::path::Path::new("real_dir/pack.lock.json"),
+        );
+        assert_eq!(ok.expect("clean relative path allowed"), target_file);
+
+        let via_symlink = validate_relative_path_no_symlinks_against(
+            &canonical_root,
+            std::path::Path::new("link_dir/pack.lock.json"),
+        );
+        assert!(via_symlink.is_err(), "symlinked intermediate directory must be rejected");
+
+        let traversal = validate_relative_path_no_symlinks_against(
+            &real_dir,
+            std::path::Path::new("../real_dir/pack.lock.json"),
+        );
+        assert!(traversal.is_err(), "parent traversal must be rejected");
+    }
 }

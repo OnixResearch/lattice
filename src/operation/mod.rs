@@ -60,9 +60,17 @@ pub enum Error {
     Invalid(String),
     Io(String),
     Store(String),
+    PostDispatchStore(String),
     Runtime(String),
     Encoding,
     Publication,
+}
+
+impl Error {
+    #[must_use]
+    pub fn is_post_dispatch(&self) -> bool {
+        matches!(self, Self::PostDispatchStore(_))
+    }
 }
 
 impl std::fmt::Display for Error {
@@ -76,6 +84,7 @@ impl std::fmt::Display for Error {
             Self::Invalid(message) => write!(formatter, "operation input is invalid: {message}"),
             Self::Io(message) => write!(formatter, "operation I/O failed: {message}"),
             Self::Store(message) => write!(formatter, "operation store failed: {message}"),
+            Self::PostDispatchStore(message) => write!(formatter, "operation post-dispatch store failed: {message}"),
             Self::Runtime(message) => write!(formatter, "operation runtime failed: {message}"),
             Self::Encoding => write!(formatter, "operation value encoding failed"),
             Self::Publication => write!(formatter, "operation publication failed"),

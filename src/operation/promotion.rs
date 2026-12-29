@@ -44,7 +44,8 @@ pub fn preview(
 ) -> Result<super::model::PromotionPlan, super::Error> {
     validate_destination(destination)?;
     let (workflow, _) = workflow_for_plan(plan, workflow_name)?;
-    let nickel = crate::workflow_format::workflow_to_nickel(&workflow);
+    let nickel = crate::workflow_format::try_workflow_to_nickel(&workflow)
+        .map_err(|error| super::Error::Invalid(format!("promotion workflow Nickel render failed: {error}")))?;
     let content_identity = super::identity::content(nickel.as_bytes());
     let destination = destination
         .to_str()

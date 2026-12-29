@@ -131,6 +131,11 @@ fn is_safe_unquoted_nickel_key(key: &str) -> bool {
                 | "true"
                 | "false"
                 | "null"
+                | "Array"
+                | "Number"
+                | "String"
+                | "Bool"
+                | "Dyn"
                 | "array"
                 | "number"
                 | "string"
@@ -141,8 +146,13 @@ fn is_safe_unquoted_nickel_key(key: &str) -> bool {
         return false;
     }
     let bytes = key.as_bytes();
-    (bytes[0].is_ascii_alphabetic() || bytes[0] == b'_')
-        && bytes[1..].iter().all(|byte| byte.is_ascii_alphanumeric() || *byte == b'_')
+    let Some(first_non_underscore) = bytes.iter().position(|byte| *byte != b'_') else {
+        return false;
+    };
+    bytes[first_non_underscore].is_ascii_alphabetic()
+        && bytes[first_non_underscore + 1..]
+            .iter()
+            .all(|byte| byte.is_ascii_alphanumeric() || *byte == b'_')
 }
 
 fn render_array(values: &[serde_json::Value], indent: usize) -> Result<String, OrchestrationFormatError> {
@@ -188,4 +198,43 @@ fn render_object(
     output.push_str(&" ".repeat(indent));
     output.push('}');
     Ok(output)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn is_safe_unquoted_nickel_key_quotes_pascal_keywords_and_underscore_identifiers() {
+        for must_quote in [
+            "", "Array", "Number", "String", "Bool", "Dyn", "array", "number", "string", "bool", "dyn", "_", "__",
+            "_0", "_0a", "0abc", "a-b", "if", "let", "null", "true", "false",
+        ] {
+            assert!(
+                !is_safe_unquoted_nickel_key(must_quote),
+                "Nickel key '{must_quote}' must be quoted"
+            );
+        }
+        for safe in ["foo", "_foo", "__bar_0", "CamelCase", "a1_b2"] {
+            assert!(
+                is_safe_unquoted_nickel_key(safe),
+                "Nickel key '{safe}' should remain unquoted"
+            );
+        }
+        let sample = serde_json::json!({
+            "Array": 1,
+            "Number": 2,
+            "String": 3,
+            "Bool": 4,
+            "Dyn": 5,
+            "_": 6,
+            "__": 7,
+            "_0": 8,
+            "_0a": 9,
+            "_valid": 10
+        });
+        let rendered = render_nickel_value(&sample, 0).expect("render nickel object");
+        let evaluated = crate::nickel::evaluate_source(&rendered).expect("Nickel must evaluate quoted keys");
+        assert_eq!(evaluated, sample);
+    }
 }

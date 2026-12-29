@@ -382,7 +382,9 @@ fn evaluate_node_readiness(ctx: &SimContext<'_>, node_id: NodeId, state: &SimSta
                 SimToken::Skipped
             }
         } else {
+            let is_condition = matches!(ctx.workflow.node_config(binding.source_node), Some(NodeConfig::Condition(_)));
             match state.node_outcomes.get(&binding.source_node).copied() {
+                Some(SimNodeOutcome::Executed) if is_condition => SimToken::Skipped,
                 Some(SimNodeOutcome::Executed) => SimToken::Active,
                 Some(SimNodeOutcome::Failed) => SimToken::Failed,
                 Some(SimNodeOutcome::Deadlocked) => SimToken::Deadlocked,
