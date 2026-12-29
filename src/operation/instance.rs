@@ -256,13 +256,9 @@ fn validate_cairn_target(
     path: &str,
     diagnostics: &mut Vec<super::model::Diagnostic>,
 ) {
-    let repository_root = instance
-        .target
-        .get(super::runtime::REPOSITORY_ROOT_TARGET)
-        .and_then(serde_json::Value::as_str);
-    if instance.target.len() != 1
-        || repository_root.is_none_or(|root| !super::runtime::is_clean_absolute_path(root))
-    {
+    let repository_root =
+        instance.target.get(super::runtime::REPOSITORY_ROOT_TARGET).and_then(serde_json::Value::as_str);
+    if instance.target.len() != 1 || repository_root.is_none_or(|root| !super::runtime::is_clean_absolute_path(root)) {
         diagnostics.push(super::diagnostic(
             super::model::DiagnosticCode::InvalidValue,
             format!("{path}.target"),

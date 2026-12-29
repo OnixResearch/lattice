@@ -181,13 +181,20 @@ pub fn fields(workflow: &Workflow, node_id: u64) -> Vec<Field> {
             scalar(&mut out, &prefix, "branches.add", "+ branch", "label=predicate; split at first =", "");
         }
         NodeConfig::Merge(config) => {
-            scalar(&mut out, &prefix, "policy", "Merge policy", "all, first, last, collect, settled", match config.policy {
-                MergePolicy::All => "all",
-                MergePolicy::First => "first",
-                MergePolicy::Last => "last",
-                MergePolicy::Collect => "collect",
-                MergePolicy::Settled => "settled",
-            });
+            scalar(
+                &mut out,
+                &prefix,
+                "policy",
+                "Merge policy",
+                "all, first, last, collect, settled",
+                match config.policy {
+                    MergePolicy::All => "all",
+                    MergePolicy::First => "first",
+                    MergePolicy::Last => "last",
+                    MergePolicy::Collect => "collect",
+                    MergePolicy::Settled => "settled",
+                },
+            );
             list_fields(
                 &mut out,
                 &format!("{prefix}.required_inputs"),

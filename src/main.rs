@@ -133,17 +133,21 @@ enum CliCommand {
     Lineage(LineageCommandArgs),
     /// Manage capability-tagged multi-host fleet task queues and lease heartbeats
     Queue(QueueCommandArgs),
-    /// Statically lint a Nickel workflow for deadlocks, broken template refs, shell-injection, budgets, and typed edge contracts
+    /// Statically lint a Nickel workflow for deadlocks, broken template refs, shell-injection,
+    /// budgets, and typed edge contracts
     Lint(lattice::shift_left_cli::LintCommandArgs),
-    /// Validate and strictly lint staged Nickel workflows in git pre-commit hooks (or install the hook via --install)
+    /// Validate and strictly lint staged Nickel workflows in git pre-commit hooks (or install the
+    /// hook via --install)
     PreCommit(lattice::pre_commit::PreCommitCommandArgs),
     /// Explain a workflow's topological execution waves, critical path, and required authorities
     Plan(lattice::shift_left_cli::PlanCommandArgs),
-    /// Deterministically simulate all reachable workflow branches or inject node failures without executing subprocesses
+    /// Deterministically simulate all reachable workflow branches or inject node failures without
+    /// executing subprocesses
     Sim(lattice::shift_left_cli::SimCommandArgs),
     /// Run the strictly read-only JSON-RPC 2.0 MCP server over stdio
     Mcp(lattice::shift_left_cli::McpCommandArgs),
-    /// Evaluate Valence proof-cache short-circuits, emit signed receipts/lineage, or run Noble .nssa/.npkg gates
+    /// Evaluate Valence proof-cache short-circuits, emit signed receipts/lineage, or run Noble
+    /// .nssa/.npkg gates
     ValenceGate(lattice::shift_left_cli::ValenceGateCommandArgs),
 }
 
@@ -163,7 +167,8 @@ struct RunCommandArgs {
     #[command(flatten)]
     input: InputArgs,
 
-    /// Explicitly authorize local effectful node execution (shell, file, network) for this workflow revision and run
+    /// Explicitly authorize local effectful node execution (shell, file, network) for this workflow
+    /// revision and run
     #[arg(long)]
     allow_local_effects: bool,
 
@@ -171,7 +176,8 @@ struct RunCommandArgs {
     #[arg(long = "env", value_name = "KEY=VAL")]
     env: Vec<String>,
 
-    /// Explicit named filesystem capability root bindings (NAME=PATH), repeatable (requires --allow-local-effects)
+    /// Explicit named filesystem capability root bindings (NAME=PATH), repeatable (requires
+    /// --allow-local-effects)
     #[arg(long = "root", value_name = "NAME=PATH")]
     root: Vec<String>,
 
@@ -187,7 +193,8 @@ struct RunCommandArgs {
     #[arg(long = "attr", value_name = "KEY=VAL")]
     attr: Vec<String>,
 
-    /// Resume from a prior run in this store (`<run_id>` or `latest`), replaying completed node outputs as cache hits
+    /// Resume from a prior run in this store (`<run_id>` or `latest`), replaying completed node
+    /// outputs as cache hits
     #[arg(long, value_name = "RUN_ID|latest")]
     resume: Option<String>,
 }
@@ -291,7 +298,8 @@ enum RunsCliCommand {
         #[arg(long, value_enum, default_value_t = RunOutputFormat::Json)]
         output: RunOutputFormat,
     },
-    /// Execute a pure read-only query against a run (status, pending_signals, latest_heartbeat, full)
+    /// Execute a pure read-only query against a run (status, pending_signals, latest_heartbeat,
+    /// full)
     Query {
         run_id: u64,
         query_name: String,
@@ -300,7 +308,8 @@ enum RunsCliCommand {
     },
     /// Explicitly repair an existing redb store after an unclean writer exit
     Repair,
-    /// Export a failed persisted run as a `mneme` executable guard incident + `lattice sim` regression fixture
+    /// Export a failed persisted run as a `mneme` executable guard incident + `lattice sim`
+    /// regression fixture
     ExportIncident(lattice::shift_left_cli::ExportIncidentArgs),
 }
 
@@ -320,7 +329,8 @@ enum LineageCliCommand {
         workflow: String,
         #[arg(long)]
         generation: u32,
-        /// Optional legacy cap hint (authoritative limit is always taken from the workflow's pinned continue_as_new policy)
+        /// Optional legacy cap hint (authoritative limit is always taken from the workflow's pinned
+        /// continue_as_new policy)
         #[arg(long)]
         max_generations: Option<u32>,
         #[arg(long)]
@@ -450,11 +460,13 @@ struct AuthorityGrantArgs {
     )]
     ttl: String,
 
-    /// Write authority profile to PATH (.ncl emits Nickel record; otherwise JSON; omitted prints JSON to stdout)
+    /// Write authority profile to PATH (.ncl emits Nickel record; otherwise JSON; omitted prints
+    /// JSON to stdout)
     #[arg(long = "output", short = 'o', value_name = "PATH")]
     output: Option<PathBuf>,
 
-    /// Emit a ready-to-use Lattice config.ncl pointing data_dir at the active data dir and effect_authority at --output
+    /// Emit a ready-to-use Lattice config.ncl pointing data_dir at the active data dir and
+    /// effect_authority at --output
     #[arg(long = "write-config", value_name = "PATH")]
     write_config: Option<PathBuf>,
 
@@ -874,11 +886,7 @@ async fn run_main() -> Result<ExitCode, lattice::error::Error> {
         && run_args.replay_cassette.is_some()
     {
         setup_logging(args.verbose, None);
-        return Ok(run_cassette_replay_command(
-            &app_config,
-            &workflow_templates_root(&config_path),
-            run_args,
-        ));
+        return Ok(run_cassette_replay_command(&app_config, &workflow_templates_root(&config_path), run_args));
     }
     if let Some(CliCommand::Lineage(lineage_args)) = &args.command
         && matches!(&lineage_args.command, LineageCliCommand::Show { .. })
@@ -1109,7 +1117,11 @@ fn load_app_config_checked_for_doctor(config_path: &Path) -> Result<config::AppC
 }
 
 // r[impl n8nclone.operator_diagnostics.doctor_checks]
-fn collect_doctor_facts(config_path: &Path, data_dir_override: Option<&Path>, args: &DoctorCommandArgs) -> doctor::Facts {
+fn collect_doctor_facts(
+    config_path: &Path,
+    data_dir_override: Option<&Path>,
+    args: &DoctorCommandArgs,
+) -> doctor::Facts {
     let mut checks = Vec::new();
     let mut app_config = match load_app_config_checked_for_doctor(config_path) {
         Ok(app_config) => {
@@ -1729,7 +1741,10 @@ fn parse_canonical_grant_roots(entries: &[String]) -> Result<std::collections::B
             return Err(format!("duplicate --root binding for `{name}`"));
         }
         let canonical = std::fs::canonicalize(&path).map_err(|error| {
-            format!("invalid --root path `{}` for `{name}`: path does not exist or cannot be canonicalized ({error})", path.display())
+            format!(
+                "invalid --root path `{}` for `{name}`: path does not exist or cannot be canonicalized ({error})",
+                path.display()
+            )
         })?;
         if !canonical.is_dir() {
             return Err(format!(
@@ -1813,10 +1828,7 @@ fn classify_redacted_error_code(error: &str) -> &'static str {
         .unwrap_or("execution_error")
 }
 
-fn load_run_node_error_codes_readonly(
-    store_path: &Path,
-    run_id: u64,
-) -> std::collections::BTreeMap<u64, &'static str> {
+fn load_run_node_error_codes_readonly(store_path: &Path, run_id: u64) -> std::collections::BTreeMap<u64, &'static str> {
     use redb::ReadableDatabase as _;
     let Ok(database) = redb::ReadOnlyDatabase::open(store_path) else {
         return std::collections::BTreeMap::new();
@@ -1836,11 +1848,7 @@ fn load_run_node_error_codes_readonly(
     details
         .nodes
         .iter()
-        .filter_map(|node| {
-            node.error
-                .as_deref()
-                .map(|err| (node.node_id.0, classify_redacted_error_code(err)))
-        })
+        .filter_map(|node| node.error.as_deref().map(|err| (node.node_id.0, classify_redacted_error_code(err))))
         .collect()
 }
 
@@ -1860,23 +1868,17 @@ fn enrich_run_inspection_json(
                     .get("node_id")
                     .and_then(serde_json::Value::as_u64)
                     .and_then(|id| error_codes.get(&id).copied());
-                node_obj.insert(
-                    "error_code".to_string(),
-                    match code {
-                        Some(code) => serde_json::Value::String(code.to_string()),
-                        None => serde_json::Value::Null,
-                    },
-                );
+                node_obj.insert("error_code".to_string(), match code {
+                    Some(code) => serde_json::Value::String(code.to_string()),
+                    None => serde_json::Value::Null,
+                });
             }
         }
     }
     serde_json::to_string_pretty(&value).map(|json| format!("{json}\n"))
 }
 
-fn enrich_run_inspection_text(
-    rendered: String,
-    error_codes: &std::collections::BTreeMap<u64, &'static str>,
-) -> String {
+fn enrich_run_inspection_text(rendered: String, error_codes: &std::collections::BTreeMap<u64, &'static str>) -> String {
     if error_codes.is_empty() {
         return rendered;
     }
@@ -1991,9 +1993,7 @@ fn parse_root_bindings(entries: &[String]) -> Result<std::collections::BTreeMap<
         }
         let path = PathBuf::from(raw_path);
         if !path.is_absolute()
-            || path
-                .components()
-                .any(|component| matches!(component, std::path::Component::ParentDir))
+            || path.components().any(|component| matches!(component, std::path::Component::ParentDir))
         {
             return Err(format!(
                 "invalid --root path `{raw_path}` for `{name}`: must be an absolute path without `..`"
@@ -2026,16 +2026,13 @@ fn apply_env_overrides(workflow: &mut lattice::engine::Workflow, overrides: &[(S
                 for (key, value) in overrides {
                     merged_env.insert(key.clone(), value.clone());
                 }
-                Some((
-                    node.id,
-                    lattice::engine::workflow::NodeConfig::Shell {
-                        command: command.clone(),
-                        cwd: cwd.clone(),
-                        env: merged_env,
-                        timeout_secs: *timeout_secs,
-                        pipe_stdin: *pipe_stdin,
-                    },
-                ))
+                Some((node.id, lattice::engine::workflow::NodeConfig::Shell {
+                    command: command.clone(),
+                    cwd: cwd.clone(),
+                    env: merged_env,
+                    timeout_secs: *timeout_secs,
+                    pipe_stdin: *pipe_stdin,
+                }))
             } else {
                 None
             }
@@ -2095,9 +2092,8 @@ fn build_headless_snapshot_executor(
         lattice::engine::frontier::serial_capacity_policy()
     });
     let env_keys = collect_workflow_env_credential_keys(workflow);
-    let registry = app_config
-        .credential_registry(&env_keys, std::sync::Arc::clone(&cancellation))
-        .map_err(|error| {
+    let registry =
+        app_config.credential_registry(&env_keys, std::sync::Arc::clone(&cancellation)).map_err(|error| {
             headless::HeadlessRunError::Validation(vec![workflow_validation::WorkflowDiagnostic {
                 code: workflow_validation::WorkflowDiagnosticCode::RunnerRuntimeFailure,
                 severity: workflow_validation::DiagnosticSeverity::Fatal,
@@ -2191,8 +2187,8 @@ async fn run_headless_snapshot_with_app_config(
         }
     }
     if let Some(suspension) = outcome.suspension {
-        let (summary, _request) = lattice::workflow::gate::shell::persist_suspension(
-            lattice::workflow::gate::shell::SuspensionCommitInput {
+        let (summary, _request) =
+            lattice::workflow::gate::shell::persist_suspension(lattice::workflow::gate::shell::SuspensionCommitInput {
                 store,
                 workflow: &workflow,
                 run_id,
@@ -2202,9 +2198,8 @@ async fn run_headless_snapshot_with_app_config(
                 results: &outcome.results,
                 suspension,
                 policy_decisions: executor.take_policy_decisions(),
-            },
-        )
-        .map_err(|error| headless::HeadlessRunError::Store(error.to_string()))?;
+            })
+            .map_err(|error| headless::HeadlessRunError::Store(error.to_string()))?;
         return Ok(summary);
     }
     let results = outcome.results;
@@ -2220,8 +2215,13 @@ async fn run_headless_snapshot_with_app_config(
     lattice::workflow::decision::ledger::attach(&mut details, executor.take_policy_decisions());
     store.save_run(&record)?;
     store.save_run_details(&details)?;
-    let replay_events =
-        lattice::replay::replay_events_from_results(run_id, &workflow, &results, started_epoch_ms, Some(finished_epoch_ms));
+    let replay_events = lattice::replay::replay_events_from_results(
+        run_id,
+        &workflow,
+        &results,
+        started_epoch_ms,
+        Some(finished_epoch_ms),
+    );
     store.save_run_replay_events(run_id, &replay_events)?;
     Ok(summary)
 }
@@ -2380,30 +2380,24 @@ fn preflight_headless_snapshot_run(
             }])
         })?;
     } else if app_config.effect_authority.is_some() {
-        app_config
-            .effect_authority_provider()
-            .load(lattice::engine::RunId(0), None)
-            .map_err(|error| {
-                headless::HeadlessRunError::Validation(vec![workflow_validation::WorkflowDiagnostic {
-                    code: workflow_validation::WorkflowDiagnosticCode::RunnerRuntimeFailure,
-                    severity: workflow_validation::DiagnosticSeverity::Fatal,
-                    node_id: None,
-                    port_id: None,
-                    message: error.to_string(),
-                }])
-            })?;
-    } else if require_effect_authority && workflow_requires_effect_authority(store, workflow) {
-        return Err(headless::HeadlessRunError::Validation(vec![
-            workflow_validation::WorkflowDiagnostic {
+        app_config.effect_authority_provider().load(lattice::engine::RunId(0), None).map_err(|error| {
+            headless::HeadlessRunError::Validation(vec![workflow_validation::WorkflowDiagnostic {
                 code: workflow_validation::WorkflowDiagnosticCode::RunnerRuntimeFailure,
                 severity: workflow_validation::DiagnosticSeverity::Fatal,
                 node_id: None,
                 port_id: None,
-                message:
-                    "effectful workflow requires --allow-local-effects or a configured effect_authority profile"
-                        .to_string(),
-            },
-        ]));
+                message: error.to_string(),
+            }])
+        })?;
+    } else if require_effect_authority && workflow_requires_effect_authority(store, workflow) {
+        return Err(headless::HeadlessRunError::Validation(vec![workflow_validation::WorkflowDiagnostic {
+            code: workflow_validation::WorkflowDiagnosticCode::RunnerRuntimeFailure,
+            severity: workflow_validation::DiagnosticSeverity::Fatal,
+            node_id: None,
+            port_id: None,
+            message: "effectful workflow requires --allow-local-effects or a configured effect_authority profile"
+                .to_string(),
+        }]));
     }
     Ok(())
 }
@@ -2463,10 +2457,8 @@ async fn execute_headless_run(
             finish_progress_stream(handle).await;
             return Some(result);
         }
-        let (workflow, identity) = admitted
-            .into_verified_run_parts()
-            .inspect_err(|error| eprintln!("Run failed: {error}"))
-            .ok()?;
+        let (workflow, identity) =
+            admitted.into_verified_run_parts().inspect_err(|error| eprintln!("Run failed: {error}")).ok()?;
         let effective_roots = effective_resume_root_bindings(args, app_config, root_bindings);
         let resume_context = headless::resume::ResumeVerificationContext {
             env_overrides,
@@ -2498,9 +2490,7 @@ async fn execute_headless_run(
             }
             None => Vec::new(),
         };
-        if let Err(error) =
-            preflight_headless_snapshot_run(store, app_config, args, &workflow, root_bindings, true)
-        {
+        if let Err(error) = preflight_headless_snapshot_run(store, app_config, args, &workflow, root_bindings, true) {
             return Some(Err(error));
         }
         let run_id = store
@@ -2561,9 +2551,7 @@ async fn execute_headless_run(
             },
             None => Vec::new(),
         };
-        if let Err(error) =
-            preflight_headless_snapshot_run(store, app_config, args, &workflow, root_bindings, false)
-        {
+        if let Err(error) = preflight_headless_snapshot_run(store, app_config, args, &workflow, root_bindings, false) {
             return Some(Err(error));
         }
         let run_id = store.next_run_id().inspect_err(|error| eprintln!("Run failed: {error}")).ok()?;
@@ -2702,13 +2690,8 @@ async fn run_headless_command(app_config: &config::AppConfig, catalog_root: &Pat
                 auxiliary_warnings.push(format!("search attribute indexing failed: {error}"));
             }
             if let Some(cassette_dir) = &args.record_cassette
-                && let Err(error) = record_run_cassette(
-                    &store,
-                    &app_config.data_dir,
-                    &summary,
-                    &workflow_inputs_blake3,
-                    cassette_dir,
-                )
+                && let Err(error) =
+                    record_run_cassette(&store, &app_config.data_dir, &summary, &workflow_inputs_blake3, cassette_dir)
             {
                 auxiliary_warnings.push(format!("cassette recording failed: {error}"));
             }
@@ -2831,115 +2814,118 @@ async fn run_workflow_command(app_config: &config::AppConfig, args: &WorkflowCom
 }
 
 fn run_workflow_list_command(app_config: &config::AppConfig, output: RunOutputFormat) -> ExitCode {
-    finish_cli_result("Workflow list", (|| -> Result<ExitCode, String> {
-        let store = open_store(app_config).map_err(|error| error.to_string())?;
-        let mut names = store.list_workflows().map_err(|error| error.to_string())?;
-        names.sort();
-        let mut entries = Vec::with_capacity(names.len());
-        for name in names {
-            let Some(workflow) = store.load_workflow(&name).map_err(|error| format!("for '{name}': {error}"))? else {
-                continue;
-            };
-            let revision = orchestration::workflow_revision(&workflow).map_err(|error| format!("for '{name}': {error}"))?;
-            let content_hash = revision.content_hash.to_string();
-            entries.push(WorkflowListEntry {
-                name: workflow.meta.name,
-                workflow_revision: format!("blake3:{content_hash}"),
-                content_hash,
-                node_count: workflow.graph.node_count(),
-                edge_count: workflow.graph.edges().len(),
-            });
-        }
-        Ok(match output {
-            RunOutputFormat::Text => {
-                if entries.is_empty() {
-                    println!("No saved workflows");
-                } else {
-                    for entry in &entries {
-                        println!(
-                            "{} | {} | {} nodes | {} edges",
-                            entry.name, entry.workflow_revision, entry.node_count, entry.edge_count,
-                        );
-                    }
-                }
-                ExitCode::SUCCESS
+    finish_cli_result(
+        "Workflow list",
+        (|| -> Result<ExitCode, String> {
+            let store = open_store(app_config).map_err(|error| error.to_string())?;
+            let mut names = store.list_workflows().map_err(|error| error.to_string())?;
+            names.sort();
+            let mut entries = Vec::with_capacity(names.len());
+            for name in names {
+                let Some(workflow) = store.load_workflow(&name).map_err(|error| format!("for '{name}': {error}"))?
+                else {
+                    continue;
+                };
+                let revision =
+                    orchestration::workflow_revision(&workflow).map_err(|error| format!("for '{name}': {error}"))?;
+                let content_hash = revision.content_hash.to_string();
+                entries.push(WorkflowListEntry {
+                    name: workflow.meta.name,
+                    workflow_revision: format!("blake3:{content_hash}"),
+                    content_hash,
+                    node_count: workflow.graph.node_count(),
+                    edge_count: workflow.graph.edges().len(),
+                });
             }
-            RunOutputFormat::Json => print_json_pretty("Workflow list", &entries),
-        })
-    })())
+            Ok(match output {
+                RunOutputFormat::Text => {
+                    if entries.is_empty() {
+                        println!("No saved workflows");
+                    } else {
+                        for entry in &entries {
+                            println!(
+                                "{} | {} | {} nodes | {} edges",
+                                entry.name, entry.workflow_revision, entry.node_count, entry.edge_count,
+                            );
+                        }
+                    }
+                    ExitCode::SUCCESS
+                }
+                RunOutputFormat::Json => print_json_pretty("Workflow list", &entries),
+            })
+        })(),
+    )
 }
 
 fn run_workflow_show_command(app_config: &config::AppConfig, name: &str, output: RunOutputFormat) -> ExitCode {
-    finish_cli_result("Workflow show", (|| -> Result<ExitCode, String> {
-        let store = open_store(app_config).map_err(|error| error.to_string())?;
-        let workflow = store
-            .load_workflow(name)
-            .map_err(|error| error.to_string())?
-            .ok_or_else(|| format!("workflow not found: {name}"))?;
-        let revision = orchestration::workflow_revision(&workflow).map_err(|error| error.to_string())?;
-        let content_hash = revision.content_hash.to_string();
-        let mut port_owners = std::collections::HashMap::new();
-        let mut nodes: Vec<WorkflowShowNode> = workflow
-            .graph
-            .nodes()
-            .map(|node| {
-                for port in &node.input_ports {
-                    port_owners.insert(port.id, node.id.0);
+    finish_cli_result(
+        "Workflow show",
+        (|| -> Result<ExitCode, String> {
+            let store = open_store(app_config).map_err(|error| error.to_string())?;
+            let workflow = store
+                .load_workflow(name)
+                .map_err(|error| error.to_string())?
+                .ok_or_else(|| format!("workflow not found: {name}"))?;
+            let revision = orchestration::workflow_revision(&workflow).map_err(|error| error.to_string())?;
+            let content_hash = revision.content_hash.to_string();
+            let mut port_owners = std::collections::HashMap::new();
+            let mut nodes: Vec<WorkflowShowNode> = workflow
+                .graph
+                .nodes()
+                .map(|node| {
+                    for port in &node.input_ports {
+                        port_owners.insert(port.id, node.id.0);
+                    }
+                    for port in &node.output_ports {
+                        port_owners.insert(port.id, node.id.0);
+                    }
+                    WorkflowShowNode {
+                        id: node.id.0,
+                        label: node.label.clone(),
+                        kind: workflow.node_config(node.id).map_or("unknown", node_config_kind_label),
+                    }
+                })
+                .collect();
+            nodes.sort_by_key(|node| node.id);
+            let edges: Vec<WorkflowShowEdge> = workflow
+                .graph
+                .edges()
+                .iter()
+                .map(|edge| WorkflowShowEdge {
+                    from_node: port_owners.get(&edge.source).copied().unwrap_or(0),
+                    from_port: edge.source.0,
+                    to_node: port_owners.get(&edge.target).copied().unwrap_or(0),
+                    to_port: edge.target.0,
+                })
+                .collect();
+            let report = WorkflowShowReport {
+                name: workflow.meta.name.clone(),
+                workflow_revision: format!("blake3:{content_hash}"),
+                content_hash,
+                node_count: nodes.len(),
+                edge_count: edges.len(),
+                nodes,
+                edges,
+            };
+            Ok(match output {
+                RunOutputFormat::Text => {
+                    println!("name: {}", report.name);
+                    println!("workflow_revision: {}", report.workflow_revision);
+                    println!("content_hash: {}", report.content_hash);
+                    println!("nodes: {}", report.node_count);
+                    for node in &report.nodes {
+                        println!("  node {} | {} | {}", node.id, node.kind, node.label);
+                    }
+                    println!("edges: {}", report.edge_count);
+                    for edge in &report.edges {
+                        println!("  edge {}:{} -> {}:{}", edge.from_node, edge.from_port, edge.to_node, edge.to_port,);
+                    }
+                    ExitCode::SUCCESS
                 }
-                for port in &node.output_ports {
-                    port_owners.insert(port.id, node.id.0);
-                }
-                WorkflowShowNode {
-                    id: node.id.0,
-                    label: node.label.clone(),
-                    kind: workflow
-                        .node_config(node.id)
-                        .map_or("unknown", node_config_kind_label),
-                }
+                RunOutputFormat::Json => print_json_pretty("Workflow show", &report),
             })
-            .collect();
-        nodes.sort_by_key(|node| node.id);
-        let edges: Vec<WorkflowShowEdge> = workflow
-            .graph
-            .edges()
-            .iter()
-            .map(|edge| WorkflowShowEdge {
-                from_node: port_owners.get(&edge.source).copied().unwrap_or(0),
-                from_port: edge.source.0,
-                to_node: port_owners.get(&edge.target).copied().unwrap_or(0),
-                to_port: edge.target.0,
-            })
-            .collect();
-        let report = WorkflowShowReport {
-            name: workflow.meta.name.clone(),
-            workflow_revision: format!("blake3:{content_hash}"),
-            content_hash,
-            node_count: nodes.len(),
-            edge_count: edges.len(),
-            nodes,
-            edges,
-        };
-        Ok(match output {
-            RunOutputFormat::Text => {
-                println!("name: {}", report.name);
-                println!("workflow_revision: {}", report.workflow_revision);
-                println!("content_hash: {}", report.content_hash);
-                println!("nodes: {}", report.node_count);
-                for node in &report.nodes {
-                    println!("  node {} | {} | {}", node.id, node.kind, node.label);
-                }
-                println!("edges: {}", report.edge_count);
-                for edge in &report.edges {
-                    println!(
-                        "  edge {}:{} -> {}:{}",
-                        edge.from_node, edge.from_port, edge.to_node, edge.to_port,
-                    );
-                }
-                ExitCode::SUCCESS
-            }
-            RunOutputFormat::Json => print_json_pretty("Workflow show", &report),
-        })
-    })())
+        })(),
+    )
 }
 
 fn print_headless_run_error(error: &headless::HeadlessRunError) {
@@ -3190,17 +3176,22 @@ fn scheduler_occurrence_failure(message: &str) -> ExitCode {
 
 // r[impl n8nclone.tui_ux.triggers.manage]
 fn run_triggers_command(app_config: &config::AppConfig, args: &TriggersCommandArgs) -> ExitCode {
-    finish_cli_result("Triggers", (|| -> Result<ExitCode, String> {
-        let store = open_store(app_config).map_err(|error| error.to_string())?;
-        let rendered = match &args.command {
-            TriggerCliCommand::List => render_trigger_list(&store.list_triggers().map_err(|error| error.to_string())?),
-            TriggerCliCommand::History { limit } => {
-                render_trigger_history(&store.list_trigger_runs(*limit).map_err(|error| error.to_string())?)
-            }
-        };
-        print!("{rendered}");
-        Ok(ExitCode::SUCCESS)
-    })())
+    finish_cli_result(
+        "Triggers",
+        (|| -> Result<ExitCode, String> {
+            let store = open_store(app_config).map_err(|error| error.to_string())?;
+            let rendered = match &args.command {
+                TriggerCliCommand::List => {
+                    render_trigger_list(&store.list_triggers().map_err(|error| error.to_string())?)
+                }
+                TriggerCliCommand::History { limit } => {
+                    render_trigger_history(&store.list_trigger_runs(*limit).map_err(|error| error.to_string())?)
+                }
+            };
+            print!("{rendered}");
+            Ok(ExitCode::SUCCESS)
+        })(),
+    )
 }
 
 fn render_trigger_list(triggers: &[TriggerDefinition]) -> String {
@@ -3903,9 +3894,7 @@ fn parse_search_attributes(entries: &[String]) -> Result<lattice_core::temporal:
             return Err("invalid --attr argument: expected KEY=VAL".to_string());
         };
         let value = parse_typed_search_attr_value(raw_val);
-        attrs
-            .insert(key.to_string(), value)
-            .map_err(|error| format!("invalid --attr `{key}`: {error}"))?;
+        attrs.insert(key.to_string(), value).map_err(|error| format!("invalid --attr `{key}`: {error}"))?;
     }
     attrs.validate().map_err(|error| error.to_string())?;
     Ok(attrs)
@@ -3930,9 +3919,7 @@ fn resolve_workflow_revision_strict(
 ) -> Result<String, String> {
     if let Some(rev) = explicit.filter(|value| !value.trim().is_empty()) {
         if !rev.starts_with("blake3:") {
-            return Err(format!(
-                "invalid explicit workflow_revision '{rev}': must be a blake3:<hex> digest"
-            ));
+            return Err(format!("invalid explicit workflow_revision '{rev}': must be a blake3:<hex> digest"));
         }
         return Ok(rev.to_string());
     }
@@ -3945,10 +3932,7 @@ fn resolve_workflow_revision_strict(
     Ok(format!("blake3:{}", revision.content_hash))
 }
 
-fn compute_workflow_inputs_blake3(
-    inputs: Option<&ReadInputs<'_>>,
-    env_overrides: &[(String, String)],
-) -> String {
+fn compute_workflow_inputs_blake3(inputs: Option<&ReadInputs<'_>>, env_overrides: &[(String, String)]) -> String {
     let mut hasher = blake3::Hasher::new();
     hasher.update(b"lattice.cassette.workflow-inputs.v1\0");
     if let Some(read_inputs) = inputs {
@@ -3994,10 +3978,8 @@ fn record_run_cassette(
         .load_run_details(summary.run_id)
         .map_err(|error| error.to_string())?
         .ok_or_else(|| format!("run details not found for run {}", summary.run_id.0))?;
-    let replay_events = store
-        .load_run_replay_events(summary.run_id)
-        .map_err(|error| error.to_string())?
-        .unwrap_or_default();
+    let replay_events =
+        store.load_run_replay_events(summary.run_id).map_err(|error| error.to_string())?.unwrap_or_default();
 
     let mut artifacts_by_node: std::collections::BTreeMap<u64, std::collections::BTreeMap<String, String>> =
         std::collections::BTreeMap::new();
@@ -4015,36 +3997,23 @@ fn record_run_cassette(
         .and_then(|value| value.as_str().map(str::to_owned))
         .unwrap_or_else(|| format!("{:?}", summary.status).to_ascii_lowercase());
 
-    let mut recorder = lattice::temporal_runtime::CassetteRecorder::new(
-        &summary.workflow_name,
-        &workflow_revision,
-        summary.run_id.0,
-    )
-    .with_workflow_inputs_blake3(workflow_inputs_blake3)
-    .with_run_status(run_status);
+    let mut recorder =
+        lattice::temporal_runtime::CassetteRecorder::new(&summary.workflow_name, &workflow_revision, summary.run_id.0)
+            .with_workflow_inputs_blake3(workflow_inputs_blake3)
+            .with_run_status(run_status);
 
     let mut nodes = details.nodes;
     nodes.sort_by_key(|node| node.node_id.0);
     for node in &nodes {
-        let input_hash = node.input_hash.clone().ok_or_else(|| {
-            format!(
-                "missing executor-produced StepResult.input_hash for node {}",
-                node.node_id.0
-            )
-        })?;
+        let input_hash = node
+            .input_hash
+            .clone()
+            .ok_or_else(|| format!("missing executor-produced StepResult.input_hash for node {}", node.node_id.0))?;
         let mut ports = std::collections::BTreeMap::new();
         for output in &node.outputs {
-            ports.insert(
-                format!("{}:{}", output.port_id.0, output.port_label),
-                output.text.clone(),
-            );
+            ports.insert(format!("{}:{}", output.port_id.0, output.port_label), output.text.clone());
         }
-        let stdout = node
-            .outputs
-            .iter()
-            .map(|output| output.text.as_str())
-            .collect::<Vec<_>>()
-            .join("\n");
+        let stdout = node.outputs.iter().map(|output| output.text.as_str()).collect::<Vec<_>>().join("\n");
         let stderr = node.error.as_deref().unwrap_or("");
         let (node_status, exit_code) = match node.status {
             lattice::store::RunNodeDetailStatus::Completed => ("completed", 0),
@@ -4053,9 +4022,7 @@ fn record_run_cassette(
             lattice::store::RunNodeDetailStatus::Pending => ("pending", 1),
             lattice::store::RunNodeDetailStatus::Running => ("running", 1),
         };
-        let node_artifacts = artifacts_by_node
-            .remove(&node.node_id.0)
-            .unwrap_or_default();
+        let node_artifacts = artifacts_by_node.remove(&node.node_id.0).unwrap_or_default();
         recorder
             .record_node_detailed(
                 node.node_id.0,
@@ -4070,16 +4037,14 @@ fn record_run_cassette(
             )
             .map_err(|error| error.to_string())?;
     }
-    let (path, manifest) = recorder
-        .write_to_dir(cassette_dir)
-        .map_err(|error| error.to_string())?;
+    let (path, manifest) = recorder.write_to_dir(cassette_dir).map_err(|error| error.to_string())?;
 
     // Pin the manifest digest in the trusted control DB; remove the cassette if pinning fails
     // so an unauthenticated cassette is never published.
     let pin_result = (|| -> Result<(), String> {
         let db = lattice::temporal_control::open_shared_database(data_dir)?;
-        let signal_store = lattice::temporal_control::SignalQueryStore::from_database(db)
-            .map_err(|error| error.to_string())?;
+        let signal_store =
+            lattice::temporal_control::SignalQueryStore::from_database(db).map_err(|error| error.to_string())?;
         signal_store
             .save_cassette_receipt(&lattice::temporal_control::CassetteReceipt {
                 run_id: manifest.run_id,
@@ -4109,11 +4074,7 @@ struct CassetteReplaySummaryJson {
     entries: Vec<lattice::temporal_runtime::CassetteEntry>,
 }
 
-fn run_cassette_replay_command(
-    app_config: &config::AppConfig,
-    catalog_root: &Path,
-    args: &RunCommandArgs,
-) -> ExitCode {
+fn run_cassette_replay_command(app_config: &config::AppConfig, catalog_root: &Path, args: &RunCommandArgs) -> ExitCode {
     if args.record_cassette.is_some() {
         eprintln!("Replay failed: --record-cassette and --replay-cassette cannot be used together");
         return ExitCode::FAILURE;
@@ -4170,18 +4131,17 @@ fn run_cassette_replay_command(
     let expected_revision = format!("blake3:{}", revision.content_hash);
 
     // Load cassette first to read its run_id, then check for a trusted pinned receipt read-only.
-    let adapter = match lattice::temporal_runtime::CassetteReplayAdapter::load_from_dir(
-        cassette_dir,
-        &expected_revision,
-    ) {
-        Ok(adapter) => adapter,
-        Err(error) => {
-            eprintln!("Replay failed: {error}");
-            return ExitCode::FAILURE;
-        }
-    };
+    let adapter =
+        match lattice::temporal_runtime::CassetteReplayAdapter::load_from_dir(cassette_dir, &expected_revision) {
+            Ok(adapter) => adapter,
+            Err(error) => {
+                eprintln!("Replay failed: {error}");
+                return ExitCode::FAILURE;
+            }
+        };
 
-    // Require a matching trusted cassette receipt in the read-only control DB (never accept an unpinned cassette).
+    // Require a matching trusted cassette receipt in the read-only control DB (never accept an unpinned
+    // cassette).
     let pinned_receipt = match lattice::temporal_control::open_shared_database_read_only(&app_config.data_dir) {
         Ok(Some(ro_db)) => {
             match lattice::temporal_control::SignalQueryStore::load_cassette_receipt_read_only(
@@ -4211,15 +4171,10 @@ fn run_cassette_replay_command(
             return ExitCode::FAILURE;
         }
     };
-    if pinned_receipt.workflow_name != workflow.meta.name
-        || pinned_receipt.workflow_revision != expected_revision
-    {
+    if pinned_receipt.workflow_name != workflow.meta.name || pinned_receipt.workflow_revision != expected_revision {
         eprintln!(
             "Replay failed: trusted receipt binding mismatch (expected {}@{}, receipt {}@{})",
-            workflow.meta.name,
-            expected_revision,
-            pinned_receipt.workflow_name,
-            pinned_receipt.workflow_revision
+            workflow.meta.name, expected_revision, pinned_receipt.workflow_name, pinned_receipt.workflow_revision
         );
         return ExitCode::FAILURE;
     }
@@ -4300,8 +4255,7 @@ fn index_run_search_record(
     attrs: &lattice_core::temporal::SearchAttributes,
 ) -> Result<(), String> {
     let db = lattice::temporal_control::open_shared_database(data_dir)?;
-    let store = lattice::temporal_control::SignalQueryStore::from_database(db)
-        .map_err(|error| error.to_string())?;
+    let store = lattice::temporal_control::SignalQueryStore::from_database(db).map_err(|error| error.to_string())?;
     let mut search_attributes = std::collections::BTreeMap::new();
     for (key, value) in attrs.iter() {
         search_attributes.insert(key.clone(), search_attr_value_to_json(value));
@@ -4317,9 +4271,7 @@ fn index_run_search_record(
         search_attributes,
         latest_heartbeat: None,
     };
-    store
-        .upsert_run_record(record)
-        .map_err(|error| error.to_string())
+    store.upsert_run_record(record).map_err(|error| error.to_string())
 }
 
 fn run_runs_list_command(
@@ -4327,38 +4279,40 @@ fn run_runs_list_command(
     where_filters: &[String],
     output: RunOutputFormat,
 ) -> ExitCode {
-    finish_cli_result("Runs list", (|| -> Result<ExitCode, String> {
-        let filters = parse_where_filters(where_filters)?;
-        let records = match lattice::temporal_control::open_shared_database_read_only(&app_config.data_dir)
-            .map_err(|error| error.to_string())?
-        {
-            None => Vec::new(),
-            Some(ro_db) => lattice::temporal_control::SignalQueryStore::query_runs_where_clauses_read_only(
-                &ro_db,
-                &filters,
-            )
-            .map_err(|error| error.to_string())?,
-        };
-        Ok(match output {
-            RunOutputFormat::Text => {
-                if records.is_empty() {
-                    println!("No matching runs");
-                } else {
-                    for record in &records {
-                        println!(
-                            "run {} | {} | {} | attrs={}",
-                            record.run_id,
-                            record.workflow_name,
-                            record.status,
-                            serde_json::to_string(&record.search_attributes).unwrap_or_else(|_| "{}".to_string()),
-                        );
-                    }
+    finish_cli_result(
+        "Runs list",
+        (|| -> Result<ExitCode, String> {
+            let filters = parse_where_filters(where_filters)?;
+            let records = match lattice::temporal_control::open_shared_database_read_only(&app_config.data_dir)
+                .map_err(|error| error.to_string())?
+            {
+                None => Vec::new(),
+                Some(ro_db) => {
+                    lattice::temporal_control::SignalQueryStore::query_runs_where_clauses_read_only(&ro_db, &filters)
+                        .map_err(|error| error.to_string())?
                 }
-                ExitCode::SUCCESS
-            }
-            RunOutputFormat::Json => print_json_pretty("Runs list", &records),
-        })
-    })())
+            };
+            Ok(match output {
+                RunOutputFormat::Text => {
+                    if records.is_empty() {
+                        println!("No matching runs");
+                    } else {
+                        for record in &records {
+                            println!(
+                                "run {} | {} | {} | attrs={}",
+                                record.run_id,
+                                record.workflow_name,
+                                record.status,
+                                serde_json::to_string(&record.search_attributes).unwrap_or_else(|_| "{}".to_string()),
+                            );
+                        }
+                    }
+                    ExitCode::SUCCESS
+                }
+                RunOutputFormat::Json => print_json_pretty("Runs list", &records),
+            })
+        })(),
+    )
 }
 
 fn run_runs_signal_command(
@@ -4403,10 +4357,7 @@ fn run_runs_signal_command(
     let workflow = match Store::load_workflow_read_only(&store_path, &run_record.workflow_name) {
         Ok(Some(workflow)) => workflow,
         Ok(None) => {
-            eprintln!(
-                "Signal failed: workflow '{}' for run {run_id} not found",
-                run_record.workflow_name
-            );
+            eprintln!("Signal failed: workflow '{}' for run {run_id} not found", run_record.workflow_name);
             return ExitCode::FAILURE;
         }
         Err(error) => {
@@ -4415,10 +4366,7 @@ fn run_runs_signal_command(
         }
     };
     let Some(spec) = workflow.signals.iter().find(|s| s.name == signal_name) else {
-        eprintln!(
-            "Signal failed: signal '{signal_name}' is not declared on workflow '{}'",
-            workflow.meta.name
-        );
+        eprintln!("Signal failed: signal '{signal_name}' is not declared on workflow '{}'", workflow.meta.name);
         return ExitCode::FAILURE;
     };
 
@@ -4481,11 +4429,7 @@ fn run_runs_query_command(
             return ExitCode::FAILURE;
         }
     };
-    let result = match lattice::temporal_control::SignalQueryStore::query_run_read_only(
-        &ro_db,
-        run_id,
-        query_name,
-    ) {
+    let result = match lattice::temporal_control::SignalQueryStore::query_run_read_only(&ro_db, run_id, query_name) {
         Ok(value) => value,
         Err(error) => {
             eprintln!("Query failed: {error}");
@@ -4639,17 +4583,14 @@ fn run_lineage_command(app_config: &config::AppConfig, args: &LineageCommandArgs
                 );
                 return ExitCode::FAILURE;
             };
-            let resolved_revision = match resolve_workflow_revision_strict(
-                app_config,
-                workflow,
-                workflow_revision.as_deref(),
-            ) {
-                Ok(rev) => rev,
-                Err(error) => {
-                    eprintln!("Lineage admit failed: {error}");
-                    return ExitCode::FAILURE;
-                }
-            };
+            let resolved_revision =
+                match resolve_workflow_revision_strict(app_config, workflow, workflow_revision.as_deref()) {
+                    Ok(rev) => rev,
+                    Err(error) => {
+                        eprintln!("Lineage admit failed: {error}");
+                        return ExitCode::FAILURE;
+                    }
+                };
 
             let db = match lattice::temporal_control::open_shared_database(&app_config.data_dir) {
                 Ok(db) => db,
@@ -4760,17 +4701,14 @@ fn run_queue_command(app_config: &config::AppConfig, args: &QueueCommandArgs) ->
             workflow_revision,
             output,
         } => {
-            let resolved_revision = match resolve_workflow_revision_strict(
-                app_config,
-                workflow,
-                workflow_revision.as_deref(),
-            ) {
-                Ok(rev) => rev,
-                Err(error) => {
-                    eprintln!("Queue enqueue failed: {error}");
-                    return ExitCode::FAILURE;
-                }
-            };
+            let resolved_revision =
+                match resolve_workflow_revision_strict(app_config, workflow, workflow_revision.as_deref()) {
+                    Ok(rev) => rev,
+                    Err(error) => {
+                        eprintln!("Queue enqueue failed: {error}");
+                        return ExitCode::FAILURE;
+                    }
+                };
             let item = lattice::temporal_control::QueuedWorkItem {
                 item_id: item_id.clone(),
                 queue_name: queue.clone(),
@@ -4868,19 +4806,14 @@ fn run_queue_command(app_config: &config::AppConfig, args: &QueueCommandArgs) ->
                 },
                 None => None,
             };
-            let lease = match task_queue.heartbeat_lease(
-                item_id,
-                lease_token,
-                now_epoch_ms_u64(),
-                *extend_ms,
-                progress_json,
-            ) {
-                Ok(lease) => lease,
-                Err(error) => {
-                    eprintln!("Queue heartbeat failed: {error}");
-                    return ExitCode::FAILURE;
-                }
-            };
+            let lease =
+                match task_queue.heartbeat_lease(item_id, lease_token, now_epoch_ms_u64(), *extend_ms, progress_json) {
+                    Ok(lease) => lease,
+                    Err(error) => {
+                        eprintln!("Queue heartbeat failed: {error}");
+                        return ExitCode::FAILURE;
+                    }
+                };
             match output {
                 RunOutputFormat::Text => {
                     println!(
@@ -4907,12 +4840,7 @@ fn run_queue_command(app_config: &config::AppConfig, args: &QueueCommandArgs) ->
             output_digest,
             output,
         } => {
-            let record = match task_queue.complete_lease(
-                item_id,
-                lease_token,
-                output_digest,
-                now_epoch_ms_u64(),
-            ) {
+            let record = match task_queue.complete_lease(item_id, lease_token, output_digest, now_epoch_ms_u64()) {
                 Ok(record) => record,
                 Err(error) => {
                     eprintln!("Queue complete failed: {error}");
@@ -4981,11 +4909,9 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
 
         let directory = tempfile::tempdir().expect("temporary log directory");
-        super::open_log_file(directory.path()).expect("log file opens");
-        let mode = std::fs::metadata(directory.path().join(super::LOG_FILE_NAME))
-            .expect("log file exists")
-            .permissions()
-            .mode();
+        let log_path = directory.path().join(super::LOG_FILE_NAME);
+        super::open_log_file(&log_path).expect("log file opens");
+        let mode = std::fs::metadata(&log_path).expect("log file exists").permissions().mode();
         assert_eq!(mode & 0o777, super::PRIVATE_LOG_FILE_MODE);
     }
 
@@ -4995,9 +4921,10 @@ mod tests {
         let directory = tempfile::tempdir().expect("temporary log directory");
         let victim = directory.path().join("victim");
         std::fs::write(&victim, b"keep").expect("victim file writes");
-        std::os::unix::fs::symlink(&victim, directory.path().join(super::LOG_FILE_NAME)).expect("log symlink creates");
+        let log_path = directory.path().join(super::LOG_FILE_NAME);
+        std::os::unix::fs::symlink(&victim, &log_path).expect("log symlink creates");
 
-        assert!(super::open_log_file(directory.path()).is_err());
+        assert!(super::open_log_file(&log_path).is_err());
         assert_eq!(std::fs::read(victim).expect("victim file reads"), b"keep");
     }
 
@@ -5009,19 +4936,13 @@ mod tests {
         ])
         .expect("valid root bindings parse");
         assert_eq!(ok.get("audit"), Some(&std::path::PathBuf::from("/tmp/kiln-ui-full-audit")));
-        assert_eq!(
-            ok.get("artifacts"),
-            Some(&std::path::PathBuf::from("/var/tmp/lattice-artifacts"))
-        );
+        assert_eq!(ok.get("artifacts"), Some(&std::path::PathBuf::from("/var/tmp/lattice-artifacts")));
 
         assert!(super::parse_root_bindings(&["missing-eq".to_string()]).is_err());
         assert!(super::parse_root_bindings(&["=empty-name".to_string()]).is_err());
         assert!(super::parse_root_bindings(&["bad/name=/tmp".to_string()]).is_err());
         assert!(super::parse_root_bindings(&["rel=relative/path".to_string()]).is_err());
         assert!(super::parse_root_bindings(&["esc=/tmp/../etc".to_string()]).is_err());
-        assert!(
-            super::parse_root_bindings(&["dup=/tmp/a".to_string(), "dup=/tmp/b".to_string()])
-                .is_err()
-        );
+        assert!(super::parse_root_bindings(&["dup=/tmp/a".to_string(), "dup=/tmp/b".to_string()]).is_err());
     }
 }

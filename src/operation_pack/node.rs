@@ -151,7 +151,9 @@ pub fn resolve_relative_path_against_root(
     target_kind: PathTargetKind,
 ) -> Result<String, String> {
     if !is_clean_workflow_path(raw) {
-        return Err(format!("invalid operation pack path '{raw}': must be clean relative or absolute without traversal"));
+        return Err(format!(
+            "invalid operation pack path '{raw}': must be clean relative or absolute without traversal"
+        ));
     }
     if Path::new(raw).is_absolute() {
         return Ok(raw.to_string());
@@ -221,7 +223,8 @@ fn validate_source_port_name(port: &str) -> Result<(), &'static str> {
 /// - `"$ref:node_output:1"` -> `(node 1, port "result", whole value)`
 /// - `"$ref:node_output:1:/worker/id"` -> `(node 1, port "result", pointer "/worker/id")`
 /// - `"$ref:node_output:1:approval_digest"` -> `(node 1, port "approval_digest", whole value)`
-/// - `"$ref:node_output:1:payload:/approval/digest"` -> `(node 1, port "payload", pointer "/approval/digest")`
+/// - `"$ref:node_output:1:payload:/approval/digest"` -> `(node 1, port "payload", pointer
+///   "/approval/digest")`
 pub fn parse_node_output_ref(raw: &str) -> Result<Option<OperationPackInputBinding>, String> {
     let Some(rest) = raw.strip_prefix(NODE_OUTPUT_REF_PREFIX) else {
         return Ok(None);
@@ -324,9 +327,7 @@ fn collect_json_refs(
 
 /// Extract all upstream node-output bindings declared via `input_bindings`,
 /// `mutation_approval_binding`, or `"$ref:node_output:..."` references.
-pub fn collect_binding_refs(
-    config: &OperationPackNodeConfig,
-) -> Result<Vec<FieldBinding>, Vec<FieldBindingError>> {
+pub fn collect_binding_refs(config: &OperationPackNodeConfig) -> Result<Vec<FieldBinding>, Vec<FieldBindingError>> {
     let mut bindings = Vec::new();
     let mut errors = Vec::new();
     for (arg_name, binding) in &config.input_bindings {
@@ -431,7 +432,8 @@ pub fn validate_node_config(config: &OperationPackNodeConfig) -> Vec<String> {
 fn validate_side_effect_policy(config: &OperationPackNodeConfig, issues: &mut Vec<String>) {
     if config.mutation_approval_digest.is_some() && config.mutation_approval_binding.is_some() {
         issues.push(
-            "operation pack node cannot specify both mutation_approval_digest and mutation_approval_binding".to_string(),
+            "operation pack node cannot specify both mutation_approval_digest and mutation_approval_binding"
+                .to_string(),
         );
     }
     let has_mutation_approval = config.mutation_approval_digest.is_some() || config.mutation_approval_binding.is_some();
@@ -457,7 +459,9 @@ fn validate_side_effect_policy(config: &OperationPackNodeConfig, issues: &mut Ve
                 && !raw_digest.starts_with(NODE_OUTPUT_REF_PREFIX)
                 && !crate::operation::identity::validate(raw_digest)
             {
-                issues.push("mutating operation pack node mutation_approval_digest must be a valid b3:... digest".to_string());
+                issues.push(
+                    "mutating operation pack node mutation_approval_digest must be a valid b3:... digest".to_string(),
+                );
             }
         }
     }
@@ -493,11 +497,7 @@ fn remap_json_refs(
     }
 }
 
-pub fn remap_node_ids(
-    config: &mut OperationPackNodeConfig,
-    node_id_map: &HashMap<u64, NodeId>,
-    missing_node_id: u64,
-) {
+pub fn remap_node_ids(config: &mut OperationPackNodeConfig, node_id_map: &HashMap<u64, NodeId>, missing_node_id: u64) {
     for binding in config.input_bindings.values_mut() {
         binding.source_node_id = node_id_map.get(&binding.source_node_id).map_or(missing_node_id, |id| id.0);
     }
@@ -598,9 +598,7 @@ fn extract_bound_json(
         (ValueData::Bytes(_), _) => {
             Err("binary bytes output cannot be bound directly into JSON pack arguments".to_string())
         }
-        (ValueData::Image(_), _) => {
-            Err("image output cannot be bound directly into JSON pack arguments".to_string())
-        }
+        (ValueData::Image(_), _) => Err("image output cannot be bound directly into JSON pack arguments".to_string()),
         (ValueData::Error { message, .. }, _) => Err(format!("upstream error value cannot be bound: {message}")),
     }
 }
@@ -614,32 +612,20 @@ fn resolve_binding_value(
     remaining_budget: &mut usize,
 ) -> Result<serde_json::Value, String> {
     if depth > MAX_ARGUMENT_RECURSION_DEPTH {
-        return Err(format!(
-            "operation pack arguments exceed maximum nesting depth of {MAX_ARGUMENT_RECURSION_DEPTH}"
-        ));
+        return Err(format!("operation pack arguments exceed maximum nesting depth of {MAX_ARGUMENT_RECURSION_DEPTH}"));
     }
     validate_source_port_name(&binding.source_port).map_err(str::to_string)?;
-    let source_node = workflow
-        .graph
-        .node(NodeId(binding.source_node_id))
-        .ok_or_else(|| format!("upstream node {} referenced by operation pack binding does not exist", binding.source_node_id))?;
-    let source_port = source_node
-        .output_ports
-        .iter()
-        .find(|port| port.label == binding.source_port)
-        .ok_or_else(|| {
-            format!(
-                "upstream node {} has no output port '{}'",
-                binding.source_node_id, binding.source_port
-            )
+    let source_node = workflow.graph.node(NodeId(binding.source_node_id)).ok_or_else(|| {
+        format!("upstream node {} referenced by operation pack binding does not exist", binding.source_node_id)
+    })?;
+    let source_port =
+        source_node.output_ports.iter().find(|port| port.label == binding.source_port).ok_or_else(|| {
+            format!("upstream node {} has no output port '{}'", binding.source_node_id, binding.source_port)
         })?;
     let value = expression_context
         .get_value(binding.source_node_id, ExpressionPortId(source_port.id.0))
         .ok_or_else(|| {
-            format!(
-                "upstream output node {}:{} is unavailable at runtime",
-                binding.source_node_id, binding.source_port
-            )
+            format!("upstream output node {}:{} is unavailable at runtime", binding.source_node_id, binding.source_port)
         })?;
     prohibited_fragments.extend(value.sensitive_fragments.iter().cloned());
     extract_bound_json(value, binding, depth, remaining_budget)
@@ -682,9 +668,7 @@ fn resolve_json_value(
     remaining_budget: &mut usize,
 ) -> Result<serde_json::Value, String> {
     if depth > MAX_ARGUMENT_RECURSION_DEPTH {
-        return Err(format!(
-            "operation pack arguments exceed maximum nesting depth of {MAX_ARGUMENT_RECURSION_DEPTH}"
-        ));
+        return Err(format!("operation pack arguments exceed maximum nesting depth of {MAX_ARGUMENT_RECURSION_DEPTH}"));
     }
     match value {
         serde_json::Value::String(text) => match parse_node_output_ref(text)? {
@@ -793,9 +777,8 @@ pub fn resolve_runtime_inputs(
     expression_context: &ExpressionContext,
 ) -> Result<ResolvedPackInputs, String> {
     if config.mutation_approval_digest.is_some() && config.mutation_approval_binding.is_some() {
-        return Err(
-            "operation pack node cannot specify both mutation_approval_digest and mutation_approval_binding".to_string(),
-        );
+        return Err("operation pack node cannot specify both mutation_approval_digest and mutation_approval_binding"
+            .to_string());
     }
     let mut prohibited_fragments = BTreeSet::new();
     let mut remaining_budget = MAXIMUM_OPERATION_BYTES;
@@ -884,14 +867,11 @@ mod tests {
         let mut cfg = sample_config();
         let (wf, ctx) = workflow_with_producer(Value::from_json(serde_json::json!({ "next": "override" })));
         let producer_id = wf.graph.nodes().next().expect("producer").id.0;
-        cfg.input_bindings.insert(
-            "query".to_string(),
-            OperationPackInputBinding {
-                source_node_id: producer_id,
-                source_port: "result".to_string(),
-                json_pointer: Some("/next".to_string()),
-            },
-        );
+        cfg.input_bindings.insert("query".to_string(), OperationPackInputBinding {
+            source_node_id: producer_id,
+            source_port: "result".to_string(),
+            json_pointer: Some("/next".to_string()),
+        });
         let issues = validate_node_config(&cfg);
         assert!(
             issues.iter().any(|issue| issue.contains("both arguments and input_bindings")),
@@ -917,7 +897,9 @@ mod tests {
         });
         let issues = validate_node_config(&cfg);
         assert!(
-            issues.iter().any(|issue| issue.contains("both mutation_approval_digest and mutation_approval_binding")),
+            issues
+                .iter()
+                .any(|issue| issue.contains("both mutation_approval_digest and mutation_approval_binding")),
             "issues={issues:?}"
         );
         let err = resolve_runtime_inputs(&wf, &cfg, &ctx).expect_err("dual approval must fail closed");
@@ -927,8 +909,11 @@ mod tests {
     #[test]
     fn resolve_runtime_inputs_bounds_recursion_memory_and_deduplicates_prohibited_fragments() {
         // 1. Deduplicates prohibited_fragments deterministically
-        let val = Value::from_json(serde_json::json!({ "x": "ok", "y": "ok2" }))
-            .with_sensitive_fragments(vec!["secret-b".to_string(), "secret-a".to_string(), "secret-b".to_string()]);
+        let val = Value::from_json(serde_json::json!({ "x": "ok", "y": "ok2" })).with_sensitive_fragments(vec![
+            "secret-b".to_string(),
+            "secret-a".to_string(),
+            "secret-b".to_string(),
+        ]);
         let (wf, ctx) = workflow_with_producer(val);
         let producer_id = wf.graph.nodes().next().expect("producer").id.0;
         let mut cfg = sample_config();
@@ -953,9 +938,8 @@ mod tests {
         let chunk = "x".repeat(1_048_576);
         let (wf_big, ctx_big) = workflow_with_producer(Value::from_json(serde_json::json!({ "chunk": chunk })));
         let big_producer_id = wf_big.graph.nodes().next().expect("producer").id.0;
-        let refs: Vec<serde_json::Value> = (0..17)
-            .map(|_| serde_json::json!(format!("$ref:node_output:{big_producer_id}:/chunk")))
-            .collect();
+        let refs: Vec<serde_json::Value> =
+            (0..17).map(|_| serde_json::json!(format!("$ref:node_output:{big_producer_id}:/chunk"))).collect();
         let mut amp_cfg = sample_config();
         amp_cfg.arguments = serde_json::json!({ "items": refs });
         let err = resolve_runtime_inputs(&wf_big, &amp_cfg, &ctx_big).expect_err("budget overflow must fail");

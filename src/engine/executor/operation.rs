@@ -111,9 +111,8 @@ impl super::Executor {
         match effect {
             super::EffectExecution::Exact { binding, dispatch } => {
                 let authorized = dispatch.authorize(binding.clone()).map_err(super::dispatch_error)?;
-                let result = self
-                    .spawn_admitted_operation_pack(app_config, admitted, pack_config, resolved, &authorized)
-                    .await;
+                let result =
+                    self.spawn_admitted_operation_pack(app_config, admitted, pack_config, resolved, &authorized).await;
                 self.finish_operation_pack_dispatch(dispatch, &authorized, result)
             }
             super::EffectExecution::Product(session) => {
@@ -123,9 +122,8 @@ impl super::Executor {
                     (binding, session.dispatch_handle())
                 };
                 let authorized = dispatch.authorize(binding).map_err(super::dispatch_error)?;
-                let result = self
-                    .spawn_admitted_operation_pack(app_config, admitted, pack_config, resolved, &authorized)
-                    .await;
+                let result =
+                    self.spawn_admitted_operation_pack(app_config, admitted, pack_config, resolved, &authorized).await;
                 self.finish_operation_pack_dispatch(dispatch.as_ref(), &authorized, result)
             }
             super::EffectExecution::Compatibility => {
@@ -211,9 +209,7 @@ fn validate_operation_pack_effect_preconditions(
             Ok(())
         }
         super::EffectExecution::Product(_) => Ok(()),
-        super::EffectExecution::Compatibility => {
-            Err("operation pack execution requires product authority".to_string())
-        }
+        super::EffectExecution::Compatibility => Err("operation pack execution requires product authority".to_string()),
     }
 }
 
@@ -234,7 +230,9 @@ fn operation_pack_payload_identity(
         hasher.update(&(field.len() as u64).to_le_bytes());
         hasher.update(field.as_bytes());
     }
-    hasher.update(&[u8::from(pack_config.side_effect == crate::operation::model::SideEffectClass::Mutation)]);
+    hasher.update(&[u8::from(
+        pack_config.side_effect == crate::operation::model::SideEffectClass::Mutation,
+    )]);
     match resolved.mutation_approval_digest.as_deref() {
         Some(digest) => {
             hasher.update(&[1u8]);

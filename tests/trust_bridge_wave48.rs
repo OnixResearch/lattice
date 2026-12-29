@@ -1,6 +1,6 @@
 //! Wave 48 Trust Bridge integration tests:
-//! - Pillar #5a: Valence proof-cache short-circuit (single-file JSON + O(1) sharded dir),
-//!   signed receipt + lineage bundle emission, fail-closed handling, and live `valence` CLI interop.
+//! - Pillar #5a: Valence proof-cache short-circuit (single-file JSON + O(1) sharded dir), signed
+//!   receipt + lineage bundle emission, fail-closed handling, and live `valence` CLI interop.
 //! - Pillar #5b: Noble `.nssa`/`.npkg` gate adapter with strict TCB non-fabrication and live
 //!   `noble` CLI (or mock binary fallback) tests.
 //! - Pillar #6: Closed-loop failed-run incident exporter (`mneme` + `sim`), real redb `Store`
@@ -82,12 +82,8 @@ fn valence_key_hash_and_single_plus_sharded_store_compat() {
     let proof_hash = hex64('d');
 
     let expected_key =
-        compute_valence_key_hash(&fn_hash, &contract_hash, &policy_hash, "lean4_proof")
-            .expect("compute key hash");
-    assert_eq!(
-        expected_key,
-        "9e018c64cc47309a82b5a8c93921cca1e412c7a076be9d909270abdd4ae21c13"
-    );
+        compute_valence_key_hash(&fn_hash, &contract_hash, &policy_hash, "lean4_proof").expect("compute key hash");
+    assert_eq!(expected_key, "9e018c64cc47309a82b5a8c93921cca1e412c7a076be9d909270abdd4ae21c13");
 
     let query = ValenceGateQuery {
         canonical_fn_blake3: fn_hash.clone(),
@@ -125,17 +121,11 @@ fn valence_key_hash_and_single_plus_sharded_store_compat() {
             ])
             .output()
             .expect("invoke valence proof-cache record");
-        assert!(
-            out.status.success(),
-            "valence record single failed: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        let recorded: serde_json::Value =
-            serde_json::from_slice(&out.stdout).expect("parse valence JSON");
+        assert!(out.status.success(), "valence record single failed: {}", String::from_utf8_lossy(&out.stderr));
+        let recorded: serde_json::Value = serde_json::from_slice(&out.stdout).expect("parse valence JSON");
         assert_eq!(recorded["key_hash"], expected_key);
 
-        let single_outcome =
-            check_valence_short_circuit(&single_path, &query).expect("check single-file store");
+        let single_outcome = check_valence_short_circuit(&single_path, &query).expect("check single-file store");
         assert_eq!(single_outcome.schema, VALENCE_GATE_SCHEMA);
         assert!(single_outcome.is_hit());
         assert!(!single_outcome.is_refuted());
@@ -191,18 +181,12 @@ fn valence_key_hash_and_single_plus_sharded_store_compat() {
         );
 
         // Verify shard files exist in Valence's exact O(1) layout
-        let key_shard = sharded_dir
-            .join(&expected_key[..2])
-            .join(format!("{expected_key}.json"));
-        let by_fn_shard = sharded_dir
-            .join("by-fn")
-            .join(&fn_hash[..2])
-            .join(format!("{fn_hash}.json"));
+        let key_shard = sharded_dir.join(&expected_key[..2]).join(format!("{expected_key}.json"));
+        let by_fn_shard = sharded_dir.join("by-fn").join(&fn_hash[..2]).join(format!("{fn_hash}.json"));
         assert!(key_shard.is_file(), "expected key shard at {}", key_shard.display());
         assert!(by_fn_shard.is_file(), "expected by-fn shard at {}", by_fn_shard.display());
 
-        let sharded_outcome =
-            check_valence_short_circuit(&sharded_dir, &query).expect("check sharded store");
+        let sharded_outcome = check_valence_short_circuit(&sharded_dir, &query).expect("check sharded store");
         assert!(sharded_outcome.is_hit());
         assert_eq!(sharded_outcome.key_hash, expected_key);
 
@@ -210,8 +194,8 @@ fn valence_key_hash_and_single_plus_sharded_store_compat() {
         assert_eq!(by_fn.len(), 1);
         assert_eq!(by_fn[0].key_hash, expected_key);
 
-        // 3. Reverse direction: write a receipt from Lattice into a fresh sharded store and
-        //    verify `valence proof-cache lookup --sharded` reads it back as a hit!
+        // 3. Reverse direction: write a receipt from Lattice into a fresh sharded store and verify `valence
+        //    proof-cache lookup --sharded` reads it back as a hit!
         let lattice_sharded = tmp.path().join("lattice-written-sharded");
         let bundle = emit_gate_receipt_bundle(&GateReceiptInput {
             workflow_id: "fleet-verify".to_owned(),
@@ -231,9 +215,8 @@ fn valence_key_hash_and_single_plus_sharded_store_compat() {
             mac_signing_key: None,
         })
         .expect("emit bundle");
-        let changed =
-            write_receipt_to_store(&lattice_sharded, &bundle.receipt, ValenceStoreLayout::ShardedDir)
-                .expect("write sharded");
+        let changed = write_receipt_to_store(&lattice_sharded, &bundle.receipt, ValenceStoreLayout::ShardedDir)
+            .expect("write sharded");
         assert!(changed);
 
         let lookup_out = Command::new(&valence_bin)
@@ -260,8 +243,7 @@ fn valence_key_hash_and_single_plus_sharded_store_compat() {
             "valence lookup of Lattice-written sharded store failed: {}",
             String::from_utf8_lossy(&lookup_out.stderr)
         );
-        let lookup_json: serde_json::Value =
-            serde_json::from_slice(&lookup_out.stdout).expect("parse lookup JSON");
+        let lookup_json: serde_json::Value = serde_json::from_slice(&lookup_out.stdout).expect("parse lookup JSON");
         assert_eq!(lookup_json["hit"], true);
         assert_eq!(lookup_json["key_hash"], expected_key);
     } else {
@@ -286,11 +268,17 @@ fn valence_key_hash_and_single_plus_sharded_store_compat() {
         .expect("emit bundle");
 
         let single_path = tmp.path().join("single.json");
-        assert!(write_receipt_to_store(&single_path, &bundle.receipt, ValenceStoreLayout::SingleFile).expect("write single"));
+        assert!(
+            write_receipt_to_store(&single_path, &bundle.receipt, ValenceStoreLayout::SingleFile)
+                .expect("write single")
+        );
         assert!(check_valence_short_circuit(&single_path, &query).expect("check single").is_hit());
 
         let sharded_dir = tmp.path().join("sharded");
-        assert!(write_receipt_to_store(&sharded_dir, &bundle.receipt, ValenceStoreLayout::ShardedDir).expect("write sharded"));
+        assert!(
+            write_receipt_to_store(&sharded_dir, &bundle.receipt, ValenceStoreLayout::ShardedDir)
+                .expect("write sharded")
+        );
         assert!(check_valence_short_circuit(&sharded_dir, &query).expect("check sharded").is_hit());
     }
 }
@@ -345,7 +333,9 @@ fn valence_short_circuit_fails_closed_on_refuted_unknown_malformed_and_tampered(
     .expect("emit unknown");
 
     let store_path = tmp.path().join("cache.json");
-    assert!(write_receipt_to_store(&store_path, &unknown_bundle.receipt, ValenceStoreLayout::Auto).expect("write unknown"));
+    assert!(
+        write_receipt_to_store(&store_path, &unknown_bundle.receipt, ValenceStoreLayout::Auto).expect("write unknown")
+    );
     let unknown_outcome = check_valence_short_circuit(&store_path, &query).expect("check unknown");
     assert!(!unknown_outcome.is_hit());
     assert!(!unknown_outcome.is_refuted());
@@ -369,7 +359,9 @@ fn valence_short_circuit_fails_closed_on_refuted_unknown_malformed_and_tampered(
         mac_signing_key: None,
     })
     .expect("emit refuted");
-    assert!(write_receipt_to_store(&store_path, &refuted_bundle.receipt, ValenceStoreLayout::Auto).expect("write refuted"));
+    assert!(
+        write_receipt_to_store(&store_path, &refuted_bundle.receipt, ValenceStoreLayout::Auto).expect("write refuted")
+    );
 
     let refuted_outcome = check_valence_short_circuit(&store_path, &query).expect("check refuted");
     assert!(!refuted_outcome.is_hit());
@@ -425,20 +417,14 @@ fn valence_short_circuit_fails_closed_on_refuted_unknown_malformed_and_tampered(
             }
         }
     });
-    std::fs::write(&alias_path, serde_json::to_vec_pretty(&alias_json).expect("json"))
-        .expect("write alias cache");
+    std::fs::write(&alias_path, serde_json::to_vec_pretty(&alias_json).expect("json")).expect("write alias cache");
     assert!(check_valence_short_circuit(&alias_path, &query).expect("alias hit").is_hit());
 
     // Tampered key_hash in store fails closed with Err
     let tampered_path = tmp.path().join("tampered-cache.json");
-    let mut tampered_cache: ValenceVerificationCache =
-        serde_json::from_value(alias_json).expect("parse cache");
+    let mut tampered_cache: ValenceVerificationCache = serde_json::from_value(alias_json).expect("parse cache");
     tampered_cache.entries.get_mut(&key_hash).expect("entry").key_hash = hex64('0');
-    std::fs::write(
-        &tampered_path,
-        serde_json::to_vec_pretty(&tampered_cache).expect("json"),
-    )
-    .expect("write tampered");
+    std::fs::write(&tampered_path, serde_json::to_vec_pretty(&tampered_cache).expect("json")).expect("write tampered");
     assert!(check_valence_short_circuit(&tampered_path, &query).is_err());
 }
 
@@ -481,8 +467,7 @@ fn signed_receipt_and_lineage_round_trip_single_and_sharded() {
     // Round-trip via sharded store
     let sharded_dir = tmp.path().join("signed-sharded");
     assert!(
-        write_receipt_to_store(&sharded_dir, &bundle.receipt, ValenceStoreLayout::ShardedDir)
-            .expect("write sharded")
+        write_receipt_to_store(&sharded_dir, &bundle.receipt, ValenceStoreLayout::ShardedDir).expect("write sharded")
     );
     // Second identical write is idempotent (`changed == false`)
     assert!(
@@ -514,16 +499,13 @@ fn evaluate_noble_gate_live_or_mock_valid_and_invalid_nssa() {
         assert_eq!(report.schema, NOBLE_GATE_SCHEMA);
         assert!(report.ok);
         assert_eq!(report.verdict, ValenceVerdict::Unknown);
-        let fn_hash = report
-            .canonical_fn_blake3
-            .as_deref()
-            .expect("canonical_fn_blake3 present");
+        let fn_hash = report.canonical_fn_blake3.as_deref().expect("canonical_fn_blake3 present");
         assert!(is_canonical_blake3_hex(fn_hash));
         assert_eq!(report.functions.len(), 1);
         assert_eq!(report.functions[0].name, "renamed_fill");
 
-        // 2. `.nssa` + `valence-export` (no `.npkg`): returns cache entry with `unknown` verdict
-        //    and exact key_hash matching `compute_valence_key_hash`.
+        // 2. `.nssa` + `valence-export` (no `.npkg`): returns cache entry with `unknown` verdict and exact
+        //    key_hash matching `compute_valence_key_hash`.
         let spec_id = hex64('1');
         let contract_id = hex64('2');
         let export_req = NobleGateRequest {
@@ -540,8 +522,7 @@ fn evaluate_noble_gate_live_or_mock_valid_and_invalid_nssa() {
         assert_eq!(export_report.verdict, ValenceVerdict::Unknown);
         let cache = export_report.valence_cache.expect("valence_cache present");
         let expected_key =
-            compute_valence_key_hash(fn_hash, &contract_id, &spec_id, "noble_npkg")
-                .expect("expected noble key hash");
+            compute_valence_key_hash(fn_hash, &contract_id, &spec_id, "noble_npkg").expect("expected noble key hash");
         let receipt = cache.entries.get(&expected_key).expect("matching entry");
         assert_eq!(receipt.verdict, ValenceVerdict::Unknown);
         assert_eq!(receipt.canonical_fn_blake3, fn_hash);
@@ -594,8 +575,7 @@ fn write_mock_noble_script(dir: &Path) -> PathBuf {
          exit 2\n"
     );
     std::fs::write(&script_path, script).expect("write mock script");
-    std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o755))
-        .expect("chmod mock script");
+    std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o755)).expect("chmod mock script");
     script_path
 }
 
@@ -616,14 +596,11 @@ fn incident_export_wire_compatible_with_kiln_fleet_and_store_round_trip() {
     let exported = build_run_incident_export(&facts).expect("build incident export");
     assert_eq!(exported.schema, RUN_INCIDENT_SCHEMA);
     assert!(is_canonical_blake3_hex(&exported.incident_blake3));
-    assert_eq!(
-        exported.sim_regression,
-        SimRegressionFixture::FailAtNode {
-            node_id: "run_clippy_gate".to_owned(),
-            workflow_id: "fleet-seam-audit".to_owned(),
-            expected_terminal_status: "failed".to_owned(),
-        }
-    );
+    assert_eq!(exported.sim_regression, SimRegressionFixture::FailAtNode {
+        node_id: "run_clippy_gate".to_owned(),
+        workflow_id: "fleet-seam-audit".to_owned(),
+        expected_terminal_status: "failed".to_owned(),
+    });
 
     if let Some(kiln_fleet_bin) = find_tool_bin("kiln-fleet") {
         let incident_path = tmp.path().join("lattice-incident.json");
@@ -654,19 +631,12 @@ fn incident_export_wire_compatible_with_kiln_fleet_and_store_round_trip() {
             String::from_utf8_lossy(&out.stderr)
         );
 
-        let recorded: serde_json::Value =
-            serde_json::from_slice(&out.stdout).expect("parse kiln-fleet JSON");
+        let recorded: serde_json::Value = serde_json::from_slice(&out.stdout).expect("parse kiln-fleet JSON");
         assert_eq!(recorded["schema"], "kiln.mneme-record-incident.v1");
         assert_eq!(recorded["total_store_entries"], 1);
         assert_eq!(recorded["compiled_rule_count"], 1);
-        assert_eq!(
-            recorded["entry"]["incident_origin"]["seed"],
-            exported.mneme_incident.seed
-        );
-        assert_eq!(
-            recorded["entry"]["incident_origin"]["invariant"],
-            exported.mneme_incident.invariant
-        );
+        assert_eq!(recorded["entry"]["incident_origin"]["seed"], exported.mneme_incident.seed);
+        assert_eq!(recorded["entry"]["incident_origin"]["invariant"], exported.mneme_incident.invariant);
         assert_eq!(
             recorded["entry"]["executable_guard"]["kind"]["match_pattern"],
             exported.mneme_incident.match_pattern
@@ -755,18 +725,12 @@ fn incident_export_wire_compatible_with_kiln_fleet_and_store_round_trip() {
     assert_eq!(store_export.workflow_revision, expected_wf_rev);
     assert_eq!(store_export.failed_node_id, "build_kernel");
     assert_eq!(store_export.failed_node_kind, "Shell");
-    assert_eq!(
-        store_export.mneme_incident.match_pattern,
-        "noble build --verify kernel.nssa"
-    );
-    assert_eq!(
-        store_export.sim_regression,
-        SimRegressionFixture::FailAtNode {
-            node_id: "build_kernel".to_owned(),
-            workflow_id: "nightly-trust-gate".to_owned(),
-            expected_terminal_status: "failed".to_owned(),
-        }
-    );
+    assert_eq!(store_export.mneme_incident.match_pattern, "noble build --verify kernel.nssa");
+    assert_eq!(store_export.sim_regression, SimRegressionFixture::FailAtNode {
+        node_id: "build_kernel".to_owned(),
+        workflow_id: "nightly-trust-gate".to_owned(),
+        expected_terminal_status: "failed".to_owned(),
+    });
 
     // Fail-closed checks: succeeded run, missing run, malformed run id
     assert!(export_incident_from_store_run(&store, "2").is_err());

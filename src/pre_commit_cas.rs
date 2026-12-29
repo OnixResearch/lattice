@@ -1,10 +1,9 @@
 //! Shared cross-worktree content-addressed proof cache (`--shared-cas` / `LATTICE_PRECOMMIT_CAS`).
 //!
 //! Stores:
-//! - Clean subtree/node outputs under `<cas>/nodes/<blake3_key>.json` keyed by
-//!   `(repo_identity, workflow_revision, node_input_hash, toolchain_fingerprint)` (written
-//!   atomically with mode `0600` inside `0700` dirs ONLY when
-//!   `!node_is_dirty && !fix_mode && exit_code == 0`).
+//! - Clean subtree/node outputs under `<cas>/nodes/<blake3_key>.json` keyed by `(repo_identity,
+//!   workflow_revision, node_input_hash, toolchain_fingerprint)` (written atomically with mode
+//!   `0600` inside `0700` dirs ONLY when `!node_is_dirty && !fix_mode && exit_code == 0`).
 //! - Verified `HEAD^{tree}` receipts under `<cas>/receipts/<blake3_key>.json` keyed by
 //!   `blake3(tree_oid || "\0" || workflow_path || "\0" || workflow_revision)` (written atomically
 //!   with mode `0600` ONLY when `succeeded && strict && run_sim && worktree_clean`).
@@ -179,24 +178,13 @@ pub fn resolve_shared_cas_dir_with_env(
     {
         return Some(dir.to_path_buf());
     }
-    if caller_env
-        .get("LATTICE_NO_SHARED_CAS")
-        .is_some_and(|v| is_truthy_str(v))
-    {
+    if caller_env.get("LATTICE_NO_SHARED_CAS").is_some_and(|v| is_truthy_str(v)) {
         return None;
     }
-    if let Some(raw) = caller_env
-        .get(PRE_COMMIT_CAS_ENV)
-        .map(|s| s.trim())
-        .filter(|s| !s.is_empty())
-    {
+    if let Some(raw) = caller_env.get(PRE_COMMIT_CAS_ENV).map(|s| s.trim()).filter(|s| !s.is_empty()) {
         return Some(PathBuf::from(raw));
     }
-    if let Some(xdg) = caller_env
-        .get("XDG_CACHE_HOME")
-        .map(|s| s.trim())
-        .filter(|s| !s.is_empty())
-    {
+    if let Some(xdg) = caller_env.get("XDG_CACHE_HOME").map(|s| s.trim()).filter(|s| !s.is_empty()) {
         return Some(PathBuf::from(xdg).join("lattice").join("precommit-cas"));
     }
     home::home_dir().map(|h| h.join(".cache").join("lattice").join("precommit-cas"))
@@ -240,10 +228,7 @@ pub fn resolve_shared_cas_dir(
 #[must_use]
 pub fn resolve_repo_identity(repo_root: &Path, git_env: &BTreeMap<String, String>) -> String {
     let mut roots_cmd = Command::new("git");
-    roots_cmd
-        .arg("-C")
-        .arg(repo_root)
-        .args(["rev-list", "--max-parents=0", "HEAD"]);
+    roots_cmd.arg("-C").arg(repo_root).args(["rev-list", "--max-parents=0", "HEAD"]);
     apply_git_env(&mut roots_cmd, git_env);
     if let Ok(out) = roots_cmd.output()
         && out.status.success()
@@ -269,10 +254,7 @@ pub fn resolve_repo_identity(repo_root: &Path, git_env: &BTreeMap<String, String
 
     // Fallback for unborn HEAD: hash the canonical `--git-common-dir`.
     let mut common_cmd = Command::new("git");
-    common_cmd
-        .arg("-C")
-        .arg(repo_root)
-        .args(["rev-parse", "--git-common-dir"]);
+    common_cmd.arg("-C").arg(repo_root).args(["rev-parse", "--git-common-dir"]);
     apply_git_env(&mut common_cmd, git_env);
     let resolved_common = match common_cmd.output() {
         Ok(out) if out.status.success() => {
@@ -281,11 +263,7 @@ pub fn resolve_repo_identity(repo_root: &Path, git_env: &BTreeMap<String, String
                 repo_root.to_path_buf()
             } else {
                 let path = PathBuf::from(raw);
-                let abs = if path.is_absolute() {
-                    path
-                } else {
-                    repo_root.join(path)
-                };
+                let abs = if path.is_absolute() { path } else { repo_root.join(path) };
                 fs::canonicalize(&abs).unwrap_or(abs)
             }
         }
@@ -308,10 +286,7 @@ pub fn toolchain_fingerprint_for_env(caller_env: &BTreeMap<String, String>) -> S
     let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
 
     let path_val = caller_env.get("PATH").map(String::as_str).unwrap_or("");
-    let rustup_tc = caller_env
-        .get("RUSTUP_TOOLCHAIN")
-        .map(String::as_str)
-        .unwrap_or("");
+    let rustup_tc = caller_env.get("RUSTUP_TOOLCHAIN").map(String::as_str).unwrap_or("");
     let rustup_home = caller_env.get("RUSTUP_HOME").map(String::as_str).unwrap_or("");
     let cargo_home = caller_env.get("CARGO_HOME").map(String::as_str).unwrap_or("");
     let cache_key = format!("{path_val}\0{rustup_tc}\0{rustup_home}\0{cargo_home}");
@@ -439,11 +414,7 @@ fn normalize_workflow_path(workflow_path: &str) -> &str {
 
 /// Deterministic BLAKE3 key for a shared CAS receipt:
 /// `blake3(tree_oid || "\0" || workflow_path || "\0" || workflow_revision)`.
-pub fn receipt_cache_key(
-    tree_oid: &str,
-    workflow_path: &str,
-    workflow_revision: &str,
-) -> Result<String, String> {
+pub fn receipt_cache_key(tree_oid: &str, workflow_path: &str, workflow_revision: &str) -> Result<String, String> {
     let clean_oid = validate_hex_token(tree_oid, "tree OID")?;
     let clean_wf = normalize_workflow_path(workflow_path);
     let mut hasher = blake3::Hasher::new();
@@ -504,14 +475,8 @@ fn apply_mantle_env(cmd: &mut Command, caller_env: &BTreeMap<String, String>) {
 /// `mantle store add-path --json <path>` using explicit `caller_env`, returning the
 /// resulting Mantle store path if available (respecting `LATTICE_NO_MANTLE_CAS=1`).
 #[must_use]
-pub fn mirror_to_mantle_store_with_env(
-    path: &Path,
-    caller_env: &BTreeMap<String, String>,
-) -> Option<String> {
-    if caller_env
-        .get("LATTICE_NO_MANTLE_CAS")
-        .is_some_and(|v| is_truthy_str(v))
-    {
+pub fn mirror_to_mantle_store_with_env(path: &Path, caller_env: &BTreeMap<String, String>) -> Option<String> {
+    if caller_env.get("LATTICE_NO_MANTLE_CAS").is_some_and(|v| is_truthy_str(v)) {
         return None;
     }
     let mut cmd = Command::new("mantle");
@@ -552,28 +517,16 @@ pub fn mirror_to_mantle_store(path: &Path) -> Option<String> {
 /// Returns `None` when `LATTICE_NO_MANTLE_CAS=1` or when `mantle` is unavailable.
 #[must_use]
 pub fn mantle_sandbox_hash(caller_env: &BTreeMap<String, String>) -> Option<String> {
-    if caller_env
-        .get("LATTICE_NO_MANTLE_CAS")
-        .is_some_and(|v| is_truthy_str(v))
-    {
+    if caller_env.get("LATTICE_NO_MANTLE_CAS").is_some_and(|v| is_truthy_str(v)) {
         return None;
     }
     static CACHE: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
     let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
 
     let path_val = caller_env.get("PATH").map(String::as_str).unwrap_or("");
-    let store_dir = caller_env
-        .get("KILN_MANTLE_STORE")
-        .map(String::as_str)
-        .unwrap_or("");
-    let store_prefix = caller_env
-        .get("KILN_MANTLE_STORE_PREFIX")
-        .map(String::as_str)
-        .unwrap_or("");
-    let state_dir = caller_env
-        .get("KILN_MANTLE_STATE")
-        .map(String::as_str)
-        .unwrap_or("");
+    let store_dir = caller_env.get("KILN_MANTLE_STORE").map(String::as_str).unwrap_or("");
+    let store_prefix = caller_env.get("KILN_MANTLE_STORE_PREFIX").map(String::as_str).unwrap_or("");
+    let state_dir = caller_env.get("KILN_MANTLE_STATE").map(String::as_str).unwrap_or("");
     let cache_key = format!("{path_val}\0{store_dir}\0{store_prefix}\0{state_dir}");
 
     if let Some(cached) = cache.lock().get(&cache_key).cloned() {
@@ -631,17 +584,9 @@ impl SharedPreCommitCas {
 
     /// Open a shared CAS handle scoped to a canonical `repo_identity` and caller environment.
     #[must_use]
-    pub fn for_repo_and_env(
-        root: PathBuf,
-        repo_identity: String,
-        caller_env: &BTreeMap<String, String>,
-    ) -> Self {
-        let mantle_mirror_enabled = caller_env
-            .get("LATTICE_MANTLE_CAS")
-            .is_some_and(|v| is_truthy_str(v))
-            && !caller_env
-                .get("LATTICE_NO_MANTLE_CAS")
-                .is_some_and(|v| is_truthy_str(v));
+    pub fn for_repo_and_env(root: PathBuf, repo_identity: String, caller_env: &BTreeMap<String, String>) -> Self {
+        let mantle_mirror_enabled = caller_env.get("LATTICE_MANTLE_CAS").is_some_and(|v| is_truthy_str(v))
+            && !caller_env.get("LATTICE_NO_MANTLE_CAS").is_some_and(|v| is_truthy_str(v));
         let mantle_env = if mantle_mirror_enabled {
             extract_mantle_env(caller_env)
         } else {
@@ -696,12 +641,7 @@ impl SharedPreCommitCas {
     /// Compute the deterministic BLAKE3 hex key for a cached node output.
     #[must_use]
     pub fn node_cache_key(&self, workflow_revision: &str, input_hash: &ContentHash) -> String {
-        compute_node_cache_key(
-            &self.repo_identity,
-            workflow_revision,
-            input_hash,
-            &self.toolchain_fp,
-        )
+        compute_node_cache_key(&self.repo_identity, workflow_revision, input_hash, &self.toolchain_fp)
     }
 
     /// Path to a cached node output JSON entry.
@@ -839,12 +779,7 @@ impl SharedPreCommitCas {
 
     /// Remove stale CAS receipt(s) matching `tree_oid` (and optional `workflow_path` /
     /// `workflow_revision`), including both keyed and legacy paths.
-    pub fn remove_receipt(
-        &self,
-        tree_oid: &str,
-        workflow_path: Option<&str>,
-        workflow_revision: Option<&str>,
-    ) {
+    pub fn remove_receipt(&self, tree_oid: &str, workflow_path: Option<&str>, workflow_revision: Option<&str>) {
         if let (Some(wf_path), Some(wf_rev)) = (workflow_path, workflow_revision)
             && !wf_rev.trim().is_empty()
             && let Ok(keyed) = self.keyed_receipt_path(tree_oid, wf_path, wf_rev)
@@ -892,8 +827,7 @@ impl SharedPreCommitCas {
                         continue;
                     }
                     if let Some(target_wf) = workflow_path
-                        && normalize_workflow_path(&receipt.workflow_path)
-                            != normalize_workflow_path(target_wf)
+                        && normalize_workflow_path(&receipt.workflow_path) != normalize_workflow_path(target_wf)
                     {
                         continue;
                     }
@@ -925,8 +859,8 @@ fn compute_bundle_blake3(nodes: &[CasBundleItem], receipts: &[CasBundleItem]) ->
 }
 
 fn canonical_payload_blake3(payload: &serde_json::Value) -> Result<String, String> {
-    let bytes = serde_json::to_vec(payload)
-        .map_err(|error| format!("failed to canonicalize CAS payload JSON: {error}"))?;
+    let bytes =
+        serde_json::to_vec(payload).map_err(|error| format!("failed to canonicalize CAS payload JSON: {error}"))?;
     Ok(blake3::hash(&bytes).to_hex().to_string())
 }
 
@@ -945,16 +879,12 @@ fn verify_node_bundle_item(item: &CasBundleItem) -> Result<(), String> {
     let entry: CasNodeEntry = serde_json::from_value(item.payload.clone())
         .map_err(|error| format!("invalid CAS node entry '{}': {error}", item.key))?;
     if entry.schema != PRE_COMMIT_CAS_NODE_SCHEMA {
-        return Err(format!(
-            "unexpected CAS node schema '{}' for key '{}'",
-            entry.schema, item.key
-        ));
+        return Err(format!("unexpected CAS node schema '{}' for key '{}'", entry.schema, item.key));
     }
     let raw_hash = hex::decode(&entry.input_hash)
         .map_err(|error| format!("invalid input_hash hex in CAS node '{}': {error}", item.key))?;
-    let hash_arr: [u8; 32] = raw_hash
-        .try_into()
-        .map_err(|_| format!("invalid input_hash length in CAS node '{}'", item.key))?;
+    let hash_arr: [u8; 32] =
+        raw_hash.try_into().map_err(|_| format!("invalid input_hash length in CAS node '{}'", item.key))?;
     let recomputed_key = compute_node_cache_key(
         &entry.repo_identity,
         &entry.workflow_revision,
@@ -962,10 +892,7 @@ fn verify_node_bundle_item(item: &CasBundleItem) -> Result<(), String> {
         &entry.toolchain_fingerprint,
     );
     if recomputed_key != item.key {
-        return Err(format!(
-            "CAS node key '{}' does not match recomputed BLAKE3 key '{recomputed_key}'",
-            item.key
-        ));
+        return Err(format!("CAS node key '{}' does not match recomputed BLAKE3 key '{recomputed_key}'", item.key));
     }
     Ok(())
 }
@@ -985,22 +912,12 @@ fn verify_receipt_bundle_item(item: &CasBundleItem) -> Result<(), String> {
     let receipt: PreCommitReceipt = serde_json::from_value(item.payload.clone())
         .map_err(|error| format!("invalid CAS receipt entry '{}': {error}", item.key))?;
     if receipt.schema != PRE_COMMIT_RECEIPT_SCHEMA {
-        return Err(format!(
-            "unexpected receipt schema '{}' for key '{}'",
-            receipt.schema, item.key
-        ));
+        return Err(format!("unexpected receipt schema '{}' for key '{}'", receipt.schema, item.key));
     }
     if !(receipt.succeeded && receipt.strict && receipt.run_sim && receipt.worktree_clean) {
-        return Err(format!(
-            "refusing to import non-clean or failing receipt '{}'",
-            item.key
-        ));
+        return Err(format!("refusing to import non-clean or failing receipt '{}'", item.key));
     }
-    let expected_keyed = receipt_cache_key(
-        &receipt.tree_oid,
-        &receipt.workflow_path,
-        &receipt.workflow_revision,
-    )?;
+    let expected_keyed = receipt_cache_key(&receipt.tree_oid, &receipt.workflow_path, &receipt.workflow_revision)?;
     if item.key != expected_keyed && item.key != receipt.tree_oid {
         return Err(format!(
             "CAS receipt key '{}' does not match keyed BLAKE3 '{expected_keyed}' or tree OID '{}'",
@@ -1050,9 +967,8 @@ pub fn export_shared_cas_bundle(cas_dir: &Path, out_path: &Path) -> Result<CasEx
     let mut receipts: Vec<CasBundleItem> = Vec::new();
     let receipts_dir = cas_dir.join("receipts");
     if receipts_dir.is_dir() {
-        let entries = fs::read_dir(&receipts_dir).map_err(|error| {
-            format!("failed to read CAS receipts dir {}: {error}", receipts_dir.display())
-        })?;
+        let entries = fs::read_dir(&receipts_dir)
+            .map_err(|error| format!("failed to read CAS receipts dir {}: {error}", receipts_dir.display()))?;
         for entry in entries.flatten() {
             let path = entry.path();
             if path.extension().and_then(|e| e.to_str()) != Some("json") || !path.is_file() {
@@ -1193,12 +1109,8 @@ pub fn run_cas_export(
     fallback_shared_cas: Option<&Path>,
     parent_json: bool,
 ) -> Result<bool, String> {
-    let cas_dir = resolve_shared_cas_dir(
-        args.shared_cas.as_deref().or(fallback_shared_cas),
-        false,
-        None,
-    )
-    .ok_or_else(|| "unable to resolve shared CAS directory (pass --shared-cas)".to_owned())?;
+    let cas_dir = resolve_shared_cas_dir(args.shared_cas.as_deref().or(fallback_shared_cas), false, None)
+        .ok_or_else(|| "unable to resolve shared CAS directory (pass --shared-cas)".to_owned())?;
     let report = export_shared_cas_bundle(&cas_dir, &args.out)?;
     if args.json || parent_json {
         let text = serde_json::to_string_pretty(&report)
@@ -1222,12 +1134,8 @@ pub fn run_cas_import(
     fallback_shared_cas: Option<&Path>,
     parent_json: bool,
 ) -> Result<bool, String> {
-    let cas_dir = resolve_shared_cas_dir(
-        args.shared_cas.as_deref().or(fallback_shared_cas),
-        false,
-        None,
-    )
-    .ok_or_else(|| "unable to resolve shared CAS directory (pass --shared-cas)".to_owned())?;
+    let cas_dir = resolve_shared_cas_dir(args.shared_cas.as_deref().or(fallback_shared_cas), false, None)
+        .ok_or_else(|| "unable to resolve shared CAS directory (pass --shared-cas)".to_owned())?;
     let report = import_shared_cas_bundle(&cas_dir, &args.bundle)?;
     if args.json || parent_json {
         let text = serde_json::to_string_pretty(&report)
@@ -1247,10 +1155,7 @@ pub fn run_cas_import(
 }
 
 fn current_epoch_secs() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
 }
 
 fn ensure_dir_0700(dir: &Path) -> Result<(), String> {
@@ -1262,8 +1167,7 @@ fn ensure_dir_0700(dir: &Path) -> Result<(), String> {
             return Err(format!("shared CAS path {} is not a directory", dir.display()));
         }
     }
-    fs::create_dir_all(dir)
-        .map_err(|error| format!("failed to create shared CAS dir {}: {error}", dir.display()))?;
+    fs::create_dir_all(dir).map_err(|error| format!("failed to create shared CAS dir {}: {error}", dir.display()))?;
     let meta = fs::symlink_metadata(dir)
         .map_err(|error| format!("failed to stat shared CAS dir {}: {error}", dir.display()))?;
     if meta.file_type().is_symlink() || !meta.is_dir() {
@@ -1290,19 +1194,14 @@ fn write_file_json_atomic_0600<T: Serialize>(path: &Path, value: &T) -> Result<(
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
-        fs::create_dir_all(parent)
-            .map_err(|error| format!("failed to create dir {}: {error}", parent.display()))?;
+        fs::create_dir_all(parent).map_err(|error| format!("failed to create dir {}: {error}", parent.display()))?;
     }
     let bytes = serde_json::to_vec_pretty(value)
         .map_err(|error| format!("failed to serialize shared CAS JSON for {}: {error}", path.display()))?;
     static SEQ: AtomicU64 = AtomicU64::new(0);
     let seq = SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp_name = format!(
-        ".{}.tmp.{}.{}",
-        path.file_name().and_then(|n| n.to_str()).unwrap_or("cas"),
-        std::process::id(),
-        seq
-    );
+    let tmp_name =
+        format!(".{}.tmp.{}.{}", path.file_name().and_then(|n| n.to_str()).unwrap_or("cas"), std::process::id(), seq);
     let tmp_path = path.with_file_name(tmp_name);
     let mut open_opts = fs::OpenOptions::new();
     open_opts.write(true).create_new(true);
@@ -1352,12 +1251,7 @@ mod tests {
             .env("GIT_COMMITTER_EMAIL", "cas@example.invalid")
             .output()
             .expect("git");
-        assert!(
-            out.status.success(),
-            "git {:?} failed: {}",
-            args,
-            String::from_utf8_lossy(&out.stderr)
-        );
+        assert!(out.status.success(), "git {:?} failed: {}", args, String::from_utf8_lossy(&out.stderr));
         String::from_utf8_lossy(&out.stdout).trim().to_owned()
     }
 
@@ -1365,21 +1259,12 @@ mod tests {
     fn shared_cas_separates_by_repo_identity_toolchain_and_revision_with_0700_0600_modes() {
         let temp = tempfile::tempdir().expect("tempdir");
         let cas_root = temp.path().join("cas");
-        let cas_repo_a = SharedPreCommitCas::with_toolchain_fingerprint(
-            cas_root.clone(),
-            "toolchain-v1".to_owned(),
-        )
-        .with_repo_identity("repo-a".to_owned());
-        let cas_repo_b = SharedPreCommitCas::with_toolchain_fingerprint(
-            cas_root.clone(),
-            "toolchain-v1".to_owned(),
-        )
-        .with_repo_identity("repo-b".to_owned());
-        let cas_tc_v2 = SharedPreCommitCas::with_toolchain_fingerprint(
-            cas_root.clone(),
-            "toolchain-v2".to_owned(),
-        )
-        .with_repo_identity("repo-a".to_owned());
+        let cas_repo_a = SharedPreCommitCas::with_toolchain_fingerprint(cas_root.clone(), "toolchain-v1".to_owned())
+            .with_repo_identity("repo-a".to_owned());
+        let cas_repo_b = SharedPreCommitCas::with_toolchain_fingerprint(cas_root.clone(), "toolchain-v1".to_owned())
+            .with_repo_identity("repo-b".to_owned());
+        let cas_tc_v2 = SharedPreCommitCas::with_toolchain_fingerprint(cas_root.clone(), "toolchain-v2".to_owned())
+            .with_repo_identity("repo-a".to_owned());
 
         let hash = ContentHash([7u8; 32]);
         let mut outputs = HashMap::new();
@@ -1387,25 +1272,18 @@ mod tests {
         outputs.insert(PortId(13), Value::from_exit_code(0));
 
         assert!(cas_repo_a.get_node_outputs("rev-1", &hash).is_none());
-        let written = cas_repo_a
-            .put_node_outputs("rev-1", &hash, &outputs)
-            .expect("put_node_outputs");
+        let written = cas_repo_a.put_node_outputs("rev-1", &hash, &outputs).expect("put_node_outputs");
         assert!(written.is_file());
 
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt as _;
             assert_eq!(fs::metadata(&cas_root).unwrap().permissions().mode() & 0o777, 0o700);
-            assert_eq!(
-                fs::metadata(cas_root.join("nodes")).unwrap().permissions().mode() & 0o777,
-                0o700
-            );
+            assert_eq!(fs::metadata(cas_root.join("nodes")).unwrap().permissions().mode() & 0o777, 0o700);
             assert_eq!(fs::metadata(&written).unwrap().permissions().mode() & 0o777, 0o600);
         }
 
-        let loaded = cas_repo_a
-            .get_node_outputs("rev-1", &hash)
-            .expect("must hit same repo + revision + toolchain");
+        let loaded = cas_repo_a.get_node_outputs("rev-1", &hash).expect("must hit same repo + revision + toolchain");
         assert!(matches!(
             loaded.get(&PortId(11)).map(|v| &v.data),
             Some(crate::engine::value::ValueData::String(s)) if s == "ok\n"
@@ -1528,11 +1406,8 @@ mod tests {
         let cas_dst = temp.path().join("cas-dst");
         let bundle_path = temp.path().join("bundle.json");
 
-        let cas = SharedPreCommitCas::with_toolchain_fingerprint(
-            cas_src.clone(),
-            "tc-export-test".to_owned(),
-        )
-        .with_repo_identity("repo-export".to_owned());
+        let cas = SharedPreCommitCas::with_toolchain_fingerprint(cas_src.clone(), "tc-export-test".to_owned())
+            .with_repo_identity("repo-export".to_owned());
 
         let hash = ContentHash([9u8; 32]);
         let mut outputs = HashMap::new();
@@ -1560,8 +1435,7 @@ mod tests {
             signed_at_epoch_secs: None,
             aspen_signed_path: None,
         };
-        cas.put_keyed_receipt(oid, "workflows/pre-commit.ncl", "rev-99", &receipt)
-            .expect("put receipt");
+        cas.put_keyed_receipt(oid, "workflows/pre-commit.ncl", "rev-99", &receipt).expect("put receipt");
 
         let exported = export_shared_cas_bundle(&cas_src, &bundle_path).expect("export");
         assert_eq!(exported.exported_nodes, 1);
@@ -1618,14 +1492,8 @@ mod tests {
         let mut env = BTreeMap::new();
         env.insert("PATH".to_owned(), fake_bin.display().to_string());
 
-        assert_eq!(
-            mirror_to_mantle_store_with_env(&sample, &env).as_deref(),
-            Some("/mantle/store/abc123-cas.json")
-        );
-        assert_eq!(
-            mantle_sandbox_hash(&env).as_deref(),
-            Some("blake3:0123456789abcdef")
-        );
+        assert_eq!(mirror_to_mantle_store_with_env(&sample, &env).as_deref(), Some("/mantle/store/abc123-cas.json"));
+        assert_eq!(mantle_sandbox_hash(&env).as_deref(), Some("blake3:0123456789abcdef"));
 
         env.insert("LATTICE_NO_MANTLE_CAS".to_owned(), "1".to_owned());
         assert_eq!(mirror_to_mantle_store_with_env(&sample, &env), None);

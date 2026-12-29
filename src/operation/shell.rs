@@ -16,11 +16,8 @@ const PROCESS_RESOURCE_PREFIX: &str = "lattice://process/";
 const DIRECT_OPERATION_NODE_INDEX: u64 = 0;
 
 /// Argument keys recognized as binding an explicit mutation approval digest in plan arguments.
-pub const APPROVAL_DIGEST_ARGUMENT_KEYS: &[&str] = &[
-    "approval_token_digest",
-    "mutation_approval_digest",
-    "approval_digest",
-];
+pub const APPROVAL_DIGEST_ARGUMENT_KEYS: &[&str] =
+    &["approval_token_digest", "mutation_approval_digest", "approval_digest"];
 
 pub trait Clock {
     fn observe_epoch_millis(&self) -> i64;
@@ -197,10 +194,11 @@ impl crate::engine::effect::execution::RunContextProvider for LocalMutationAutho
             run_number.as_str(),
             self.inner.plan_identity.as_str(),
         ]);
-        let authority_reference = crate::engine::effect::authority::blake3_reference(
-            LOCAL_MUTATION_AUTHORITY_DOMAIN,
-            &[self.inner.plan_identity.as_str()],
-        );
+        let authority_reference =
+            crate::engine::effect::authority::blake3_reference(LOCAL_MUTATION_AUTHORITY_DOMAIN, &[self
+                .inner
+                .plan_identity
+                .as_str()]);
         build_local_run_context(store, LocalRunContextSpec {
             run_reference,
             authority_reference,
@@ -303,9 +301,7 @@ pub fn verify_mutation_approval_binding(
     approval_digest: &str,
 ) -> Result<(), super::Error> {
     if !super::identity::validate(approval_digest) {
-        return Err(super::Error::Invalid(
-            "mutation approval digest must be a canonical BLAKE3 identity".to_string(),
-        ));
+        return Err(super::Error::Invalid("mutation approval digest must be a canonical BLAKE3 identity".to_string()));
     }
     if !arguments_contract.deny_unknown_fields {
         return Err(super::Error::Invalid(
@@ -408,16 +404,16 @@ impl crate::engine::effect::execution::RunContextProvider for ApprovalBoundMutat
             .verify_or_claim_mutation_approval(&self.approval_digest, &self.plan_identity, run_id)
             .map_err(|_| crate::engine::effect::execution::Error::AuthoritySource)?;
         let run_number = run_id.0.to_string();
-        let run_reference =
-            crate::engine::effect::authority::blake3_reference(LOCAL_MUTATION_AUTHORITY_RUN_DOMAIN, &[
-                run_number.as_str(),
+        let run_reference = crate::engine::effect::authority::blake3_reference(LOCAL_MUTATION_AUTHORITY_RUN_DOMAIN, &[
+            run_number.as_str(),
+            self.plan_identity.as_str(),
+            self.approval_digest.as_str(),
+        ]);
+        let authority_reference =
+            crate::engine::effect::authority::blake3_reference(LOCAL_MUTATION_AUTHORITY_DOMAIN, &[
                 self.plan_identity.as_str(),
                 self.approval_digest.as_str(),
             ]);
-        let authority_reference = crate::engine::effect::authority::blake3_reference(
-            LOCAL_MUTATION_AUTHORITY_DOMAIN,
-            &[self.plan_identity.as_str(), self.approval_digest.as_str()],
-        );
         build_local_run_context(store, LocalRunContextSpec {
             run_reference,
             authority_reference,
@@ -551,9 +547,7 @@ pub fn run_direct_with_options(
 ) -> Result<super::run_model::DirectRunResult, super::Error> {
     super::planning::validate_plan_identity(request.plan)?;
     if options.timeout_secs_override == Some(0) {
-        return Err(super::Error::Invalid(
-            "operation timeout_secs override must be greater than zero".to_string(),
-        ));
+        return Err(super::Error::Invalid("operation timeout_secs override must be greater than zero".to_string()));
     }
     let storage_key = options.storage_key.unwrap_or(request.plan.identity.as_str());
     let started = request
@@ -595,7 +589,11 @@ fn execute_authorized(
     }
     let admitted_roots = session.dispatch().root_bindings();
     let mut process_request = match super::runtime::prepare_process_request_with_pack_bindings(
-        request.plan, request.credentials, None, &admitted_roots, request.pack_bindings,
+        request.plan,
+        request.credentials,
+        None,
+        &admitted_roots,
+        request.pack_bindings,
     ) {
         Ok(process_request) => process_request,
         Err(observation) => return observation,

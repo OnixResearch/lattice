@@ -1,7 +1,8 @@
 //! Checked nominal identities for durable workflow approvals.
 
 pub use crate::orchestration::identity::AdmissionError;
-use crate::orchestration::identity::{digest_identity, text_identity};
+use crate::orchestration::identity::digest_identity;
+use crate::orchestration::identity::text_identity;
 
 text_identity!(
     /// Stable author-selected identity for one approval gate.

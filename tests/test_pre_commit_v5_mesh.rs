@@ -92,7 +92,10 @@ fn ed25519_sign_verify_roundtrip_tamper_and_trust_rejection() {
 
     // Valid verification without allowlist and with matching allowlist.
     assert!(verify_signed_proof_envelope(&env, &[], false).expect("verify empty trust list"));
-    assert!(verify_signed_proof_envelope(&env, std::slice::from_ref(&env.signer_pubkey_hex), false).expect("verify trusted"));
+    assert!(
+        verify_signed_proof_envelope(&env, std::slice::from_ref(&env.signer_pubkey_hex), false)
+            .expect("verify trusted")
+    );
 
     // Untrusted signer rejection (fail closed).
     let other_key_path = tmp.path().join("other.ed25519");
@@ -152,10 +155,7 @@ fn host_signing_key_refuses_symlinks_and_permissive_modes() {
 
     // M2: 0644 key file must be rejected fail-closed!
     fs::set_permissions(&real_key, fs::Permissions::from_mode(0o644)).expect("chmod 0644");
-    assert!(
-        load_or_create_host_signing_key(Some(&real_key)).is_err(),
-        "0644 signing key must fail closed"
-    );
+    assert!(load_or_create_host_signing_key(Some(&real_key)).is_err(), "0644 signing key must fail closed");
     assert!(
         load_existing_host_signing_pubkey(Some(&real_key), None).is_err(),
         "read-only pubkey load must reject 0644 key"
@@ -205,15 +205,13 @@ fn live_aspen_receipts_sign_and_verify_roundtrip() {
     )
     .expect("sign with live aspen");
 
-    let aspen_path = env
-        .aspen_signed_path
-        .as_deref()
-        .expect("aspen_signed_path populated when aspen is in PATH");
+    let aspen_path = env.aspen_signed_path.as_deref().expect("aspen_signed_path populated when aspen is in PATH");
     assert!(Path::new(aspen_path).is_file());
     #[cfg(unix)]
     assert_eq!(file_mode(Path::new(aspen_path)), 0o600);
 
-    // C4: Default AspenOptions (no explicit key/ledger and no LATTICE_ALLOW_LOCAL_DEV_ASPEN_KEY) MUST fail closed!
+    // C4: Default AspenOptions (no explicit key/ledger and no LATTICE_ALLOW_LOCAL_DEV_ASPEN_KEY) MUST
+    // fail closed!
     assert!(
         verify_signed_proof_envelope_with_options(
             &env,
@@ -301,15 +299,8 @@ fn live_aspen_mantle_coord_lease_pin_in_tempdir() {
     let now_ms = 1_750_000_000_000u64;
     let ttl_ms = 86_400_000u64;
 
-    let pinned = pin_mantle_store_lease(
-        &state_root,
-        "lattice-v5-test-lease",
-        "test-host",
-        store_path,
-        now_ms,
-        ttl_ms,
-    )
-    .expect("live aspen lease-pin");
+    let pinned = pin_mantle_store_lease(&state_root, "lattice-v5-test-lease", "test-host", store_path, now_ms, ttl_ms)
+        .expect("live aspen lease-pin");
 
     assert_eq!(pinned.lease_id, "lattice-v5-test-lease");
     assert_eq!(pinned.store_path, store_path);
@@ -328,9 +319,7 @@ fn live_aspen_mantle_coord_lease_pin_in_tempdir() {
 fn bao_16k_chunked_manifest_slice_verification_and_single_bit_rejection() {
     // 5 chunks (4 full 16 KiB chunks + 1 partial 513-byte tail chunk -> tests odd leaf promotion).
     let total_len = BAO_CHUNK_BYTES * 4 + 513;
-    let data: Vec<u8> = (0..total_len)
-        .map(|i| ((i.wrapping_mul(131) ^ (i >> 7)) & 0xff) as u8)
-        .collect();
+    let data: Vec<u8> = (0..total_len).map(|i| ((i.wrapping_mul(131) ^ (i >> 7)) & 0xff) as u8).collect();
 
     let manifest = compute_bao_manifest(&data);
     assert_eq!(manifest.schema, BAO_MANIFEST_SCHEMA);
@@ -350,12 +339,8 @@ fn bao_16k_chunked_manifest_slice_verification_and_single_bit_rejection() {
     }
 
     // Multi-chunk middle slice verifies.
-    verify_bao_slice(
-        &manifest,
-        BAO_CHUNK_BYTES as u64,
-        &data[BAO_CHUNK_BYTES..BAO_CHUNK_BYTES * 3],
-    )
-    .expect("multi-chunk range verifies");
+    verify_bao_slice(&manifest, BAO_CHUNK_BYTES as u64, &data[BAO_CHUNK_BYTES..BAO_CHUNK_BYTES * 3])
+        .expect("multi-chunk range verifies");
 
     // Flipping ANY single bit in a chunk slice must fail closed.
     let mut corrupted_chunk = data[BAO_CHUNK_BYTES * 2..BAO_CHUNK_BYTES * 3].to_vec();
@@ -382,13 +367,10 @@ fn failure_bao_evidence_writes_0600_manifest_and_verifies_preview_slice() {
     let tmp = TempDir::new().expect("tempdir");
     let store_dir = tmp.path().join("store");
     let log_path = tmp.path().join("failed-node.log");
-    let log_bytes: Vec<u8> = (0..(BAO_CHUNK_BYTES * 2 + 250))
-        .map(|i| b'a' + (i % 26) as u8)
-        .collect();
+    let log_bytes: Vec<u8> = (0..(BAO_CHUNK_BYTES * 2 + 250)).map(|i| b'a' + (i % 26) as u8).collect();
     fs::write(&log_path, &log_bytes).expect("write log");
 
-    let evidence = write_bao_evidence_for_file(&store_dir, &log_path, BAO_CHUNK_BYTES)
-        .expect("write bao evidence");
+    let evidence = write_bao_evidence_for_file(&store_dir, &log_path, BAO_CHUNK_BYTES).expect("write bao evidence");
 
     assert_eq!(evidence.schema, FAILURE_BAO_EVIDENCE_SCHEMA);
     assert_eq!(evidence.total_bytes, log_bytes.len() as u64);
@@ -401,19 +383,20 @@ fn failure_bao_evidence_writes_0600_manifest_and_verifies_preview_slice() {
     assert_eq!(file_mode(manifest_path), 0o600);
 
     let manifest: BaoChunkManifest =
-        serde_json::from_str(&fs::read_to_string(manifest_path).expect("read manifest"))
-            .expect("parse manifest");
+        serde_json::from_str(&fs::read_to_string(manifest_path).expect("read manifest")).expect("parse manifest");
     assert_eq!(manifest.root_blake3, evidence.bao_root_blake3);
     verify_bao_slice(&manifest, 0, &log_bytes[..BAO_CHUNK_BYTES]).expect("preview chunk verifies");
 
-    // H5: Failure evidence Mantle CA ingest is OPT-IN (default OFF so normal local failures never spawn mantle).
+    // H5: Failure evidence Mantle CA ingest is OPT-IN (default OFF so normal local failures never spawn
+    // mantle).
     assert!(
         evidence.mantle_store_path.is_none(),
         "default failure Bao evidence must NOT invoke mantle without LATTICE_MANTLE_FAILURE_INGEST=1"
     );
     assert_eq!(evidence.content_blake3, blake3::hash(&log_bytes).to_hex().to_string());
 
-    // Opt-in via LATTICE_MANTLE_FAILURE_INGEST=1 in caller_env populates mantle_store_path when mantle is in PATH.
+    // Opt-in via LATTICE_MANTLE_FAILURE_INGEST=1 in caller_env populates mantle_store_path when mantle
+    // is in PATH.
     if which::which("mantle").is_ok() {
         let mut opt_in_env = BTreeMap::new();
         if let Ok(path) = std::env::var("PATH") {
@@ -445,11 +428,7 @@ fn cas_share_no_serve_sign_and_cas_pull_require_signed_roundtrip_and_tamper_reje
         "nodes": [{ "key": "a".repeat(64), "filler": filler }],
         "receipts": []
     });
-    fs::write(
-        &bundle_path,
-        serde_json::to_vec_pretty(&bundle_json).expect("serialize bundle"),
-    )
-    .expect("write bundle");
+    fs::write(&bundle_path, serde_json::to_vec_pretty(&bundle_json).expect("serialize bundle")).expect("write bundle");
 
     let has_mantle = which::which("mantle").is_ok();
     let has_aspen = which::which("aspen").is_ok();
@@ -478,25 +457,12 @@ fn cas_share_no_serve_sign_and_cas_pull_require_signed_roundtrip_and_tamper_reje
     assert!(report.iroh_ticket.is_none());
     assert_eq!(report.bao_chunk_count, 2);
     assert_eq!(report.content_blake3.len(), 64);
-    let signer_pubkey = report
-        .signer_pubkey_hex
-        .clone()
-        .expect("signer pubkey present");
+    let signer_pubkey = report.signer_pubkey_hex.clone().expect("signer pubkey present");
     if has_mantle {
-        assert!(
-            report
-                .mantle_store_path
-                .as_deref()
-                .is_some_and(|p| p.starts_with("/mantle/store/"))
-        );
+        assert!(report.mantle_store_path.as_deref().is_some_and(|p| p.starts_with("/mantle/store/")));
     }
     if has_mantle && has_aspen {
-        assert!(
-            report
-                .aspen_lease_id
-                .as_deref()
-                .is_some_and(|id| id.starts_with("lattice-cas-"))
-        );
+        assert!(report.aspen_lease_id.as_deref().is_some_and(|id| id.starts_with("lattice-cas-")));
     }
 
     // C3: Verify shared bundle is self-contained (`lattice.pre-commit-signed-cas-bundle.v1`).
@@ -591,7 +557,8 @@ fn cas_share_no_serve_sign_and_cas_pull_require_signed_roundtrip_and_tamper_reje
     zero_len_pull.range = Some("0:0".to_owned());
     assert!(pull_cas_bundle(&zero_len_pull).is_err(), "0:0 range must be rejected");
 
-    // H7: Honest bao_verified = false for unverified local pull (no sidecar, no expected root, no signature).
+    // H7: Honest bao_verified = false for unverified local pull (no sidecar, no expected root, no
+    // signature).
     let raw_unsigned = tmp.path().join("raw-unsigned.json");
     fs::write(&raw_unsigned, b"{\"schema\":\"unsigned\"}").expect("write unsigned");
     let unverified_pull = PreCommitCasPullArgs {
@@ -664,10 +631,7 @@ fn run_command_with_timeout_kills_hung_subprocess() {
     let started = std::time::Instant::now();
     let res = run_command_with_timeout(&mut cmd, Duration::from_millis(200));
     assert!(res.is_err(), "hung command must time out and return Err");
-    assert!(
-        started.elapsed() < Duration::from_secs(5),
-        "timed-out subprocess must be killed promptly"
-    );
+    assert!(started.elapsed() < Duration::from_secs(5), "timed-out subprocess must be killed promptly");
 }
 
 #[test]
@@ -741,44 +705,110 @@ fn v2_receipt_signature_binds_all_security_critical_fields() {
     // Tampering ANY single security-critical field must fail cryptographic verification!
     let mut t_ts = base;
     t_ts.timestamp_epoch_secs = ts + 1;
-    assert!(!verify_signed_receipt_payload(
-        &t_ts, &sig.signature_alg, &sig.signer_pubkey_hex, &sig.ed25519_signature_hex,
-        &sig.bao_root_blake3, None, &trust, false, &aspen_opts, None,
-    ).unwrap());
+    assert!(
+        !verify_signed_receipt_payload(
+            &t_ts,
+            &sig.signature_alg,
+            &sig.signer_pubkey_hex,
+            &sig.ed25519_signature_hex,
+            &sig.bao_root_blake3,
+            None,
+            &trust,
+            false,
+            &aspen_opts,
+            None,
+        )
+        .unwrap()
+    );
 
     let mut t_strict = base;
     t_strict.strict = false;
-    assert!(!verify_signed_receipt_payload(
-        &t_strict, &sig.signature_alg, &sig.signer_pubkey_hex, &sig.ed25519_signature_hex,
-        &sig.bao_root_blake3, None, &trust, false, &aspen_opts, None,
-    ).unwrap());
+    assert!(
+        !verify_signed_receipt_payload(
+            &t_strict,
+            &sig.signature_alg,
+            &sig.signer_pubkey_hex,
+            &sig.ed25519_signature_hex,
+            &sig.bao_root_blake3,
+            None,
+            &trust,
+            false,
+            &aspen_opts,
+            None,
+        )
+        .unwrap()
+    );
 
     let mut t_sim = base;
     t_sim.run_sim = false;
-    assert!(!verify_signed_receipt_payload(
-        &t_sim, &sig.signature_alg, &sig.signer_pubkey_hex, &sig.ed25519_signature_hex,
-        &sig.bao_root_blake3, None, &trust, false, &aspen_opts, None,
-    ).unwrap());
+    assert!(
+        !verify_signed_receipt_payload(
+            &t_sim,
+            &sig.signature_alg,
+            &sig.signer_pubkey_hex,
+            &sig.ed25519_signature_hex,
+            &sig.bao_root_blake3,
+            None,
+            &trust,
+            false,
+            &aspen_opts,
+            None,
+        )
+        .unwrap()
+    );
 
     let mut t_clean = base;
     t_clean.worktree_clean = false;
-    assert!(!verify_signed_receipt_payload(
-        &t_clean, &sig.signature_alg, &sig.signer_pubkey_hex, &sig.ed25519_signature_hex,
-        &sig.bao_root_blake3, None, &trust, false, &aspen_opts, None,
-    ).unwrap());
+    assert!(
+        !verify_signed_receipt_payload(
+            &t_clean,
+            &sig.signature_alg,
+            &sig.signer_pubkey_hex,
+            &sig.ed25519_signature_hex,
+            &sig.bao_root_blake3,
+            None,
+            &trust,
+            false,
+            &aspen_opts,
+            None,
+        )
+        .unwrap()
+    );
 
     let mut t_succ = base;
     t_succ.succeeded = false;
-    assert!(!verify_signed_receipt_payload(
-        &t_succ, &sig.signature_alg, &sig.signer_pubkey_hex, &sig.ed25519_signature_hex,
-        &sig.bao_root_blake3, None, &trust, false, &aspen_opts, None,
-    ).unwrap());
+    assert!(
+        !verify_signed_receipt_payload(
+            &t_succ,
+            &sig.signature_alg,
+            &sig.signer_pubkey_hex,
+            &sig.ed25519_signature_hex,
+            &sig.bao_root_blake3,
+            None,
+            &trust,
+            false,
+            &aspen_opts,
+            None,
+        )
+        .unwrap()
+    );
 
     let alt_skipped = vec!["opt_c".to_owned(), "extra_skip".to_owned()];
     let mut t_skip = base;
     t_skip.skipped_nodes = &alt_skipped;
-    assert!(!verify_signed_receipt_payload(
-        &t_skip, &sig.signature_alg, &sig.signer_pubkey_hex, &sig.ed25519_signature_hex,
-        &sig.bao_root_blake3, None, &trust, false, &aspen_opts, None,
-    ).unwrap());
+    assert!(
+        !verify_signed_receipt_payload(
+            &t_skip,
+            &sig.signature_alg,
+            &sig.signer_pubkey_hex,
+            &sig.ed25519_signature_hex,
+            &sig.bao_root_blake3,
+            None,
+            &trust,
+            false,
+            &aspen_opts,
+            None,
+        )
+        .unwrap()
+    );
 }

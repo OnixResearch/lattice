@@ -356,10 +356,7 @@ fn evaluate_node_readiness(ctx: &SimContext<'_>, node_id: NodeId, state: &SimSta
     }
 
     let mut tokens = Vec::with_capacity(
-        incoming_edges
-            .len()
-            .saturating_add(incoming_ctrl.len())
-            .saturating_add(incoming_bindings.len()),
+        incoming_edges.len().saturating_add(incoming_ctrl.len()).saturating_add(incoming_bindings.len()),
     );
     for edge in incoming_edges {
         let token = if state.failed_ports.contains(&edge.source_port) {

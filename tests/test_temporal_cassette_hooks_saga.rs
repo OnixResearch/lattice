@@ -39,14 +39,8 @@ fn sample_context(event: LifecycleEvent) -> HookContext {
 
 #[test]
 fn cassette_sha256_matches_nist_vectors() {
-    assert_eq!(
-        sha256_hex(b""),
-        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-    );
-    assert_eq!(
-        sha256_hex(b"abc"),
-        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
-    );
+    assert_eq!(sha256_hex(b""), "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
+    assert_eq!(sha256_hex(b"abc"), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
 }
 
 #[test]
@@ -54,8 +48,7 @@ fn cassette_record_redact_atomic_write_and_replay() {
     let temp = TempDir::new().expect("temp dir");
     let cassette_dir = temp.path().join("fresh").join("cassette_run_99");
 
-    let mut recorder =
-        CassetteRecorder::new("ci-workflow", "rev-abc123", 99).with_capture_stdout(true);
+    let mut recorder = CassetteRecorder::new("ci-workflow", "rev-abc123", 99).with_capture_stdout(true);
     let mut artifacts = BTreeMap::new();
     artifacts.insert("binary.tar.zst".to_owned(), "blake3:deadbeef".to_owned());
 
@@ -81,24 +74,14 @@ fn cassette_record_redact_atomic_write_and_replay() {
         .expect("record node 1");
 
     recorder
-        .record_node(
-            2,
-            "run-tests",
-            "in-hash-2",
-            "all 12 tests passed",
-            "",
-            0,
-            BTreeMap::new(),
-        )
+        .record_node(2, "run-tests", "in-hash-2", "all 12 tests passed", "", 0, BTreeMap::new())
         .expect("record node 2");
 
     // Duplicate node_id must fail closed.
     let dup = recorder.record_node(1, "dup", "in-hash-1", "", "", 0, BTreeMap::new());
     assert!(matches!(dup, Err(CassetteError::DuplicateNode { node_id: 1 })));
 
-    let (cassette_path, manifest) = recorder
-        .write_to_dir(&cassette_dir)
-        .expect("atomic write cassette.json");
+    let (cassette_path, manifest) = recorder.write_to_dir(&cassette_dir).expect("atomic write cassette.json");
 
     assert_eq!(cassette_path, cassette_dir.join(CASSETTE_FILENAME));
     assert_eq!(manifest.schema_version, CASSETTE_SCHEMA_VERSION);
@@ -123,36 +106,23 @@ fn cassette_record_redact_atomic_write_and_replay() {
 
     // Writing a second cassette into the same dir must refuse to clobber existing cassette.json.
     let mut clobber = CassetteRecorder::new("ci-workflow", "rev-abc123", 100);
-    clobber
-        .record_node(1, "n", "h", "x", "", 0, BTreeMap::new())
-        .expect("rec");
-    assert!(matches!(
-        clobber.write_to_dir(&cassette_dir),
-        Err(CassetteError::DestinationExists(_))
-    ));
+    clobber.record_node(1, "n", "h", "x", "", 0, BTreeMap::new()).expect("rec");
+    assert!(matches!(clobber.write_to_dir(&cassette_dir), Err(CassetteError::DestinationExists(_))));
 
     // Default recorder is digest-only (does not persist stdout text on disk).
     let mut digest_only = CassetteRecorder::new("ci-workflow", "rev-abc123", 101);
-    digest_only
-        .record_node(1, "n", "h", "sensitive-plain-output", "", 0, BTreeMap::new())
-        .expect("rec");
+    digest_only.record_node(1, "n", "h", "sensitive-plain-output", "", 0, BTreeMap::new()).expect("rec");
     let digest_manifest = digest_only.finish();
     assert!(digest_manifest.entries[0].recorded_stdout.is_empty());
-    assert_eq!(
-        digest_manifest.entries[0].stdout_sha256,
-        sha256_hex(b"sensitive-plain-output")
-    );
+    assert_eq!(digest_manifest.entries[0].stdout_sha256, sha256_hex(b"sensitive-plain-output"));
 
     // Replay adapter loads, verifies BLAKE3 + revision, and replays node outputs.
-    let adapter = CassetteReplayAdapter::load_from_dir(&cassette_dir, "rev-abc123")
-        .expect("load verified cassette");
+    let adapter = CassetteReplayAdapter::load_from_dir(&cassette_dir, "rev-abc123").expect("load verified cassette");
     assert!(adapter.should_replay(1));
     assert!(adapter.should_replay(2));
     assert!(!adapter.should_replay(3));
 
-    let replayed = adapter
-        .replay_node(1, "in-hash-1")
-        .expect("replay node 1");
+    let replayed = adapter.replay_node(1, "in-hash-1").expect("replay node 1");
     assert_eq!(replayed.exit_code, 0);
     assert_eq!(replayed.artifact_digests, artifacts);
     assert_eq!(replayed.stdout_sha256, sha256_hex(replayed.recorded_stdout.as_bytes()));
@@ -192,10 +162,7 @@ fn cassette_replay_fails_closed_on_tamper_revision_input_and_missing_node() {
     ));
 
     let missing_err = adapter.replay_node(999, "hash-a");
-    assert!(matches!(
-        missing_err,
-        Err(CassetteError::MissingNode { node_id: 999 })
-    ));
+    assert!(matches!(missing_err, Err(CassetteError::MissingNode { node_id: 999 })));
 }
 
 #[test]
@@ -216,14 +183,8 @@ fn cassette_partial_suffix_replay_controls_should_replay() {
     assert_eq!(suffix_adapter.decide_node(3), ReplayDecision::Live);
     assert_eq!(suffix_adapter.decide_node(4), ReplayDecision::Live);
     // A missing node MUST return RefuseMissingNode, never Live.
-    assert_eq!(
-        suffix_adapter.decide_node(999),
-        ReplayDecision::RefuseMissingNode { node_id: 999 }
-    );
-    assert!(matches!(
-        suffix_adapter.replay_node(3, "h3"),
-        Err(CassetteError::NodeMarkedLive { node_id: 3 })
-    ));
+    assert_eq!(suffix_adapter.decide_node(999), ReplayDecision::RefuseMissingNode { node_id: 999 });
+    assert!(matches!(suffix_adapter.replay_node(3, "h3"), Err(CassetteError::NodeMarkedLive { node_id: 3 })));
 
     let prefix_adapter = CassetteReplayAdapter::from_manifest(manifest, "rev-1")
         .expect("load")
@@ -281,16 +242,14 @@ fn hooks_enforce_replay_suppression_and_denied_authority_zero_processes() {
     let ctx = sample_context(LifecycleEvent::OnNodeComplete);
 
     // 1. Replay mode -> SuppressedReplay, marker file MUST NOT exist.
-    let replay_dispatcher =
-        HookDispatcher::new(vec![spec.clone()], true, true).expect("valid dispatcher");
+    let replay_dispatcher = HookDispatcher::new(vec![spec.clone()], true, true).expect("valid dispatcher");
     let replay_report = replay_dispatcher.dispatch(LifecycleEvent::OnNodeComplete, &ctx);
     assert_eq!(replay_report.suppressed_count(), 1);
     assert_eq!(replay_report.executed_count(), 0);
     assert!(!marker.exists(), "hook must never spawn during replay");
 
     // 2. Denied authority -> DeniedAuthority, marker file MUST NOT exist.
-    let denied_dispatcher =
-        HookDispatcher::new(vec![spec], false, false).expect("valid dispatcher");
+    let denied_dispatcher = HookDispatcher::new(vec![spec], false, false).expect("valid dispatcher");
     let denied_report = denied_dispatcher.dispatch(LifecycleEvent::OnNodeComplete, &ctx);
     assert_eq!(denied_report.denied_count(), 1);
     assert_eq!(denied_report.executed_count(), 0);
@@ -344,14 +303,11 @@ fn hooks_pass_redacted_stdin_enforce_timeout_and_isolate_failures() {
     assert_eq!(dag_terminal_status, Ok("dag-ok"));
     assert_eq!(report.records.len(), 4);
     assert!(matches!(report.records[0].outcome, HookOutcome::Succeeded { exit_code: 0, .. }));
-    assert!(matches!(
-        report.records[1].outcome,
-        HookOutcome::Failed { exit_code: Some(42), .. }
-    ));
-    assert!(matches!(
-        report.records[2].outcome,
-        HookOutcome::TimedOut { timeout_secs: 1 }
-    ));
+    assert!(matches!(report.records[1].outcome, HookOutcome::Failed {
+        exit_code: Some(42),
+        ..
+    }));
+    assert!(matches!(report.records[2].outcome, HookOutcome::TimedOut { timeout_secs: 1 }));
     assert!(matches!(
         &report.records[3].outcome,
         HookOutcome::Succeeded { stdout, .. } if stdout.trim() == "still-ran"
@@ -404,8 +360,7 @@ fn finally_guard_runs_cleanup_on_failure_and_suppresses_on_replay() {
     assert!(kiln_released.exists(), "kiln-release must fire on failure");
     assert!(worktree_pruned.exists(), "worktree-prune must fire on failure");
     let kiln_ctx: HookContext =
-        serde_json::from_str(&fs::read_to_string(&kiln_released).expect("read"))
-            .expect("valid json");
+        serde_json::from_str(&fs::read_to_string(&kiln_released).expect("read")).expect("valid json");
     assert_eq!(kiln_ctx.run_status, "failed");
     assert_eq!(kiln_ctx.error_code.as_deref(), Some("TimedOut"));
 
@@ -462,10 +417,7 @@ fn finally_guard_runs_cleanup_on_failure_and_suppresses_on_replay() {
         false,
         sample_context(LifecycleEvent::OnRunFinally),
     );
-    assert!(matches!(
-        wrong_event,
-        Err(HookValidationError::InvalidFinallyEvent { .. })
-    ));
+    assert!(matches!(wrong_event, Err(HookValidationError::InvalidFinallyEvent { .. })));
 }
 
 #[test]
@@ -512,38 +464,23 @@ fn saga_compensates_strictly_lifo_only_completed_and_continues_after_undo_failur
     let ctx = sample_context(LifecycleEvent::OnNodeFailure);
     let report = journal.compensate_lifo(true, false, &ctx);
 
-    assert_eq!(
-        report.processed_step_ids(),
-        vec!["upload-staging", "create-worktree", "reserve-claim"]
-    );
+    assert_eq!(report.processed_step_ids(), vec!["upload-staging", "create-worktree", "reserve-claim"]);
     assert!(report.has_failures());
     assert!(!report.all_succeeded());
-    assert!(matches!(
-        report.records[0].outcome,
-        CompensationOutcome::Succeeded { exit_code: 0, .. }
-    ));
-    assert!(matches!(
-        report.records[1].outcome,
-        CompensationOutcome::Failed { exit_code: Some(17), .. }
-    ));
-    assert!(matches!(
-        report.records[2].outcome,
-        CompensationOutcome::Succeeded { exit_code: 0, .. }
-    ));
+    assert!(matches!(report.records[0].outcome, CompensationOutcome::Succeeded { exit_code: 0, .. }));
+    assert!(matches!(report.records[1].outcome, CompensationOutcome::Failed {
+        exit_code: Some(17),
+        ..
+    }));
+    assert!(matches!(report.records[2].outcome, CompensationOutcome::Succeeded { exit_code: 0, .. }));
 
-    let lines: Vec<String> = fs::read_to_string(&log_file)
-        .expect("read saga log")
-        .lines()
-        .map(ToOwned::to_owned)
-        .collect();
-    assert_eq!(
-        lines,
-        vec![
-            "upload-staging".to_owned(),
-            "create-worktree".to_owned(),
-            "reserve-claim".to_owned(),
-        ]
-    );
+    let lines: Vec<String> =
+        fs::read_to_string(&log_file).expect("read saga log").lines().map(ToOwned::to_owned).collect();
+    assert_eq!(lines, vec![
+        "upload-staging".to_owned(),
+        "create-worktree".to_owned(),
+        "reserve-claim".to_owned(),
+    ]);
 
     // Duplicate step_id must be rejected, and a second rollback pass must NOT re-run
     // already-succeeded compensations (only retry failed ones).
@@ -557,32 +494,23 @@ fn saga_compensates_strictly_lifo_only_completed_and_continues_after_undo_failur
         Err(SagaValidationError::AlreadyFinalized)
     );
     let second_pass = journal.compensate_lifo_with_mode(EffectExecutionMode::LiveAuthorized, &ctx);
-    assert!(matches!(
-        second_pass.records[0].outcome,
-        CompensationOutcome::AlreadyCompensated
-    ));
-    assert!(matches!(
-        second_pass.records[1].outcome,
-        CompensationOutcome::Failed { exit_code: Some(17), .. }
-    ));
-    assert!(matches!(
-        second_pass.records[2].outcome,
-        CompensationOutcome::AlreadyCompensated
-    ));
+    assert!(matches!(second_pass.records[0].outcome, CompensationOutcome::AlreadyCompensated));
+    assert!(matches!(second_pass.records[1].outcome, CompensationOutcome::Failed {
+        exit_code: Some(17),
+        ..
+    }));
+    assert!(matches!(second_pass.records[2].outcome, CompensationOutcome::AlreadyCompensated));
     let lines_after: Vec<String> = fs::read_to_string(&log_file)
         .expect("read saga log after retry")
         .lines()
         .map(ToOwned::to_owned)
         .collect();
-    assert_eq!(
-        lines_after,
-        vec![
-            "upload-staging".to_owned(),
-            "create-worktree".to_owned(),
-            "reserve-claim".to_owned(),
-            "create-worktree".to_owned(),
-        ]
-    );
+    assert_eq!(lines_after, vec![
+        "upload-staging".to_owned(),
+        "create-worktree".to_owned(),
+        "reserve-claim".to_owned(),
+        "create-worktree".to_owned(),
+    ]);
 }
 
 #[test]
@@ -651,8 +579,7 @@ fn saga_suppresses_replay_denies_without_authority_and_validates_specs() {
 
     // 4. Verify CassetteManifest round-trip serialization
     let mut rec = CassetteRecorder::new("rt", "rev-rt", 1);
-    rec.record_node(1, "n1", "h1", "out", "", 0, BTreeMap::new())
-        .expect("rec");
+    rec.record_node(1, "n1", "h1", "out", "", 0, BTreeMap::new()).expect("rec");
     let manifest: CassetteManifest = rec.finish();
     let json = serde_json::to_string(&manifest).expect("to json");
     let parsed: CassetteManifest = serde_json::from_str(&json).expect("from json");

@@ -49,8 +49,9 @@ pub fn load_profile(path: &std::path::Path) -> Result<VersionedHandlerProfile, A
         value.get("schema").and_then(serde_json::Value::as_str) == Some(super::HANDLER_PROFILE_V2_SCHEMA);
     let profile = if is_version_two {
         VersionedHandlerProfile::V2(
-            serde_json::from_value(value)
-                .map_err(|error| ApplicationError::Profile(ProfileLoadFailure::Decode(sanitize_decode_error(&error))))?,
+            serde_json::from_value(value).map_err(|error| {
+                ApplicationError::Profile(ProfileLoadFailure::Decode(sanitize_decode_error(&error)))
+            })?,
         )
     } else {
         let profile: HandlerProfile = serde_json::from_value(value)

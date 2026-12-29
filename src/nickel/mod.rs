@@ -199,11 +199,7 @@ fn sanitize_detail(raw: &str, source_path: Option<&std::path::Path>) -> String {
         }
     }
 
-    let cleaned = text
-        .split_whitespace()
-        .map(redact_extra_sensitive_word)
-        .collect::<Vec<_>>()
-        .join(" ");
+    let cleaned = text.split_whitespace().map(redact_extra_sensitive_word).collect::<Vec<_>>().join(" ");
 
     if cleaned.chars().count() > MAX_SAFE_DETAIL_CHARS {
         let mut truncated: String = cleaned.chars().take(MAX_SAFE_DETAIL_CHARS).collect();
@@ -368,6 +364,11 @@ pub fn evaluate_captured(
     Ok((evaluated, artifact))
 }
 
+/// Render a serializable value as Nickel through the central evaluator adapter.
+pub fn render_value<T: serde::Serialize>(value: &T) -> Result<String, SafeError> {
+    nickel_eval::to_nickel(value).map_err(|error| SafeError::from_nickel_error(&error, None))
+}
+
 pub fn evaluate_file(path: &std::path::Path) -> Result<serde_json::Value, SafeError> {
     nickel_eval::evaluate_to_json(path).map_err(|error| SafeError::from_nickel_error(&error, Some(path)))
 }
@@ -382,11 +383,8 @@ fn format_core_error(
     error: nickel_lang_core::error::Error,
     strip_root: Option<&std::path::Path>,
 ) -> String {
-    let mut rendered = nickel_lang_core::error::report::report_as_str(
-        files,
-        error,
-        nickel_lang_core::error::report::ColorOpt::Never,
-    );
+    let mut rendered =
+        nickel_lang_core::error::report::report_as_str(files, error, nickel_lang_core::error::report::ColorOpt::Never);
     if let Some(root) = strip_root {
         let root_str = root.to_string_lossy();
         if !root_str.is_empty() {
@@ -402,7 +400,8 @@ fn format_core_error(
 /// matching `nickel typecheck` semantics for contract libraries and typed modules.
 pub fn typecheck_file(path: &std::path::Path, strip_root: Option<&std::path::Path>) -> Result<(), String> {
     use nickel_lang_core::eval::cache::CacheImpl;
-    use nickel_lang_core::program::{Program, ProgramBuilder};
+    use nickel_lang_core::program::Program;
+    use nickel_lang_core::program::ProgramBuilder;
     use nickel_lang_core::typecheck::TypecheckMode;
 
     let mut program: Program<CacheImpl> = ProgramBuilder::new()
@@ -419,7 +418,8 @@ pub fn typecheck_file(path: &std::path::Path, strip_root: Option<&std::path::Pat
 /// matching `nickel eval` semantics (evaluating all fields, relative imports, and contracts).
 pub fn eval_file_full(path: &std::path::Path, strip_root: Option<&std::path::Path>) -> Result<(), String> {
     use nickel_lang_core::eval::cache::CacheImpl;
-    use nickel_lang_core::program::{Program, ProgramBuilder};
+    use nickel_lang_core::program::Program;
+    use nickel_lang_core::program::ProgramBuilder;
 
     let mut program: Program<CacheImpl> = ProgramBuilder::new()
         .add_path(path)

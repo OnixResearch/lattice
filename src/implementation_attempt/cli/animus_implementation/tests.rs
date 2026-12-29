@@ -1,7 +1,14 @@
 //! Local fixture only: prepare -> one injected host dispatch -> exact native inspect.
 
-use super::{Host, HostObservation, HostRequest, Lineage, Edge};
-use crate::implementation_attempt::cli::{self, Command, CommandArgs, Ports};
+use super::Edge;
+use super::Host;
+use super::HostObservation;
+use super::HostRequest;
+use super::Lineage;
+use crate::implementation_attempt::cli::Command;
+use crate::implementation_attempt::cli::CommandArgs;
+use crate::implementation_attempt::cli::Ports;
+use crate::implementation_attempt::cli::{self};
 
 type EmitLineage = Box<dyn Fn(&HostRequest<'_>) -> Option<Lineage> + Send>;
 
@@ -11,7 +18,9 @@ struct FixtureHost {
 }
 
 impl Host for FixtureHost {
-    fn adapter_identity(&self) -> &str { &self.identity }
+    fn adapter_identity(&self) -> &str {
+        &self.identity
+    }
 
     fn run(
         &mut self,
@@ -21,8 +30,7 @@ impl Host for FixtureHost {
         _services: crate::candidate_worker::broker::Services<'_>,
     ) -> Result<HostObservation, String> {
         let before = crate::candidate_capture::workspace(&worker.boundary.root).map_err(|error| error.to_string())?;
-        std::fs::write(worker.boundary.root.join("src.rs"), b"implemented")
-            .map_err(|error| error.to_string())?;
+        std::fs::write(worker.boundary.root.join("src.rs"), b"implemented").map_err(|error| error.to_string())?;
         let after = crate::candidate_capture::workspace(&worker.boundary.root).map_err(|error| error.to_string())?;
         let fence = worker.fence.as_str();
         let receipt = crate::candidate::produced_receipt_from_snapshots(
@@ -32,14 +40,17 @@ impl Host for FixtureHost {
                 fence,
                 workspace_id: &worker.workspace_id,
             },
-            &before, &after,
-        ).map_err(|error| error.to_string())?;
-        let changed_files = after.into_iter()
-            .filter(|(path, _)| receipt.changed_paths.contains(path))
-            .collect();
+            &before,
+            &after,
+        )
+        .map_err(|error| error.to_string())?;
+        let changed_files = after.into_iter().filter(|(path, _)| receipt.changed_paths.contains(path)).collect();
         Ok(HostObservation {
             outcome: crate::candidate_worker::Outcome::Produced {
-                receipt: Box::new(receipt), changed_files, stdout: Vec::new(), stderr: Vec::new(),
+                receipt: Box::new(receipt),
+                changed_files,
+                stdout: Vec::new(),
+                stderr: Vec::new(),
             },
             lineage: (self.emit)(request),
         })
@@ -83,7 +94,11 @@ fn lineage(request: &HostRequest<'_>) -> Lineage {
         profile_revision: request.profile_revision.into(),
         root_id: "1".repeat(64),
         coverage: "complete".into(),
-        edges: vec![Edge { parent_id: "1".repeat(64), child_id: "2".repeat(64), state: "completed".into() }],
+        edges: vec![Edge {
+            parent_id: "1".repeat(64),
+            child_id: "2".repeat(64),
+            state: "completed".into(),
+        }],
     }
 }
 
@@ -104,17 +119,16 @@ fn emitted_lineage(request: &HostRequest<'_>, root: &std::path::Path) -> Lineage
         "worker_incarnation": request.worker_incarnation,
         "profile_revision": request.profile_revision,
     });
-    std::fs::write(&binding, serde_json::to_vec(&encoded).expect("fixture binding"))
-        .expect("fixture binding file");
+    std::fs::write(&binding, serde_json::to_vec(&encoded).expect("fixture binding")).expect("fixture binding file");
     let status = std::process::Command::new(executable)
         .arg("--exact")
         .arg("parent_steel_tool_dispatches_real_child_and_captures_native_lineage")
         .env("ANIMUS_LINEAGE_FIXTURE_BINDING", &binding)
         .env("ANIMUS_LINEAGE_FIXTURE_OUTPUT", &output)
-        .status().expect("native Animus fixture executable");
+        .status()
+        .expect("native Animus fixture executable");
     assert!(status.success(), "native Animus child fixture must succeed");
-    serde_json::from_slice(&std::fs::read(output).expect("native child receipt"))
-        .expect("native child lineage wire")
+    serde_json::from_slice(&std::fs::read(output).expect("native child receipt")).expect("native child lineage wire")
 }
 
 #[tokio::test]
@@ -128,12 +142,17 @@ async fn prepared_native_host_dispatch_retains_exact_lineage_and_candidate() {
     let state = root.path().join("state");
     std::fs::write(&raw, serde_json::to_vec(&request).expect("request")).expect("raw request");
     cli::artifacts::prepare(&raw, &prepared).expect("prepare");
-    let admitted: cli::Request = serde_json::from_slice(&std::fs::read(&prepared).expect("prepared bytes"))
-        .expect("prepared request");
+    let admitted: cli::Request =
+        serde_json::from_slice(&std::fs::read(&prepared).expect("prepared bytes")).expect("prepared request");
     let adapter_identity = admitted.animus_implementation.as_ref().expect("opt in").adapter_identity.clone();
-    let args = CommandArgs { command: Command::Run {
-        request: prepared.clone(), state: state.clone(), revision_store: None, repair_checks: None,
-    }};
+    let args = CommandArgs {
+        command: Command::Run {
+            request: prepared.clone(),
+            state: state.clone(),
+            revision_store: None,
+            repair_checks: None,
+        },
+    };
     let mut compute = crate::execution_binding::UnavailableComputePort;
     let ports = Ports {
         compute: &mut compute,
@@ -141,25 +160,33 @@ async fn prepared_native_host_dispatch_retains_exact_lineage_and_candidate() {
         repair: None,
     };
     let fixture_root = root.path().to_path_buf();
-    cli::run_command_with_animus_host(&args, ports, Box::new(FixtureHost {
-        identity: adapter_identity,
-        emit: Box::new(move |request| Some(emitted_lineage(request, &fixture_root))),
-    })).await.expect("one bound dispatch");
+    cli::run_command_with_animus_host(
+        &args,
+        ports,
+        Box::new(FixtureHost {
+            identity: adapter_identity,
+            emit: Box::new(move |request| Some(emitted_lineage(request, &fixture_root))),
+        }),
+    )
+    .await
+    .expect("one bound dispatch");
     let mut owner = crate::execution_binding::serving::UnavailableOwner;
     let inventory = cli::inspect::project(&prepared, &state, &mut owner, cli::session::revision::Store(None))
         .expect("inspect retained state");
     assert_eq!(inventory["profile"]["adapter"]["value"], "animus-implementation");
     if std::env::var_os("LATTICE_ANIMUS_LINEAGE_FIXTURE_EXECUTABLE").is_some() {
-        let native: serde_json::Value = serde_json::from_slice(
-            &std::fs::read(root.path().join("animus-receipt.json")).expect("producer wire"))
-            .expect("producer JSON");
+        let native: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(root.path().join("animus-receipt.json")).expect("producer wire"))
+                .expect("producer JSON");
         assert_eq!(inventory["agent_lineage"], native);
     } else {
         assert_eq!(inventory["agent_lineage"]["root_id"], "1".repeat(64));
         assert_eq!(inventory["agent_lineage"]["edges"][0]["child_id"], "2".repeat(64));
     }
-    assert_eq!(inventory["agent_lineage"]["request_identity"],
-        blake3::hash(&std::fs::read(&prepared).expect("prepared bytes")).to_hex().to_string());
+    assert_eq!(
+        inventory["agent_lineage"]["request_identity"],
+        blake3::hash(&std::fs::read(&prepared).expect("prepared bytes")).to_hex().to_string()
+    );
     assert!(inventory["instance"].is_object(), "candidate attempt remains projected");
 }
 
@@ -175,15 +202,22 @@ async fn absent_native_host_refuses_before_execution_intent() {
     std::fs::write(&raw, serde_json::to_vec(&request).expect("request")).expect("raw");
     cli::artifacts::prepare(&raw, &prepared).expect("prepare");
     let mut compute = crate::execution_binding::UnavailableComputePort;
-    let ports = Ports { compute: &mut compute,
-        serving: Box::new(crate::execution_binding::serving::UnavailableOwner), repair: None };
-    let args = CommandArgs { command: Command::Run {
-        request: prepared.clone(), state: state.clone(), revision_store: None, repair_checks: None,
-    }};
+    let ports = Ports {
+        compute: &mut compute,
+        serving: Box::new(crate::execution_binding::serving::UnavailableOwner),
+        repair: None,
+    };
+    let args = CommandArgs {
+        command: Command::Run {
+            request: prepared.clone(),
+            state: state.clone(),
+            revision_store: None,
+            repair_checks: None,
+        },
+    };
     let error = cli::run_command_with_ports(&args, ports).await.expect_err("host absent");
     assert!(error.contains("pinned Animus host is unavailable"), "{error}");
-    let admitted: cli::Request = serde_json::from_slice(&std::fs::read(&prepared).expect("prepared"))
-        .expect("request");
+    let admitted: cli::Request = serde_json::from_slice(&std::fs::read(&prepared).expect("prepared")).expect("request");
     let directory = cli::artifacts::directory(&state, &admitted);
     assert!(!directory.join("candidate.redb").exists(), "no candidate or worker launch");
     assert!(!directory.join("animus-child-lineage.json").exists());
@@ -200,13 +234,22 @@ fn forged_host_candidate_is_never_published_as_a_candidate() {
     std::fs::write(workspace.join("src.rs"), b"candidate").expect("candidate");
     let after = crate::candidate_capture::workspace(&workspace).expect("after");
     let fence = request.envelope.fence.to_string();
-    let receipt = crate::candidate::produced_receipt_from_snapshots(crate::candidate::Bindings {
-        work_id: &request.envelope.work_id, attempt_id: &request.envelope.attempt_id,
-        fence: &fence, workspace_id: &request.envelope.workspace_id,
-    }, &before, &after).expect("receipt");
+    let receipt = crate::candidate::produced_receipt_from_snapshots(
+        crate::candidate::Bindings {
+            work_id: &request.envelope.work_id,
+            attempt_id: &request.envelope.attempt_id,
+            fence: &fence,
+            workspace_id: &request.envelope.workspace_id,
+        },
+        &before,
+        &after,
+    )
+    .expect("receipt");
     let forged = crate::candidate_worker::Outcome::Produced {
-        receipt: Box::new(receipt), changed_files: Default::default(),
-        stdout: Vec::new(), stderr: Vec::new(),
+        receipt: Box::new(receipt),
+        changed_files: Default::default(),
+        stdout: Vec::new(),
+        stderr: Vec::new(),
     };
     let verified = super::verify_candidate(&request, &workspace, &before, &modes, forged);
     assert!(matches!(verified, crate::candidate_worker::Outcome::Unknown { .. }));

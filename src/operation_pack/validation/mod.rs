@@ -32,6 +32,14 @@ const ANALYZER_NON_CLAIM: &str = "analyzer output does not strengthen the origin
 const MINIMUM_BOUND: usize = 1;
 const MINIMUM_TIMEOUT_SECONDS: u64 = 1;
 
+fn is_route_owned_builtin_pair(binding: &super::model::OperationBinding) -> bool {
+    matches!(
+        (binding.type_id.as_str(), binding.launch_label.as_str()),
+        (crate::operation::readiness::CAIRN_PILOT_TYPE_ID, crate::operation::runtime::CAIRN_RUNTIME_KEY)
+            | (crate::inet::route::TYPE_ID, crate::inet::route::RUNTIME_KEY)
+    )
+}
+
 // r[impl lattice.operation_packs.manifest.valid]
 // r[impl lattice.operation_packs.manifest.invalid]
 pub fn validate_manifest(mut manifest: super::model::Manifest) -> Result<super::model::Manifest, super::Error> {
@@ -190,9 +198,13 @@ fn validate_runtimes(manifest: &super::model::Manifest) -> Result<(), super::Err
         }
         for launch_label in &runtime.launch_labels {
             validate_id(launch_label)?;
+            let is_exact_route_pair = manifest
+                .operations
+                .iter()
+                .any(|operation| operation.launch_label == *launch_label && is_route_owned_builtin_pair(operation));
             if runtime.kind == RUNTIME_KIND
                 && crate::operation::runtime::pack::is_builtin_runtime_key(launch_label)
-                && launch_label != crate::operation::runtime::CAIRN_RUNTIME_KEY
+                && !is_exact_route_pair
             {
                 return Err(super::Error::Invalid("builtin runtime launch label"));
             }
@@ -224,8 +236,7 @@ fn validate_operations(manifest: &super::model::Manifest) -> Result<(), super::E
         validate_id(&operation.launch_label)?;
         if runtime.kind == RUNTIME_KIND
             && crate::operation::runtime::pack::is_builtin_runtime_key(&operation.launch_label)
-            && !(operation.launch_label == crate::operation::runtime::CAIRN_RUNTIME_KEY
-                && operation.type_id == crate::operation::readiness::CAIRN_PILOT_TYPE_ID)
+            && !is_route_owned_builtin_pair(operation)
         {
             return Err(super::Error::Invalid("builtin runtime launch label"));
         }

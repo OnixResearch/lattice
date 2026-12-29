@@ -125,10 +125,18 @@ pub fn contains_expression(input: &str) -> bool {
 
 fn advance_escaped_delimiter<'a>(rest: &'a str, output: &mut String, keep_escaped: bool) -> Option<&'a str> {
     if let Some(after) = rest.strip_prefix(ESCAPED_OPEN_DELIMITER) {
-        output.push_str(if keep_escaped { ESCAPED_OPEN_DELIMITER } else { OPEN_DELIMITER });
+        output.push_str(if keep_escaped {
+            ESCAPED_OPEN_DELIMITER
+        } else {
+            OPEN_DELIMITER
+        });
         Some(after)
     } else if let Some(after) = rest.strip_prefix(ESCAPED_CLOSE_DELIMITER) {
-        output.push_str(if keep_escaped { ESCAPED_CLOSE_DELIMITER } else { CLOSE_DELIMITER });
+        output.push_str(if keep_escaped {
+            ESCAPED_CLOSE_DELIMITER
+        } else {
+            CLOSE_DELIMITER
+        });
         Some(after)
     } else {
         None
@@ -197,9 +205,7 @@ pub fn parse_expression_template(input: &str) -> Result<ExpressionTemplate, Expr
 }
 
 pub fn rewrite_expression_references<F>(input: &str, mut remap: F) -> String
-where
-    F: FnMut(u64, ExpressionPortId) -> (u64, ExpressionPortId),
-{
+where F: FnMut(u64, ExpressionPortId) -> (u64, ExpressionPortId) {
     if !contains_expression(input) {
         return input.to_string();
     }
@@ -216,26 +222,32 @@ where
             let body = after_open[..close_index].trim();
             if let Ok(reference) = parse_reference(body) {
                 let (new_node_id, new_port_id) = remap(reference.node_id, reference.port_id);
-                output.push_str(OPEN_DELIMITER);
-                output.push(' ');
-                output.push_str(NODE_PREFIX);
-                output.push_str(&new_node_id.to_string());
-                output.push_str(PORT_SEPARATOR);
-                output.push_str(&new_port_id.0.to_string());
-                for transform in &reference.transforms {
-                    output.push(TRANSFORM_SEPARATOR);
-                    match transform {
-                        ExpressionTransform::Trim => output.push_str("trim"),
-                        ExpressionTransform::Upper => output.push_str("upper"),
-                        ExpressionTransform::Lower => output.push_str("lower"),
-                        ExpressionTransform::JsonField(field) => {
-                            output.push_str(TRANSFORM_JSON_PREFIX);
-                            output.push_str(field);
+                if new_node_id == reference.node_id && new_port_id == reference.port_id {
+                    output.push_str(OPEN_DELIMITER);
+                    output.push_str(&after_open[..close_index]);
+                    output.push_str(CLOSE_DELIMITER);
+                } else {
+                    output.push_str(OPEN_DELIMITER);
+                    output.push(' ');
+                    output.push_str(NODE_PREFIX);
+                    output.push_str(&new_node_id.to_string());
+                    output.push_str(PORT_SEPARATOR);
+                    output.push_str(&new_port_id.0.to_string());
+                    for transform in &reference.transforms {
+                        output.push(TRANSFORM_SEPARATOR);
+                        match transform {
+                            ExpressionTransform::Trim => output.push_str("trim"),
+                            ExpressionTransform::Upper => output.push_str("upper"),
+                            ExpressionTransform::Lower => output.push_str("lower"),
+                            ExpressionTransform::JsonField(field) => {
+                                output.push_str(TRANSFORM_JSON_PREFIX);
+                                output.push_str(field);
+                            }
                         }
                     }
+                    output.push(' ');
+                    output.push_str(CLOSE_DELIMITER);
                 }
-                output.push(' ');
-                output.push_str(CLOSE_DELIMITER);
             } else {
                 let consumed = OPEN_DELIMITER.len() + close_index + CLOSE_DELIMITER.len();
                 output.push_str(&rest[..consumed]);

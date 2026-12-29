@@ -70,7 +70,10 @@ fn setup_shell_and_file_workflow() -> (tempfile::TempDir, std::path::PathBuf, st
     let shell_node = workflow.add_shell_node("echo-to-sentinel", format!("cat > {quoted_sentinel}"));
     let file_content_port = workflow.graph.node(file_node).expect("file node").output_ports[0].id;
     let shell_stdin_port = workflow.graph.node(shell_node).expect("shell node").input_ports[0].id;
-    workflow.graph.add_edge(file_content_port, shell_stdin_port).expect("connect file content -> shell stdin");
+    workflow
+        .graph
+        .add_edge(file_content_port, shell_stdin_port)
+        .expect("connect file content -> shell stdin");
 
     let store = Store::new(lattice::config::store_path(&data_dir)).expect("store opens");
     store.save_workflow(&workflow).expect("workflow saves");
@@ -169,11 +172,7 @@ fn authority_grant_emits_json_to_stdout_and_json_file_modes() {
         "--output",
         json_path.to_str().expect("UTF-8"),
     ]);
-    assert!(
-        file_out.status.success(),
-        "JSON file grant failed: {}",
-        String::from_utf8_lossy(&file_out.stderr)
-    );
+    assert!(file_out.status.success(), "JSON file grant failed: {}", String::from_utf8_lossy(&file_out.stderr));
     let from_disk: Profile = serde_json::from_str(&std::fs::read_to_string(&json_path).expect("read json"))
         .expect("disk profile JSON decodes");
     assert_eq!(from_disk.workflow_revision, profile.workflow_revision);
@@ -231,13 +230,7 @@ fn authority_grant_fails_closed_on_invalid_ttl_and_root_bindings() {
         missing_root,
         file_root,
     ] {
-        let out = run_cli(dir.path(), &base_config, &[
-            "authority",
-            "grant",
-            WORKFLOW_NAME,
-            "--root",
-            &bad_root,
-        ]);
+        let out = run_cli(dir.path(), &base_config, &["authority", "grant", WORKFLOW_NAME, "--root", &bad_root]);
         assert!(!out.status.success(), "root `{bad_root}` must fail closed");
     }
 

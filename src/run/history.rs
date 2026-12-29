@@ -52,9 +52,13 @@ fn node_detail_from_step(
             policy_decision: None,
             input_hash,
         },
-        crate::engine::executor::NodeStatus::Failed { error } => {
-            terminal_detail(step.node_id, node_label, crate::store::RunNodeDetailStatus::Failed, Some(error.clone()), input_hash)
-        }
+        crate::engine::executor::NodeStatus::Failed { error } => terminal_detail(
+            step.node_id,
+            node_label,
+            crate::store::RunNodeDetailStatus::Failed,
+            Some(error.clone()),
+            input_hash,
+        ),
         crate::engine::executor::NodeStatus::Skipped => {
             terminal_detail(step.node_id, node_label, crate::store::RunNodeDetailStatus::Skipped, None, input_hash)
         }

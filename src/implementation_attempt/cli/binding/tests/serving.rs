@@ -31,7 +31,8 @@ struct Served {
 fn served() -> Served {
     let root = tempfile::tempdir().expect("scratch");
     let mut request = super::super::super::tests::host_local();
-    request.execution_binding.serving = Some(super::serving_declaration(&request.omp.as_ref().unwrap().model_broker.model));
+    request.execution_binding.serving =
+        Some(super::serving_declaration(&request.omp.as_ref().unwrap().model_broker.model));
     let request_path = root.path().join("request.json");
     std::fs::write(&request_path, serde_json::to_vec(&request).expect("request bytes")).expect("request");
     let state = root.path().join("state");

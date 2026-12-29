@@ -397,9 +397,7 @@ fn parse_simulation_request(args: &Map<String, Value>) -> Result<SimulationReque
         "all_branches" => SimulationModeKind::AllBranches,
         "fail_at" => SimulationModeKind::FailAt,
         other => {
-            return Err(format!(
-                "invalid `mode` `{other}`; expected \"all_branches\" or \"fail_at\""
-            ));
+            return Err(format!("invalid `mode` `{other}`; expected \"all_branches\" or \"fail_at\""));
         }
     };
 
@@ -416,15 +414,11 @@ fn parse_simulation_request(args: &Map<String, Value>) -> Result<SimulationReque
     let max_scenarios = match args.get("max_scenarios") {
         None | Some(Value::Null) => DEFAULT_MAX_SIM_SCENARIOS,
         Some(Value::Number(num)) => {
-            let parsed = num
-                .as_u64()
-                .ok_or_else(|| "`max_scenarios` must be a positive integer".to_owned())?;
+            let parsed = num.as_u64().ok_or_else(|| "`max_scenarios` must be a positive integer".to_owned())?;
             if parsed == 0 {
                 return Err("`max_scenarios` must be at least 1".to_owned());
             }
-            usize::try_from(parsed)
-                .unwrap_or(MAX_SIM_SCENARIOS_CAP)
-                .min(MAX_SIM_SCENARIOS_CAP)
+            usize::try_from(parsed).unwrap_or(MAX_SIM_SCENARIOS_CAP).min(MAX_SIM_SCENARIOS_CAP)
         }
         Some(_) => return Err("`max_scenarios` must be a positive integer".to_owned()),
     };

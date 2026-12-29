@@ -94,7 +94,8 @@ pub enum CassetteError {
     Json(#[from] serde_json::Error),
 }
 
-/// Explicit per-node routing decision separating recorded replay, explicit live suffix, and fail-closed refusal.
+/// Explicit per-node routing decision separating recorded replay, explicit live suffix, and
+/// fail-closed refusal.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ReplayDecision {
     Replay,
@@ -214,11 +215,7 @@ impl CassetteRecorder {
     /// Defaults to digest-only recording (`capture_stdout = false`); call
     /// [`Self::with_capture_stdout`] to opt in to bounded redacted stdout capture.
     #[must_use]
-    pub fn new(
-        workflow_name: impl Into<String>,
-        workflow_revision: impl Into<String>,
-        run_id: u64,
-    ) -> Self {
+    pub fn new(workflow_name: impl Into<String>, workflow_revision: impl Into<String>, run_id: u64) -> Self {
         Self {
             workflow_name: workflow_name.into(),
             workflow_revision: workflow_revision.into(),
@@ -339,14 +336,9 @@ impl CassetteRecorder {
 
     /// Records a pre-built `CassetteEntry`, applying secret redaction, respecting
     /// `capture_stdout` (digest-only by default), and always recomputing `stdout_sha256`.
-    pub fn record_entry(
-        &mut self,
-        mut entry: CassetteEntry,
-    ) -> Result<&CassetteEntry, CassetteError> {
+    pub fn record_entry(&mut self, mut entry: CassetteEntry) -> Result<&CassetteEntry, CassetteError> {
         if !self.seen_nodes.insert(entry.node_id) {
-            return Err(CassetteError::DuplicateNode {
-                node_id: entry.node_id,
-            });
+            return Err(CassetteError::DuplicateNode { node_id: entry.node_id });
         }
         let redacted_stdout = redact_secrets(&entry.recorded_stdout);
         if !redacted_stdout.is_empty() {
@@ -417,19 +409,14 @@ impl CassetteRecorder {
         ensure_private_directory(dir)?;
         let final_path = dir.join(CASSETTE_FILENAME);
         if fs::symlink_metadata(&final_path).is_ok() {
-            return Err(CassetteError::DestinationExists(
-                final_path.display().to_string(),
-            ));
+            return Err(CassetteError::DestinationExists(final_path.display().to_string()));
         }
 
         let manifest = self.finish();
         let encoded = serde_json::to_vec_pretty(&manifest)?;
 
         let nonce = random_hex_nonce();
-        let temp_name = format!(
-            ".{CASSETTE_FILENAME}.tmp.{}.{nonce}",
-            std::process::id(),
-        );
+        let temp_name = format!(".{CASSETTE_FILENAME}.tmp.{}.{nonce}", std::process::id(),);
         let temp_path = dir.join(temp_name);
 
         let write_result = (|| -> Result<(), CassetteError> {
@@ -461,9 +448,7 @@ impl CassetteRecorder {
         if let Err(err) = fs::hard_link(&temp_path, &final_path) {
             let _ = fs::remove_file(&temp_path);
             if err.kind() == std::io::ErrorKind::AlreadyExists {
-                return Err(CassetteError::DestinationExists(
-                    final_path.display().to_string(),
-                ));
+                return Err(CassetteError::DestinationExists(final_path.display().to_string()));
             }
             return Err(CassetteError::Io(err));
         }
@@ -492,10 +477,7 @@ pub struct CassetteReplayAdapter {
 impl CassetteReplayAdapter {
     /// Loads `cassette.json` from `dir` and verifies schema, BLAKE3 integrity,
     /// payload digests, and `workflow_revision`.
-    pub fn load_from_dir(
-        dir: &Path,
-        expected_workflow_revision: &str,
-    ) -> Result<Self, CassetteError> {
+    pub fn load_from_dir(dir: &Path, expected_workflow_revision: &str) -> Result<Self, CassetteError> {
         Self::load_from_file(&dir.join(CASSETTE_FILENAME), expected_workflow_revision)
     }
 
@@ -509,20 +491,13 @@ impl CassetteReplayAdapter {
         pinned_manifest_blake3: Option<&str>,
     ) -> Result<Self, CassetteError> {
         let adapter = Self::load_from_file(&dir.join(CASSETTE_FILENAME), expected_workflow_revision)?;
-        adapter.verify_binding(
-            expected_workflow_name,
-            expected_workflow_inputs_blake3,
-            pinned_manifest_blake3,
-        )?;
+        adapter.verify_binding(expected_workflow_name, expected_workflow_inputs_blake3, pinned_manifest_blake3)?;
         Ok(adapter)
     }
 
     /// Loads a cassette manifest from `path` using no-follow, nonblocking, regular-file,
     /// and bounded-size verification.
-    pub fn load_from_file(
-        path: &Path,
-        expected_workflow_revision: &str,
-    ) -> Result<Self, CassetteError> {
+    pub fn load_from_file(path: &Path, expected_workflow_revision: &str) -> Result<Self, CassetteError> {
         let bytes = read_bounded_regular_file(path, MAX_CASSETTE_FILE_BYTES)?;
         let manifest: CassetteManifest = serde_json::from_slice(&bytes)?;
         Self::from_manifest(manifest, expected_workflow_revision)
@@ -530,10 +505,7 @@ impl CassetteReplayAdapter {
 
     /// Constructs a replay adapter from an in-memory manifest, verifying schema,
     /// BLAKE3 integrity, exact `workflow_revision`, digest formats, and captured payload hashes.
-    pub fn from_manifest(
-        manifest: CassetteManifest,
-        expected_workflow_revision: &str,
-    ) -> Result<Self, CassetteError> {
+    pub fn from_manifest(manifest: CassetteManifest, expected_workflow_revision: &str) -> Result<Self, CassetteError> {
         if manifest.schema_version != CASSETTE_SCHEMA_VERSION {
             return Err(CassetteError::UnsupportedSchemaVersion {
                 expected: CASSETTE_SCHEMA_VERSION.to_owned(),
@@ -574,8 +546,7 @@ impl CassetteReplayAdapter {
                     field: "stderr_sha256",
                 });
             }
-            if !entry.recorded_stdout.is_empty()
-                && sha256_hex(entry.recorded_stdout.as_bytes()) != entry.stdout_sha256
+            if !entry.recorded_stdout.is_empty() && sha256_hex(entry.recorded_stdout.as_bytes()) != entry.stdout_sha256
             {
                 return Err(CassetteError::InvalidEntryDigest {
                     node_id: entry.node_id,
@@ -583,9 +554,7 @@ impl CassetteReplayAdapter {
                 });
             }
             if entries_by_node.insert(entry.node_id, entry.clone()).is_some() {
-                return Err(CassetteError::DuplicateNode {
-                    node_id: entry.node_id,
-                });
+                return Err(CassetteError::DuplicateNode { node_id: entry.node_id });
             }
         }
 
@@ -674,11 +643,7 @@ impl CassetteReplayAdapter {
     ///
     /// Performs zero live side effects and fails closed on live-marked nodes,
     /// missing nodes, or input hash mismatches.
-    pub fn replay_node(
-        &self,
-        node_id: u64,
-        input_hash: &str,
-    ) -> Result<&CassetteEntry, CassetteError> {
+    pub fn replay_node(&self, node_id: u64, input_hash: &str) -> Result<&CassetteEntry, CassetteError> {
         match self.decide_node(node_id) {
             ReplayDecision::Live => return Err(CassetteError::NodeMarkedLive { node_id }),
             ReplayDecision::RefuseMissingNode { node_id } => {
@@ -687,10 +652,7 @@ impl CassetteReplayAdapter {
             ReplayDecision::Replay => {}
         }
 
-        let entry = self
-            .entries_by_node
-            .get(&node_id)
-            .ok_or(CassetteError::MissingNode { node_id })?;
+        let entry = self.entries_by_node.get(&node_id).ok_or(CassetteError::MissingNode { node_id })?;
 
         if entry.input_hash != input_hash {
             return Err(CassetteError::InputMismatch {
@@ -871,9 +833,7 @@ fn starts_with_ignore_ascii_case(haystack: &str, needle: &str) -> Option<usize> 
     if haystack.len() < needle.len() {
         return None;
     }
-    if haystack.is_char_boundary(needle.len())
-        && haystack[..needle.len()].eq_ignore_ascii_case(needle)
-    {
+    if haystack.is_char_boundary(needle.len()) && haystack[..needle.len()].eq_ignore_ascii_case(needle) {
         Some(needle.len())
     } else {
         None
@@ -944,10 +904,7 @@ fn match_secret_kv(slice: &str) -> Option<(usize, usize)> {
         (0, None)
     };
     let key_slice = &slice[key_start..];
-    let key_len = key_slice
-        .bytes()
-        .take_while(|b| b.is_ascii_alphanumeric() || *b == b'_' || *b == b'-')
-        .count();
+    let key_len = key_slice.bytes().take_while(|b| b.is_ascii_alphanumeric() || *b == b'_' || *b == b'-').count();
     if key_len == 0 {
         return None;
     }
@@ -1023,15 +980,69 @@ fn match_secret_kv(slice: &str) -> Option<(usize, usize)> {
 #[must_use]
 pub fn sha256_hex(data: &[u8]) -> String {
     const K: [u32; 64] = [
-        0x428a_2f98, 0x7137_4491, 0xb5c0_fbcf, 0xe9b5_dba5, 0x3956_c25b, 0x59f1_11f1, 0x923f_82a4,
-        0xab1c_5ed5, 0xd807_aa98, 0x1283_5b01, 0x2431_85be, 0x550c_7dc3, 0x72be_5d74, 0x80de_b1fe,
-        0x9bdc_06a7, 0xc19b_f174, 0xe49b_69c1, 0xefbe_4786, 0x0fc1_9dc6, 0x240c_a1cc, 0x2de9_2c6f,
-        0x4a74_84aa, 0x5cb0_a9dc, 0x76f9_88da, 0x983e_5152, 0xa831_c66d, 0xb003_27c8, 0xbf59_7fc7,
-        0xc6e0_0bf3, 0xd5a7_9147, 0x06ca_6351, 0x1429_2967, 0x27b7_0a85, 0x2e1b_2138, 0x4d2c_6dfc,
-        0x5338_0d13, 0x650a_7354, 0x766a_0abb, 0x81c2_c92e, 0x9272_2c85, 0xa2bf_e8a1, 0xa81a_664b,
-        0xc24b_8b70, 0xc76c_51a3, 0xd192_e819, 0xd699_0624, 0xf40e_3585, 0x106a_a070, 0x19a4_c116,
-        0x1e37_6c08, 0x2748_774c, 0x34b0_bcb5, 0x391c_0cb3, 0x4ed8_aa4a, 0x5b9c_ca4f, 0x682e_6ff3,
-        0x748f_82ee, 0x78a5_636f, 0x84c8_7814, 0x8cc7_0208, 0x90be_fffa, 0xa450_6ceb, 0xbef9_a3f7,
+        0x428a_2f98,
+        0x7137_4491,
+        0xb5c0_fbcf,
+        0xe9b5_dba5,
+        0x3956_c25b,
+        0x59f1_11f1,
+        0x923f_82a4,
+        0xab1c_5ed5,
+        0xd807_aa98,
+        0x1283_5b01,
+        0x2431_85be,
+        0x550c_7dc3,
+        0x72be_5d74,
+        0x80de_b1fe,
+        0x9bdc_06a7,
+        0xc19b_f174,
+        0xe49b_69c1,
+        0xefbe_4786,
+        0x0fc1_9dc6,
+        0x240c_a1cc,
+        0x2de9_2c6f,
+        0x4a74_84aa,
+        0x5cb0_a9dc,
+        0x76f9_88da,
+        0x983e_5152,
+        0xa831_c66d,
+        0xb003_27c8,
+        0xbf59_7fc7,
+        0xc6e0_0bf3,
+        0xd5a7_9147,
+        0x06ca_6351,
+        0x1429_2967,
+        0x27b7_0a85,
+        0x2e1b_2138,
+        0x4d2c_6dfc,
+        0x5338_0d13,
+        0x650a_7354,
+        0x766a_0abb,
+        0x81c2_c92e,
+        0x9272_2c85,
+        0xa2bf_e8a1,
+        0xa81a_664b,
+        0xc24b_8b70,
+        0xc76c_51a3,
+        0xd192_e819,
+        0xd699_0624,
+        0xf40e_3585,
+        0x106a_a070,
+        0x19a4_c116,
+        0x1e37_6c08,
+        0x2748_774c,
+        0x34b0_bcb5,
+        0x391c_0cb3,
+        0x4ed8_aa4a,
+        0x5b9c_ca4f,
+        0x682e_6ff3,
+        0x748f_82ee,
+        0x78a5_636f,
+        0x84c8_7814,
+        0x8cc7_0208,
+        0x90be_fffa,
+        0xa450_6ceb,
+        0xbef9_a3f7,
         0xc671_78f2,
     ];
 
@@ -1065,21 +1076,14 @@ pub fn sha256_hex(data: &[u8]) -> String {
         for i in 16..64 {
             let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
             let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
-            w[i] = w[i - 16]
-                .wrapping_add(s0)
-                .wrapping_add(w[i - 7])
-                .wrapping_add(s1);
+            w[i] = w[i - 16].wrapping_add(s0).wrapping_add(w[i - 7]).wrapping_add(s1);
         }
 
         let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
         for i in 0..64 {
             let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
             let ch = (e & f) ^ ((!e) & g);
-            let temp1 = hh
-                .wrapping_add(s1)
-                .wrapping_add(ch)
-                .wrapping_add(K[i])
-                .wrapping_add(w[i]);
+            let temp1 = hh.wrapping_add(s1).wrapping_add(ch).wrapping_add(K[i]).wrapping_add(w[i]);
             let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
             let maj = (a & b) ^ (a & c) ^ (b & c);
             let temp2 = s0.wrapping_add(maj);

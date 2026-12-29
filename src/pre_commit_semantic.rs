@@ -2,15 +2,15 @@
 //! and Rust impact-test analysis guards for `lattice pre-commit`.
 //!
 //! Provides:
-//! - [`run_schema_diff`] (`lattice.pre-commit-schema-diff.v1`): detects breaking
-//!   JSON Schema mutations against `HEAD:<path>` (removed properties, changed types,
-//!   new required entries, removed enum values).
-//! - [`run_claim_fence`] (`lattice.pre-commit-claim-fence.v1`): enforces Kiln
-//!   claim-scope boundaries across all staged paths, failing closed on out-of-fence edits.
-//! - [`run_commit_msg_trailer`]: idempotently appends/updates `Lattice-Receipt:`
-//!   attestation trailers from tree-attested pre-commit receipts.
-//! - [`run_impact_tests`] (`lattice.pre-commit-impact-tests.v1`): parses staged
-//!   Rust unified diffs (`-U0`) to emit deterministic minimal `cargo test` filters.
+//! - [`run_schema_diff`] (`lattice.pre-commit-schema-diff.v1`): detects breaking JSON Schema
+//!   mutations against `HEAD:<path>` (removed properties, changed types, new required entries,
+//!   removed enum values).
+//! - [`run_claim_fence`] (`lattice.pre-commit-claim-fence.v1`): enforces Kiln claim-scope
+//!   boundaries across all staged paths, failing closed on out-of-fence edits.
+//! - [`run_commit_msg_trailer`]: idempotently appends/updates `Lattice-Receipt:` attestation
+//!   trailers from tree-attested pre-commit receipts.
+//! - [`run_impact_tests`] (`lattice.pre-commit-impact-tests.v1`): parses staged Rust unified diffs
+//!   (`-U0`) to emit deterministic minimal `cargo test` filters.
 
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
@@ -94,7 +94,8 @@ pub struct PreCommitSchemaDiffArgs {
     #[arg(long)]
     pub repo: Option<PathBuf>,
 
-    /// Repo-relative schema path or directory prefix filter (repeatable; defaults to staged `*.schema.json`).
+    /// Repo-relative schema path or directory prefix filter (repeatable; defaults to staged
+    /// `*.schema.json`).
     #[arg(long = "path")]
     pub paths: Vec<String>,
 
@@ -118,7 +119,8 @@ pub struct PreCommitClaimFenceArgs {
     #[arg(long)]
     pub session: Option<String>,
 
-    /// Allowed repo-relative path prefix inside the claim fence (repeatable; `.` allows all; defaults to `$KILN_CLAIM_SCOPES`).
+    /// Allowed repo-relative path prefix inside the claim fence (repeatable; `.` allows all;
+    /// defaults to `$KILN_CLAIM_SCOPES`).
     #[arg(long = "scope")]
     pub scopes: Vec<String>,
 
@@ -137,7 +139,8 @@ pub struct PreCommitCommitMsgArgs {
     #[arg(long)]
     pub repo: Option<PathBuf>,
 
-    /// Persistent store directory containing `receipts/<tree_oid>.json` (defaults to `<git-dir>/lattice-precommit-store`).
+    /// Persistent store directory containing `receipts/<tree_oid>.json` (defaults to
+    /// `<git-dir>/lattice-precommit-store`).
     #[arg(long)]
     pub cache_dir: Option<PathBuf>,
 
@@ -275,12 +278,8 @@ pub fn evaluate_schema_diff_with_env(
 ) -> Result<SchemaDiffReport> {
     let repo_root = resolve_repo_root_with_env(args.repo.as_deref(), git_env)?;
     let staged = list_staged_paths_with_status_with_env(&repo_root, git_env)?;
-    let normalized_filters: Vec<String> = args
-        .paths
-        .iter()
-        .map(|p| normalize_prefix(p))
-        .filter(|p| !p.is_empty())
-        .collect();
+    let normalized_filters: Vec<String> =
+        args.paths.iter().map(|p| normalize_prefix(p)).filter(|p| !p.is_empty()).collect();
 
     let mut checked_files = Vec::new();
     let mut changes = Vec::new();
@@ -377,11 +376,7 @@ fn diff_schema_node(file: &str, ptr: &str, old: &Value, new: &Value, out: &mut V
                     pointer: display_ptr.to_owned(),
                     kind: "type_changed".to_owned(),
                     breaking: true,
-                    detail: format!(
-                        "type changed from {} to {}",
-                        format_type_set(&old_set),
-                        format_type_set(&new_set)
-                    ),
+                    detail: format!("type changed from {} to {}", format_type_set(&old_set), format_type_set(&new_set)),
                 });
             }
         }
@@ -431,10 +426,7 @@ fn diff_schema_node(file: &str, ptr: &str, old: &Value, new: &Value, out: &mut V
     }
 
     // 3. Compare `enum` (including Some<->None transitions)
-    match (
-        old.get("enum").and_then(Value::as_array),
-        new.get("enum").and_then(Value::as_array),
-    ) {
+    match (old.get("enum").and_then(Value::as_array), new.get("enum").and_then(Value::as_array)) {
         (Some(old_enum), Some(new_enum)) => {
             for item in old_enum {
                 if !new_enum.contains(item) {
@@ -481,10 +473,7 @@ fn diff_schema_node(file: &str, ptr: &str, old: &Value, new: &Value, out: &mut V
     }
 
     // 4. Compare `properties` (including Some<->None transitions)
-    match (
-        old.get("properties").and_then(Value::as_object),
-        new.get("properties").and_then(Value::as_object),
-    ) {
+    match (old.get("properties").and_then(Value::as_object), new.get("properties").and_then(Value::as_object)) {
         (Some(old_props), Some(new_props)) => {
             let mut all_keys = BTreeSet::new();
             all_keys.extend(old_props.keys().cloned());
@@ -615,10 +604,7 @@ fn diff_schema_node(file: &str, ptr: &str, old: &Value, new: &Value, out: &mut V
 
     // 7. Compare combinators `oneOf`, `anyOf`, `allOf`
     for combinator in ["oneOf", "anyOf", "allOf"] {
-        match (
-            old.get(combinator).and_then(Value::as_array),
-            new.get(combinator).and_then(Value::as_array),
-        ) {
+        match (old.get(combinator).and_then(Value::as_array), new.get(combinator).and_then(Value::as_array)) {
             (Some(old_arr), Some(new_arr)) => {
                 let shared_len = old_arr.len().min(new_arr.len());
                 for i in 0..shared_len {
@@ -693,10 +679,7 @@ fn diff_schema_node(file: &str, ptr: &str, old: &Value, new: &Value, out: &mut V
 
     // 8. Compare `$defs` and `definitions` (including Some<->None transitions)
     for defs_key in ["$defs", "definitions"] {
-        match (
-            old.get(defs_key).and_then(Value::as_object),
-            new.get(defs_key).and_then(Value::as_object),
-        ) {
+        match (old.get(defs_key).and_then(Value::as_object), new.get(defs_key).and_then(Value::as_object)) {
             (Some(old_defs), Some(new_defs)) => {
                 let mut def_names = BTreeSet::new();
                 def_names.extend(old_defs.keys().cloned());
@@ -805,9 +788,9 @@ fn matches_schema_filter(rel: &str, filters: &[String]) -> bool {
     if filters.is_empty() {
         return rel.ends_with(".schema.json");
     }
-    filters.iter().any(|f| {
-        rel == f || ((f == "." || rel.starts_with(&format!("{f}/"))) && rel.ends_with(".json"))
-    })
+    filters
+        .iter()
+        .any(|f| rel == f || ((f == "." || rel.starts_with(&format!("{f}/"))) && rel.ends_with(".json")))
 }
 
 /// Enforce active Kiln claim scopes against all staged files in the git index.
@@ -856,21 +839,12 @@ pub fn evaluate_claim_fence_with_env(
         .session
         .clone()
         .filter(|s| !s.trim().is_empty())
-        .or_else(|| {
-            caller_env
-                .get("KILN_SESSION_ID")
-                .map(|s| s.trim().to_owned())
-                .filter(|s| !s.is_empty())
-        });
+        .or_else(|| caller_env.get("KILN_SESSION_ID").map(|s| s.trim().to_owned()).filter(|s| !s.is_empty()));
 
     let raw_scopes: Vec<String> = if !args.scopes.is_empty() {
         args.scopes.clone()
     } else {
-        caller_env
-            .get("KILN_CLAIM_SCOPES")
-            .cloned()
-            .into_iter()
-            .collect()
+        caller_env.get("KILN_CLAIM_SCOPES").cloned().into_iter().collect()
     };
 
     let scopes = parse_claim_scopes(&raw_scopes);
@@ -941,9 +915,7 @@ fn parse_claim_scopes(raw: &[String]) -> Vec<String> {
 
 fn is_path_within_scopes(rel: &str, scopes: &[String]) -> bool {
     let clean = rel.trim_start_matches("./");
-    scopes.iter().any(|scope| {
-        scope == "." || clean == scope || clean.starts_with(&format!("{scope}/"))
-    })
+    scopes.iter().any(|scope| scope == "." || clean == scope || clean.starts_with(&format!("{scope}/")))
 }
 
 /// Idempotently attach or update a `Lattice-Receipt: <tree_oid>:<workflow_revision_12>` trailer
@@ -1092,10 +1064,7 @@ pub fn upsert_receipt_trailer(msg: &str, tree_oid: &str, workflow_revision: &str
 fn find_comment_block_start(lines: &[&str]) -> usize {
     // When git scissors (`git commit -v`) is present, start the backward `#`/blank scan from
     // `scissors_idx` so comment lines immediately preceding scissors stay in the comment block.
-    let scan_end = lines
-        .iter()
-        .position(|line| line.starts_with(GIT_SCISSORS_PREFIX))
-        .unwrap_or(lines.len());
+    let scan_end = lines.iter().position(|line| line.starts_with(GIT_SCISSORS_PREFIX)).unwrap_or(lines.len());
 
     let mut idx = scan_end;
     let mut saw_comment = scan_end < lines.len();
@@ -1148,15 +1117,14 @@ fn body_ends_with_trailer_block(body: &[&str]) -> bool {
         trailer_count += 1;
         idx -= 1;
     }
-    // Reached index 0 without encountering a blank line -> this is the subject line, not a trailer block.
+    // Reached index 0 without encountering a blank line -> this is the subject line, not a trailer
+    // block.
     false
 }
 
 fn is_git_trailer_line(line: &str) -> bool {
     static TRAILER_RE: OnceLock<Regex> = OnceLock::new();
-    let re = TRAILER_RE.get_or_init(|| {
-        Regex::new(r"^[A-Za-z][A-Za-z0-9-]*:\s+\S").expect("valid git trailer regex")
-    });
+    let re = TRAILER_RE.get_or_init(|| Regex::new(r"^[A-Za-z][A-Za-z0-9-]*:\s+\S").expect("valid git trailer regex"));
     re.is_match(line.trim_end())
 }
 
@@ -1209,16 +1177,14 @@ fn load_valid_receipt(cache_dir: &Path, shared_cas: Option<&Path>, tree_oid: &st
                 if !receipt_is_valid_for_tree(&receipt, tree_oid) {
                     continue;
                 }
-                let is_default = receipt.workflow_path.trim().trim_start_matches("./")
-                    == "workflows/pre-commit.ncl";
+                let is_default = receipt.workflow_path.trim().trim_start_matches("./") == "workflows/pre-commit.ncl";
                 let replace = match &best {
                     None => true,
                     Some(prev) => {
-                        let prev_default = prev.workflow_path.trim().trim_start_matches("./")
-                            == "workflows/pre-commit.ncl";
+                        let prev_default =
+                            prev.workflow_path.trim().trim_start_matches("./") == "workflows/pre-commit.ncl";
                         (is_default && !prev_default)
-                            || (is_default == prev_default
-                                && receipt.timestamp_epoch_secs > prev.timestamp_epoch_secs)
+                            || (is_default == prev_default && receipt.timestamp_epoch_secs > prev.timestamp_epoch_secs)
                     }
                 };
                 if replace {
@@ -1263,15 +1229,7 @@ pub fn analyze_impact_tests(repo_root: &Path) -> Result<ImpactTestsReport> {
         .args(["-c", "core.quotePath=false"])
         .arg("-C")
         .arg(repo_root)
-        .args([
-            "diff",
-            "--cached",
-            "--no-ext-diff",
-            "--no-color",
-            "-U0",
-            "--",
-            "*.rs",
-        ])
+        .args(["diff", "--cached", "--no-ext-diff", "--no-color", "-U0", "--", "*.rs"])
         .output()
         .map_err(|source| Error::Io { source })?;
     if !output.status.success() {
@@ -1346,10 +1304,7 @@ pub fn parse_rust_diff_impact(repo_root: &Path, diff_text: &str) -> ImpactTestsR
                     });
                     if let Some(mod_path) = &module_path {
                         module_filters.insert(mod_path.clone());
-                        crate_lib_filters
-                            .entry(crate_name.clone())
-                            .or_default()
-                            .insert(mod_path.clone());
+                        crate_lib_filters.entry(crate_name.clone()).or_default().insert(mod_path.clone());
                     } else {
                         crate_full_lib.insert(crate_name.clone());
                     }
@@ -1380,9 +1335,7 @@ pub fn parse_rust_diff_impact(repo_root: &Path, diff_text: &str) -> ImpactTestsR
             continue;
         }
 
-        if (line.starts_with('+') && !line.starts_with("+++"))
-            || (line.starts_with('-') && !line.starts_with("---"))
-        {
+        if (line.starts_with('+') && !line.starts_with("+++")) || (line.starts_with('-') && !line.starts_with("---")) {
             let body = &line[1..];
             for caps in fn_re.captures_iter(body) {
                 if let Some(m) = caps.get(1) {
@@ -1408,10 +1361,7 @@ pub fn parse_rust_diff_impact(repo_root: &Path, diff_text: &str) -> ImpactTestsR
         }
     }
     for test in &integration_tests {
-        recommended_commands.push(format!(
-            "cargo test --locked -p {} --test {}",
-            test.crate_name, test.test_target
-        ));
+        recommended_commands.push(format!("cargo test --locked -p {} --test {}", test.crate_name, test.test_target));
     }
 
     ImpactTestsReport {
@@ -1468,11 +1418,7 @@ fn resolve_rust_crate(
         cursor = dir.parent().map(Path::to_path_buf);
     }
 
-    let fallback_name = repo_root
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("workspace")
-        .to_owned();
+    let fallback_name = repo_root.file_name().and_then(|n| n.to_str()).unwrap_or("workspace").to_owned();
     (fallback_name, repo_root.to_path_buf())
 }
 
@@ -1486,11 +1432,7 @@ fn parse_package_name(manifest_path: &Path) -> Option<String> {
         .map(ToOwned::to_owned)
 }
 
-fn derive_rust_module_or_test(
-    crate_root: &Path,
-    repo_root: &Path,
-    rel_file: &str,
-) -> (Option<String>, Option<String>) {
+fn derive_rust_module_or_test(crate_root: &Path, repo_root: &Path, rel_file: &str) -> (Option<String>, Option<String>) {
     let abs = repo_root.join(rel_file);
     let rel_to_crate = abs.strip_prefix(crate_root).unwrap_or_else(|_| Path::new(rel_file));
     let rel_str = rel_to_crate.to_string_lossy().replace('\\', "/");
@@ -1507,10 +1449,7 @@ fn derive_rust_module_or_test(
             return (None, None);
         }
         let without_ext = rest.strip_suffix(".rs").unwrap_or(rest);
-        let parts: Vec<&str> = without_ext
-            .split('/')
-            .filter(|seg| !seg.is_empty() && *seg != "mod")
-            .collect();
+        let parts: Vec<&str> = without_ext.split('/').filter(|seg| !seg.is_empty() && *seg != "mod").collect();
         if !parts.is_empty() {
             return (Some(parts.join("::")), None);
         }
@@ -1524,10 +1463,7 @@ fn resolve_repo_root(explicit: Option<&Path>) -> Result<PathBuf> {
     resolve_repo_root_with_env(explicit, &git_env)
 }
 
-fn resolve_repo_root_with_env(
-    explicit: Option<&Path>,
-    git_env: &BTreeMap<String, String>,
-) -> Result<PathBuf> {
+fn resolve_repo_root_with_env(explicit: Option<&Path>, git_env: &BTreeMap<String, String>) -> Result<PathBuf> {
     let base = match explicit {
         Some(path) => path.to_path_buf(),
         None => std::env::current_dir().map_err(|source| Error::Io { source })?,
@@ -1554,14 +1490,9 @@ fn resolve_repo_root_with_env(
     Ok(PathBuf::from(root))
 }
 
-fn resolve_default_store_dir_with_env(
-    repo_root: &Path,
-    git_env: &BTreeMap<String, String>,
-) -> Result<PathBuf> {
+fn resolve_default_store_dir_with_env(repo_root: &Path, git_env: &BTreeMap<String, String>) -> Result<PathBuf> {
     let mut cmd = Command::new("git");
-    cmd.arg("-C")
-        .arg(repo_root)
-        .args(["rev-parse", "--git-path", "lattice-precommit-store"]);
+    cmd.arg("-C").arg(repo_root).args(["rev-parse", "--git-path", "lattice-precommit-store"]);
     apply_git_env(&mut cmd, git_env);
     let output = cmd.output().map_err(|source| Error::Io { source })?;
     if !output.status.success() {
@@ -1574,27 +1505,17 @@ fn resolve_default_store_dir_with_env(
     }
     let raw = String::from_utf8_lossy(&output.stdout).trim().to_owned();
     let path = PathBuf::from(raw);
-    Ok(if path.is_absolute() {
-        path
-    } else {
-        repo_root.join(path)
-    })
+    Ok(if path.is_absolute() { path } else { repo_root.join(path) })
 }
 
-fn compute_staged_tree_oid_with_env(
-    repo_root: &Path,
-    git_env: &BTreeMap<String, String>,
-) -> Result<String> {
+fn compute_staged_tree_oid_with_env(repo_root: &Path, git_env: &BTreeMap<String, String>) -> Result<String> {
     let mut cmd = Command::new("git");
     cmd.arg("-C").arg(repo_root).arg("write-tree");
     apply_git_env(&mut cmd, git_env);
     let output = cmd.output().map_err(|source| Error::Io { source })?;
     if !output.status.success() {
         return Err(Error::Config {
-            message: format!(
-                "git write-tree failed: {}",
-                String::from_utf8_lossy(&output.stderr).trim()
-            ),
+            message: format!("git write-tree failed: {}", String::from_utf8_lossy(&output.stderr).trim()),
         });
     }
     let oid = String::from_utf8_lossy(&output.stdout).trim().to_owned();
@@ -1606,15 +1527,15 @@ fn compute_staged_tree_oid_with_env(
     Ok(oid)
 }
 
-fn list_staged_file_names_with_env(
-    repo_root: &Path,
-    git_env: &BTreeMap<String, String>,
-) -> Result<Vec<String>> {
+fn list_staged_file_names_with_env(repo_root: &Path, git_env: &BTreeMap<String, String>) -> Result<Vec<String>> {
     let mut cmd = Command::new("git");
-    cmd.args(["-c", "core.quotePath=false", "-c", "diff.renames=false"])
-        .arg("-C")
-        .arg(repo_root)
-        .args(["diff", "--cached", "--name-only", "--no-renames", "-z"]);
+    cmd.args(["-c", "core.quotePath=false", "-c", "diff.renames=false"]).arg("-C").arg(repo_root).args([
+        "diff",
+        "--cached",
+        "--name-only",
+        "--no-renames",
+        "-z",
+    ]);
     apply_git_env(&mut cmd, git_env);
     let output = cmd.output().map_err(|source| Error::Io { source })?;
     if !output.status.success() {
@@ -1644,10 +1565,13 @@ fn list_staged_paths_with_status_with_env(
     git_env: &BTreeMap<String, String>,
 ) -> Result<Vec<(String, String)>> {
     let mut cmd = Command::new("git");
-    cmd.args(["-c", "core.quotePath=false", "-c", "diff.renames=false"])
-        .arg("-C")
-        .arg(repo_root)
-        .args(["diff", "--cached", "--name-status", "--no-renames", "-z"]);
+    cmd.args(["-c", "core.quotePath=false", "-c", "diff.renames=false"]).arg("-C").arg(repo_root).args([
+        "diff",
+        "--cached",
+        "--name-status",
+        "--no-renames",
+        "-z",
+    ]);
     apply_git_env(&mut cmd, git_env);
     let output = cmd.output().map_err(|source| Error::Io { source })?;
     if !output.status.success() {
@@ -1680,11 +1604,7 @@ fn list_staged_paths_with_status_with_env(
     Ok(out)
 }
 
-fn read_head_blob_with_env(
-    repo_root: &Path,
-    rel: &str,
-    git_env: &BTreeMap<String, String>,
-) -> Result<Option<Vec<u8>>> {
+fn read_head_blob_with_env(repo_root: &Path, rel: &str, git_env: &BTreeMap<String, String>) -> Result<Option<Vec<u8>>> {
     let spec = format!("HEAD:{rel}");
     let mut cmd = Command::new("git");
     cmd.arg("-C").arg(repo_root).args(["show", &spec]);
@@ -1696,11 +1616,7 @@ fn read_head_blob_with_env(
     Ok(Some(output.stdout))
 }
 
-fn read_staged_blob_with_env(
-    repo_root: &Path,
-    rel: &str,
-    git_env: &BTreeMap<String, String>,
-) -> Result<Vec<u8>> {
+fn read_staged_blob_with_env(repo_root: &Path, rel: &str, git_env: &BTreeMap<String, String>) -> Result<Vec<u8>> {
     let spec = format!(":{rel}");
     let mut cmd = Command::new("git");
     cmd.arg("-C").arg(repo_root).args(["show", &spec]);
@@ -1708,10 +1624,7 @@ fn read_staged_blob_with_env(
     let output = cmd.output().map_err(|source| Error::Io { source })?;
     if !output.status.success() {
         return Err(Error::Config {
-            message: format!(
-                "git show :{rel} failed: {}",
-                String::from_utf8_lossy(&output.stderr).trim()
-            ),
+            message: format!("git show :{rel} failed: {}", String::from_utf8_lossy(&output.stderr).trim()),
         });
     }
     Ok(output.stdout)
@@ -1722,10 +1635,7 @@ fn normalize_prefix(raw: &str) -> String {
     if trimmed == "." || trimmed == "./" {
         return ".".to_owned();
     }
-    trimmed
-        .trim_start_matches("./")
-        .trim_end_matches('/')
-        .to_owned()
+    trimmed.trim_start_matches("./").trim_end_matches('/').to_owned()
 }
 
 fn write_text_atomic(path: &Path, content: &str) -> Result<()> {
@@ -1744,8 +1654,7 @@ fn write_text_atomic(path: &Path, content: &str) -> Result<()> {
         .truncate(true)
         .open(&tmp_path)
         .map_err(|source| Error::Io { source })?;
-    file.write_all(content.as_bytes())
-        .map_err(|source| Error::Io { source })?;
+    file.write_all(content.as_bytes()).map_err(|source| Error::Io { source })?;
     drop(file);
     fs::rename(&tmp_path, path).map_err(|source| Error::Io { source })?;
     Ok(())
@@ -1787,11 +1696,7 @@ mod tests {
         });
 
         let changes = diff_json_schemas("api.schema.json", &old, &new);
-        let breaking_kinds: BTreeSet<&str> = changes
-            .iter()
-            .filter(|c| c.breaking)
-            .map(|c| c.kind.as_str())
-            .collect();
+        let breaking_kinds: BTreeSet<&str> = changes.iter().filter(|c| c.breaking).map(|c| c.kind.as_str()).collect();
 
         assert!(breaking_kinds.contains("property_removed"));
         assert!(breaking_kinds.contains("type_changed"));
@@ -1804,7 +1709,9 @@ mod tests {
     fn upsert_receipt_trailer_is_idempotent_and_preserves_comments() {
         let initial = "feat: add semantic guards\n\nBody paragraph.\n\n# Please enter the commit message.\n# Changes to be committed:\n";
         let once = upsert_receipt_trailer(initial, "0123456789abcdef0123456789abcdef01234567", "abcdef1234567890");
-        assert!(once.contains("Lattice-Receipt: 0123456789abcdef0123456789abcdef01234567:abcdef123456\n\n# Please enter"));
+        assert!(
+            once.contains("Lattice-Receipt: 0123456789abcdef0123456789abcdef01234567:abcdef123456\n\n# Please enter")
+        );
 
         let twice = upsert_receipt_trailer(&once, "0123456789abcdef0123456789abcdef01234567", "abcdef1234567890");
         assert_eq!(once, twice);
@@ -1849,11 +1756,7 @@ mod tests {
         });
 
         let changes = diff_json_schemas("combo.schema.json", &old, &new);
-        let breaking_kinds: BTreeSet<&str> = changes
-            .iter()
-            .filter(|c| c.breaking)
-            .map(|c| c.kind.as_str())
-            .collect();
+        let breaking_kinds: BTreeSet<&str> = changes.iter().filter(|c| c.breaking).map(|c| c.kind.as_str()).collect();
 
         assert!(breaking_kinds.contains("additional_properties_restricted"), "{changes:?}");
         assert!(breaking_kinds.contains("oneOf_branch_removed"), "{changes:?}");
@@ -1896,10 +1799,7 @@ mod tests {
         // 1. One-line conventional commit subject MUST get a blank line before Lattice-Receipt!
         let one_line = "feat: add guard\n";
         let with_trailer = upsert_receipt_trailer(one_line, "aaaa", "1111222233334444");
-        assert_eq!(
-            with_trailer,
-            "feat: add guard\n\nLattice-Receipt: aaaa:111122223333\n"
-        );
+        assert_eq!(with_trailer, "feat: add guard\n\nLattice-Receipt: aaaa:111122223333\n");
 
         // 2. Real existing trailer block after blank line does NOT insert an extra blank line.
         let existing_trailer = "feat: add guard\n\nSigned-off-by: Dev <dev@example.invalid>\n";
@@ -1911,18 +1811,13 @@ mod tests {
 
         // 3. Empty body (interactive `git commit` with only comments) skips inserting trailer.
         let interactive = "\n# Please enter the commit message.\n# Changes to be committed:\n";
-        assert_eq!(
-            upsert_receipt_trailer(interactive, "aaaa", "1111222233334444"),
-            interactive
-        );
+        assert_eq!(upsert_receipt_trailer(interactive, "aaaa", "1111222233334444"), interactive);
 
         // 4. `git commit -v` with scissors places trailer BEFORE the `# Please enter` comments.
         let verbose = "fix: harden daemon\n\n# Please enter the commit message.\n# ------------------------ >8 ------------------------\ndiff --git a/foo b/foo\n";
         let verbose_out = upsert_receipt_trailer(verbose, "bbbb", "abcdef1234567890");
         assert!(
-            verbose_out.starts_with(
-                "fix: harden daemon\n\nLattice-Receipt: bbbb:abcdef123456\n\n# Please enter"
-            ),
+            verbose_out.starts_with("fix: harden daemon\n\nLattice-Receipt: bbbb:abcdef123456\n\n# Please enter"),
             "unexpected verbose commit-msg layout:\n{verbose_out}"
         );
 
@@ -1964,11 +1859,6 @@ mod tests {
         assert!(!report.active);
         assert!(report.passed);
         assert_eq!(report.session.as_deref(), Some("sess-no-scopes"));
-        assert!(
-            report
-                .note
-                .as_deref()
-                .is_some_and(|n| n.contains("KILN_SESSION_ID set without KILN_CLAIM_SCOPES"))
-        );
+        assert!(report.note.as_deref().is_some_and(|n| n.contains("KILN_SESSION_ID set without KILN_CLAIM_SCOPES")));
     }
 }

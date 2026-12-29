@@ -46,10 +46,8 @@ impl LocalExactWorkflowAuthorityProvider {
         let revision = crate::orchestration::workflow_revision(workflow).map_err(|error| error.to_string())?;
         let workflow_revision = format!("blake3:{}", revision.content_hash);
         let run_number = run_id.0.to_string();
-        let run_reference = authority::blake3_reference(LOCAL_RUN_DOMAIN, &[
-            workflow_revision.as_str(),
-            run_number.as_str(),
-        ]);
+        let run_reference =
+            authority::blake3_reference(LOCAL_RUN_DOMAIN, &[workflow_revision.as_str(), run_number.as_str()]);
         let authority_reference = authority::blake3_reference(LOCAL_AUTHORITY_DOMAIN, &[workflow_revision.as_str()]);
         let mut root_paths = explicit_roots;
         for root in collect_workflow_roots(workflow) {

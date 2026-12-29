@@ -407,7 +407,8 @@ impl Workflow {
         self.add_configured_node(label, NodeConfig::operation(plan))
     }
 
-    /// Add an admitted operation-pack node with one optional JSON input and one validated JSON result.
+    /// Add an admitted operation-pack node with one optional JSON input and one validated JSON
+    /// result.
     pub fn add_operation_pack_node(
         &mut self,
         label: impl Into<String>,

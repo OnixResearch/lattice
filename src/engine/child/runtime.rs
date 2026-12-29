@@ -199,16 +199,13 @@ fn apply_child_env_overrides(workflow: &mut Workflow, overrides: &[(String, Stri
                 for (key, value) in overrides {
                     merged_env.insert(key.clone(), value.clone());
                 }
-                Some((
-                    node.id,
-                    crate::engine::workflow::NodeConfig::Shell {
-                        command: command.clone(),
-                        cwd: cwd.clone(),
-                        env: merged_env,
-                        timeout_secs: *timeout_secs,
-                        pipe_stdin: *pipe_stdin,
-                    },
-                ))
+                Some((node.id, crate::engine::workflow::NodeConfig::Shell {
+                    command: command.clone(),
+                    cwd: cwd.clone(),
+                    env: merged_env,
+                    timeout_secs: *timeout_secs,
+                    pipe_stdin: *pipe_stdin,
+                }))
             } else {
                 None
             }
@@ -367,12 +364,13 @@ where R: WorkflowRepository + Send + Sync + 'static
                     .store
                     .next_run_id()
                     .map_err(|_| super::SubworkflowExecutionError::ChildWorkflowExecutionFailed)?;
-                let provider = crate::headless::local_authority::LocalExactWorkflowAuthorityProvider::for_workflow_with_roots(
-                    &workflow,
-                    child_run_id,
-                    local_authority.roots.clone(),
-                )
-                .map_err(|_| super::SubworkflowExecutionError::ChildWorkflowExecutionFailed)?;
+                let provider =
+                    crate::headless::local_authority::LocalExactWorkflowAuthorityProvider::for_workflow_with_roots(
+                        &workflow,
+                        child_run_id,
+                        local_authority.roots.clone(),
+                    )
+                    .map_err(|_| super::SubworkflowExecutionError::ChildWorkflowExecutionFailed)?;
                 let context = crate::engine::effect::execution::RunContextProvider::load(
                     &provider,
                     child_run_id,

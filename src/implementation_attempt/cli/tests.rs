@@ -258,7 +258,9 @@ fn per_attempt_values_keep_the_revision_and_profile_changes_replace_it() {
             request.omp.as_mut().unwrap().model = "lattice/other-model".into();
             request.omp.as_mut().unwrap().model_broker.model = "other-model".into();
         },
-        |request| request.omp.as_mut().unwrap().model_broker.endpoint = "https://other.invalid/v1/chat/completions".into(),
+        |request| {
+            request.omp.as_mut().unwrap().model_broker.endpoint = "https://other.invalid/v1/chat/completions".into()
+        },
         |request| request.omp.as_mut().unwrap().model_broker.relay.blake3 = "8".repeat(64),
         |request| request.worker_capability = Some(capability(&["read", "edit", "write"])),
         |request| {
@@ -281,7 +283,8 @@ fn per_attempt_values_keep_the_revision_and_profile_changes_replace_it() {
         .expect("definition")
         .identity
     };
-    let new_executable = readmitted(base.clone(), |request| request.omp.as_mut().unwrap().executable_blake3 = "9".repeat(64));
+    let new_executable =
+        readmitted(base.clone(), |request| request.omp.as_mut().unwrap().executable_blake3 = "9".repeat(64));
     let new_prompt = readmitted(base.clone(), |request| request.omp.as_mut().unwrap().prompt = "another task".into());
     assert_eq!(definition(&new_executable), definition(&base), "a new revision keeps its definition");
     assert_eq!(definition(&new_prompt), definition(&base));

@@ -9,6 +9,13 @@ pub mod core;
 pub mod iroh_cas_memo;
 mod store;
 
+pub use core::Config;
+pub use core::ConfigError;
+pub use core::Key;
+pub use core::ProjectionError;
+pub use core::RequestProjection;
+pub use core::project_key;
+
 pub use content_cache::CONTENT_CACHE_ENTRY_SCHEMA;
 pub use content_cache::CachedArtifact;
 pub use content_cache::CachedNodeOutput;
@@ -22,14 +29,6 @@ pub use content_cache::NodeCacheReceipt;
 pub use content_cache::NodeExecutionOutput;
 pub use content_cache::compute_content_cache_key;
 pub use content_cache::shell_outputs_from_cached;
-
-pub use core::Config;
-pub use core::ConfigError;
-pub use core::Key;
-pub use core::ProjectionError;
-pub use core::RequestProjection;
-pub use core::project_key;
-
 pub use iroh_cas_memo::ExecuteNodeReason;
 pub use iroh_cas_memo::IROH_CAS_MEMO_ENTRY_SCHEMA;
 pub use iroh_cas_memo::IROH_ONLY_TRANSPORT;
@@ -45,7 +44,6 @@ pub use iroh_cas_memo::format_cache_key;
 pub use iroh_cas_memo::is_valid_b3_digest;
 pub use iroh_cas_memo::parse_mantle_cas_mesh_json;
 pub use iroh_cas_memo::parse_mantle_cas_peers_json;
-
 pub use store::Error;
 pub use store::InsertReport;
 pub use store::Inserted;

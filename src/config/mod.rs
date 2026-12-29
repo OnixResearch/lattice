@@ -532,7 +532,8 @@ fn validate_number_constraints(parameter: &TemplateParameter, value: f64) -> Res
     Ok(())
 }
 
-/// Expand leading `~` / `~/` and resolve relative `data_dir` paths against the config file's parent directory.
+/// Expand leading `~` / `~/` and resolve relative `data_dir` paths against the config file's parent
+/// directory.
 pub fn normalize_data_dir(data_dir: std::path::PathBuf, config_path: &std::path::Path) -> std::path::PathBuf {
     if let Some(raw) = data_dir.to_str() {
         if raw == "~"

@@ -59,7 +59,9 @@ pub(super) fn run_with_store(
         .ok_or(crate::operation_pack::Error::Invalid("component input bound"))?;
     let prepared = verification::prepare(request, runtime, operation, &admitted_plan.plan, input_bytes)?;
     let effective_deadline_millis = match request.timeout_secs_override {
-        Some(0) => return Err(crate::operation_pack::Error::Invalid("component timeout_secs must be greater than zero")),
+        Some(0) => {
+            return Err(crate::operation_pack::Error::Invalid("component timeout_secs must be greater than zero"));
+        }
         Some(override_secs) => descriptor
             .resources
             .deadline_millis
@@ -194,15 +196,8 @@ pub(super) fn run_with_store(
         published_output = retained_output;
     }
     let process = request.app_config.effective_agent_runtime().local_process;
-    let analyzer_outcomes = super::execution::run_analyzers(
-        request,
-        &process,
-        run_id,
-        operation_state,
-        &references,
-        &store,
-        &data_root,
-    )?;
+    let analyzer_outcomes =
+        super::execution::run_analyzers(request, &process, run_id, operation_state, &references, &store, &data_root)?;
     let is_completed = operation_state == crate::operation::RunState::Completed && operation_data_version.is_some();
     let status = if crate::operation_pack::analyzer::parent_succeeded(is_completed, &analyzer_outcomes) {
         super::execution::Status::Completed

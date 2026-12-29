@@ -88,10 +88,10 @@ pub fn confine_path_to_root(root: &Path, rel_or_abs: &Path) -> Result<PathBuf, S
         return Err("workflow path must not contain NUL bytes".to_owned());
     }
 
-    let canonical_root = std::fs::canonicalize(root)
-        .map_err(|_| "workspace root does not exist or is not accessible".to_owned())?;
-    let root_meta = std::fs::metadata(&canonical_root)
-        .map_err(|_| "workspace root metadata could not be read".to_owned())?;
+    let canonical_root =
+        std::fs::canonicalize(root).map_err(|_| "workspace root does not exist or is not accessible".to_owned())?;
+    let root_meta =
+        std::fs::metadata(&canonical_root).map_err(|_| "workspace root metadata could not be read".to_owned())?;
     if !root_meta.is_dir() {
         return Err("workspace root must be a directory".to_owned());
     }
@@ -171,9 +171,9 @@ fn confine_agent_prompt_paths(
     confined_workflow_path: &Path,
     portable: &workflow_format::PortableWorkflow,
 ) -> Result<(), WorkflowLoadError> {
-    let workflow_dir = confined_workflow_path.parent().ok_or_else(|| {
-        WorkflowLoadError::simple("invalid_path", "confined workflow path has no parent directory")
-    })?;
+    let workflow_dir = confined_workflow_path
+        .parent()
+        .ok_or_else(|| WorkflowLoadError::simple("invalid_path", "confined workflow path has no parent directory"))?;
 
     for config in &portable.configs {
         if config.kind != "agent" {
@@ -216,7 +216,8 @@ fn load_workflow_from_inline_source(source: &str) -> Result<Workflow, WorkflowLo
         ));
     }
 
-    let evaluated = nickel::evaluate_source(source).map_err(|error| WorkflowLoadError::from_safe_nickel_error(&error))?;
+    let evaluated =
+        nickel::evaluate_source(source).map_err(|error| WorkflowLoadError::from_safe_nickel_error(&error))?;
     let empty_assets = BTreeMap::new();
     workflow_format::from_nickel_value(evaluated, &empty_assets)
         .map_err(|error| WorkflowLoadError::simple("workflow_decode_error", error.to_string()))

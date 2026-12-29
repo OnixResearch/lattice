@@ -79,12 +79,11 @@ pub fn effect_contract(config: &super::PortableNodeConfig) -> Option<(&'static s
     match config.kind.as_str() {
         "shell" => Some((RESOURCE_PROCESS_PREFIX, "process/execute")),
         "operation" => {
-            let is_mutating =
-                config.operation_plan.first().is_some_and(crate::operation::runtime::is_mutating_plan)
-                    || config.mantle_operation.as_ref().is_some_and(|spec| {
-                        crate::operation::runtime::mantle::MantleMethod::parse(&spec.method)
-                            .is_ok_and(crate::operation::runtime::mantle::MantleMethod::is_mutating)
-                    });
+            let is_mutating = config.operation_plan.first().is_some_and(crate::operation::runtime::is_mutating_plan)
+                || config.mantle_operation.as_ref().is_some_and(|spec| {
+                    crate::operation::runtime::mantle::MantleMethod::parse(&spec.method)
+                        .is_ok_and(crate::operation::runtime::mantle::MantleMethod::is_mutating)
+                });
             let ability = if is_mutating {
                 "process/mutate"
             } else {

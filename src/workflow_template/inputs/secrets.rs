@@ -20,7 +20,8 @@
 //! `LATTICE_PARAM_`, and #27's `validate_targets` refuses any node credential key with that
 //! prefix at load.
 
-pub use secret_screen_core::{is_secret_identifier, is_secret_value};
+pub use secret_screen_core::is_secret_identifier;
+pub use secret_screen_core::is_secret_value;
 
 // r[impl lattice.workflow_templates.run_inputs.secrets]
 /// Refuse secret-like `relative_path` parameter names, binding keys, and supplied values. The

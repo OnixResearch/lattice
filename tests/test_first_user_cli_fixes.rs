@@ -38,10 +38,7 @@ fn issue_51_default_run_fails_closed_with_redacted_error_code_and_allow_local_ef
 
     let store = Store::new(data_dir.join(STORE_FILE_NAME)).expect("open store");
     let mut workflow = Workflow::new("local-shell-demo", WorkflowTimestamp::epoch());
-    workflow.add_shell_node(
-        "write marker",
-        format!("printf 'ok-local' > {:?}", marker_file.display().to_string()),
-    );
+    workflow.add_shell_node("write marker", format!("printf 'ok-local' > {:?}", marker_file.display().to_string()));
     store.save_workflow(&workflow).expect("save workflow");
     drop(store);
 
@@ -101,16 +98,13 @@ fn issue_51_allow_local_effects_executes_file_node_with_allowed_root() {
     let store = Store::new(data_dir.join(STORE_FILE_NAME)).expect("open store");
     let mut workflow = Workflow::new("local-file-demo", WorkflowTimestamp::epoch());
     let node_id = workflow.add_file_node("write file", FileOperationKind::Write, "files/hello.txt");
-    workflow.set_node_config(
-        node_id,
-        NodeConfig::File {
-            operation: FileOperationKind::Write,
-            path: "files/hello.txt".to_string(),
-            content: Some("file-ok".to_string()),
-            overwrite: true,
-            allowed_roots: vec![".".to_string()],
-        },
-    );
+    workflow.set_node_config(node_id, NodeConfig::File {
+        operation: FileOperationKind::Write,
+        path: "files/hello.txt".to_string(),
+        content: Some("file-ok".to_string()),
+        overwrite: true,
+        allowed_roots: vec!["workspace".to_string()],
+    });
     store.save_workflow(&workflow).expect("save workflow");
     drop(store);
 
@@ -121,6 +115,8 @@ fn issue_51_allow_local_effects_executes_file_node_with_allowed_root() {
         .arg("run")
         .arg("local-file-demo")
         .arg("--allow-local-effects")
+        .arg("--root")
+        .arg(format!("workspace={}", temp_dir.path().display()))
         .arg("--output")
         .arg("json")
         .output()
@@ -132,10 +128,7 @@ fn issue_51_allow_local_effects_executes_file_node_with_allowed_root() {
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr),
     );
-    assert_eq!(
-        std::fs::read_to_string(work_root.join("hello.txt")).expect("read written file"),
-        "file-ok",
-    );
+    assert_eq!(std::fs::read_to_string(work_root.join("hello.txt")).expect("read written file"), "file-ok",);
 }
 
 #[test]
@@ -155,7 +148,8 @@ fn issue_43_init_isolates_data_dir_and_load_app_config_expands_tilde() {
         .expect("run --init");
     assert!(init.status.success(), "init stderr: {}", String::from_utf8_lossy(&init.stderr));
 
-    // Import an example workflow from pwd_dir; must NOT create ./~ in pwd_dir, and must store DB in cfg_dir/data.
+    // Import an example workflow from pwd_dir; must NOT create ./~ in pwd_dir, and must store DB in
+    // cfg_dir/data.
     let example_workflow = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/workflows/daily-digest.ncl");
     let import = Command::new(env!("CARGO_BIN_EXE_lattice"))
         .current_dir(&pwd_dir)
@@ -287,18 +281,12 @@ fn issue_48_workflow_list_and_show_report_exact_workflow_revision() {
 
 #[test]
 fn issue_49_version_flag_and_repeatable_run_env_overrides() {
-    let ver = Command::new(env!("CARGO_BIN_EXE_lattice"))
-        .arg("--version")
-        .output()
-        .expect("run --version");
+    let ver = Command::new(env!("CARGO_BIN_EXE_lattice")).arg("--version").output().expect("run --version");
     assert!(ver.status.success());
     let ver_stdout = String::from_utf8_lossy(&ver.stdout);
     assert!(ver_stdout.contains("lattice"), "expected lattice version, got: {ver_stdout}");
 
-    let short_ver = Command::new(env!("CARGO_BIN_EXE_lattice"))
-        .arg("-V")
-        .output()
-        .expect("run -V");
+    let short_ver = Command::new(env!("CARGO_BIN_EXE_lattice")).arg("-V").output().expect("run -V");
     assert!(short_ver.status.success());
     assert_eq!(ver.stdout, short_ver.stdout);
 

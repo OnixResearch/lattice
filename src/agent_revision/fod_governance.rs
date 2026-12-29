@@ -2,9 +2,9 @@
 //! and conditional durable `Approval` bypass routing.
 //!
 //! Enforces:
-//! - Deterministic FOD revocation cascade enumeration across enrolled repositories
-//!   with DRF-prioritized `--re-infer` remediation items and fail-closed admission of
-//!   revoked agent revisions.
+//! - Deterministic FOD revocation cascade enumeration across enrolled repositories with
+//!   DRF-prioritized `--re-infer` remediation items and fail-closed admission of revoked agent
+//!   revisions.
 //! - Zero-friction `Approval` bypass ONLY for `VerifiedDerived` + `Clean`, while
 //!   `IrreducibleDelta`, `FodBoundary`, `SigningBoundary`, OR `AnnotationDriftOverride::DriftVeto`
 //!   ALWAYS halt at durable `Approval` with `prohibit_self_approval = true` (rejecting
@@ -147,10 +147,7 @@ impl std::fmt::Display for FodGovernanceError {
             Self::SelfApprovalProhibited {
                 actor_id,
                 artifact_digest,
-            } => write!(
-                formatter,
-                "self-approval prohibited for actor `{actor_id}` on artifact `{artifact_digest}`"
-            ),
+            } => write!(formatter, "self-approval prohibited for actor `{actor_id}` on artifact `{artifact_digest}`"),
             Self::SelfApprovalPolicyTampered => {
                 formatter.write_str("durable approval decision must always enforce prohibit_self_approval = true")
             }
@@ -222,10 +219,10 @@ impl AgentRevisionFodBindingV1 {
         Ok(())
     }
 
-    /// Returns true if this FOD commit depends on `revision_id` via either worker or workflow revision.
+    /// Returns true if this FOD commit depends on `revision_id` via either worker or workflow
+    /// revision.
     pub fn references_revision(&self, revision_id: &str) -> bool {
-        self.agent_revision_id == revision_id
-            || self.workflow_agent_revision_id.as_deref() == Some(revision_id)
+        self.agent_revision_id == revision_id || self.workflow_agent_revision_id.as_deref() == Some(revision_id)
     }
 }
 
@@ -320,11 +317,8 @@ pub fn plan_revocation_cascade(
         let binding = affected_by_repo[&repo][cursor];
         repo_cursors.insert(repo.clone(), cursor + 1);
 
-        let updated_allocated = repo_allocated_cost
-            .get(&repo)
-            .copied()
-            .unwrap_or(0)
-            .saturating_add(binding.estimated_re_infer_cost);
+        let updated_allocated =
+            repo_allocated_cost.get(&repo).copied().unwrap_or(0).saturating_add(binding.estimated_re_infer_cost);
         repo_allocated_cost.insert(repo.clone(), updated_allocated);
 
         let drf_rank = remediation_queue.len();
@@ -428,9 +422,7 @@ pub fn route_conditional_approval(
             ReviewClassRoute::SigningBoundary => {
                 "signing boundary commit requires durable non-self Basalt/UCAN approval".to_string()
             }
-            ReviewClassRoute::VerifiedDerived => {
-                "durable approval required by drift override".to_string()
-            }
+            ReviewClassRoute::VerifiedDerived => "durable approval required by drift override".to_string(),
         }
     };
 
@@ -535,23 +527,17 @@ mod tests {
         assert_eq!(plan_a, plan_b);
         assert!(plan_a.admission_blocked);
         assert_eq!(plan_a.affected_drv_ids.len(), 4);
-        assert_eq!(
-            plan_a.affected_repos,
-            vec!["OnixResearch/cairn", "OnixResearch/kiln", "OnixResearch/lattice"]
-        );
+        assert_eq!(plan_a.affected_repos, vec!["OnixResearch/cairn", "OnixResearch/kiln", "OnixResearch/lattice"]);
 
         // Verify DRF fairness: every repo gets its first slot at cumulative cost 0 before
         // `OnixResearch/kiln` gets its second heavy item!
         let ordered_repos: Vec<&str> = plan_a.remediation_queue.iter().map(|item| item.repo.as_str()).collect();
-        assert_eq!(
-            ordered_repos,
-            vec![
-                "OnixResearch/cairn",
-                "OnixResearch/kiln",
-                "OnixResearch/lattice",
-                "OnixResearch/kiln",
-            ]
-        );
+        assert_eq!(ordered_repos, vec![
+            "OnixResearch/cairn",
+            "OnixResearch/kiln",
+            "OnixResearch/lattice",
+            "OnixResearch/kiln",
+        ]);
         for item in &plan_a.remediation_queue {
             assert!(item.command_args.iter().any(|arg| arg == "--re-infer"));
         }
@@ -599,14 +585,11 @@ mod tests {
             "author-agent",
         )
         .expect("drift veto decision");
-        assert!(matches!(
-            vetoed,
-            ApprovalBypassDecision::HaltDurableApproval {
-                prohibit_self_approval: true,
-                drift_override: AnnotationDriftOverride::DriftVeto,
-                ..
-            }
-        ));
+        assert!(matches!(vetoed, ApprovalBypassDecision::HaltDurableApproval {
+            prohibit_self_approval: true,
+            drift_override: AnnotationDriftOverride::DriftVeto,
+            ..
+        }));
 
         // IrreducibleDelta, FodBoundary, SigningBoundary => ALWAYS halt with prohibit_self_approval = true
         for class in [
@@ -616,13 +599,10 @@ mod tests {
         ] {
             let halted = route_conditional_approval(class, AnnotationDriftOverride::Clean, &artifact, "author-agent")
                 .expect("halted decision");
-            assert!(matches!(
-                halted,
-                ApprovalBypassDecision::HaltDurableApproval {
-                    prohibit_self_approval: true,
-                    ..
-                }
-            ));
+            assert!(matches!(halted, ApprovalBypassDecision::HaltDurableApproval {
+                prohibit_self_approval: true,
+                ..
+            }));
 
             // Self-approval MUST fail closed
             let self_err = verify_durable_approval_resume(&halted, "author-agent", &b3("ucan-token"))

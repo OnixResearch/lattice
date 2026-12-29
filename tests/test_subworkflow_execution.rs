@@ -303,9 +303,8 @@ async fn product_shell_with_local_effect_authority_executes_child_with_env_and_e
         .expect("declared parent output")
         .id;
 
-    let catalog = Arc::new(
-        lattice::engine::WorkflowCatalogRepository::from_repository(&store).expect("catalog from store"),
-    );
+    let catalog =
+        Arc::new(lattice::engine::WorkflowCatalogRepository::from_repository(&store).expect("catalog from store"));
     let shell = RepositorySubworkflowRunnerShell::product(Arc::clone(&catalog))
         .with_local_effect_authority(store.clone(), BTreeMap::new())
         .with_env_overrides(vec![("PROPAGATED_TOKEN".to_string(), "child-authorized-ok".to_string())])
@@ -315,12 +314,9 @@ async fn product_shell_with_local_effect_authority_executes_child_with_env_and_e
     let provider =
         lattice::headless::local_authority::LocalExactWorkflowAuthorityProvider::for_workflow(&parent, parent_run_id)
             .expect("parent local authority provider");
-    let authority = lattice::engine::effect::execution::RunContextProvider::load(
-        &provider,
-        parent_run_id,
-        Some(store.clone()),
-    )
-    .expect("parent authority");
+    let authority =
+        lattice::engine::effect::execution::RunContextProvider::load(&provider, parent_run_id, Some(store.clone()))
+            .expect("parent authority");
 
     let outcome = executor.run_authorized_until_approval(&parent, &HashMap::new(), &authority).await;
     assert_eq!(outcome.results.len(), EXPECTED_STEP_COUNT);
@@ -343,20 +339,18 @@ async fn product_shell_with_local_effect_authority_executes_child_with_env_and_e
             parent_output: PARENT_OUTPUT.to_string(),
         }],
     });
-    let failing_catalog = Arc::new(
-        lattice::engine::WorkflowCatalogRepository::from_repository(&store).expect("failing catalog"),
-    );
+    let failing_catalog =
+        Arc::new(lattice::engine::WorkflowCatalogRepository::from_repository(&store).expect("failing catalog"));
     let failing_shell = RepositorySubworkflowRunnerShell::product(failing_catalog)
         .with_local_effect_authority(store.clone(), BTreeMap::new())
         .with_required_shell_success();
     let mut failing_executor = Executor::new_with_subworkflow_runner_shell(Box::new(failing_shell));
     let failing_run_id = store.next_run_id().expect("failing parent run id");
-    let failing_provider =
-        lattice::headless::local_authority::LocalExactWorkflowAuthorityProvider::for_workflow(
-            &failing_parent,
-            failing_run_id,
-        )
-        .expect("failing parent authority provider");
+    let failing_provider = lattice::headless::local_authority::LocalExactWorkflowAuthorityProvider::for_workflow(
+        &failing_parent,
+        failing_run_id,
+    )
+    .expect("failing parent authority provider");
     let failing_authority = lattice::engine::effect::execution::RunContextProvider::load(
         &failing_provider,
         failing_run_id,

@@ -427,10 +427,8 @@ fn forced_skips_when_port_disabled(
             .filter_map(|&(src, dst)| (dst == node_id).then_some(src))
             .collect();
 
-        let total_inputs = incoming_data
-            .len()
-            .saturating_add(incoming_ctrl.len())
-            .saturating_add(incoming_bindings.len());
+        let total_inputs =
+            incoming_data.len().saturating_add(incoming_ctrl.len()).saturating_add(incoming_bindings.len());
         if total_inputs == 0 {
             continue;
         }

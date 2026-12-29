@@ -14,9 +14,6 @@ use std::io::ErrorKind;
 use std::io::Write;
 use std::path::PathBuf;
 
-use serde_json::Value;
-use serde_json::json;
-
 pub use analysis::AuthorityAuditReport;
 pub use analysis::DEFAULT_MAX_SIM_SCENARIOS;
 pub use analysis::MAX_SIM_SCENARIOS_CAP;
@@ -37,16 +34,17 @@ pub use confinement::MAX_WORKFLOW_SOURCE_BYTES;
 pub use confinement::WorkflowLoadError;
 pub use confinement::WorkflowSourceInput;
 pub use confinement::confine_path_to_root;
+use serde_json::Value;
+use serde_json::json;
 pub use tools::RPC_INVALID_PARAMS;
 pub use tools::RPC_METHOD_NOT_FOUND;
+use tools::RpcError;
 pub use tools::TOOL_AUTHORITY_AUDIT;
 pub use tools::TOOL_CHECK_WORKFLOW;
 pub use tools::TOOL_EXPLAIN_PLAN;
 pub use tools::TOOL_LINT_WORKFLOW;
 pub use tools::TOOL_SIMULATE_BRANCHES;
 pub use tools::tool_definitions;
-
-use tools::RpcError;
 
 /// MCP protocol version advertised during `initialize`.
 pub const PROTOCOL_VERSION: &str = "2024-11-05";
@@ -107,10 +105,7 @@ pub fn handle_json_rpc_line(line: &str, ctx: &McpServerContext) -> Option<Value>
     let request = match serde_json::from_str::<Value>(trimmed) {
         Ok(value) => value,
         Err(error) => {
-            return Some(error_envelope(
-                Value::Null,
-                &RpcError::new(RPC_PARSE_ERROR, format!("parse error: {error}")),
-            ));
+            return Some(error_envelope(Value::Null, &RpcError::new(RPC_PARSE_ERROR, format!("parse error: {error}"))));
         }
     };
     handle_json_rpc_value(&request, ctx)
@@ -158,32 +153,19 @@ fn handle_json_rpc_value(request: &Value, ctx: &McpServerContext) -> Option<Valu
     let Some(object) = request.as_object() else {
         return Some(error_envelope(
             Value::Null,
-            &RpcError::new(
-                RPC_INVALID_REQUEST,
-                "request must be a JSON object (batches are not supported)",
-            ),
+            &RpcError::new(RPC_INVALID_REQUEST, "request must be a JSON object (batches are not supported)"),
         ));
     };
 
     let raw_id = object.get("id").cloned();
-    let safe_error_id = raw_id
-        .as_ref()
-        .filter(|value| is_valid_rpc_id(value))
-        .cloned()
-        .unwrap_or(Value::Null);
+    let safe_error_id = raw_id.as_ref().filter(|value| is_valid_rpc_id(value)).cloned().unwrap_or(Value::Null);
 
     if object.get("jsonrpc").and_then(Value::as_str) != Some(JSONRPC_VERSION) {
-        return Some(error_envelope(
-            safe_error_id,
-            &RpcError::new(RPC_INVALID_REQUEST, "`jsonrpc` must be \"2.0\""),
-        ));
+        return Some(error_envelope(safe_error_id, &RpcError::new(RPC_INVALID_REQUEST, "`jsonrpc` must be \"2.0\"")));
     }
 
     let Some(method) = object.get("method").and_then(Value::as_str) else {
-        return Some(error_envelope(
-            safe_error_id,
-            &RpcError::new(RPC_INVALID_REQUEST, "`method` must be a string"),
-        ));
+        return Some(error_envelope(safe_error_id, &RpcError::new(RPC_INVALID_REQUEST, "`method` must be a string")));
     };
 
     if let Some(candidate_id) = &raw_id
@@ -249,10 +231,7 @@ fn error_envelope(id: Value, error: &RpcError) -> Value {
 fn oversized_error_value() -> Value {
     error_envelope(
         Value::Null,
-        &RpcError::new(
-            RPC_INVALID_REQUEST,
-            format!("request line exceeds {MAX_MCP_LINE_BYTES} bytes"),
-        ),
+        &RpcError::new(RPC_INVALID_REQUEST, format!("request line exceeds {MAX_MCP_LINE_BYTES} bytes")),
     )
 }
 
@@ -335,12 +314,12 @@ mod tests {
         let resolved = confine_path_to_root(root.path(), Path::new("ok.ncl")).expect("inside file allowed");
         assert_eq!(resolved, std::fs::canonicalize(&inside).expect("canonical inside"));
 
-        let err_parent = confine_path_to_root(root.path(), Path::new("../../etc/passwd"))
-            .expect_err("parent traversal rejected");
+        let err_parent =
+            confine_path_to_root(root.path(), Path::new("../../etc/passwd")).expect_err("parent traversal rejected");
         assert!(err_parent.contains("path escape rejected"), "got: {err_parent}");
 
-        let err_abs = confine_path_to_root(root.path(), Path::new("/etc/passwd"))
-            .expect_err("outside absolute rejected");
+        let err_abs =
+            confine_path_to_root(root.path(), Path::new("/etc/passwd")).expect_err("outside absolute rejected");
         assert!(err_abs.contains("path escape rejected"), "got: {err_abs}");
     }
 
@@ -354,8 +333,8 @@ mod tests {
         let link = root.path().join("escape.ncl");
         std::os::unix::fs::symlink(&secret, &link).expect("create symlink");
 
-        let err = confine_path_to_root(root.path(), Path::new("escape.ncl"))
-            .expect_err("escaping symlink must be rejected");
+        let err =
+            confine_path_to_root(root.path(), Path::new("escape.ncl")).expect_err("escaping symlink must be rejected");
         assert!(err.contains("path escape rejected"), "got: {err}");
     }
 
@@ -364,10 +343,7 @@ mod tests {
         let root = tempfile::tempdir().expect("temp workspace root");
         let ctx = McpServerContext::new(root.path());
 
-        let notif = handle_json_rpc_line(
-            r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
-            &ctx,
-        );
+        let notif = handle_json_rpc_line(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#, &ctx);
         assert!(notif.is_none());
 
         let oversized = format!(
@@ -380,10 +356,8 @@ mod tests {
         run_mcp_io(&mut reader, &mut out, &ctx).expect("io loop recovers from oversized line");
 
         let rendered = String::from_utf8(out).expect("utf8 output");
-        let lines: Vec<Value> = rendered
-            .lines()
-            .map(|line| serde_json::from_str(line).expect("valid json line"))
-            .collect();
+        let lines: Vec<Value> =
+            rendered.lines().map(|line| serde_json::from_str(line).expect("valid json line")).collect();
         assert_eq!(lines.len(), 2);
         assert_eq!(lines[0]["error"]["code"], json!(RPC_INVALID_REQUEST));
         assert_eq!(lines[1]["id"], json!(2));

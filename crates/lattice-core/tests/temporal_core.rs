@@ -1,13 +1,28 @@
-use lattice_core::temporal::{
-    MAX_HEARTBEAT_PAYLOAD_BYTES, MAX_RETRY_ATTEMPTS, MAX_SCATTER_ITEMS, MAX_SCATTER_PARALLEL,
-    MAX_SEARCH_ATTRIBUTES, MAX_SEARCH_ATTR_STRING_VALUE_BYTES,
-};
-use lattice_core::{
-    HeartbeatError, HeartbeatPolicy, HeartbeatRecord, HeartbeatStatus, RetryDecision, RetryError,
-    RetryPolicy, ScatterError, ScatterItem, ScatterPlan, ScatterPolicy, SearchAttrError,
-    SearchAttributeValue, SearchAttributes, SearchFilter, evaluate_heartbeat, evaluate_retry,
-    matches_filters, plan_scatter,
-};
+use lattice_core::HeartbeatError;
+use lattice_core::HeartbeatPolicy;
+use lattice_core::HeartbeatRecord;
+use lattice_core::HeartbeatStatus;
+use lattice_core::RetryDecision;
+use lattice_core::RetryError;
+use lattice_core::RetryPolicy;
+use lattice_core::ScatterError;
+use lattice_core::ScatterItem;
+use lattice_core::ScatterPlan;
+use lattice_core::ScatterPolicy;
+use lattice_core::SearchAttrError;
+use lattice_core::SearchAttributeValue;
+use lattice_core::SearchAttributes;
+use lattice_core::SearchFilter;
+use lattice_core::evaluate_heartbeat;
+use lattice_core::evaluate_retry;
+use lattice_core::matches_filters;
+use lattice_core::plan_scatter;
+use lattice_core::temporal::MAX_HEARTBEAT_PAYLOAD_BYTES;
+use lattice_core::temporal::MAX_RETRY_ATTEMPTS;
+use lattice_core::temporal::MAX_SCATTER_ITEMS;
+use lattice_core::temporal::MAX_SCATTER_PARALLEL;
+use lattice_core::temporal::MAX_SEARCH_ATTR_STRING_VALUE_BYTES;
+use lattice_core::temporal::MAX_SEARCH_ATTRIBUTES;
 use serde_json::json;
 
 // ============================================================================
@@ -42,7 +57,11 @@ fn retry_policy_validation_enforces_hard_bounds() {
             ..RetryPolicy::default()
         }
         .validate(),
-        Err(RetryError::InvalidMaxAttempts { got: 0, min: 1, max: 10 })
+        Err(RetryError::InvalidMaxAttempts {
+            got: 0,
+            min: 1,
+            max: 10
+        })
     ));
 
     assert!(matches!(
@@ -51,7 +70,11 @@ fn retry_policy_validation_enforces_hard_bounds() {
             ..RetryPolicy::default()
         }
         .validate(),
-        Err(RetryError::InvalidMaxAttempts { got: 11, min: 1, max: 10 })
+        Err(RetryError::InvalidMaxAttempts {
+            got: 11,
+            min: 1,
+            max: 10
+        })
     ));
 
     assert!(matches!(
@@ -113,32 +136,17 @@ fn retry_evaluation_stops_on_uncertain_effect_non_retryable_and_budget() {
     };
 
     // Uncertain effect takes highest precedence: never auto-retry PendingUnobserved.
-    assert_eq!(
-        evaluate_retry(&policy, 1, "E_TRANSIENT_TIMEOUT", true, 42),
-        Ok(RetryDecision::StopUncertainEffect)
-    );
-    assert_eq!(
-        evaluate_retry(&policy, 1, "E_FROZEN_TENSOR", true, 42),
-        Ok(RetryDecision::StopUncertainEffect)
-    );
+    assert_eq!(evaluate_retry(&policy, 1, "E_TRANSIENT_TIMEOUT", true, 42), Ok(RetryDecision::StopUncertainEffect));
+    assert_eq!(evaluate_retry(&policy, 1, "E_FROZEN_TENSOR", true, 42), Ok(RetryDecision::StopUncertainEffect));
 
     // Non-retryable error codes halt immediately.
     for code in ["E_FROZEN_TENSOR", "E_OOF_RETENTION_LOSS", "E_LOCKBOX_REPLAY"] {
-        assert_eq!(
-            evaluate_retry(&policy, 1, code, false, 42),
-            Ok(RetryDecision::StopNonRetryable)
-        );
+        assert_eq!(evaluate_retry(&policy, 1, code, false, 42), Ok(RetryDecision::StopNonRetryable));
     }
 
     // Attempt budget exhaustion stops at max_attempts.
-    assert_eq!(
-        evaluate_retry(&policy, 4, "E_TRANSIENT_TIMEOUT", false, 42),
-        Ok(RetryDecision::StopBudgetExhausted)
-    );
-    assert_eq!(
-        evaluate_retry(&policy, 9, "E_TRANSIENT_TIMEOUT", false, 42),
-        Ok(RetryDecision::StopBudgetExhausted)
-    );
+    assert_eq!(evaluate_retry(&policy, 4, "E_TRANSIENT_TIMEOUT", false, 42), Ok(RetryDecision::StopBudgetExhausted));
+    assert_eq!(evaluate_retry(&policy, 9, "E_TRANSIENT_TIMEOUT", false, 42), Ok(RetryDecision::StopBudgetExhausted));
 
     // Unchecked policies and 0-based attempts fail closed.
     assert_eq!(
@@ -164,22 +172,10 @@ fn retry_backoff_and_deterministic_bounded_jitter() {
         non_retryable_error_codes: vec![],
     };
 
-    assert_eq!(
-        evaluate_retry(&no_jitter, 1, "E_TEMP", false, 7),
-        Ok(RetryDecision::RetryAfterMs(100))
-    );
-    assert_eq!(
-        evaluate_retry(&no_jitter, 2, "E_TEMP", false, 7),
-        Ok(RetryDecision::RetryAfterMs(200))
-    );
-    assert_eq!(
-        evaluate_retry(&no_jitter, 3, "E_TEMP", false, 7),
-        Ok(RetryDecision::RetryAfterMs(400))
-    );
-    assert_eq!(
-        evaluate_retry(&no_jitter, 4, "E_TEMP", false, 7),
-        Ok(RetryDecision::RetryAfterMs(500))
-    );
+    assert_eq!(evaluate_retry(&no_jitter, 1, "E_TEMP", false, 7), Ok(RetryDecision::RetryAfterMs(100)));
+    assert_eq!(evaluate_retry(&no_jitter, 2, "E_TEMP", false, 7), Ok(RetryDecision::RetryAfterMs(200)));
+    assert_eq!(evaluate_retry(&no_jitter, 3, "E_TEMP", false, 7), Ok(RetryDecision::RetryAfterMs(400)));
+    assert_eq!(evaluate_retry(&no_jitter, 4, "E_TEMP", false, 7), Ok(RetryDecision::RetryAfterMs(500)));
 
     let with_jitter = RetryPolicy {
         jitter: true,
@@ -230,30 +226,21 @@ fn scatter_canonicalizes_relative_scopes_and_bounds_payloads() {
             payload: json!({"ok": true}),
         },
     ];
-    assert!(matches!(
-        plan_scatter(&overlapping_dot, &policy),
-        Err(ScatterError::OverlappingScope { .. })
-    ));
+    assert!(matches!(plan_scatter(&overlapping_dot, &policy), Err(ScatterError::OverlappingScope { .. })));
 
     let traversal = vec![ScatterItem {
         item_key: "escape".to_owned(),
         scopes: vec!["pkg/../etc".to_owned()],
         payload: json!({}),
     }];
-    assert!(matches!(
-        plan_scatter(&traversal, &policy),
-        Err(ScatterError::InvalidScope { .. })
-    ));
+    assert!(matches!(plan_scatter(&traversal, &policy), Err(ScatterError::InvalidScope { .. })));
 
     let huge = vec![ScatterItem {
         item_key: "huge".to_owned(),
         scopes: vec!["src/a".to_owned()],
         payload: json!({"blob": "x".repeat(1_100_000)}),
     }];
-    assert!(matches!(
-        plan_scatter(&huge, &policy),
-        Err(ScatterError::PayloadBytesExceeded { .. })
-    ));
+    assert!(matches!(plan_scatter(&huge, &policy), Err(ScatterError::PayloadBytesExceeded { .. })));
 }
 
 #[test]
@@ -307,7 +294,11 @@ fn scatter_policy_validation_enforces_ceilings() {
             require_disjoint_scopes: true,
         }
         .validate(),
-        Err(ScatterError::InvalidMaxParallel { got: 0, min: 1, max: 64 })
+        Err(ScatterError::InvalidMaxParallel {
+            got: 0,
+            min: 1,
+            max: 64
+        })
     );
     assert_eq!(
         ScatterPolicy {
@@ -316,7 +307,11 @@ fn scatter_policy_validation_enforces_ceilings() {
             require_disjoint_scopes: true,
         }
         .validate(),
-        Err(ScatterError::InvalidMaxParallel { got: 65, min: 1, max: 64 })
+        Err(ScatterError::InvalidMaxParallel {
+            got: 65,
+            min: 1,
+            max: 64
+        })
     );
     assert_eq!(
         ScatterPolicy {
@@ -325,7 +320,11 @@ fn scatter_policy_validation_enforces_ceilings() {
             require_disjoint_scopes: true,
         }
         .validate(),
-        Err(ScatterError::InvalidMaxItems { got: 0, min: 1, max: 256 })
+        Err(ScatterError::InvalidMaxItems {
+            got: 0,
+            min: 1,
+            max: 256
+        })
     );
     assert_eq!(
         ScatterPolicy {
@@ -334,7 +333,11 @@ fn scatter_policy_validation_enforces_ceilings() {
             require_disjoint_scopes: true,
         }
         .validate(),
-        Err(ScatterError::InvalidMaxItems { got: 257, min: 1, max: 256 })
+        Err(ScatterError::InvalidMaxItems {
+            got: 257,
+            min: 1,
+            max: 256
+        })
     );
 }
 
@@ -442,10 +445,7 @@ fn scatter_plan_fails_closed_on_overlapping_or_invalid_scopes() {
             payload: json!({}),
         },
     ];
-    assert!(matches!(
-        plan_scatter(&nested_overlap, &policy),
-        Err(ScatterError::OverlappingScope { .. })
-    ));
+    assert!(matches!(plan_scatter(&nested_overlap, &policy), Err(ScatterError::OverlappingScope { .. })));
 
     // Missing scope fails closed when require_disjoint_scopes is true.
     let missing_scope = vec![ScatterItem {
@@ -473,10 +473,7 @@ fn scatter_plan_fails_closed_on_overlapping_or_invalid_scopes() {
         max_items: 1,
         ..relaxed
     };
-    assert_eq!(
-        plan_scatter(&exact_overlap, &tiny),
-        Err(ScatterError::ItemCountExceeded { got: 2, max: 1 })
-    );
+    assert_eq!(plan_scatter(&exact_overlap, &tiny), Err(ScatterError::ItemCountExceeded { got: 2, max: 1 }));
 }
 
 // ============================================================================
@@ -574,32 +571,15 @@ fn heartbeat_policy_and_record_validation() {
 
 #[test]
 fn evaluate_heartbeat_pure_monotonic_math() {
-    assert_eq!(
-        evaluate_heartbeat(1_000, 4_500, 10_000),
-        HeartbeatStatus::Alive {
-            remaining_ms: 6_500
-        }
-    );
-    assert_eq!(
-        evaluate_heartbeat(1_000, 11_000, 10_000),
-        HeartbeatStatus::TimedOut { overdue_ms: 0 }
-    );
-    assert_eq!(
-        evaluate_heartbeat(1_000, 12_250, 10_000),
-        HeartbeatStatus::TimedOut { overdue_ms: 1_250 }
-    );
+    assert_eq!(evaluate_heartbeat(1_000, 4_500, 10_000), HeartbeatStatus::Alive { remaining_ms: 6_500 });
+    assert_eq!(evaluate_heartbeat(1_000, 11_000, 10_000), HeartbeatStatus::TimedOut { overdue_ms: 0 });
+    assert_eq!(evaluate_heartbeat(1_000, 12_250, 10_000), HeartbeatStatus::TimedOut { overdue_ms: 1_250 });
     // Non-monotonic timestamp does not underflow.
-    assert_eq!(
-        evaluate_heartbeat(5_000, 4_000, 10_000),
-        HeartbeatStatus::Alive {
-            remaining_ms: 10_000
-        }
-    );
+    assert_eq!(evaluate_heartbeat(5_000, 4_000, 10_000), HeartbeatStatus::Alive { remaining_ms: 10_000 });
 
-    let encoded = serde_json::to_string(&HeartbeatStatus::Alive { remaining_ms: 42 })
-        .expect("serialize HeartbeatStatus");
-    let decoded: HeartbeatStatus =
-        serde_json::from_str(&encoded).expect("deserialize HeartbeatStatus");
+    let encoded =
+        serde_json::to_string(&HeartbeatStatus::Alive { remaining_ms: 42 }).expect("serialize HeartbeatStatus");
+    let decoded: HeartbeatStatus = serde_json::from_str(&encoded).expect("deserialize HeartbeatStatus");
     assert_eq!(decoded, HeartbeatStatus::Alive { remaining_ms: 42 });
 }
 
@@ -615,12 +595,8 @@ fn search_attributes_validation_and_filtering() {
     attrs
         .insert("campaign.name", SearchAttributeValue::String("wave-19".to_owned()))
         .expect("valid string attr");
-    attrs
-        .insert("round_index", SearchAttributeValue::Int(12))
-        .expect("valid int attr");
-    attrs
-        .insert("lockbox-ready", SearchAttributeValue::Bool(true))
-        .expect("valid bool attr");
+    attrs.insert("round_index", SearchAttributeValue::Int(12)).expect("valid int attr");
+    attrs.insert("lockbox-ready", SearchAttributeValue::Bool(true)).expect("valid bool attr");
     assert_eq!(attrs.len(), 3);
     assert_eq!(attrs.validate(), Ok(()));
 
@@ -642,57 +618,41 @@ fn search_attributes_validation_and_filtering() {
 
     // String value size bound (256 bytes accepted, 257 rejected).
     attrs
-        .insert(
-            "exact_max",
-            SearchAttributeValue::String("x".repeat(MAX_SEARCH_ATTR_STRING_VALUE_BYTES)),
-        )
+        .insert("exact_max", SearchAttributeValue::String("x".repeat(MAX_SEARCH_ATTR_STRING_VALUE_BYTES)))
         .expect("256-byte string allowed");
     assert!(matches!(
-        attrs.insert(
-            "too_long",
-            SearchAttributeValue::String("x".repeat(MAX_SEARCH_ATTR_STRING_VALUE_BYTES + 1)),
-        ),
+        attrs.insert("too_long", SearchAttributeValue::String("x".repeat(MAX_SEARCH_ATTR_STRING_VALUE_BYTES + 1)),),
         Err(SearchAttrError::ValueTooLarge { got: 257, max: 256, .. })
     ));
 
     // Filtering (logical AND).
     assert!(matches_filters(&attrs, &[]));
-    assert!(matches_filters(
-        &attrs,
-        &[
-            SearchFilter {
-                key: "campaign.name".to_owned(),
-                expected: SearchAttributeValue::String("wave-19".to_owned()),
-            },
-            SearchFilter {
-                key: "round_index".to_owned(),
-                expected: SearchAttributeValue::Int(12),
-            },
-            SearchFilter {
-                key: "lockbox-ready".to_owned(),
-                expected: SearchAttributeValue::Bool(true),
-            },
-        ]
-    ));
-    assert!(!matches_filters(
-        &attrs,
-        &[SearchFilter {
+    assert!(matches_filters(&attrs, &[
+        SearchFilter {
+            key: "campaign.name".to_owned(),
+            expected: SearchAttributeValue::String("wave-19".to_owned()),
+        },
+        SearchFilter {
             key: "round_index".to_owned(),
-            expected: SearchAttributeValue::Int(13),
-        }]
-    ));
-    assert!(!matches_filters(
-        &attrs,
-        &[SearchFilter {
-            key: "missing".to_owned(),
+            expected: SearchAttributeValue::Int(12),
+        },
+        SearchFilter {
+            key: "lockbox-ready".to_owned(),
             expected: SearchAttributeValue::Bool(true),
-        }]
-    ));
+        },
+    ]));
+    assert!(!matches_filters(&attrs, &[SearchFilter {
+        key: "round_index".to_owned(),
+        expected: SearchAttributeValue::Int(13),
+    }]));
+    assert!(!matches_filters(&attrs, &[SearchFilter {
+        key: "missing".to_owned(),
+        expected: SearchAttributeValue::Bool(true),
+    }]));
 
     // Serde round-trip.
     let encoded = serde_json::to_string(&attrs).expect("serialize SearchAttributes");
-    let decoded: SearchAttributes =
-        serde_json::from_str(&encoded).expect("deserialize SearchAttributes");
+    let decoded: SearchAttributes = serde_json::from_str(&encoded).expect("deserialize SearchAttributes");
     assert_eq!(attrs, decoded);
     assert_eq!(decoded.validate(), Ok(()));
 }

@@ -85,10 +85,7 @@ impl std::fmt::Display for IrohCasMemoError {
                 field,
                 expected,
                 observed,
-            } => write!(
-                formatter,
-                "tampered Iroh CAS memo entry `{field}`: expected {expected}, observed {observed}"
-            ),
+            } => write!(formatter, "tampered Iroh CAS memo entry `{field}`: expected {expected}, observed {observed}"),
             Self::CacheKeyMismatch { expected, observed } => {
                 write!(formatter, "Iroh CAS memo cache_key mismatch: expected {expected}, observed {observed}")
             }
@@ -525,7 +522,11 @@ impl IrohCasMemoStore {
         entry.verify_integrity()?;
         self.local_memoizer.insert(key, entry.clone())?;
         let mut guard = self.fleet_mirror.lock().map_err(|_| IrohCasMemoError::LockPoisoned)?;
-        guard.peer_entries.entry(peer.host.clone()).or_default().insert(entry.cache_key.clone(), entry.clone());
+        guard
+            .peer_entries
+            .entry(peer.host.clone())
+            .or_default()
+            .insert(entry.cache_key.clone(), entry.clone());
         Ok(entry)
     }
 
@@ -533,7 +534,11 @@ impl IrohCasMemoStore {
     /// Does not trust the peer blindly: caller lookup still verifies integrity fail-closed,
     /// and `ingest_remote_peer_entry` optionally allows seeding tampered entries only when
     /// testing raw peer storage via `seed_raw_peer_entry_for_verification`.
-    pub fn ingest_verified_peer_entry(&self, peer_host: &str, entry: IrohCasMemoEntryV1) -> Result<(), IrohCasMemoError> {
+    pub fn ingest_verified_peer_entry(
+        &self,
+        peer_host: &str,
+        entry: IrohCasMemoEntryV1,
+    ) -> Result<(), IrohCasMemoError> {
         if !self.peers.iter().any(|peer| peer.host == peer_host) {
             return Err(IrohCasMemoError::UnknownPeerHost(peer_host.to_string()));
         }
@@ -545,7 +550,11 @@ impl IrohCasMemoStore {
 
     /// Seeds a raw peer entry without pre-validation so fail-closed lookup tamper rejection
     /// can be exercised end-to-end against corrupted remote peer responses.
-    pub fn seed_unverified_peer_entry(&self, peer_host: &str, entry: IrohCasMemoEntryV1) -> Result<(), IrohCasMemoError> {
+    pub fn seed_unverified_peer_entry(
+        &self,
+        peer_host: &str,
+        entry: IrohCasMemoEntryV1,
+    ) -> Result<(), IrohCasMemoError> {
         if !self.peers.iter().any(|peer| peer.host == peer_host) {
             return Err(IrohCasMemoError::UnknownPeerHost(peer_host.to_string()));
         }
@@ -593,10 +602,10 @@ impl IrohCasMemoStore {
     ///
     /// - If `authority_and_revocation_fresh` is `false`, returns `ExecuteNode` with
     ///   `AuthorityRefreshRequired` (never bypasses authority or revocation checks).
-    /// - If `upstream_prior_output_digest` and `upstream_current_output_digest` are both
-    ///   provided and differ, returns `ExecuteNode` with `UpstreamOutputChanged`.
-    /// - Otherwise checks local + fleet Iroh-CAS peers, verifies BLAKE3 integrity fail-closed,
-    ///   and returns `CacheHitEarlyCutoff` on a verified hit or `ExecuteNode(CacheMiss)`.
+    /// - If `upstream_prior_output_digest` and `upstream_current_output_digest` are both provided
+    ///   and differ, returns `ExecuteNode` with `UpstreamOutputChanged`.
+    /// - Otherwise checks local + fleet Iroh-CAS peers, verifies BLAKE3 integrity fail-closed, and
+    ///   returns `CacheHitEarlyCutoff` on a verified hit or `ExecuteNode(CacheMiss)`.
     pub fn decide_early_cutoff(
         &self,
         key: Key,
@@ -784,28 +793,22 @@ mod tests {
             .expect("publish on mac");
 
         // Replicated over Iroh CAS mesh to aspen3 (x86_64)
-        aspen3_store.ingest_verified_peer_entry("britton-mac-pro", mac_entry.clone()).expect("ingest peer entry");
+        aspen3_store
+            .ingest_verified_peer_entry("britton-mac-pro", mac_entry.clone())
+            .expect("ingest peer entry");
 
         // Upstream re-executes and converges to the identical output digest -> downstream short-circuits!
         let decision = aspen3_store
-            .decide_early_cutoff(
-                downstream_key,
-                true,
-                Some(&upstream_output_v1),
-                Some(&upstream_output_v2_converged),
-            )
+            .decide_early_cutoff(downstream_key, true, Some(&upstream_output_v1), Some(&upstream_output_v2_converged))
             .expect("early cutoff decision");
 
-        assert_eq!(
-            decision,
-            MemoEarlyCutoffDecision::CacheHitEarlyCutoff {
-                cache_key: format_cache_key(downstream_key),
-                output_digest: mac_entry.output_digest,
-                source_host: "britton-mac-pro".to_string(),
-                payload_bytes: b"verified_derived:ok".to_vec(),
-                downstream_short_circuited: true,
-            }
-        );
+        assert_eq!(decision, MemoEarlyCutoffDecision::CacheHitEarlyCutoff {
+            cache_key: format_cache_key(downstream_key),
+            output_digest: mac_entry.output_digest,
+            source_host: "britton-mac-pro".to_string(),
+            payload_bytes: b"verified_derived:ok".to_vec(),
+            downstream_short_circuited: true,
+        });
     }
 
     #[test]
@@ -820,27 +823,21 @@ mod tests {
         // Stale authority must NEVER reuse cached result
         let auth_decision =
             store.decide_early_cutoff(key, false, Some(&prior), Some(&prior)).expect("authority decision");
-        assert_eq!(
-            auth_decision,
-            MemoEarlyCutoffDecision::ExecuteNode {
-                cache_key: format_cache_key(key),
-                reason: ExecuteNodeReason::AuthorityRefreshRequired,
-            }
-        );
+        assert_eq!(auth_decision, MemoEarlyCutoffDecision::ExecuteNode {
+            cache_key: format_cache_key(key),
+            reason: ExecuteNodeReason::AuthorityRefreshRequired,
+        });
 
         // Diverged upstream output digest forces re-execution
         let changed_decision =
             store.decide_early_cutoff(key, true, Some(&prior), Some(&changed)).expect("changed decision");
-        assert_eq!(
-            changed_decision,
-            MemoEarlyCutoffDecision::ExecuteNode {
-                cache_key: format_cache_key(key),
-                reason: ExecuteNodeReason::UpstreamOutputChanged {
-                    prior_output_digest: prior,
-                    current_output_digest: changed,
-                },
-            }
-        );
+        assert_eq!(changed_decision, MemoEarlyCutoffDecision::ExecuteNode {
+            cache_key: format_cache_key(key),
+            reason: ExecuteNodeReason::UpstreamOutputChanged {
+                prior_output_digest: prior,
+                current_output_digest: changed,
+            },
+        });
     }
 
     #[test]
@@ -866,7 +863,10 @@ mod tests {
         store.seed_unverified_peer_entry("aspen1", tampered).expect("seed raw");
 
         let err = store.decide_early_cutoff(key, true, None, None).expect_err("must reject tampered payload");
-        assert!(matches!(err, IrohCasMemoError::TamperedDigest { field: "output_digest", .. }));
+        assert!(matches!(err, IrohCasMemoError::TamperedDigest {
+            field: "output_digest",
+            ..
+        }));
 
         // Also reject tampered entry_digest seal even when payload matches output_digest
         let mut bad_seal = IrohCasMemoEntryV1::build(
@@ -881,6 +881,9 @@ mod tests {
         .expect("build entry");
         bad_seal.entry_digest = compute_b3_digest(b"forged-seal");
         let seal_err = bad_seal.verify_integrity().expect_err("must reject tampered seal");
-        assert!(matches!(seal_err, IrohCasMemoError::TamperedDigest { field: "entry_digest", .. }));
+        assert!(matches!(seal_err, IrohCasMemoError::TamperedDigest {
+            field: "entry_digest",
+            ..
+        }));
     }
 }

@@ -30,10 +30,8 @@ pub fn validate_safe_relative_path(value: &str) -> Result<(), super::super::Erro
 
 pub(crate) fn validate_id(value: &str) -> Result<(), super::super::Error> {
     let has_valid_length = !value.is_empty() && value.len() <= crate::operation::model::MAXIMUM_ID_BYTES;
-    let has_valid_start = value
-        .as_bytes()
-        .first()
-        .is_some_and(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit());
+    let has_valid_start =
+        value.as_bytes().first().is_some_and(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit());
     let has_valid_bytes = value
         .bytes()
         .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(byte, b'-' | b'_'));

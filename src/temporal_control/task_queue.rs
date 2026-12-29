@@ -5,12 +5,18 @@ use std::io::Read;
 use std::path::Path;
 use std::sync::Arc;
 
-use redb::{Database, ReadableDatabase, ReadableTable, TableDefinition, TableError};
-use serde::{Deserialize, Serialize};
+use redb::Database;
+use redb::ReadableDatabase;
+use redb::ReadableTable;
+use redb::TableDefinition;
+use redb::TableError;
+use serde::Deserialize;
+use serde::Serialize;
 use thiserror::Error;
 
 use super::open_redb_file;
-use crate::temporal_control::signals::{RUN_RECORDS, RunSearchRecord};
+use crate::temporal_control::signals::RUN_RECORDS;
+use crate::temporal_control::signals::RunSearchRecord;
 
 /// Default filename for [`FleetTaskQueue::open`].
 pub const TASK_QUEUE_DB_FILE: &str = "temporal_task_queue.redb";
@@ -18,12 +24,9 @@ pub const TASK_QUEUE_DB_FILE: &str = "temporal_task_queue.redb";
 /// Maximum number of heartbeat renewals permitted for a single lease attempt.
 pub const MAX_LEASE_RENEWALS: u32 = 1024;
 
-const TASK_ITEMS: TableDefinition<&str, &[u8]> =
-    TableDefinition::new("temporal_fleet_task_items_v1");
-const TASK_COUNTERS: TableDefinition<&str, u64> =
-    TableDefinition::new("temporal_fleet_task_counters_v1");
-const TASK_QUEUE_POLICIES: TableDefinition<&str, &[u8]> =
-    TableDefinition::new("temporal_fleet_task_queue_policies_v1");
+const TASK_ITEMS: TableDefinition<&str, &[u8]> = TableDefinition::new("temporal_fleet_task_items_v1");
+const TASK_COUNTERS: TableDefinition<&str, u64> = TableDefinition::new("temporal_fleet_task_counters_v1");
+const TASK_QUEUE_POLICIES: TableDefinition<&str, &[u8]> = TableDefinition::new("temporal_fleet_task_queue_policies_v1");
 
 const ENQUEUE_SEQ_KEY: &str = "enqueue_seq";
 
@@ -39,19 +42,13 @@ impl TaskQueueConfig {
     /// Validates that queue name is non-empty and limits are strictly positive.
     pub fn validate(&self) -> Result<(), TaskQueueError> {
         if self.queue_name.trim().is_empty() {
-            return Err(TaskQueueError::InvalidConfig(
-                "queue_name must not be empty".to_string(),
-            ));
+            return Err(TaskQueueError::InvalidConfig("queue_name must not be empty".to_string()));
         }
         if self.max_concurrent == 0 {
-            return Err(TaskQueueError::InvalidConfig(
-                "max_concurrent must be >= 1".to_string(),
-            ));
+            return Err(TaskQueueError::InvalidConfig("max_concurrent must be >= 1".to_string()));
         }
         if self.lease_timeout_ms == 0 {
-            return Err(TaskQueueError::InvalidConfig(
-                "lease_timeout_ms must be >= 1".to_string(),
-            ));
+            return Err(TaskQueueError::InvalidConfig("lease_timeout_ms must be >= 1".to_string()));
         }
         Ok(())
     }
@@ -157,76 +154,44 @@ impl FleetTaskQueue {
 
     /// Wraps an already-opened `redb` database handle.
     pub fn from_database(db: Arc<Database>) -> Result<Self, TaskQueueError> {
-        let txn = db
-            .begin_write()
-            .map_err(|err| TaskQueueError::Storage(err.to_string()))?;
+        let txn = db.begin_write().map_err(|err| TaskQueueError::Storage(err.to_string()))?;
         {
-            let _ = txn
-                .open_table(TASK_ITEMS)
-                .map_err(|err| TaskQueueError::Storage(err.to_string()))?;
-            let _ = txn
-                .open_table(TASK_COUNTERS)
-                .map_err(|err| TaskQueueError::Storage(err.to_string()))?;
-            let _ = txn
-                .open_table(TASK_QUEUE_POLICIES)
-                .map_err(|err| TaskQueueError::Storage(err.to_string()))?;
+            let _ = txn.open_table(TASK_ITEMS).map_err(|err| TaskQueueError::Storage(err.to_string()))?;
+            let _ = txn.open_table(TASK_COUNTERS).map_err(|err| TaskQueueError::Storage(err.to_string()))?;
+            let _ = txn.open_table(TASK_QUEUE_POLICIES).map_err(|err| TaskQueueError::Storage(err.to_string()))?;
         }
-        txn.commit()
-            .map_err(|err| TaskQueueError::Storage(err.to_string()))?;
+        txn.commit().map_err(|err| TaskQueueError::Storage(err.to_string()))?;
         Ok(Self { db })
     }
 
     /// Registers or updates the coordinator-owned queue policy for `config.queue_name`.
     pub fn register_queue_policy(&self, config: &TaskQueueConfig) -> Result<(), TaskQueueError> {
         config.validate()?;
-        let encoded = serde_json::to_vec(config)
-            .map_err(|err| TaskQueueError::Serialization(err.to_string()))?;
-        let txn = self
-            .db
-            .begin_write()
-            .map_err(|err| TaskQueueError::Storage(err.to_string()))?;
+        let encoded = serde_json::to_vec(config).map_err(|err| TaskQueueError::Serialization(err.to_string()))?;
+        let txn = self.db.begin_write().map_err(|err| TaskQueueError::Storage(err.to_string()))?;
         {
-            let mut policies = txn
-                .open_table(TASK_QUEUE_POLICIES)
-                .map_err(|err| TaskQueueError::Storage(err.to_string()))?;
+            let mut policies =
+                txn.open_table(TASK_QUEUE_POLICIES).map_err(|err| TaskQueueError::Storage(err.to_string()))?;
             policies
                 .insert(config.queue_name.as_str(), encoded.as_slice())
                 .map_err(|err| TaskQueueError::Storage(err.to_string()))?;
         }
-        txn.commit()
-            .map_err(|err| TaskQueueError::Storage(err.to_string()))?;
+        txn.commit().map_err(|err| TaskQueueError::Storage(err.to_string()))?;
         Ok(())
     }
 
     /// Enqueues a new [`QueuedWorkItem`] atomically in `Queued` state.
-    pub fn enqueue(
-        &self,
-        item: QueuedWorkItem,
-        now_ms: u64,
-    ) -> Result<WorkItemRecord, TaskQueueError> {
+    pub fn enqueue(&self, item: QueuedWorkItem, now_ms: u64) -> Result<WorkItemRecord, TaskQueueError> {
         validate_item(&item)?;
 
-        let txn = self
-            .db
-            .begin_write()
-            .map_err(|err| TaskQueueError::Storage(err.to_string()))?;
+        let txn = self.db.begin_write().map_err(|err| TaskQueueError::Storage(err.to_string()))?;
 
         let record = {
-            let mut items = txn
-                .open_table(TASK_ITEMS)
-                .map_err(|err| TaskQueueError::Storage(err.to_string()))?;
-            let mut counters = txn
-                .open_table(TASK_COUNTERS)
-                .map_err(|err| TaskQueueError::Storage(err.to_string()))?;
+            let mut items = txn.open_table(TASK_ITEMS).map_err(|err| TaskQueueError::Storage(err.to_string()))?;
+            let mut counters = txn.open_table(TASK_COUNTERS).map_err(|err| TaskQueueError::Storage(err.to_string()))?;
 
-            if items
-                .get(item.item_id.as_str())
-                .map_err(|err| TaskQueueError::Storage(err.to_string()))?
-                .is_some()
-            {
-                return Err(TaskQueueError::DuplicateItem {
-                    item_id: item.item_id,
-                });
+            if items.get(item.item_id.as_str()).map_err(|err| TaskQueueError::Storage(err.to_string()))?.is_some() {
+                return Err(TaskQueueError::DuplicateItem { item_id: item.item_id });
             }
 
             let prev_seq = counters
@@ -251,8 +216,7 @@ impl FleetTaskQueue {
                 output_digest: None,
             };
 
-            let encoded = serde_json::to_vec(&record)
-                .map_err(|err| TaskQueueError::Serialization(err.to_string()))?;
+            let encoded = serde_json::to_vec(&record).map_err(|err| TaskQueueError::Serialization(err.to_string()))?;
             items
                 .insert(record.item.item_id.as_str(), encoded.as_slice())
                 .map_err(|err| TaskQueueError::Storage(err.to_string()))?;
@@ -263,8 +227,7 @@ impl FleetTaskQueue {
             record
         };
 
-        txn.commit()
-            .map_err(|err| TaskQueueError::Storage(err.to_string()))?;
+        txn.commit().map_err(|err| TaskQueueError::Storage(err.to_string()))?;
         Ok(record)
     }
 
@@ -279,22 +242,16 @@ impl FleetTaskQueue {
     ) -> Result<Option<TaskLease>, TaskQueueError> {
         queue_config.validate()?;
         if worker_id.trim().is_empty() {
-            return Err(TaskQueueError::InvalidConfig(
-                "worker_id must not be empty".to_string(),
-            ));
+            return Err(TaskQueueError::InvalidConfig("worker_id must not be empty".to_string()));
         }
 
         let cap_set: BTreeSet<&str> = worker_capabilities.iter().map(String::as_str).collect();
 
-        let txn = self
-            .db
-            .begin_write()
-            .map_err(|err| TaskQueueError::Storage(err.to_string()))?;
+        let txn = self.db.begin_write().map_err(|err| TaskQueueError::Storage(err.to_string()))?;
 
         let granted = {
-            let mut policies = txn
-                .open_table(TASK_QUEUE_POLICIES)
-                .map_err(|err| TaskQueueError::Storage(err.to_string()))?;
+            let mut policies =
+                txn.open_table(TASK_QUEUE_POLICIES).map_err(|err| TaskQueueError::Storage(err.to_string()))?;
             let existing_policy: Option<TaskQueueConfig> = {
                 match policies
                     .get(queue_config.queue_name.as_str())
@@ -340,17 +297,13 @@ impl FleetTaskQueue {
             };
             drop(policies);
 
-            let mut items = txn
-                .open_table(TASK_ITEMS)
-                .map_err(|err| TaskQueueError::Storage(err.to_string()))?;
+            let mut items = txn.open_table(TASK_ITEMS).map_err(|err| TaskQueueError::Storage(err.to_string()))?;
 
             let mut active_leases_count: u32 = 0;
             let mut best_candidate: Option<WorkItemRecord> = None;
 
             {
-                let iter = items
-                    .iter()
-                    .map_err(|err| TaskQueueError::Storage(err.to_string()))?;
+                let iter = items.iter().map_err(|err| TaskQueueError::Storage(err.to_string()))?;
                 for entry in iter {
                     let (_key, raw) = entry.map_err(|err| TaskQueueError::Storage(err.to_string()))?;
                     let record: WorkItemRecord = serde_json::from_slice(raw.value())
@@ -367,11 +320,8 @@ impl FleetTaskQueue {
                             }
                         }
                         WorkItemState::Queued => {
-                            let caps_ok = record
-                                .item
-                                .required_capabilities
-                                .iter()
-                                .all(|req| cap_set.contains(req.as_str()));
+                            let caps_ok =
+                                record.item.required_capabilities.iter().all(|req| cap_set.contains(req.as_str()));
                             if caps_ok {
                                 let replace = match &best_candidate {
                                     None => true,
@@ -399,9 +349,7 @@ impl FleetTaskQueue {
                     candidate.attempt_count,
                     now_ms,
                 )?;
-                let lease_duration = queue_config
-                    .lease_timeout_ms
-                    .min(effective_config.lease_timeout_ms);
+                let lease_duration = queue_config.lease_timeout_ms.min(effective_config.lease_timeout_ms);
                 let expires_at_ms = now_ms.saturating_add(lease_duration);
                 let lease = TaskLease {
                     item_id: candidate.item.item_id.clone(),
@@ -414,8 +362,8 @@ impl FleetTaskQueue {
                 candidate.active_lease = Some(lease.clone());
                 candidate.last_heartbeat_ms = Some(now_ms);
 
-                let encoded = serde_json::to_vec(&candidate)
-                    .map_err(|err| TaskQueueError::Serialization(err.to_string()))?;
+                let encoded =
+                    serde_json::to_vec(&candidate).map_err(|err| TaskQueueError::Serialization(err.to_string()))?;
                 items
                     .insert(candidate.item.item_id.as_str(), encoded.as_slice())
                     .map_err(|err| TaskQueueError::Storage(err.to_string()))?;
@@ -425,8 +373,7 @@ impl FleetTaskQueue {
             }
         };
 
-        txn.commit()
-            .map_err(|err| TaskQueueError::Storage(err.to_string()))?;
+        txn.commit().map_err(|err| TaskQueueError::Storage(err.to_string()))?;
         Ok(granted)
     }
 
@@ -440,14 +387,12 @@ impl FleetTaskQueue {
         progress_json: Option<serde_json::Value>,
     ) -> Result<TaskLease, TaskQueueError> {
         if extend_ms == 0 {
-            return Err(TaskQueueError::InvalidConfig(
-                "extend_ms must be >= 1".to_string(),
-            ));
+            return Err(TaskQueueError::InvalidConfig("extend_ms must be >= 1".to_string()));
         }
 
         if let Some(progress) = &progress_json {
-            let encoded_progress = serde_json::to_vec(progress)
-                .map_err(|err| TaskQueueError::Serialization(err.to_string()))?;
+            let encoded_progress =
+                serde_json::to_vec(progress).map_err(|err| TaskQueueError::Serialization(err.to_string()))?;
             if encoded_progress.len() > lattice_core::temporal::MAX_HEARTBEAT_PAYLOAD_BYTES {
                 return Err(TaskQueueError::InvalidHeartbeat {
                     item_id: item_id.to_string(),
@@ -460,25 +405,17 @@ impl FleetTaskQueue {
             }
         }
 
-        let txn = self
-            .db
-            .begin_write()
-            .map_err(|err| TaskQueueError::Storage(err.to_string()))?;
+        let txn = self.db.begin_write().map_err(|err| TaskQueueError::Storage(err.to_string()))?;
 
         let updated_lease = {
-            let mut items = txn
-                .open_table(TASK_ITEMS)
-                .map_err(|err| TaskQueueError::Storage(err.to_string()))?;
-            let Some(raw) = items
-                .get(item_id)
-                .map_err(|err| TaskQueueError::Storage(err.to_string()))?
-            else {
+            let mut items = txn.open_table(TASK_ITEMS).map_err(|err| TaskQueueError::Storage(err.to_string()))?;
+            let Some(raw) = items.get(item_id).map_err(|err| TaskQueueError::Storage(err.to_string()))? else {
                 return Err(TaskQueueError::ItemNotFound {
                     item_id: item_id.to_string(),
                 });
             };
-            let mut record: WorkItemRecord = serde_json::from_slice(raw.value())
-                .map_err(|err| TaskQueueError::Serialization(err.to_string()))?;
+            let mut record: WorkItemRecord =
+                serde_json::from_slice(raw.value()).map_err(|err| TaskQueueError::Serialization(err.to_string()))?;
             drop(raw);
 
             if record.state != WorkItemState::Leased {
@@ -513,9 +450,8 @@ impl FleetTaskQueue {
             // Cap renewal extension against registered queue policy if present (fail closed on decode error).
             let mut effective_extend_ms = extend_ms;
             {
-                let policies = txn
-                    .open_table(TASK_QUEUE_POLICIES)
-                    .map_err(|err| TaskQueueError::Storage(err.to_string()))?;
+                let policies =
+                    txn.open_table(TASK_QUEUE_POLICIES).map_err(|err| TaskQueueError::Storage(err.to_string()))?;
                 if let Some(policy_raw) = policies
                     .get(record.item.queue_name.as_str())
                     .map_err(|err| TaskQueueError::Storage(err.to_string()))?
@@ -537,20 +473,14 @@ impl FleetTaskQueue {
 
             let run_id = record.item.run_id;
             let node_id = record.item.node_id;
-            let encoded = serde_json::to_vec(&record)
-                .map_err(|err| TaskQueueError::Serialization(err.to_string()))?;
-            items
-                .insert(item_id, encoded.as_slice())
-                .map_err(|err| TaskQueueError::Storage(err.to_string()))?;
+            let encoded = serde_json::to_vec(&record).map_err(|err| TaskQueueError::Serialization(err.to_string()))?;
+            items.insert(item_id, encoded.as_slice()).map_err(|err| TaskQueueError::Storage(err.to_string()))?;
             drop(items);
 
             // Propagate latest heartbeat snapshot to RUN_RECORDS when co-located in the shared DB.
             if let Ok(mut runs) = txn.open_table(RUN_RECORDS) {
-                let maybe_run: Option<RunSearchRecord> = runs
-                    .get(run_id)
-                    .ok()
-                    .flatten()
-                    .and_then(|run_raw| serde_json::from_slice(run_raw.value()).ok());
+                let maybe_run: Option<RunSearchRecord> =
+                    runs.get(run_id).ok().flatten().and_then(|run_raw| serde_json::from_slice(run_raw.value()).ok());
                 if let Some(mut run_rec) = maybe_run {
                     run_rec.latest_heartbeat = Some(serde_json::json!({
                         "item_id": item_id,
@@ -567,8 +497,7 @@ impl FleetTaskQueue {
             lease
         };
 
-        txn.commit()
-            .map_err(|err| TaskQueueError::Storage(err.to_string()))?;
+        txn.commit().map_err(|err| TaskQueueError::Storage(err.to_string()))?;
         Ok(updated_lease)
     }
 
@@ -582,30 +511,20 @@ impl FleetTaskQueue {
         now_ms: u64,
     ) -> Result<WorkItemRecord, TaskQueueError> {
         if output_digest.trim().is_empty() {
-            return Err(TaskQueueError::InvalidItem(
-                "output_digest must not be empty".to_string(),
-            ));
+            return Err(TaskQueueError::InvalidItem("output_digest must not be empty".to_string()));
         }
 
-        let txn = self
-            .db
-            .begin_write()
-            .map_err(|err| TaskQueueError::Storage(err.to_string()))?;
+        let txn = self.db.begin_write().map_err(|err| TaskQueueError::Storage(err.to_string()))?;
 
         let completed = {
-            let mut items = txn
-                .open_table(TASK_ITEMS)
-                .map_err(|err| TaskQueueError::Storage(err.to_string()))?;
-            let Some(raw) = items
-                .get(item_id)
-                .map_err(|err| TaskQueueError::Storage(err.to_string()))?
-            else {
+            let mut items = txn.open_table(TASK_ITEMS).map_err(|err| TaskQueueError::Storage(err.to_string()))?;
+            let Some(raw) = items.get(item_id).map_err(|err| TaskQueueError::Storage(err.to_string()))? else {
                 return Err(TaskQueueError::ItemNotFound {
                     item_id: item_id.to_string(),
                 });
             };
-            let mut record: WorkItemRecord = serde_json::from_slice(raw.value())
-                .map_err(|err| TaskQueueError::Serialization(err.to_string()))?;
+            let mut record: WorkItemRecord =
+                serde_json::from_slice(raw.value()).map_err(|err| TaskQueueError::Serialization(err.to_string()))?;
             drop(raw);
 
             if record.state != WorkItemState::Leased {
@@ -635,35 +554,31 @@ impl FleetTaskQueue {
             record.active_lease = None;
             record.output_digest = Some(output_digest.to_string());
 
-            let encoded = serde_json::to_vec(&record)
-                .map_err(|err| TaskQueueError::Serialization(err.to_string()))?;
-            items
-                .insert(item_id, encoded.as_slice())
-                .map_err(|err| TaskQueueError::Storage(err.to_string()))?;
+            let encoded = serde_json::to_vec(&record).map_err(|err| TaskQueueError::Serialization(err.to_string()))?;
+            items.insert(item_id, encoded.as_slice()).map_err(|err| TaskQueueError::Storage(err.to_string()))?;
 
             record
         };
 
-        txn.commit()
-            .map_err(|err| TaskQueueError::Storage(err.to_string()))?;
+        txn.commit().map_err(|err| TaskQueueError::Storage(err.to_string()))?;
         Ok(completed)
     }
 
-    /// Reclaims expired leases belonging strictly to `queue_name`, returning them to `Queued` state.
+    /// Reclaims expired leases belonging strictly to `queue_name`, returning them to `Queued`
+    /// state.
     pub fn reclaim_expired_leases_for_queue(
         &self,
         queue_name: &str,
         now_ms: u64,
     ) -> Result<Vec<String>, TaskQueueError> {
         if queue_name.trim().is_empty() {
-            return Err(TaskQueueError::InvalidConfig(
-                "queue_name must not be empty".to_string(),
-            ));
+            return Err(TaskQueueError::InvalidConfig("queue_name must not be empty".to_string()));
         }
         self.reclaim_expired_leases_filtered(Some(queue_name), now_ms)
     }
 
-    /// Reclaims all leases across all queues whose `expires_at_ms <= now_ms`, returning them to `Queued` state.
+    /// Reclaims all leases across all queues whose `expires_at_ms <= now_ms`, returning them to
+    /// `Queued` state.
     pub fn reclaim_expired_leases(&self, now_ms: u64) -> Result<Vec<String>, TaskQueueError> {
         self.reclaim_expired_leases_filtered(None, now_ms)
     }
@@ -673,21 +588,14 @@ impl FleetTaskQueue {
         queue_filter: Option<&str>,
         now_ms: u64,
     ) -> Result<Vec<String>, TaskQueueError> {
-        let txn = self
-            .db
-            .begin_write()
-            .map_err(|err| TaskQueueError::Storage(err.to_string()))?;
+        let txn = self.db.begin_write().map_err(|err| TaskQueueError::Storage(err.to_string()))?;
 
         let reclaimed_ids = {
-            let mut items = txn
-                .open_table(TASK_ITEMS)
-                .map_err(|err| TaskQueueError::Storage(err.to_string()))?;
+            let mut items = txn.open_table(TASK_ITEMS).map_err(|err| TaskQueueError::Storage(err.to_string()))?;
 
             let mut expired_records = Vec::new();
             {
-                let iter = items
-                    .iter()
-                    .map_err(|err| TaskQueueError::Storage(err.to_string()))?;
+                let iter = items.iter().map_err(|err| TaskQueueError::Storage(err.to_string()))?;
                 for entry in iter {
                     let (_key, raw) = entry.map_err(|err| TaskQueueError::Storage(err.to_string()))?;
                     let record: WorkItemRecord = serde_json::from_slice(raw.value())
@@ -698,10 +606,7 @@ impl FleetTaskQueue {
                         continue;
                     }
                     if record.state == WorkItemState::Leased
-                        && record
-                            .active_lease
-                            .as_ref()
-                            .is_some_and(|lease| lease.expires_at_ms <= now_ms)
+                        && record.active_lease.as_ref().is_some_and(|lease| lease.expires_at_ms <= now_ms)
                     {
                         expired_records.push(record);
                     }
@@ -713,8 +618,8 @@ impl FleetTaskQueue {
                 record.state = WorkItemState::Queued;
                 record.active_lease = None;
                 let item_id = record.item.item_id.clone();
-                let encoded = serde_json::to_vec(&record)
-                    .map_err(|err| TaskQueueError::Serialization(err.to_string()))?;
+                let encoded =
+                    serde_json::to_vec(&record).map_err(|err| TaskQueueError::Serialization(err.to_string()))?;
                 items
                     .insert(item_id.as_str(), encoded.as_slice())
                     .map_err(|err| TaskQueueError::Storage(err.to_string()))?;
@@ -724,52 +629,40 @@ impl FleetTaskQueue {
             reclaimed
         };
 
-        txn.commit()
-            .map_err(|err| TaskQueueError::Storage(err.to_string()))?;
+        txn.commit().map_err(|err| TaskQueueError::Storage(err.to_string()))?;
         Ok(reclaimed_ids)
     }
 
     /// Fetches a single persisted [`WorkItemRecord`] by `item_id`.
     pub fn get_item(&self, item_id: &str) -> Result<Option<WorkItemRecord>, TaskQueueError> {
-        let txn = self
-            .db
-            .begin_read()
-            .map_err(|err| TaskQueueError::Storage(err.to_string()))?;
+        let txn = self.db.begin_read().map_err(|err| TaskQueueError::Storage(err.to_string()))?;
         let items = match txn.open_table(TASK_ITEMS) {
             Ok(table) => table,
             Err(TableError::TableDoesNotExist(_)) => return Ok(None),
             Err(err) => return Err(TaskQueueError::Storage(err.to_string())),
         };
-        let Some(raw) = items
-            .get(item_id)
-            .map_err(|err| TaskQueueError::Storage(err.to_string()))?
-        else {
+        let Some(raw) = items.get(item_id).map_err(|err| TaskQueueError::Storage(err.to_string()))? else {
             return Ok(None);
         };
-        let record: WorkItemRecord = serde_json::from_slice(raw.value())
-            .map_err(|err| TaskQueueError::Serialization(err.to_string()))?;
+        let record: WorkItemRecord =
+            serde_json::from_slice(raw.value()).map_err(|err| TaskQueueError::Serialization(err.to_string()))?;
         Ok(Some(record))
     }
 
     /// Lists all items belonging to `queue_name`, sorted by `enqueue_seq`.
     pub fn list_queue_items(&self, queue_name: &str) -> Result<Vec<WorkItemRecord>, TaskQueueError> {
-        let txn = self
-            .db
-            .begin_read()
-            .map_err(|err| TaskQueueError::Storage(err.to_string()))?;
+        let txn = self.db.begin_read().map_err(|err| TaskQueueError::Storage(err.to_string()))?;
         let items = match txn.open_table(TASK_ITEMS) {
             Ok(table) => table,
             Err(TableError::TableDoesNotExist(_)) => return Ok(Vec::new()),
             Err(err) => return Err(TaskQueueError::Storage(err.to_string())),
         };
-        let iter = items
-            .iter()
-            .map_err(|err| TaskQueueError::Storage(err.to_string()))?;
+        let iter = items.iter().map_err(|err| TaskQueueError::Storage(err.to_string()))?;
         let mut records = Vec::new();
         for entry in iter {
             let (_key, raw) = entry.map_err(|err| TaskQueueError::Storage(err.to_string()))?;
-            let record: WorkItemRecord = serde_json::from_slice(raw.value())
-                .map_err(|err| TaskQueueError::Serialization(err.to_string()))?;
+            let record: WorkItemRecord =
+                serde_json::from_slice(raw.value()).map_err(|err| TaskQueueError::Serialization(err.to_string()))?;
             if record.item.queue_name == queue_name {
                 records.push(record);
             }
@@ -781,29 +674,19 @@ impl FleetTaskQueue {
 
 fn validate_item(item: &QueuedWorkItem) -> Result<(), TaskQueueError> {
     if item.item_id.trim().is_empty() {
-        return Err(TaskQueueError::InvalidItem(
-            "item_id must not be empty".to_string(),
-        ));
+        return Err(TaskQueueError::InvalidItem("item_id must not be empty".to_string()));
     }
     if item.queue_name.trim().is_empty() {
-        return Err(TaskQueueError::InvalidItem(
-            "queue_name must not be empty".to_string(),
-        ));
+        return Err(TaskQueueError::InvalidItem("queue_name must not be empty".to_string()));
     }
     if item.workflow_name.trim().is_empty() {
-        return Err(TaskQueueError::InvalidItem(
-            "workflow_name must not be empty".to_string(),
-        ));
+        return Err(TaskQueueError::InvalidItem("workflow_name must not be empty".to_string()));
     }
     if item.workflow_revision.trim().is_empty() {
-        return Err(TaskQueueError::InvalidItem(
-            "workflow_revision must not be empty".to_string(),
-        ));
+        return Err(TaskQueueError::InvalidItem("workflow_revision must not be empty".to_string()));
     }
     if item.payload_blake3.trim().is_empty() {
-        return Err(TaskQueueError::InvalidItem(
-            "payload_blake3 must not be empty".to_string(),
-        ));
+        return Err(TaskQueueError::InvalidItem("payload_blake3 must not be empty".to_string()));
     }
     Ok(())
 }
@@ -816,12 +699,11 @@ fn generate_opaque_lease_token(
     now_ms: u64,
 ) -> Result<String, TaskQueueError> {
     let mut secret_entropy = [0u8; 32];
-    let mut urandom = std::fs::File::open("/dev/urandom").map_err(|err| {
-        TaskQueueError::Storage(format!("failed to open OS entropy source /dev/urandom: {err}"))
-    })?;
-    urandom.read_exact(&mut secret_entropy).map_err(|err| {
-        TaskQueueError::Storage(format!("failed to read OS entropy for lease token: {err}"))
-    })?;
+    let mut urandom = std::fs::File::open("/dev/urandom")
+        .map_err(|err| TaskQueueError::Storage(format!("failed to open OS entropy source /dev/urandom: {err}")))?;
+    urandom
+        .read_exact(&mut secret_entropy)
+        .map_err(|err| TaskQueueError::Storage(format!("failed to read OS entropy for lease token: {err}")))?;
     let mut hasher = blake3::Hasher::new();
     hasher.update(b"lattice.fleet_task_queue.opaque_lease.v2\0");
     hasher.update(&secret_entropy);

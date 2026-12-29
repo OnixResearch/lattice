@@ -36,7 +36,8 @@ pub fn run_bounded_clear_environment_with_cancellation(
 }
 
 /// Execute a bounded process inheriting ambient environment variables EXCEPT keys listed in
-/// `remove_keys`, overlaid with `request.env` (which always takes precedence, including empty values).
+/// `remove_keys`, overlaid with `request.env` (which always takes precedence, including empty
+/// values).
 pub fn run_bounded_except_environment(
     request: &crate::agent_node::ProcessRequest,
     remove_keys: &[String],
@@ -71,12 +72,7 @@ pub fn run_bounded_except_environment(
         timeout_secs: request.timeout_secs,
         output_limit_bytes: request.output_limit_bytes,
     };
-    run_bounded_with_environment(
-        &filtered_request,
-        config,
-        cancellation,
-        bounded_exec::EnvironmentMode::Clear,
-    )
+    run_bounded_with_environment(&filtered_request, config, cancellation, bounded_exec::EnvironmentMode::Clear)
 }
 
 /// Bounded bytes survive observed timeout/cancellation/output-limit stops.

@@ -90,11 +90,20 @@ pub fn resolve(request: &crate::implementation_attempt::cli::Request) -> Result<
         definition: definition.identity.clone(),
         definition_name: definition.name.clone(),
         revision: revision.clone(),
-        adapter: if request.animus_implementation.is_some() { "animus-implementation" } else { ADAPTER }.to_owned(),
-        protocol_revision: request.animus_implementation.as_ref()
-            .map_or_else(|| request.omp.as_ref().expect("validated OMP profile").revision.clone(), |profile| profile.adapter_revision.clone()),
-        executable_identity: request.animus_implementation.as_ref()
-            .map_or_else(|| request.omp.as_ref().expect("validated OMP profile").executable_blake3.clone(), |profile| profile.adapter_identity.clone()),
+        adapter: if request.animus_implementation.is_some() {
+            "animus-implementation"
+        } else {
+            ADAPTER
+        }
+        .to_owned(),
+        protocol_revision: request.animus_implementation.as_ref().map_or_else(
+            || request.omp.as_ref().expect("validated OMP profile").revision.clone(),
+            |profile| profile.adapter_revision.clone(),
+        ),
+        executable_identity: request.animus_implementation.as_ref().map_or_else(
+            || request.omp.as_ref().expect("validated OMP profile").executable_blake3.clone(),
+            |profile| profile.adapter_identity.clone(),
+        ),
         compute: request.worker_compute.clone(),
         task_families: declared(capability.as_ref().and_then(|declared| declared.task_families.as_ref())),
         tools: declared(capability.as_ref().and_then(|declared| declared.tools.as_ref())),

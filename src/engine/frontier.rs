@@ -312,17 +312,26 @@ mod tests {
         let colliding_cur_dir = chaoscontrol_plan(crate::chaoscontrol::METHOD, run_args("/tmp/./cc-out-a"));
         let colliding_mixed = chaoscontrol_plan(crate::chaoscontrol::METHOD, run_args("/./tmp//cc-out-a/."));
 
-        assert_eq!(operation_conflict(&first), ConflictState::Resolved("chaoscontrol:output:/tmp/cc-out-a".to_string()));
-        assert_eq!(operation_conflict(&second), ConflictState::Resolved("chaoscontrol:output:/tmp/cc-out-b".to_string()));
+        assert_eq!(
+            operation_conflict(&first),
+            ConflictState::Resolved("chaoscontrol:output:/tmp/cc-out-a".to_string())
+        );
+        assert_eq!(
+            operation_conflict(&second),
+            ConflictState::Resolved("chaoscontrol:output:/tmp/cc-out-b".to_string())
+        );
         assert_eq!(operation_conflict(&first), operation_conflict(&colliding));
         assert_eq!(operation_conflict(&first), operation_conflict(&colliding_double_slash));
         assert_eq!(operation_conflict(&first), operation_conflict(&colliding_cur_dir));
         assert_eq!(operation_conflict(&first), operation_conflict(&colliding_mixed));
         assert_ne!(operation_conflict(&first), operation_conflict(&second));
 
-        let rep_a = chaoscontrol_plan(crate::chaoscontrol::REPEATABILITY_GATE_METHOD, repeatability_args("/tmp/cc-rep-a"));
-        let rep_b = chaoscontrol_plan(crate::chaoscontrol::REPEATABILITY_GATE_METHOD, repeatability_args("/tmp/cc-rep-b"));
-        let rep_same = chaoscontrol_plan(crate::chaoscontrol::REPEATABILITY_GATE_METHOD, repeatability_args("/tmp/cc-rep-a"));
+        let rep_a =
+            chaoscontrol_plan(crate::chaoscontrol::REPEATABILITY_GATE_METHOD, repeatability_args("/tmp/cc-rep-a"));
+        let rep_b =
+            chaoscontrol_plan(crate::chaoscontrol::REPEATABILITY_GATE_METHOD, repeatability_args("/tmp/cc-rep-b"));
+        let rep_same =
+            chaoscontrol_plan(crate::chaoscontrol::REPEATABILITY_GATE_METHOD, repeatability_args("/tmp/cc-rep-a"));
         let rep_double_slash =
             chaoscontrol_plan(crate::chaoscontrol::REPEATABILITY_GATE_METHOD, repeatability_args("/tmp//cc-rep-a"));
         let rep_cur_dir =

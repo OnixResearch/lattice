@@ -24,7 +24,8 @@ pub enum Command {
     Lock(LockArgs),
     /// Install exact pack bytes from an admitted lock.
     Install(InstallArgs),
-    /// Preview or run one exact read-only or approval-bound mutating packed operation and its analyzers.
+    /// Preview or run one exact read-only or approval-bound mutating packed operation and its
+    /// analyzers.
     #[command(visible_alias = "execute")]
     Run(Box<RunArgs>),
     /// Disclose one trusted passive skill body after explicit selection.
@@ -117,7 +118,8 @@ pub struct RunArgs {
     pub sequence: u64,
     #[arg(long)]
     pub confirm_read_only: bool,
-    /// Explicit approval-bound mutation authority digest (`b3:<64 lowercase hex>`) matching plan arguments.
+    /// Explicit approval-bound mutation authority digest (`b3:<64 lowercase hex>`) matching plan
+    /// arguments.
     #[arg(long)]
     pub mutation_approval_digest: Option<String>,
 }

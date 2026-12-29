@@ -107,7 +107,8 @@ fn crossed_bindings_and_missing_forwarding_are_refused_before_effect() {
     crossed.omp.as_mut().unwrap().model_broker.forwarded.as_mut().expect("forwarded").binding = other;
     assert!(crossed.validate(1).expect_err("crossed forwarding").contains("another VM binding"));
     let mut credentialed = bound();
-    credentialed.omp.as_mut().unwrap().model_broker.credential = Some(crate::credentials::SecretRef::new("env", "MODEL_TOKEN", None));
+    credentialed.omp.as_mut().unwrap().model_broker.credential =
+        Some(crate::credentials::SecretRef::new("env", "MODEL_TOKEN", None));
     let error = rebound(credentialed).validate(1).expect_err("credential in the guest");
     assert!(error.contains("no model credential"), "{error}");
 }

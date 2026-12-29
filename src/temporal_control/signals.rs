@@ -1,11 +1,17 @@
 //! `#59` Live Signals & Read-Only Queries + `#62` Indexed Run Search Attributes backed by `redb`.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 use std::path::Path;
 use std::sync::Arc;
 
-use redb::{Database, ReadableDatabase, ReadableTable, TableDefinition, TableError};
-use serde::{Deserialize, Serialize};
+use redb::Database;
+use redb::ReadableDatabase;
+use redb::ReadableTable;
+use redb::TableDefinition;
+use redb::TableError;
+use serde::Deserialize;
+use serde::Serialize;
 use thiserror::Error;
 
 use super::open_redb_file;
@@ -13,16 +19,11 @@ use super::open_redb_file;
 /// Default filename for [`SignalQueryStore::open`].
 pub const SIGNALS_DB_FILE: &str = "temporal_signals.redb";
 
-const SIGNALS_BY_RUN_SEQ: TableDefinition<(u64, u64), &[u8]> =
-    TableDefinition::new("temporal_signals_by_run_seq_v1");
-const SIGNAL_SEQ_COUNTERS: TableDefinition<u64, u64> =
-    TableDefinition::new("temporal_signal_seq_counters_v1");
-pub(crate) const RUN_RECORDS: TableDefinition<u64, &[u8]> =
-    TableDefinition::new("temporal_run_records_v1");
-const RUN_ATTR_INDEX: TableDefinition<(&str, &str, u64), ()> =
-    TableDefinition::new("temporal_run_attr_index_v1");
-const CASSETTE_RECEIPTS: TableDefinition<u64, &[u8]> =
-    TableDefinition::new("temporal_cassette_receipts_v1");
+const SIGNALS_BY_RUN_SEQ: TableDefinition<(u64, u64), &[u8]> = TableDefinition::new("temporal_signals_by_run_seq_v1");
+const SIGNAL_SEQ_COUNTERS: TableDefinition<u64, u64> = TableDefinition::new("temporal_signal_seq_counters_v1");
+pub(crate) const RUN_RECORDS: TableDefinition<u64, &[u8]> = TableDefinition::new("temporal_run_records_v1");
+const RUN_ATTR_INDEX: TableDefinition<(&str, &str, u64), ()> = TableDefinition::new("temporal_run_attr_index_v1");
+const CASSETTE_RECEIPTS: TableDefinition<u64, &[u8]> = TableDefinition::new("temporal_cassette_receipts_v1");
 
 /// Hard upper bound on a single signal payload in bytes (64 KiB).
 pub const MAX_SIGNAL_PAYLOAD_BYTES: usize = 65_536;
@@ -73,10 +74,7 @@ pub enum SignalError {
     #[error("invalid signal specification: {0}")]
     InvalidSpec(String),
     #[error("signal payload size {actual_bytes} bytes exceeds max {max_bytes} bytes")]
-    PayloadTooLarge {
-        actual_bytes: usize,
-        max_bytes: usize,
-    },
+    PayloadTooLarge { actual_bytes: usize, max_bytes: usize },
     #[error("signal payload must be a JSON object when required_keys are specified")]
     PayloadNotObject,
     #[error("signal payload missing required key '{key}'")]
@@ -115,28 +113,15 @@ impl SignalQueryStore {
 
     /// Wraps an already-opened `redb` database handle.
     pub fn from_database(db: Arc<Database>) -> Result<Self, SignalError> {
-        let txn = db
-            .begin_write()
-            .map_err(|err| SignalError::Storage(err.to_string()))?;
+        let txn = db.begin_write().map_err(|err| SignalError::Storage(err.to_string()))?;
         {
-            let _ = txn
-                .open_table(SIGNALS_BY_RUN_SEQ)
-                .map_err(|err| SignalError::Storage(err.to_string()))?;
-            let _ = txn
-                .open_table(SIGNAL_SEQ_COUNTERS)
-                .map_err(|err| SignalError::Storage(err.to_string()))?;
-            let _ = txn
-                .open_table(RUN_RECORDS)
-                .map_err(|err| SignalError::Storage(err.to_string()))?;
-            let _ = txn
-                .open_table(RUN_ATTR_INDEX)
-                .map_err(|err| SignalError::Storage(err.to_string()))?;
-            let _ = txn
-                .open_table(CASSETTE_RECEIPTS)
-                .map_err(|err| SignalError::Storage(err.to_string()))?;
+            let _ = txn.open_table(SIGNALS_BY_RUN_SEQ).map_err(|err| SignalError::Storage(err.to_string()))?;
+            let _ = txn.open_table(SIGNAL_SEQ_COUNTERS).map_err(|err| SignalError::Storage(err.to_string()))?;
+            let _ = txn.open_table(RUN_RECORDS).map_err(|err| SignalError::Storage(err.to_string()))?;
+            let _ = txn.open_table(RUN_ATTR_INDEX).map_err(|err| SignalError::Storage(err.to_string()))?;
+            let _ = txn.open_table(CASSETTE_RECEIPTS).map_err(|err| SignalError::Storage(err.to_string()))?;
         }
-        txn.commit()
-            .map_err(|err| SignalError::Storage(err.to_string()))?;
+        txn.commit().map_err(|err| SignalError::Storage(err.to_string()))?;
         Ok(Self { db })
     }
 
@@ -157,9 +142,7 @@ impl SignalQueryStore {
             });
         }
         if spec.name.trim().is_empty() {
-            return Err(SignalError::InvalidSpec(
-                "signal name must not be empty".to_string(),
-            ));
+            return Err(SignalError::InvalidSpec("signal name must not be empty".to_string()));
         }
         if spec.max_payload_bytes == 0 || spec.max_payload_bytes > MAX_SIGNAL_PAYLOAD_BYTES {
             return Err(SignalError::InvalidSpec(format!(
@@ -168,8 +151,7 @@ impl SignalQueryStore {
             )));
         }
 
-        let payload_bytes = serde_json::to_vec(&payload)
-            .map_err(|err| SignalError::Serialization(err.to_string()))?;
+        let payload_bytes = serde_json::to_vec(&payload).map_err(|err| SignalError::Serialization(err.to_string()))?;
         if payload_bytes.len() > spec.max_payload_bytes {
             return Err(SignalError::PayloadTooLarge {
                 actual_bytes: payload_bytes.len(),
@@ -188,18 +170,13 @@ impl SignalQueryStore {
             }
         }
 
-        let txn = self
-            .db
-            .begin_write()
-            .map_err(|err| SignalError::Storage(err.to_string()))?;
+        let txn = self.db.begin_write().map_err(|err| SignalError::Storage(err.to_string()))?;
 
         let event = {
-            let mut counters = txn
-                .open_table(SIGNAL_SEQ_COUNTERS)
-                .map_err(|err| SignalError::Storage(err.to_string()))?;
-            let mut signals = txn
-                .open_table(SIGNALS_BY_RUN_SEQ)
-                .map_err(|err| SignalError::Storage(err.to_string()))?;
+            let mut counters =
+                txn.open_table(SIGNAL_SEQ_COUNTERS).map_err(|err| SignalError::Storage(err.to_string()))?;
+            let mut signals =
+                txn.open_table(SIGNALS_BY_RUN_SEQ).map_err(|err| SignalError::Storage(err.to_string()))?;
 
             let prev_seq = counters
                 .get(run_id)
@@ -210,8 +187,7 @@ impl SignalQueryStore {
                 .checked_add(1)
                 .ok_or_else(|| SignalError::Storage("signal sequence overflow".to_string()))?;
 
-            let event_blake3 =
-                compute_signal_blake3(seq, run_id, &spec.name, &payload_bytes, now_ms);
+            let event_blake3 = compute_signal_blake3(seq, run_id, &spec.name, &payload_bytes, now_ms);
             let event = SignalEvent {
                 seq,
                 run_id,
@@ -221,64 +197,48 @@ impl SignalQueryStore {
                 event_blake3,
             };
 
-            let event_bytes = serde_json::to_vec(&event)
-                .map_err(|err| SignalError::Serialization(err.to_string()))?;
+            let event_bytes = serde_json::to_vec(&event).map_err(|err| SignalError::Serialization(err.to_string()))?;
             signals
                 .insert((run_id, seq), event_bytes.as_slice())
                 .map_err(|err| SignalError::Storage(err.to_string()))?;
-            counters
-                .insert(run_id, seq)
-                .map_err(|err| SignalError::Storage(err.to_string()))?;
+            counters.insert(run_id, seq).map_err(|err| SignalError::Storage(err.to_string()))?;
 
             event
         };
 
-        txn.commit()
-            .map_err(|err| SignalError::Storage(err.to_string()))?;
+        txn.commit().map_err(|err| SignalError::Storage(err.to_string()))?;
         Ok(event)
     }
 
-    /// Lists persisted signals for `run_id` starting strictly after `after_seq`, bounded by `limit`.
+    /// Lists persisted signals for `run_id` starting strictly after `after_seq`, bounded by
+    /// `limit`.
     pub fn list_signals_paginated(
         &self,
         run_id: u64,
         after_seq: u64,
         limit: usize,
     ) -> Result<Vec<SignalEvent>, SignalError> {
-        let txn = self
-            .db
-            .begin_read()
-            .map_err(|err| SignalError::Storage(err.to_string()))?;
+        let txn = self.db.begin_read().map_err(|err| SignalError::Storage(err.to_string()))?;
         read_signals_paginated_in_txn(&txn, run_id, after_seq, limit)
     }
 
     /// Lists all persisted signals for `run_id` in exact deterministic sequence order.
     pub fn list_signals(&self, run_id: u64) -> Result<Vec<SignalEvent>, SignalError> {
-        let txn = self
-            .db
-            .begin_read()
-            .map_err(|err| SignalError::Storage(err.to_string()))?;
+        let txn = self.db.begin_read().map_err(|err| SignalError::Storage(err.to_string()))?;
         read_signals_in_txn(&txn, run_id)
     }
 
     /// Persists a trusted cassette receipt digest bound to `run_id`.
     pub fn save_cassette_receipt(&self, receipt: &CassetteReceipt) -> Result<(), SignalError> {
-        let encoded = serde_json::to_vec(receipt)
-            .map_err(|err| SignalError::Serialization(err.to_string()))?;
-        let txn = self
-            .db
-            .begin_write()
-            .map_err(|err| SignalError::Storage(err.to_string()))?;
+        let encoded = serde_json::to_vec(receipt).map_err(|err| SignalError::Serialization(err.to_string()))?;
+        let txn = self.db.begin_write().map_err(|err| SignalError::Storage(err.to_string()))?;
         {
-            let mut table = txn
-                .open_table(CASSETTE_RECEIPTS)
-                .map_err(|err| SignalError::Storage(err.to_string()))?;
+            let mut table = txn.open_table(CASSETTE_RECEIPTS).map_err(|err| SignalError::Storage(err.to_string()))?;
             table
                 .insert(receipt.run_id, encoded.as_slice())
                 .map_err(|err| SignalError::Storage(err.to_string()))?;
         }
-        txn.commit()
-            .map_err(|err| SignalError::Storage(err.to_string()))?;
+        txn.commit().map_err(|err| SignalError::Storage(err.to_string()))?;
         Ok(())
     }
 
@@ -287,22 +247,17 @@ impl SignalQueryStore {
         db: &redb::ReadOnlyDatabase,
         run_id: u64,
     ) -> Result<Option<CassetteReceipt>, SignalError> {
-        let txn = db
-            .begin_read()
-            .map_err(|err| SignalError::Storage(err.to_string()))?;
+        let txn = db.begin_read().map_err(|err| SignalError::Storage(err.to_string()))?;
         let table = match txn.open_table(CASSETTE_RECEIPTS) {
             Ok(table) => table,
             Err(TableError::TableDoesNotExist(_)) => return Ok(None),
             Err(err) => return Err(SignalError::Storage(err.to_string())),
         };
-        let Some(raw) = table
-            .get(run_id)
-            .map_err(|err| SignalError::Storage(err.to_string()))?
-        else {
+        let Some(raw) = table.get(run_id).map_err(|err| SignalError::Storage(err.to_string()))? else {
             return Ok(None);
         };
-        let receipt: CassetteReceipt = serde_json::from_slice(raw.value())
-            .map_err(|err| SignalError::Serialization(err.to_string()))?;
+        let receipt: CassetteReceipt =
+            serde_json::from_slice(raw.value()).map_err(|err| SignalError::Serialization(err.to_string()))?;
         Ok(Some(receipt))
     }
 
@@ -312,22 +267,13 @@ impl SignalQueryStore {
         run_id: u64,
         query_name: &str,
     ) -> Result<serde_json::Value, SignalError> {
-        let txn = db
-            .begin_read()
-            .map_err(|err| SignalError::Storage(err.to_string()))?;
+        let txn = db.begin_read().map_err(|err| SignalError::Storage(err.to_string()))?;
         query_run_in_txn(&txn, run_id, query_name)
     }
 
     /// Executes a strictly read-only query against `run_id` without opening any write transaction.
-    pub fn query_run(
-        &self,
-        run_id: u64,
-        query_name: &str,
-    ) -> Result<serde_json::Value, SignalError> {
-        let txn = self
-            .db
-            .begin_read()
-            .map_err(|err| SignalError::Storage(err.to_string()))?;
+    pub fn query_run(&self, run_id: u64, query_name: &str) -> Result<serde_json::Value, SignalError> {
+        let txn = self.db.begin_read().map_err(|err| SignalError::Storage(err.to_string()))?;
         query_run_in_txn(&txn, run_id, query_name)
     }
 
@@ -337,31 +283,21 @@ impl SignalQueryStore {
         lattice_core::temporal::SearchAttributes::try_from_json_map(&record.search_attributes)
             .map_err(|err| SignalError::InvalidSearchAttributes(err.to_string()))?;
 
-        let new_bytes = serde_json::to_vec(&record)
-            .map_err(|err| SignalError::Serialization(err.to_string()))?;
+        let new_bytes = serde_json::to_vec(&record).map_err(|err| SignalError::Serialization(err.to_string()))?;
 
-        let txn = self
-            .db
-            .begin_write()
-            .map_err(|err| SignalError::Storage(err.to_string()))?;
+        let txn = self.db.begin_write().map_err(|err| SignalError::Storage(err.to_string()))?;
         {
-            let mut runs = txn
-                .open_table(RUN_RECORDS)
-                .map_err(|err| SignalError::Storage(err.to_string()))?;
-            let mut attr_index = txn
-                .open_table(RUN_ATTR_INDEX)
-                .map_err(|err| SignalError::Storage(err.to_string()))?;
+            let mut runs = txn.open_table(RUN_RECORDS).map_err(|err| SignalError::Storage(err.to_string()))?;
+            let mut attr_index = txn.open_table(RUN_ATTR_INDEX).map_err(|err| SignalError::Storage(err.to_string()))?;
 
-            let old_record: Option<RunSearchRecord> = match runs
-                .get(record.run_id)
-                .map_err(|err| SignalError::Storage(err.to_string()))?
-            {
-                Some(raw) => Some(
-                    serde_json::from_slice(raw.value())
-                        .map_err(|err| SignalError::Serialization(err.to_string()))?,
-                ),
-                None => None,
-            };
+            let old_record: Option<RunSearchRecord> =
+                match runs.get(record.run_id).map_err(|err| SignalError::Storage(err.to_string()))? {
+                    Some(raw) => Some(
+                        serde_json::from_slice(raw.value())
+                            .map_err(|err| SignalError::Serialization(err.to_string()))?,
+                    ),
+                    None => None,
+                };
 
             if let Some(old) = old_record {
                 for (key, value) in &old.search_attributes {
@@ -382,8 +318,7 @@ impl SignalQueryStore {
                     .map_err(|err| SignalError::Storage(err.to_string()))?;
             }
         }
-        txn.commit()
-            .map_err(|err| SignalError::Storage(err.to_string()))?;
+        txn.commit().map_err(|err| SignalError::Storage(err.to_string()))?;
         Ok(())
     }
 
@@ -393,9 +328,7 @@ impl SignalQueryStore {
         db: &redb::ReadOnlyDatabase,
         clauses: &[(String, serde_json::Value)],
     ) -> Result<Vec<RunSearchRecord>, SignalError> {
-        let txn = db
-            .begin_read()
-            .map_err(|err| SignalError::Storage(err.to_string()))?;
+        let txn = db.begin_read().map_err(|err| SignalError::Storage(err.to_string()))?;
         query_runs_where_clauses_in_txn(&txn, clauses)
     }
 
@@ -405,10 +338,7 @@ impl SignalQueryStore {
         &self,
         clauses: &[(String, serde_json::Value)],
     ) -> Result<Vec<RunSearchRecord>, SignalError> {
-        let txn = self
-            .db
-            .begin_read()
-            .map_err(|err| SignalError::Storage(err.to_string()))?;
+        let txn = self.db.begin_read().map_err(|err| SignalError::Storage(err.to_string()))?;
         query_runs_where_clauses_in_txn(&txn, clauses)
     }
 
@@ -418,44 +348,27 @@ impl SignalQueryStore {
         &self,
         filters: &BTreeMap<String, serde_json::Value>,
     ) -> Result<Vec<RunSearchRecord>, SignalError> {
-        let clauses: Vec<(String, serde_json::Value)> = filters
-            .iter()
-            .map(|(k, v)| (k.clone(), v.clone()))
-            .collect();
+        let clauses: Vec<(String, serde_json::Value)> = filters.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
         self.query_runs_where_clauses(&clauses)
     }
 
     /// Updates `latest_heartbeat` for an existing run record.
-    pub fn update_heartbeat(
-        &self,
-        run_id: u64,
-        heartbeat: serde_json::Value,
-    ) -> Result<(), SignalError> {
-        let txn = self
-            .db
-            .begin_write()
-            .map_err(|err| SignalError::Storage(err.to_string()))?;
+    pub fn update_heartbeat(&self, run_id: u64, heartbeat: serde_json::Value) -> Result<(), SignalError> {
+        let txn = self.db.begin_write().map_err(|err| SignalError::Storage(err.to_string()))?;
         {
-            let mut runs = txn
-                .open_table(RUN_RECORDS)
-                .map_err(|err| SignalError::Storage(err.to_string()))?;
-            let Some(raw) = runs
-                .get(run_id)
-                .map_err(|err| SignalError::Storage(err.to_string()))?
-            else {
+            let mut runs = txn.open_table(RUN_RECORDS).map_err(|err| SignalError::Storage(err.to_string()))?;
+            let Some(raw) = runs.get(run_id).map_err(|err| SignalError::Storage(err.to_string()))? else {
                 return Err(SignalError::RunNotFound { run_id });
             };
-            let mut record: RunSearchRecord = serde_json::from_slice(raw.value())
-                .map_err(|err| SignalError::Serialization(err.to_string()))?;
+            let mut record: RunSearchRecord =
+                serde_json::from_slice(raw.value()).map_err(|err| SignalError::Serialization(err.to_string()))?;
             drop(raw);
             record.latest_heartbeat = Some(heartbeat);
-            let updated_bytes = serde_json::to_vec(&record)
-                .map_err(|err| SignalError::Serialization(err.to_string()))?;
-            runs.insert(run_id, updated_bytes.as_slice())
-                .map_err(|err| SignalError::Storage(err.to_string()))?;
+            let updated_bytes =
+                serde_json::to_vec(&record).map_err(|err| SignalError::Serialization(err.to_string()))?;
+            runs.insert(run_id, updated_bytes.as_slice()).map_err(|err| SignalError::Storage(err.to_string()))?;
         }
-        txn.commit()
-            .map_err(|err| SignalError::Storage(err.to_string()))?;
+        txn.commit().map_err(|err| SignalError::Storage(err.to_string()))?;
         Ok(())
     }
 }
@@ -470,14 +383,11 @@ fn query_run_in_txn(
         Err(TableError::TableDoesNotExist(_)) => return Err(SignalError::RunNotFound { run_id }),
         Err(err) => return Err(SignalError::Storage(err.to_string())),
     };
-    let Some(raw) = runs
-        .get(run_id)
-        .map_err(|err| SignalError::Storage(err.to_string()))?
-    else {
+    let Some(raw) = runs.get(run_id).map_err(|err| SignalError::Storage(err.to_string()))? else {
         return Err(SignalError::RunNotFound { run_id });
     };
-    let record: RunSearchRecord = serde_json::from_slice(raw.value())
-        .map_err(|err| SignalError::Serialization(err.to_string()))?;
+    let record: RunSearchRecord =
+        serde_json::from_slice(raw.value()).map_err(|err| SignalError::Serialization(err.to_string()))?;
 
     match query_name {
         "status" => Ok(serde_json::json!({
@@ -526,13 +436,11 @@ fn query_runs_where_clauses_in_txn(
 
     if clauses.is_empty() {
         let mut all = Vec::new();
-        let iter = runs
-            .iter()
-            .map_err(|err| SignalError::Storage(err.to_string()))?;
+        let iter = runs.iter().map_err(|err| SignalError::Storage(err.to_string()))?;
         for entry in iter {
             let (_key, raw) = entry.map_err(|err| SignalError::Storage(err.to_string()))?;
-            let record: RunSearchRecord = serde_json::from_slice(raw.value())
-                .map_err(|err| SignalError::Serialization(err.to_string()))?;
+            let record: RunSearchRecord =
+                serde_json::from_slice(raw.value()).map_err(|err| SignalError::Serialization(err.to_string()))?;
             all.push(record);
         }
         return Ok(all);
@@ -554,8 +462,7 @@ fn query_runs_where_clauses_in_txn(
 
         let mut clause_ids = BTreeSet::new();
         for entry in range {
-            let (index_key, _unit) =
-                entry.map_err(|err| SignalError::Storage(err.to_string()))?;
+            let (index_key, _unit) = entry.map_err(|err| SignalError::Storage(err.to_string()))?;
             let (_k, _v, run_id) = index_key.value();
             clause_ids.insert(run_id);
         }
@@ -572,12 +479,9 @@ fn query_runs_where_clauses_in_txn(
 
     let mut results = Vec::new();
     for run_id in candidate_ids.unwrap_or_default() {
-        if let Some(raw) = runs
-            .get(run_id)
-            .map_err(|err| SignalError::Storage(err.to_string()))?
-        {
-            let record: RunSearchRecord = serde_json::from_slice(raw.value())
-                .map_err(|err| SignalError::Serialization(err.to_string()))?;
+        if let Some(raw) = runs.get(run_id).map_err(|err| SignalError::Storage(err.to_string()))? {
+            let record: RunSearchRecord =
+                serde_json::from_slice(raw.value()).map_err(|err| SignalError::Serialization(err.to_string()))?;
             results.push(record);
         }
     }
@@ -585,10 +489,7 @@ fn query_runs_where_clauses_in_txn(
     Ok(results)
 }
 
-fn read_signals_in_txn(
-    txn: &redb::ReadTransaction,
-    run_id: u64,
-) -> Result<Vec<SignalEvent>, SignalError> {
+fn read_signals_in_txn(txn: &redb::ReadTransaction, run_id: u64) -> Result<Vec<SignalEvent>, SignalError> {
     read_signals_paginated_in_txn(txn, run_id, 0, usize::MAX)
 }
 
@@ -618,8 +519,8 @@ fn read_signals_paginated_in_txn(
             break;
         }
         let (_key, raw) = entry.map_err(|err| SignalError::Storage(err.to_string()))?;
-        let event: SignalEvent = serde_json::from_slice(raw.value())
-            .map_err(|err| SignalError::Serialization(err.to_string()))?;
+        let event: SignalEvent =
+            serde_json::from_slice(raw.value()).map_err(|err| SignalError::Serialization(err.to_string()))?;
         out.push(event);
     }
     Ok(out)

@@ -224,7 +224,10 @@ fn collect_pack_node_dependencies(
                         consumer_node,
                         field_path,
                         Some(binding.source_node_id),
-                        format!("upstream node {} has no output port '{}'", binding.source_node_id, binding.source_port),
+                        format!(
+                            "upstream node {} has no output port '{}'",
+                            binding.source_node_id, binding.source_port
+                        ),
                     ));
                 }
             }

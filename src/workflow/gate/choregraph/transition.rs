@@ -32,6 +32,12 @@ pub fn events_before_suspension(
     let event_reservation = completed.len().saturating_mul(MAX_EVENTS_PER_OUTCOME);
     let mut events = Vec::with_capacity(event_reservation);
     for node in completed {
+        if node.state == crate::workflow::gate::model::PersistedNodeState::Cancelled {
+            // Skipped branch nodes never became ready; Choregraph cancels them
+            // directly from Pending and does not require completed dependencies.
+            events.push(event(node.node_id, crate::workflow::gate::model::ApprovalGraphAction::Cancel));
+            continue;
+        }
         events.push(event(node.node_id, crate::workflow::gate::model::ApprovalGraphAction::MarkReady));
         match node.state {
             crate::workflow::gate::model::PersistedNodeState::Completed => {
@@ -42,9 +48,7 @@ pub fn events_before_suspension(
                 events.push(event(node.node_id, crate::workflow::gate::model::ApprovalGraphAction::Start));
                 events.push(event(node.node_id, crate::workflow::gate::model::ApprovalGraphAction::Fail));
             }
-            crate::workflow::gate::model::PersistedNodeState::Cancelled => {
-                events.push(event(node.node_id, crate::workflow::gate::model::ApprovalGraphAction::Cancel))
-            }
+            crate::workflow::gate::model::PersistedNodeState::Cancelled => unreachable!(),
         }
     }
     debug_assert!(events.len() <= event_reservation);

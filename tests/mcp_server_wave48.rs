@@ -110,30 +110,24 @@ fn call_tool(ctx: &McpServerContext, id: i64, name: &str, arguments: Value) -> (
 fn build_branching_diamond_nickel(merge_policy: MergePolicy) -> String {
     let mut workflow = Workflow::new("diamond-test", WorkflowTimestamp::epoch());
     let src_id = workflow.add_shell_node("source", "printf 'PASS'");
-    let cond_id = workflow.add_condition_node(
-        "gate",
-        ConditionNodeConfig {
-            branches: vec![
-                ConditionBranch {
-                    label: "pass".to_owned(),
-                    predicate: ConditionPredicate::StringEquals("PASS".to_owned()),
-                },
-                ConditionBranch {
-                    label: "fail".to_owned(),
-                    predicate: ConditionPredicate::Always,
-                },
-            ],
-        },
-    );
-    let left_id = workflow.add_shell_node("on-pass", "printf 'good'");
-    let right_id = workflow.add_shell_node("on-fail", "printf 'bad'");
-    let merge_id = workflow.add_merge_node(
-        "join",
-        MergeNodeConfig {
-            policy: merge_policy,
-            required_inputs: vec!["in_a".to_owned(), "in_b".to_owned()],
-        },
-    );
+    let cond_id = workflow.add_condition_node("gate", ConditionNodeConfig {
+        branches: vec![
+            ConditionBranch {
+                label: "pass".to_owned(),
+                predicate: ConditionPredicate::StringEquals("PASS".to_owned()),
+            },
+            ConditionBranch {
+                label: "fail".to_owned(),
+                predicate: ConditionPredicate::Always,
+            },
+        ],
+    });
+    let left_id = workflow.add_shell_node("on-pass", "cat > /dev/null; printf 'good'");
+    let right_id = workflow.add_shell_node("on-fail", "cat > /dev/null; printf 'bad'");
+    let merge_id = workflow.add_merge_node("join", MergeNodeConfig {
+        policy: merge_policy,
+        required_inputs: vec!["in_a".to_owned(), "in_b".to_owned()],
+    });
 
     let src_out = workflow.graph.node(src_id).expect("src").output_ports[0].id;
     let cond_in = workflow.graph.node(cond_id).expect("cond").input_ports[0].id;
@@ -160,22 +154,17 @@ fn build_multi_authority_nickel() -> String {
     let shell_id = workflow.add_shell_node("run-script", "printf 'hello'");
     let http_id = workflow.add_http_node("fetch-api", "GET", "https://example.com/status");
     let file_id = workflow
-        .try_add_configured_node(
-            "read-report",
-            NodeConfig::File {
-                operation: FileOperationKind::Read,
-                path: "/workspace/report.json".to_owned(),
-                content: None,
-                overwrite: false,
-                allowed_roots: vec!["/workspace".to_owned()],
-            },
-        )
+        .try_add_configured_node("read-report", NodeConfig::File {
+            operation: FileOperationKind::Read,
+            path: "/workspace/report.json".to_owned(),
+            content: None,
+            overwrite: false,
+            allowed_roots: vec!["/workspace".to_owned()],
+        })
         .expect("add file");
 
     let mut creds = NodeCredentialRefs::default();
-    creds
-        .env
-        .insert("API_TOKEN".to_owned(), SecretRef::new("env", "API_TOKEN", None));
+    creds.env.insert("API_TOKEN".to_owned(), SecretRef::new("env", "API_TOKEN", None));
     workflow.credentials.insert(shell_id.0, creds);
 
     let shell_out = workflow.graph.node(shell_id).expect("shell").output_ports[0].id;
@@ -213,10 +202,7 @@ fn handshake_notifications_and_tools_list_schemas() {
     assert!(init_resp["result"]["capabilities"]["tools"].is_object());
 
     // 2. notifications/initialized -> None (JSON-RPC notification)
-    let notif = handle_json_rpc_line(
-        r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
-        &ctx,
-    );
+    let notif = handle_json_rpc_line(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#, &ctx);
     assert!(notif.is_none(), "notification must produce no response");
 
     // 3. tools/list -> all 5 tools with JSON schemas
@@ -269,9 +255,7 @@ fn all_five_tools_succeed_on_inline_source_and_on_disk_fixture() {
         assert_eq!(check["node_count"], json!(2));
         assert_eq!(check["edge_count"], json!(1));
         assert!(
-            check["workflow_revision"]
-                .as_str()
-                .is_some_and(|rev| rev.starts_with("blake3:") && rev.len() == 71),
+            check["workflow_revision"].as_str().is_some_and(|rev| rev.starts_with("blake3:") && rev.len() == 71),
             "{label} missing blake3 workflow_revision: {check}"
         );
         assert_eq!(check["diagnostics"].as_array().expect("diagnostics").len(), 0);
@@ -284,12 +268,8 @@ fn all_five_tools_succeed_on_inline_source_and_on_disk_fixture() {
         assert_eq!(lint["fatal_count"], json!(0));
 
         // 3. lattice_simulate_branches (all_branches + fail_at)
-        let (_, sim_all, sim_err) = call_tool(
-            &ctx,
-            12,
-            TOOL_SIMULATE_BRANCHES,
-            json!({ arg_key: arg_val, "mode": "all_branches" }),
-        );
+        let (_, sim_all, sim_err) =
+            call_tool(&ctx, 12, TOOL_SIMULATE_BRANCHES, json!({ arg_key: arg_val, "mode": "all_branches" }));
         assert!(!sim_err, "{label} sim failed: {sim_all}");
         assert_eq!(sim_all["scenarios_run"], json!(1));
         assert_eq!(sim_all["completed_scenarios"], json!(1));
@@ -316,12 +296,8 @@ fn all_five_tools_succeed_on_inline_source_and_on_disk_fixture() {
         assert!(plan["required_authorities"].as_object().expect("authorities").len() == 2);
 
         // 5. lattice_authority_audit
-        let (_, audit_ok, audit_ok_err) = call_tool(
-            &ctx,
-            15,
-            TOOL_AUTHORITY_AUDIT,
-            json!({ arg_key: arg_val, "granted_authorities": ["shell"] }),
-        );
+        let (_, audit_ok, audit_ok_err) =
+            call_tool(&ctx, 15, TOOL_AUTHORITY_AUDIT, json!({ arg_key: arg_val, "granted_authorities": ["shell"] }));
         assert!(!audit_ok_err, "{label} audit failed: {audit_ok}");
         assert_eq!(audit_ok["authorized"], json!(true));
         assert_eq!(audit_ok["missing_authorities"], json!([]));
@@ -330,9 +306,7 @@ fn all_five_tools_succeed_on_inline_source_and_on_disk_fixture() {
     }
 
     // Verify strictly read-only: only our original fixture exists in root.
-    let entries: Vec<_> = std::fs::read_dir(root.path().join("workflows"))
-        .expect("read_dir")
-        .collect();
+    let entries: Vec<_> = std::fs::read_dir(root.path().join("workflows")).expect("read_dir").collect();
     assert_eq!(entries.len(), 1, "MCP server must never write files to workspace");
 }
 
@@ -343,8 +317,7 @@ fn branching_deadlock_vs_valid_diamond_and_strict_lint() {
 
     // Deadlocked diamond: Condition -> Merge(All)
     let deadlocked_ncl = build_branching_diamond_nickel(MergePolicy::All);
-    let (_, lint_dead, lint_dead_err) =
-        call_tool(&ctx, 20, TOOL_LINT_WORKFLOW, json!({ "source": deadlocked_ncl }));
+    let (_, lint_dead, lint_dead_err) = call_tool(&ctx, 20, TOOL_LINT_WORKFLOW, json!({ "source": deadlocked_ncl }));
     assert!(!lint_dead_err);
     assert_eq!(lint_dead["ok"], json!(false));
     let diags = lint_dead["diagnostics"].as_array().expect("diagnostics");
@@ -353,12 +326,8 @@ fn branching_deadlock_vs_valid_diamond_and_strict_lint() {
         "expected deadlock diagnostic, got: {lint_dead}"
     );
 
-    let (_, sim_dead, sim_dead_err) = call_tool(
-        &ctx,
-        21,
-        TOOL_SIMULATE_BRANCHES,
-        json!({ "source": deadlocked_ncl, "mode": "all_branches" }),
-    );
+    let (_, sim_dead, sim_dead_err) =
+        call_tool(&ctx, 21, TOOL_SIMULATE_BRANCHES, json!({ "source": deadlocked_ncl, "mode": "all_branches" }));
     assert!(!sim_dead_err);
     assert_eq!(sim_dead["scenarios_run"], json!(2));
     assert_eq!(sim_dead["deadlocked_scenarios"], json!(2));
@@ -366,12 +335,8 @@ fn branching_deadlock_vs_valid_diamond_and_strict_lint() {
 
     // Valid diamond: Condition -> Merge(First)
     let valid_ncl = build_branching_diamond_nickel(MergePolicy::First);
-    let (_, sim_ok, sim_ok_err) = call_tool(
-        &ctx,
-        22,
-        TOOL_SIMULATE_BRANCHES,
-        json!({ "source": valid_ncl, "mode": "all_branches" }),
-    );
+    let (_, sim_ok, sim_ok_err) =
+        call_tool(&ctx, 22, TOOL_SIMULATE_BRANCHES, json!({ "source": valid_ncl, "mode": "all_branches" }));
     assert!(!sim_ok_err);
     assert_eq!(sim_ok["scenarios_run"], json!(2));
     assert_eq!(sim_ok["completed_scenarios"], json!(2));
@@ -384,30 +349,24 @@ fn branching_deadlock_vs_valid_diamond_and_strict_lint() {
     // while preserving overall failed scenario status.
     let mut settled_wf = Workflow::new("settled-diamond-test", WorkflowTimestamp::epoch());
     let src_id = settled_wf.add_shell_node("source", "printf 'PASS'");
-    let cond_id = settled_wf.add_condition_node(
-        "gate",
-        ConditionNodeConfig {
-            branches: vec![
-                ConditionBranch {
-                    label: "pass".to_owned(),
-                    predicate: ConditionPredicate::StringEquals("PASS".to_owned()),
-                },
-                ConditionBranch {
-                    label: "fail".to_owned(),
-                    predicate: ConditionPredicate::Always,
-                },
-            ],
-        },
-    );
-    let left_id = settled_wf.add_shell_node("on-pass", "printf 'good'");
-    let right_id = settled_wf.add_shell_node("on-fail", "printf 'bad'");
-    let merge_id = settled_wf.add_merge_node(
-        "join",
-        MergeNodeConfig {
-            policy: MergePolicy::Settled,
-            required_inputs: vec!["in_a".to_owned(), "in_b".to_owned()],
-        },
-    );
+    let cond_id = settled_wf.add_condition_node("gate", ConditionNodeConfig {
+        branches: vec![
+            ConditionBranch {
+                label: "pass".to_owned(),
+                predicate: ConditionPredicate::StringEquals("PASS".to_owned()),
+            },
+            ConditionBranch {
+                label: "fail".to_owned(),
+                predicate: ConditionPredicate::Always,
+            },
+        ],
+    });
+    let left_id = settled_wf.add_shell_node("on-pass", "cat > /dev/null; printf 'good'");
+    let right_id = settled_wf.add_shell_node("on-fail", "cat > /dev/null; printf 'bad'");
+    let merge_id = settled_wf.add_merge_node("join", MergeNodeConfig {
+        policy: MergePolicy::Settled,
+        required_inputs: vec!["in_a".to_owned(), "in_b".to_owned()],
+    });
     let cleanup_id = settled_wf.add_shell_node("restore-fleet", "printf 'restored'");
     let src_out = settled_wf.graph.node(src_id).expect("src").output_ports[0].id;
     let cond_in = settled_wf.graph.node(cond_id).expect("cond").input_ports[0].id;
@@ -429,8 +388,7 @@ fn branching_deadlock_vs_valid_diamond_and_strict_lint() {
     settled_wf.graph.add_edge(merge_out, cleanup_in).expect("merge->cleanup");
     let settled_ncl = workflow_format::workflow_to_nickel(&settled_wf);
 
-    let (_, lint_settled, lint_settled_err) =
-        call_tool(&ctx, 23, TOOL_LINT_WORKFLOW, json!({ "source": settled_ncl }));
+    let (_, lint_settled, lint_settled_err) = call_tool(&ctx, 23, TOOL_LINT_WORKFLOW, json!({ "source": settled_ncl }));
     assert!(!lint_settled_err);
     assert_eq!(lint_settled["ok"], json!(true));
 
@@ -502,25 +460,23 @@ fn branching_deadlock_vs_valid_diamond_and_strict_lint() {
   ],
 }
 "#;
-    let (_, lint_warn, _) = call_tool(
-        &ctx,
-        23,
-        TOOL_LINT_WORKFLOW,
-        json!({ "source": hazard_ncl, "strict": false }),
-    );
+    let (_, lint_warn, _) = call_tool(&ctx, 23, TOOL_LINT_WORKFLOW, json!({ "source": hazard_ncl, "strict": false }));
     assert_eq!(lint_warn["ok"], json!(true));
     assert!(lint_warn["warning_count"].as_u64().is_some_and(|w| w >= 2));
 
-    let (_, lint_strict, _) = call_tool(
-        &ctx,
-        24,
-        TOOL_LINT_WORKFLOW,
-        json!({ "source": hazard_ncl, "strict": true }),
-    );
+    let (_, lint_strict, _) = call_tool(&ctx, 24, TOOL_LINT_WORKFLOW, json!({ "source": hazard_ncl, "strict": true }));
     assert_eq!(lint_strict["ok"], json!(false));
     let strict_diags = lint_strict["diagnostics"].as_array().expect("diagnostics");
-    assert!(strict_diags.iter().any(|d| d["code"] == json!("shell_injection_hazard") && d["severity"] == json!("fatal")));
-    assert!(strict_diags.iter().any(|d| d["code"] == json!("unbounded_execution") && d["severity"] == json!("fatal")));
+    assert!(
+        strict_diags
+            .iter()
+            .any(|d| d["code"] == json!("shell_injection_hazard") && d["severity"] == json!("fatal"))
+    );
+    assert!(
+        strict_diags
+            .iter()
+            .any(|d| d["code"] == json!("unbounded_execution") && d["severity"] == json!("fatal"))
+    );
 }
 
 #[test]
@@ -541,17 +497,15 @@ fn authority_audit_reports_missing_and_excess_authorities() {
     );
     assert!(!is_err, "audit failed: {audit}");
     assert_eq!(audit["authorized"], json!(false));
-    assert_eq!(
-        audit["missing_authorities"],
-        json!(["credential:env:API_TOKEN", "file", "http"])
-    );
+    assert_eq!(audit["missing_authorities"], json!(["credential:env:API_TOKEN", "file", "http"]));
     assert_eq!(audit["excess_authorities"], json!(["agent"]));
     assert!(
         audit["standalone_grants"].as_array().is_some_and(|grants| grants.len() == 3),
         "expected 3 standalone grants (shell, http, file): {audit}"
     );
 
-    // Granting all required authorities (using category + credentials) authorizes cleanly with zero excess.
+    // Granting all required authorities (using category + credentials) authorizes cleanly with zero
+    // excess.
     let (_, audit_full, is_err_full) = call_tool(
         &ctx,
         31,
@@ -588,22 +542,13 @@ fn security_error_handling_and_unknown_tool_32601() {
     let ctx = McpServerContext::new(root.path());
 
     // 1. Path-escape rejection (../../etc/passwd)
-    let (_, escape_payload, escape_err) = call_tool(
-        &ctx,
-        40,
-        TOOL_CHECK_WORKFLOW,
-        json!({ "path": "../../etc/passwd" }),
-    );
+    let (_, escape_payload, escape_err) =
+        call_tool(&ctx, 40, TOOL_CHECK_WORKFLOW, json!({ "path": "../../etc/passwd" }));
     assert!(escape_err, "path escape must return tool error");
     assert_eq!(escape_payload["error"]["code"], json!("path_escape"));
 
     // 2. Absolute path outside workspace root
-    let (_, abs_payload, abs_err) = call_tool(
-        &ctx,
-        41,
-        TOOL_LINT_WORKFLOW,
-        json!({ "path": "/etc/passwd" }),
-    );
+    let (_, abs_payload, abs_err) = call_tool(&ctx, 41, TOOL_LINT_WORKFLOW, json!({ "path": "/etc/passwd" }));
     assert!(abs_err, "outside absolute path must return tool error");
     assert_eq!(abs_payload["error"]["code"], json!("path_escape"));
 
@@ -615,12 +560,7 @@ fn security_error_handling_and_unknown_tool_32601() {
         std::fs::write(&outside_file, SAMPLE_INLINE_NICKEL).expect("write outside");
         std::os::unix::fs::symlink(&outside_file, root.path().join("sneaky.ncl")).expect("symlink");
 
-        let (_, sym_payload, sym_err) = call_tool(
-            &ctx,
-            42,
-            TOOL_EXPLAIN_PLAN,
-            json!({ "path": "sneaky.ncl" }),
-        );
+        let (_, sym_payload, sym_err) = call_tool(&ctx, 42, TOOL_EXPLAIN_PLAN, json!({ "path": "sneaky.ncl" }));
         assert!(sym_err, "escaping symlink must return tool error");
         assert_eq!(sym_payload["error"]["code"], json!("path_escape"));
     }
@@ -640,12 +580,8 @@ fn security_error_handling_and_unknown_tool_32601() {
     assert_eq!(unknown_tool_resp["error"]["code"], json!(RPC_METHOD_NOT_FOUND));
 
     // 5. Invalid Nickel source returns structured error without crashing server
-    let (_, invalid_payload, invalid_err) = call_tool(
-        &ctx,
-        44,
-        TOOL_CHECK_WORKFLOW,
-        json!({ "source": "let broken = in" }),
-    );
+    let (_, invalid_payload, invalid_err) =
+        call_tool(&ctx, 44, TOOL_CHECK_WORKFLOW, json!({ "source": "let broken = in" }));
     assert!(invalid_err);
     assert_eq!(invalid_payload["valid"], json!(false));
     assert!(invalid_payload["error"]["code"].as_str().is_some());
@@ -710,10 +646,7 @@ fn full_stdio_multi_message_session_in_memory() {
     run_mcp_io(&mut reader, &mut output, &ctx).expect("stdio session succeeds");
 
     let text = String::from_utf8(output).expect("utf8 stdout");
-    let responses: Vec<Value> = text
-        .lines()
-        .map(|line| serde_json::from_str(line).expect("json line"))
-        .collect();
+    let responses: Vec<Value> = text.lines().map(|line| serde_json::from_str(line).expect("json line")).collect();
 
     // 6 input messages minus 1 notification = 5 responses
     assert_eq!(responses.len(), 5, "expected 5 responses for 5 requests + 1 notification");
@@ -809,11 +742,8 @@ fn on_disk_workflow_with_relative_markdown_agent_prompt_succeeds_across_mcp_tool
     let prompts_dir = wf_dir.join("prompts");
     std::fs::create_dir_all(&prompts_dir).expect("create prompts dir");
     std::fs::write(prompts_dir.join("review.md"), "# Review\nAudit the upstream context.\n").expect("write prompt");
-    std::fs::write(
-        wf_dir.join("agent-review.ncl"),
-        build_agent_prompt_file_nickel("prompts/review.md"),
-    )
-    .expect("write workflow");
+    std::fs::write(wf_dir.join("agent-review.ncl"), build_agent_prompt_file_nickel("prompts/review.md"))
+        .expect("write workflow");
 
     let ctx = McpServerContext::new(root.path());
     let rel_path = "workflows/agent-review.ncl";
@@ -877,26 +807,17 @@ fn agent_prompt_path_escape_rejected_fail_closed_in_mcp_server() {
     std::fs::create_dir_all(&prompts_dir).expect("create prompts dir");
 
     // 1. Relative parent-directory traversal (`../../outside.md`)
-    std::fs::write(
-        wf_dir.join("escape-rel.ncl"),
-        build_agent_prompt_file_nickel("../../outside.md"),
-    )
-    .expect("write escape-rel.ncl");
+    std::fs::write(wf_dir.join("escape-rel.ncl"), build_agent_prompt_file_nickel("../../outside.md"))
+        .expect("write escape-rel.ncl");
 
     // 2. Relative non-.md traversal (`../../../etc/passwd`)
-    std::fs::write(
-        wf_dir.join("escape-passwd.ncl"),
-        build_agent_prompt_file_nickel("../../../etc/passwd"),
-    )
-    .expect("write escape-passwd.ncl");
+    std::fs::write(wf_dir.join("escape-passwd.ncl"), build_agent_prompt_file_nickel("../../../etc/passwd"))
+        .expect("write escape-passwd.ncl");
 
     // 3. Absolute prompt path outside workspace root
     let abs_escaped = outside_secret.to_string_lossy().replace('\\', "\\\\");
-    std::fs::write(
-        wf_dir.join("escape-abs.ncl"),
-        build_agent_prompt_file_nickel(&abs_escaped),
-    )
-    .expect("write escape-abs.ncl");
+    std::fs::write(wf_dir.join("escape-abs.ncl"), build_agent_prompt_file_nickel(&abs_escaped))
+        .expect("write escape-abs.ncl");
 
     let ctx = McpServerContext::new(root.path());
 
@@ -929,18 +850,11 @@ fn agent_prompt_path_escape_rejected_fail_closed_in_mcp_server() {
     #[cfg(unix)]
     {
         std::os::unix::fs::symlink(&outside_secret, prompts_dir.join("sneaky.md")).expect("symlink");
-        std::fs::write(
-            wf_dir.join("escape-symlink.ncl"),
-            build_agent_prompt_file_nickel("prompts/sneaky.md"),
-        )
-        .expect("write escape-symlink.ncl");
+        std::fs::write(wf_dir.join("escape-symlink.ncl"), build_agent_prompt_file_nickel("prompts/sneaky.md"))
+            .expect("write escape-symlink.ncl");
 
-        let (_, payload, is_err) = call_tool(
-            &ctx,
-            70,
-            TOOL_LINT_WORKFLOW,
-            json!({ "path": "workflows/escape-symlink.ncl" }),
-        );
+        let (_, payload, is_err) =
+            call_tool(&ctx, 70, TOOL_LINT_WORKFLOW, json!({ "path": "workflows/escape-symlink.ncl" }));
         assert!(is_err, "escaping prompt symlink must fail closed: {payload}");
         assert_eq!(
             payload["error"]["code"],

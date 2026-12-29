@@ -80,8 +80,7 @@ const WORKFLOW_TEMPLATE_ACTIVATIONS: TableDefinition<&str, &[u8]> =
 const EVALUATION_TRIALS: TableDefinition<&str, &[u8]> = TableDefinition::new("agent_evaluation_trials_v1");
 const EVALUATION_RECEIPTS: TableDefinition<&str, &[u8]> = TableDefinition::new("agent_evaluation_receipts_v1");
 const OPERATION_RUNS: TableDefinition<&str, &[u8]> = TableDefinition::new("operation_runs_v1");
-const OPERATION_APPROVAL_DIGESTS: TableDefinition<&str, &[u8]> =
-    TableDefinition::new("operation_approval_digests_v1");
+const OPERATION_APPROVAL_DIGESTS: TableDefinition<&str, &[u8]> = TableDefinition::new("operation_approval_digests_v1");
 const WORKFLOW_EXCHANGE_EXECUTIONS: TableDefinition<&str, &[u8]> =
     TableDefinition::new("workflow_exchange_executions_v1");
 const WORKFLOW_EXCHANGE_REQUEST_INDEX: TableDefinition<&str, &str> =

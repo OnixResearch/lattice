@@ -41,6 +41,9 @@ interfaces.
 
 ### Fixed
 
+- Restored maintained source-authoring scenario markers, cleared full-gate
+  Clippy condition-combination findings, and refreshed root and Lattice Core
+  Octet baselines to the current workspace/profile cohort.
 - Resynced `vendor-cargo-deps/bounded-exec/Cargo.lock` to the declared upstream
   revision, declared it in Bounded Exec's `SOURCE` path selection, and added
   `tests/test_vendor_snapshot_integrity.rs` to guard vendor SOURCE inventories,

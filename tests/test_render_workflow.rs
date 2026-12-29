@@ -634,7 +634,8 @@ fn render_plan_side_effect_downgrade_is_always_classified_mutating_and_rejected(
         "molten.render process_request_plan must reject side_effect = ReadOnly"
     );
 
-    // Omitting `side_effect` in JSON (which defaults to ReadOnly) must also be classified mutating and rejected.
+    // Omitting `side_effect` in JSON (which defaults to ReadOnly) must also be classified mutating and
+    // rejected.
     let mut plan_json = serde_json::to_value(&plan).unwrap();
     plan_json.as_object_mut().unwrap().remove("side_effect");
     let mut omitted: lattice::operation::InvocationPlan = serde_json::from_value(plan_json).unwrap();

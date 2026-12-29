@@ -106,11 +106,9 @@ impl std::fmt::Display for ContentCacheError {
             Self::InvalidDigest { field, value } => {
                 write!(f, "invalid BLAKE3 digest for `{field}` (expected b3:<64 lowercase hex>): {value}")
             }
-            Self::BoundExceeded {
-                field,
-                count,
-                maximum,
-            } => write!(f, "content cache `{field}` count {count} exceeds maximum {maximum}"),
+            Self::BoundExceeded { field, count, maximum } => {
+                write!(f, "content cache `{field}` count {count} exceeds maximum {maximum}")
+            }
             Self::UnsafeArtifactPath(path) => {
                 write!(f, "artifact path `{path}` must be a clean relative path without parent traversal")
             }
@@ -240,12 +238,12 @@ impl CachedArtifact {
                 value: self.content_digest.clone(),
             });
         }
-        let bytes = base64::engine::general_purpose::STANDARD
-            .decode(&self.bytes_base64)
-            .map_err(|error| ContentCacheError::InvalidBase64 {
+        let bytes = base64::engine::general_purpose::STANDARD.decode(&self.bytes_base64).map_err(|error| {
+            ContentCacheError::InvalidBase64 {
                 path: self.path.clone(),
                 message: error.to_string(),
-            })?;
+            }
+        })?;
         let observed = compute_b3_digest(&bytes);
         if observed != self.content_digest {
             return Err(ContentCacheError::TamperedEntry {
@@ -527,11 +525,7 @@ impl DiskContentCache {
     }
 
     /// Replays all verified artifacts in `entry` atomically under `artifact_root`.
-    pub fn replay_artifacts(
-        &self,
-        entry: &CachedNodeOutput,
-        artifact_root: &Path,
-    ) -> Result<(), ContentCacheError> {
+    pub fn replay_artifacts(&self, entry: &CachedNodeOutput, artifact_root: &Path) -> Result<(), ContentCacheError> {
         let key = ContentCacheKey::parse(entry.cache_key.clone())?;
         entry.verify(&key)?;
         for artifact in &entry.artifacts {
@@ -670,10 +664,7 @@ fn collect_tree_files(root: &Path, current: &Path, out: &mut Vec<PathBuf>) -> Re
 
 fn write_atomic(target: &Path, bytes: &[u8]) -> Result<(), ContentCacheError> {
     let parent = target.parent().unwrap_or_else(|| Path::new("."));
-    let file_name = target
-        .file_name()
-        .and_then(|value| value.to_str())
-        .unwrap_or("cache-entry");
+    let file_name = target.file_name().and_then(|value| value.to_str()).unwrap_or("cache-entry");
     let seq = TEMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
     let tmp_path = parent.join(format!(".{file_name}.{}.{seq}.tmp", std::process::id()));
     std::fs::write(&tmp_path, bytes).map_err(|error| ContentCacheError::Io {

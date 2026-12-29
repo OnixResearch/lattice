@@ -50,18 +50,14 @@ macro_rules! impl_validated_str_traits {
 
         impl serde::Serialize for $name {
             fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
-            where
-                S: serde::Serializer,
-            {
+            where S: serde::Serializer {
                 serializer.serialize_str(self.as_str())
             }
         }
 
         impl<'de> serde::Deserialize<'de> for $name {
             fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-            where
-                D: serde::Deserializer<'de>,
-            {
+            where D: serde::Deserializer<'de> {
                 let raw = <String as serde::Deserialize>::deserialize(deserializer)?;
                 Self::parse(&raw).map_err(serde::de::Error::custom)
             }
@@ -93,18 +89,14 @@ macro_rules! impl_bounded_u64_traits {
 
         impl serde::Serialize for $name {
             fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
-            where
-                S: serde::Serializer,
-            {
+            where S: serde::Serializer {
                 serializer.serialize_u64(self.0)
             }
         }
 
         impl<'de> serde::Deserialize<'de> for $name {
             fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-            where
-                D: serde::Deserializer<'de>,
-            {
+            where D: serde::Deserializer<'de> {
                 let value = <u64 as serde::Deserialize>::deserialize(deserializer)?;
                 Self::new(value).map_err(serde::de::Error::custom)
             }
@@ -757,12 +749,24 @@ impl std::fmt::Display for AssertionCatalogStatus {
 ///     }
 /// }
 /// ```
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize)]
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    serde::Serialize,
+    serde::Deserialize
+)]
 #[serde(rename_all = "kebab-case")]
 pub enum FrontierPolicy {
     /// Campaign-backed frontier with a durable selection journal (sole release-eligible policy).
     Campaign,
-    /// Retired legacy in-process frontier retained only as explicit diagnostic rollback; never release-eligible.
+    /// Retired legacy in-process frontier retained only as explicit diagnostic rollback; never
+    /// release-eligible.
     LegacyDiagnostic,
     /// Diagnostic integer reward-UCB pilot; never release-eligible.
     RewardUcb,
@@ -840,8 +844,7 @@ impl BoundedCampaignSeeds {
     /// Returns [`super::Error::InvalidArguments`] if `value` is outside `1..=1024`.
     pub const fn new(value: u64) -> Result<Self, super::Error> {
         const { assert!(super::route::MIN_CAMPAIGN_SEEDS <= super::route::MAX_CAMPAIGN_SEEDS) };
-        let is_in_range =
-            value >= super::route::MIN_CAMPAIGN_SEEDS && value <= super::route::MAX_CAMPAIGN_SEEDS;
+        let is_in_range = value >= super::route::MIN_CAMPAIGN_SEEDS && value <= super::route::MAX_CAMPAIGN_SEEDS;
         if !is_in_range {
             return Err(super::Error::InvalidArguments);
         }
@@ -881,7 +884,18 @@ impl_bounded_u64_traits!(BoundedCampaignSeeds);
 ///     }
 /// }
 /// ```
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize)]
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    serde::Serialize,
+    serde::Deserialize
+)]
 #[serde(rename_all = "kebab-case")]
 pub enum ScenarioFamily {
     NetworkRing,
@@ -940,8 +954,7 @@ impl ValidatedSeedSet {
     /// Returns [`super::Error::InvalidArguments`] if `seeds` is empty, exceeds
     /// [`super::route::MAX_CAMPAIGN_SEEDS`], or contains duplicate seeds.
     pub fn new(seeds: Vec<u64>) -> Result<Self, super::Error> {
-        let max_len = usize::try_from(super::route::MAX_CAMPAIGN_SEEDS)
-            .map_err(|_| super::Error::InvalidArguments)?;
+        let max_len = usize::try_from(super::route::MAX_CAMPAIGN_SEEDS).map_err(|_| super::Error::InvalidArguments)?;
         if seeds.is_empty() || seeds.len() > max_len {
             return Err(super::Error::InvalidArguments);
         }
@@ -965,8 +978,7 @@ impl ValidatedSeedSet {
         if raw.is_empty() || raw.len() > super::route::MAX_SEEDS_CSV_BYTES {
             return Err(super::Error::InvalidArguments);
         }
-        let max_len = usize::try_from(super::route::MAX_CAMPAIGN_SEEDS)
-            .map_err(|_| super::Error::InvalidArguments)?;
+        let max_len = usize::try_from(super::route::MAX_CAMPAIGN_SEEDS).map_err(|_| super::Error::InvalidArguments)?;
         let mut seeds = Vec::new();
         let mut seen = std::collections::BTreeSet::new();
         for segment in raw.split(',') {
@@ -1041,18 +1053,14 @@ impl TryFrom<Vec<u64>> for ValidatedSeedSet {
 
 impl serde::Serialize for ValidatedSeedSet {
     fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: serde::Serializer,
-    {
+    where S: serde::Serializer {
         <Vec<u64> as serde::Serialize>::serialize(&self.0, serializer)
     }
 }
 
 impl<'de> serde::Deserialize<'de> for ValidatedSeedSet {
     fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
+    where D: serde::Deserializer<'de> {
         struct SeedSetVisitor;
 
         impl<'de> serde::de::Visitor<'de> for SeedSetVisitor {
@@ -1063,18 +1071,13 @@ impl<'de> serde::Deserialize<'de> for ValidatedSeedSet {
             }
 
             fn visit_str<E>(self, raw: &str) -> Result<Self::Value, E>
-            where
-                E: serde::de::Error,
-            {
+            where E: serde::de::Error {
                 ValidatedSeedSet::parse_csv(raw).map_err(serde::de::Error::custom)
             }
 
             fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
-            where
-                A: serde::de::SeqAccess<'de>,
-            {
-                let max_len = usize::try_from(super::route::MAX_CAMPAIGN_SEEDS)
-                    .map_err(serde::de::Error::custom)?;
+            where A: serde::de::SeqAccess<'de> {
+                let max_len = usize::try_from(super::route::MAX_CAMPAIGN_SEEDS).map_err(serde::de::Error::custom)?;
                 let mut seeds = Vec::new();
                 while let Some(seed) = seq.next_element::<u64>()? {
                     if seeds.len() >= max_len {
@@ -1346,18 +1349,14 @@ impl TryFrom<Vec<String>> for NonEmptyNonClaims {
 
 impl serde::Serialize for NonEmptyNonClaims {
     fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: serde::Serializer,
-    {
+    where S: serde::Serializer {
         <Vec<String> as serde::Serialize>::serialize(&self.0, serializer)
     }
 }
 
 impl<'de> serde::Deserialize<'de> for NonEmptyNonClaims {
     fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
+    where D: serde::Deserializer<'de> {
         struct NonClaimsVisitor;
 
         impl<'de> serde::de::Visitor<'de> for NonClaimsVisitor {
@@ -1368,9 +1367,7 @@ impl<'de> serde::Deserialize<'de> for NonEmptyNonClaims {
             }
 
             fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
-            where
-                A: serde::de::SeqAccess<'de>,
-            {
+            where A: serde::de::SeqAccess<'de> {
                 let mut claims = Vec::new();
                 while let Some(entry) = seq.next_element::<String>()? {
                     if claims.len() >= NonEmptyNonClaims::MAX_ENTRIES {

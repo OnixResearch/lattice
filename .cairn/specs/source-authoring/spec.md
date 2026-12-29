@@ -61,6 +61,7 @@ r[lattice.source_edit.view] The Lattice owner command MUST expose versioned mach
 
 #### Scenario: View a selected exact member
 
+r[lattice.source_edit.view.scenario.selected]
 - GIVEN a source-associated workflow and its current catalog revision
 - WHEN the caller views a retained logical member at that revision
 - THEN the response contains its exact bytes and current draft fingerprint or absence
@@ -72,6 +73,7 @@ r[lattice.source_edit.save] The owner MUST apply only the selected member replac
 
 #### Scenario: A concurrent writer changes the base
 
+r[lattice.source_edit.save.scenario.concurrent]
 - GIVEN a candidate was natively validated outside the write transaction
 - WHEN a competing writer changes the head or draft before commit
 - THEN the command rejects the candidate without changing the current workflow or draft.
@@ -82,6 +84,7 @@ r[lattice.source_edit.receipt] The command MUST return the exact durable draft a
 
 #### Scenario: Draft receipt leaves the admitted graph unchanged
 
+r[lattice.source_edit.receipt.scenario.unchanged]
 - GIVEN a valid edit to existing captured source
 - WHEN native validation and both CAS comparisons succeed
 - THEN the response binds the committed candidate and the unchanged admitted head

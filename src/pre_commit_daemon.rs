@@ -47,7 +47,8 @@ const MAX_DAEMON_FRAME_BYTES: usize = 16 * 1024 * 1024;
 /// CLI arguments for `lattice pre-commit daemon`.
 #[derive(Args, Debug, Clone)]
 pub struct PreCommitDaemonArgs {
-    /// Unix socket path to listen on (defaults to `$XDG_RUNTIME_DIR/lattice-guardd.sock` or `~/.cache/lattice/guardd.sock`).
+    /// Unix socket path to listen on (defaults to `$XDG_RUNTIME_DIR/lattice-guardd.sock` or
+    /// `~/.cache/lattice/guardd.sock`).
     #[arg(long, value_name = "PATH")]
     pub socket: Option<PathBuf>,
 
@@ -192,7 +193,8 @@ fn is_unix_socket(_path: &Path) -> bool {
 
 /// Discover an active `lattice-guardd` Unix socket path.
 ///
-/// Precedence: `--daemon-socket` > `$LATTICE_GUARDD_SOCKET` > `$XDG_RUNTIME_DIR/lattice-guardd.sock`
+/// Precedence: `--daemon-socket` > `$LATTICE_GUARDD_SOCKET` >
+/// `$XDG_RUNTIME_DIR/lattice-guardd.sock`
 /// > `~/.cache/lattice/guardd.sock`, filtering `is_socket()` without following symlinks.
 #[must_use]
 pub fn discover_daemon_socket(explicit: Option<&Path>, no_daemon: bool) -> Option<PathBuf> {
@@ -276,10 +278,7 @@ pub async fn try_run_via_daemon(
     use tokio::net::UnixStream;
 
     if !is_unix_socket(socket_path) {
-        return Err(format!(
-            "refusing to connect to non-socket path {}",
-            socket_path.display()
-        ));
+        return Err(format!("refusing to connect to non-socket path {}", socket_path.display()));
     }
 
     let stream = tokio::time::timeout(DAEMON_CONNECT_TIMEOUT, UnixStream::connect(socket_path))
@@ -288,8 +287,8 @@ pub async fn try_run_via_daemon(
         .map_err(|error| format!("failed to connect to lattice-guardd at {}: {error}", socket_path.display()))?;
 
     let (reader, mut writer) = stream.into_split();
-    let mut payload = serde_json::to_vec(request)
-        .map_err(|error| format!("failed to serialize daemon request: {error}"))?;
+    let mut payload =
+        serde_json::to_vec(request).map_err(|error| format!("failed to serialize daemon request: {error}"))?;
     payload.push(b'\n');
 
     tokio::time::timeout(DAEMON_CONNECT_TIMEOUT, writer.write_all(&payload))
@@ -298,13 +297,10 @@ pub async fn try_run_via_daemon(
         .map_err(|error| format!("failed to write request to lattice-guardd: {error}"))?;
     let _ = writer.shutdown().await;
 
-    let line = match tokio::time::timeout(
-        read_timeout,
-        read_bounded_line(reader, MAX_DAEMON_FRAME_BYTES),
-    )
-    .await
-    .map_err(|_| format!("timed out waiting for lattice-guardd response after {}s", read_timeout.as_secs()))?
-    .map_err(|error| format!("failed to read lattice-guardd response: {error}"))?
+    let line = match tokio::time::timeout(read_timeout, read_bounded_line(reader, MAX_DAEMON_FRAME_BYTES))
+        .await
+        .map_err(|_| format!("timed out waiting for lattice-guardd response after {}s", read_timeout.as_secs()))?
+        .map_err(|error| format!("failed to read lattice-guardd response: {error}"))?
     {
         BoundedLineOutcome::Eof => {
             return Err("lattice-guardd closed connection without responding".to_owned());
@@ -315,8 +311,8 @@ pub async fn try_run_via_daemon(
         BoundedLineOutcome::Line(line) => line,
     };
 
-    let response: DaemonPreCommitResponse = serde_json::from_str(line.trim())
-        .map_err(|error| format!("invalid lattice-guardd JSON response: {error}"))?;
+    let response: DaemonPreCommitResponse =
+        serde_json::from_str(line.trim()).map_err(|error| format!("invalid lattice-guardd JSON response: {error}"))?;
     if response.schema != PRE_COMMIT_DAEMON_SCHEMA {
         return Err(format!("unexpected lattice-guardd schema '{}'", response.schema));
     }
@@ -375,26 +371,21 @@ pub async fn run_pre_commit_daemon(args: &PreCommitDaemonArgs) -> Result<bool, S
     if let Some(parent) = socket_path.parent()
         && !parent.as_os_str().is_empty()
     {
-        fs::create_dir_all(parent).map_err(|error| {
-            format!("failed to create lattice-guardd socket dir {}: {error}", parent.display())
-        })?;
+        fs::create_dir_all(parent)
+            .map_err(|error| format!("failed to create lattice-guardd socket dir {}: {error}", parent.display()))?;
         // Enforce 0700 on parent dir when owned by us (never touching sticky shared dirs like /tmp).
         if let Ok(meta) = fs::symlink_metadata(parent)
             && meta.uid() == my_uid
             && (meta.mode() & 0o1000 == 0)
         {
-            fs::set_permissions(parent, fs::Permissions::from_mode(0o700)).map_err(|error| {
-                format!("failed to chmod 0700 socket parent dir {}: {error}", parent.display())
-            })?;
+            fs::set_permissions(parent, fs::Permissions::from_mode(0o700))
+                .map_err(|error| format!("failed to chmod 0700 socket parent dir {}: {error}", parent.display()))?;
         }
     }
 
     if let Ok(meta) = fs::symlink_metadata(&socket_path) {
         if !meta.file_type().is_socket() {
-            return Err(format!(
-                "refusing to unlink non-socket path at {}",
-                socket_path.display()
-            ));
+            return Err(format!("refusing to unlink non-socket path at {}", socket_path.display()));
         }
         // Check if an existing daemon is actively listening on this socket.
         let alive = matches!(
@@ -402,19 +393,14 @@ pub async fn run_pre_commit_daemon(args: &PreCommitDaemonArgs) -> Result<bool, S
             Ok(Ok(_))
         );
         if alive {
-            return Err(format!(
-                "lattice-guardd is already listening at {}",
-                socket_path.display()
-            ));
+            return Err(format!("lattice-guardd is already listening at {}", socket_path.display()));
         }
-        fs::remove_file(&socket_path).map_err(|error| {
-            format!("failed to remove stale socket {}: {error}", socket_path.display())
-        })?;
+        fs::remove_file(&socket_path)
+            .map_err(|error| format!("failed to remove stale socket {}: {error}", socket_path.display()))?;
     }
 
-    let listener = UnixListener::bind(&socket_path).map_err(|error| {
-        format!("failed to bind lattice-guardd socket {}: {error}", socket_path.display())
-    })?;
+    let listener = UnixListener::bind(&socket_path)
+        .map_err(|error| format!("failed to bind lattice-guardd socket {}: {error}", socket_path.display()))?;
     fs::set_permissions(&socket_path, fs::Permissions::from_mode(0o600)).map_err(|error| {
         let _ = fs::remove_file(&socket_path);
         format!("failed to chmod 0600 {}: {error}", socket_path.display())
@@ -424,11 +410,7 @@ pub async fn run_pre_commit_daemon(args: &PreCommitDaemonArgs) -> Result<bool, S
         path: socket_path.clone(),
     };
 
-    eprintln!(
-        "lattice-guardd: listening on {} (idle_secs={})",
-        socket_path.display(),
-        args.idle_secs
-    );
+    eprintln!("lattice-guardd: listening on {} (idle_secs={})", socket_path.display(), args.idle_secs);
 
     let cache = Arc::new(RwLock::new(DaemonCache::default()));
     let active_connections = Arc::new(AtomicUsize::new(0));
@@ -636,13 +618,7 @@ pub async fn run_pre_commit_daemon(_args: &PreCommitDaemonArgs) -> Result<bool, 
     Err("lattice-guardd daemon is only supported on Unix platforms".to_owned())
 }
 
-const BUILTIN_SUBCOMMANDS: &[&str] = &[
-    "classify",
-    "hygiene",
-    "nickel-check",
-    "schema-diff",
-    "claim-fence",
-];
+const BUILTIN_SUBCOMMANDS: &[&str] = &["classify", "hygiene", "nickel-check", "schema-diff", "claim-fence"];
 
 /// Parse a direct single shell command targeting a built-in `lattice pre-commit <subcommand>`
 /// into argv tokens for zero-fork in-process execution.
@@ -765,34 +741,30 @@ mod tests {
             "lattice pre-commit classify --rule core=crates/core --rule mneme='*.mneme,*.adoc' --json",
         )
         .expect("direct classify must parse");
-        assert_eq!(
-            parsed,
-            vec![
-                "lattice",
-                "pre-commit",
-                "classify",
-                "--rule",
-                "core=crates/core",
-                "--rule",
-                "mneme=*.mneme,*.adoc",
-                "--json"
-            ]
-        );
+        assert_eq!(parsed, vec![
+            "lattice",
+            "pre-commit",
+            "classify",
+            "--rule",
+            "core=crates/core",
+            "--rule",
+            "mneme=*.mneme,*.adoc",
+            "--json"
+        ]);
 
         assert!(parse_builtin_pre_commit_command("lattice pre-commit hygiene --ban-secrets --json").is_some());
-        assert!(parse_builtin_pre_commit_command("lattice pre-commit nickel-check --eval workflows/pre-commit.ncl").is_some());
+        assert!(
+            parse_builtin_pre_commit_command("lattice pre-commit nickel-check --eval workflows/pre-commit.ncl")
+                .is_some()
+        );
         assert!(parse_builtin_pre_commit_command("lattice pre-commit schema-diff --json").is_some());
         assert!(parse_builtin_pre_commit_command("lattice pre-commit claim-fence --json").is_some());
 
         // Quoted glob & tilde stay literal and MUST still parse.
         assert!(
-            parse_builtin_pre_commit_command("lattice pre-commit classify --rule a='*.rs,?[0-9]' --json")
-                .is_some()
+            parse_builtin_pre_commit_command("lattice pre-commit classify --rule a='*.rs,?[0-9]' --json").is_some()
         );
-        assert!(
-            parse_builtin_pre_commit_command("lattice pre-commit hygiene --repo '~literal' --json")
-                .is_some()
-        );
+        assert!(parse_builtin_pre_commit_command("lattice pre-commit hygiene --repo '~literal' --json").is_some());
 
         // Unquoted glob metacharacters and leading unquoted `~` MUST fall back to shell!
         assert!(parse_builtin_pre_commit_command("lattice pre-commit classify --rule a=*.rs --json").is_none());
@@ -815,15 +787,11 @@ mod tests {
     #[tokio::test]
     async fn read_bounded_line_rejects_oversized_frames_before_oom() {
         let oversized = vec![b'x'; 128];
-        let outcome = read_bounded_line(oversized.as_slice(), 32)
-            .await
-            .expect("read bounded");
+        let outcome = read_bounded_line(oversized.as_slice(), 32).await.expect("read bounded");
         assert_eq!(outcome, BoundedLineOutcome::TooLarge);
 
         let valid = b"{\"ok\":true}\n";
-        let ok = read_bounded_line(valid.as_slice(), 32)
-            .await
-            .expect("read valid");
+        let ok = read_bounded_line(valid.as_slice(), 32).await.expect("read valid");
         assert_eq!(ok, BoundedLineOutcome::Line("{\"ok\":true}\n".to_owned()));
 
         let empty: &[u8] = b"";

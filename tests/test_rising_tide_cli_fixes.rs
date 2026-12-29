@@ -147,7 +147,10 @@ fn headless_run_progress_jsonl_and_text_stream_on_stderr_while_stdout_stays_pure
     });
     let on_retry = workflow.add_shell_node(
         "handle-retry",
-        format!("printf 'SECRET_NODE_STDOUT_XYZ'; printf 'routed-retry' > {:?}", branch_marker.display().to_string()),
+        format!(
+            "cat > /dev/null; printf 'SECRET_NODE_STDOUT_XYZ'; printf 'routed-retry' > {:?}",
+            branch_marker.display().to_string()
+        ),
     );
     let emit_stdout = workflow.graph.node(emit).expect("emit").output_ports[0].id;
     let gate_in = workflow.graph.node(gate).expect("gate").input_ports[0].id;
@@ -369,13 +372,24 @@ fn canonical_workflow_contract_library_imports_with_json_eq_and_resists_string_f
     let config_path = temp_dir.path().join("config.ncl");
     let data_dir = temp_dir.path().join("data");
     let init = Command::new(env!("CARGO_BIN_EXE_lattice"))
-        .args(["--config", config_path.to_str().unwrap(), "--data-dir", data_dir.to_str().unwrap(), "--init"])
+        .args([
+            "--config",
+            config_path.to_str().unwrap(),
+            "--data-dir",
+            data_dir.to_str().unwrap(),
+            "--init",
+        ])
         .output()
         .expect("init");
     assert!(init.status.success(), "init stderr: {}", String::from_utf8_lossy(&init.stderr));
 
     let import = Command::new(env!("CARGO_BIN_EXE_lattice"))
-        .args(["--config", config_path.to_str().unwrap(), "import", wf_path.to_str().unwrap()])
+        .args([
+            "--config",
+            config_path.to_str().unwrap(),
+            "import",
+            wf_path.to_str().unwrap(),
+        ])
         .output()
         .expect("import");
     assert!(import.status.success(), "import stderr: {}", String::from_utf8_lossy(&import.stderr));
@@ -399,7 +413,10 @@ fn canonical_workflow_contract_library_imports_with_json_eq_and_resists_string_f
         String::from_utf8_lossy(&run.stderr)
     );
     assert!(clean_marker.exists(), "json_eq:/bugs_found=false must execute clean branch");
-    assert!(!forged_marker.exists(), "json_eq:/bugs_found=true must resist forged substring in JSON string field");
+    assert!(
+        !forged_marker.exists(),
+        "json_eq:/bugs_found=true must resist forged substring in JSON string field"
+    );
 }
 
 #[test]
@@ -409,8 +426,8 @@ fn workflow_contract_library_matches_portable_defaults_and_optional_schema_field
     let contract_literal = serde_json::to_string(&contract_path.display().to_string()).expect("quote path");
 
     // 1. Hand-authored NodeConfig omitting timeout_secs/pipe_stdin must receive PortableNodeConfig
-    //    defaults (60, true), expand `matrix_fanouts`, accept `SecretEnvVar` without explicit
-    //    `field`, and pass both `lattice import --check` and `lattice lint --strict`.
+    //    defaults (60, true), expand `matrix_fanouts`, accept `SecretEnvVar` without explicit `field`,
+    //    and pass both `lattice import --check` and `lattice lint --strict`.
     let importable_wf_ncl = format!(
         r#"let W = import {contract_literal} in
 {{
@@ -494,7 +511,13 @@ fn workflow_contract_library_matches_portable_defaults_and_optional_schema_field
     let config_path = temp_dir.path().join("config.ncl");
     let data_dir = temp_dir.path().join("data");
     let init = Command::new(env!("CARGO_BIN_EXE_lattice"))
-        .args(["--config", config_path.to_str().unwrap(), "--data-dir", data_dir.to_str().unwrap(), "--init"])
+        .args([
+            "--config",
+            config_path.to_str().unwrap(),
+            "--data-dir",
+            data_dir.to_str().unwrap(),
+            "--init",
+        ])
         .output()
         .expect("init");
     assert!(init.status.success(), "init stderr: {}", String::from_utf8_lossy(&init.stderr));
@@ -598,8 +621,8 @@ fn workflow_contract_library_matches_portable_defaults_and_optional_schema_field
         ),
     }
 
-    // 3. Negative contract check: `construction_runtime` on `WorkflowWithControls` must reject malformed objects
-    //    (previously `Dyn` accepted arbitrary records).
+    // 3. Negative contract check: `construction_runtime` on `WorkflowWithControls` must reject
+    //    malformed objects (previously `Dyn` accepted arbitrary records).
     let bad_runtime_path = temp_dir.path().join("bad-construction-runtime.ncl");
     std::fs::write(
         &bad_runtime_path,

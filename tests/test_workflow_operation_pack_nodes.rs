@@ -281,7 +281,10 @@ impl WorkflowPackFixture {
                     operation::model::PreflightCheck::ExecutableAvailable,
                     operation::model::PreflightCheck::CredentialReferencesValid,
                 ],
-                capabilities: vec![operation::CapabilityClass::ProcessRead, operation::CapabilityClass::FileRead],
+                capabilities: vec![
+                    operation::CapabilityClass::ProcessRead,
+                    operation::CapabilityClass::FileRead,
+                ],
                 side_effect: operation::model::SideEffectClass::Mutation,
             }],
             runtime: operation::model::RuntimeRequirement {
@@ -305,7 +308,10 @@ impl WorkflowPackFixture {
                     wall_milliseconds: 30_000,
                 },
             },
-            capabilities: vec![operation::CapabilityClass::ProcessRead, operation::CapabilityClass::FileRead],
+            capabilities: vec![
+                operation::CapabilityClass::ProcessRead,
+                operation::CapabilityClass::FileRead,
+            ],
             credential_bindings: Vec::new(),
             bounds: operation::Bounds {
                 timeout_seconds: 30,
@@ -405,7 +411,10 @@ impl WorkflowPackFixture {
                     kind: "bounded_process".to_string(),
                     launch_labels: vec!["acme-mutate-v1".to_string()],
                     platforms: vec![platform.clone()],
-                    capabilities: vec![operation::CapabilityClass::ProcessRead, operation::CapabilityClass::FileRead],
+                    capabilities: vec![
+                        operation::CapabilityClass::ProcessRead,
+                        operation::CapabilityClass::FileRead,
+                    ],
                     timeout_seconds: 60,
                     input_bytes: 65_536,
                     output_bytes: 65_536,
@@ -429,7 +438,10 @@ impl WorkflowPackFixture {
             analyzers: vec![pack::AnalyzerManifest {
                 id: "summary".to_string(),
                 scope: pack::AnalyzerScope::Method,
-                data_view: vec![pack::AnalyzerDataView::RunMetadata, pack::AnalyzerDataView::ExactDataReferences],
+                data_view: vec![
+                    pack::AnalyzerDataView::RunMetadata,
+                    pack::AnalyzerDataView::ExactDataReferences,
+                ],
                 required: true,
                 runtime_id: "acme-analyzer-runtime".to_string(),
                 launch_label: "analyze".to_string(),
@@ -715,12 +727,7 @@ fn three_node_zero_shell_dag_passes_import_lint_sim_and_live_run() {
     assert_eq!(sim_json["deadlocked_scenarios"], serde_json::json!(0), "sim report: {sim_json}");
 
     // 4. lattice import into store
-    let import_out = fixture
-        .lattice_cmd()
-        .arg("import")
-        .arg(&workflow_path)
-        .output()
-        .expect("run lattice import");
+    let import_out = fixture.lattice_cmd().arg("import").arg(&workflow_path).output().expect("run lattice import");
     assert!(
         import_out.status.success(),
         "lattice import failed:\nstdout={}\nstderr={}",
@@ -731,7 +738,13 @@ fn three_node_zero_shell_dag_passes_import_lint_sim_and_live_run() {
     // 5. lattice run --allow-local-effects end-to-end
     let run_out = fixture
         .lattice_cmd()
-        .args(["run", "--allow-local-effects", "--output", "json", "zero-shell-pack-dag"])
+        .args([
+            "run",
+            "--allow-local-effects",
+            "--output",
+            "json",
+            "zero-shell-pack-dag",
+        ])
         .output()
         .expect("run lattice run");
     if !run_out.status.success() {
@@ -771,8 +784,7 @@ fn three_node_zero_shell_dag_passes_import_lint_sim_and_live_run() {
     }
     let node2_output = detail.nodes.iter().find(|s| s.node_label == "inspect-chained").expect("node 2");
     let node2_text: String = node2_output.outputs.iter().map(|o| o.text.as_str()).collect::<Vec<_>>().join("\n");
-    let node2_json: serde_json::Value =
-        serde_json::from_str(&node2_text).expect("parse node 2 output json");
+    let node2_json: serde_json::Value = serde_json::from_str(&node2_text).expect("parse node 2 output json");
     assert_eq!(node2_json["env_clean"], serde_json::json!(true));
     assert_eq!(node2_json["received_envelope"]["arguments"]["query"], serde_json::json!(TRICKY_CHAIN_KEY));
     assert_eq!(node2_json["received_envelope"]["arguments"]["expected_count"], serde_json::json!(7));
@@ -817,16 +829,8 @@ fn authority_analysis_plan_and_choregraph_classify_mutating_pack_as_process_muta
     let audit = audit_workflow_authorities(&workflow, None);
     assert!(audit.required_abilities.contains(&"process/execute".to_string()), "audit: {audit:?}");
     assert!(audit.required_abilities.contains(&"process/mutate".to_string()), "audit: {audit:?}");
-    let node1_audit = audit
-        .per_node
-        .values()
-        .find(|n| n.label == "inspect-seed")
-        .expect("node 1 audit");
-    let node3_audit = audit
-        .per_node
-        .values()
-        .find(|n| n.label == "apply-approved-mutation")
-        .expect("node 3 audit");
+    let node1_audit = audit.per_node.values().find(|n| n.label == "inspect-seed").expect("node 1 audit");
+    let node3_audit = audit.per_node.values().find(|n| n.label == "apply-approved-mutation").expect("node 3 audit");
     assert!(node3_audit.abilities.contains(&"process/mutate".to_string()), "node3: {node3_audit:?}");
     assert!(!node3_audit.abilities.contains(&"process/execute".to_string()), "node3: {node3_audit:?}");
     let grant3 = audit
@@ -872,7 +876,8 @@ fn authority_analysis_plan_and_choregraph_classify_mutating_pack_as_process_muta
 fn inline_ref_node_output_works_without_explicit_edges_and_preserves_json_types() {
     let fixture = WorkflowPackFixture::build();
     let workflow_path = fixture.root.path().join("inline-ref-dag.ncl");
-    // Notice: arbitrary portable node IDs (10 -> 20), NO explicit edges (expression_dependencies wires ordering!).
+    // Notice: arbitrary portable node IDs (10 -> 20), NO explicit edges (expression_dependencies wires
+    // ordering!).
     let source = r#"{
   meta = {
     name = "inline-ref-pack-dag",
@@ -951,7 +956,13 @@ fn inline_ref_node_output_works_without_explicit_edges_and_preserves_json_types(
 
     let run_out = fixture
         .lattice_cmd()
-        .args(["run", "--allow-local-effects", "--output", "json", "inline-ref-pack-dag"])
+        .args([
+            "run",
+            "--allow-local-effects",
+            "--output",
+            "json",
+            "inline-ref-pack-dag",
+        ])
         .output()
         .expect("run");
     assert!(
@@ -985,7 +996,8 @@ fn tampered_pack_lock_fails_closed() {
     // Tamper pack.lock.json after workflow import.
     let mut lock_json: serde_json::Value =
         serde_json::from_slice(&std::fs::read(&fixture.lock_path).expect("read lock")).expect("parse lock");
-    lock_json["pack_identity"] = serde_json::json!("b3:0000000000000000000000000000000000000000000000000000000000000000");
+    lock_json["pack_identity"] =
+        serde_json::json!("b3:0000000000000000000000000000000000000000000000000000000000000000");
     std::fs::write(&fixture.lock_path, serde_json::to_vec_pretty(&lock_json).unwrap()).expect("tamper lock");
 
     let run_out = fixture
@@ -1001,7 +1013,8 @@ fn tampered_pack_lock_fails_closed() {
 fn downgraded_side_effect_fails_closed() {
     let fixture = WorkflowPackFixture::build();
     let workflow_path = fixture.root.path().join("downgraded-side-effect.ncl");
-    // Maliciously declares side_effect = "read_only" + confirm_read_only = true on mutating method apply_change!
+    // Maliciously declares side_effect = "read_only" + confirm_read_only = true on mutating method
+    // apply_change!
     let source = r#"{
   meta = {
     name = "downgraded-side-effect-dag",
@@ -1052,7 +1065,13 @@ fn downgraded_side_effect_fails_closed() {
 
     let run_out = fixture
         .lattice_cmd()
-        .args(["run", "--allow-local-effects", "--output", "json", "downgraded-side-effect-dag"])
+        .args([
+            "run",
+            "--allow-local-effects",
+            "--output",
+            "json",
+            "downgraded-side-effect-dag",
+        ])
         .output()
         .expect("run");
     assert!(!run_out.status.success(), "downgraded side_effect must fail closed");
@@ -1139,7 +1158,13 @@ fn replayed_mutation_approval_digest_fails_closed() {
     // First run succeeds and burns the approval digest in operation_approval_digests_v1.
     let first_run = fixture
         .lattice_cmd()
-        .args(["run", "--allow-local-effects", "--output", "json", "replay-approval-dag"])
+        .args([
+            "run",
+            "--allow-local-effects",
+            "--output",
+            "json",
+            "replay-approval-dag",
+        ])
         .output()
         .expect("first run");
     assert!(
@@ -1154,7 +1179,13 @@ fn replayed_mutation_approval_digest_fails_closed() {
     // Second run replays the EXACT SAME approval digest -> MUST FAIL CLOSED!
     let second_run = fixture
         .lattice_cmd()
-        .args(["run", "--allow-local-effects", "--output", "json", "replay-approval-dag"])
+        .args([
+            "run",
+            "--allow-local-effects",
+            "--output",
+            "json",
+            "replay-approval-dag",
+        ])
         .output()
         .expect("second run");
     assert!(
@@ -1195,7 +1226,13 @@ fn missing_authority_and_symlink_pack_paths_fail_closed() {
 
     let symlink_run = fixture
         .lattice_cmd()
-        .args(["run", "--allow-local-effects", "--output", "json", "authority-and-symlink-dag"])
+        .args([
+            "run",
+            "--allow-local-effects",
+            "--output",
+            "json",
+            "authority-and-symlink-dag",
+        ])
         .output()
         .expect("run with symlink lock");
     assert!(!symlink_run.status.success(), "symlinked lock_path must fail closed");
@@ -1314,7 +1351,13 @@ fn dynamic_mutation_approval_binding_from_upstream_node_executes_and_burns_diges
 
     let first_run = fixture
         .lattice_cmd()
-        .args(["run", "--allow-local-effects", "--output", "json", "dynamic-approval-binding-dag"])
+        .args([
+            "run",
+            "--allow-local-effects",
+            "--output",
+            "json",
+            "dynamic-approval-binding-dag",
+        ])
         .output()
         .expect("first run");
     assert!(
@@ -1332,7 +1375,13 @@ fn dynamic_mutation_approval_binding_from_upstream_node_executes_and_burns_diges
     // Replay with the same dynamically bound digest must fail closed.
     let second_run = fixture
         .lattice_cmd()
-        .args(["run", "--allow-local-effects", "--output", "json", "dynamic-approval-binding-dag"])
+        .args([
+            "run",
+            "--allow-local-effects",
+            "--output",
+            "json",
+            "dynamic-approval-binding-dag",
+        ])
         .output()
         .expect("second run");
     assert!(!second_run.status.success(), "replayed dynamically bound approval digest must fail closed");
@@ -1441,10 +1490,11 @@ fn export_expanded_escapes_nickel_interpolation_and_special_keys_round_trip() {
 
 #[test]
 fn operation_pack_node_config_hash_covers_all_fields() {
+    use std::collections::HashMap;
+
     use lattice::engine::executor::node_execution_cache_key;
     use lattice::engine::workflow::NodeConfig;
     use lattice::engine::workflow::NodeId;
-    use std::collections::HashMap;
 
     let base_pack = pack::OperationPackNodeConfig {
         pack_path: "/tmp/pack".to_string(),
@@ -1453,14 +1503,11 @@ fn operation_pack_node_config_hash_covers_all_fields() {
         instance_id: "acme-ro".to_string(),
         method: "inspect_state".to_string(),
         arguments: serde_json::json!({ "query": "seed" }),
-        input_bindings: BTreeMap::from([(
-            "extra".to_string(),
-            pack::OperationPackInputBinding {
-                source_node_id: 1,
-                source_port: "result".to_string(),
-                json_pointer: Some("/a".to_string()),
-            },
-        )]),
+        input_bindings: BTreeMap::from([("extra".to_string(), pack::OperationPackInputBinding {
+            source_node_id: 1,
+            source_port: "result".to_string(),
+            json_pointer: Some("/a".to_string()),
+        })]),
         allow_licenses: vec!["Apache-2.0".to_string()],
         confirm_trust_local: true,
         confirm_read_only: true,
@@ -1494,20 +1541,11 @@ fn operation_pack_node_config_hash_covers_all_fields() {
         source_port: "result".to_string(),
         json_pointer: Some("/approval".to_string()),
     });
-    assert_ne!(
-        base_hash,
-        hash_of(&changed_approval_binding),
-        "mutation_approval_binding must affect hash"
-    );
+    assert_ne!(base_hash, hash_of(&changed_approval_binding), "mutation_approval_binding must affect hash");
 
     let mut changed_approval_digest = base_pack.clone();
-    changed_approval_digest.mutation_approval_digest =
-        Some(operation::identity::hash_bytes("test.h2.v1", b"approval"));
-    assert_ne!(
-        base_hash,
-        hash_of(&changed_approval_digest),
-        "mutation_approval_digest must affect hash"
-    );
+    changed_approval_digest.mutation_approval_digest = Some(operation::identity::hash_bytes("test.h2.v1", b"approval"));
+    assert_ne!(base_hash, hash_of(&changed_approval_digest), "mutation_approval_digest must affect hash");
 
     let mut changed_trust = base_pack.clone();
     changed_trust.confirm_trust_local = false;
@@ -1522,7 +1560,8 @@ fn operation_pack_node_config_hash_covers_all_fields() {
 fn read_only_operation_pack_workflow_reruns_and_identical_siblings_succeed() {
     let fixture = WorkflowPackFixture::build();
     let workflow_path = fixture.root.path().join("readonly-siblings.ncl");
-    // Two IDENTICAL read-only sibling OperationPack nodes in the same DAG, run TWICE against the same Store!
+    // Two IDENTICAL read-only sibling OperationPack nodes in the same DAG, run TWICE against the same
+    // Store!
     let source = r#"{
   meta = {
     name = "readonly-siblings-dag",
@@ -1596,7 +1635,13 @@ fn read_only_operation_pack_workflow_reruns_and_identical_siblings_succeed() {
     for attempt in 1..=2 {
         let run_out = fixture
             .lattice_cmd()
-            .args(["run", "--allow-local-effects", "--output", "json", "readonly-siblings-dag"])
+            .args([
+                "run",
+                "--allow-local-effects",
+                "--output",
+                "json",
+                "readonly-siblings-dag",
+            ])
             .output()
             .expect("run");
         assert!(
@@ -1617,7 +1662,8 @@ fn operation_pack_timeout_secs_enforced_and_persists_unknown_after_dispatch() {
     use redb::ReadableTable as _;
 
     let fixture = WorkflowPackFixture::build();
-    // Replace the read-only runtime script with a pure-shell infinite loop (works under cleared env) and re-lock the pack.
+    // Replace the read-only runtime script with a pure-shell infinite loop (works under cleared env)
+    // and re-lock the pack.
     let slow_script = "#!/bin/sh\nset -eu\nwhile :; do :; done\n";
     let ro_exec = fixture.pack_root.join("acme-read-only-runtime");
     write_executable(&ro_exec, slow_script);
@@ -1840,12 +1886,9 @@ fn binding_only_edges_participate_in_sim_plan_lint_and_mcp_analysis() {
     let workflow = load_workflow_from_nickel_file(&workflow_path).expect("load workflow");
 
     // 1. shift_left::simulate_workflow --fail-node producer must skip consumer!
-    let sim = simulate_workflow(
-        &workflow,
-        SimulationMode::FailAtNode {
-            node_id: "producer".to_string(),
-        },
-    );
+    let sim = simulate_workflow(&workflow, SimulationMode::FailAtNode {
+        node_id: "producer".to_string(),
+    });
     assert_eq!(sim.scenarios.len(), 1, "sim={sim:?}");
     let trace = &sim.scenarios[0];
     assert!(trace.failed_nodes.iter().any(|n| n == "producer"), "trace={trace:?}");
@@ -1930,7 +1973,8 @@ fn missing_authority_fails_before_reserving_store_run_and_ancestor_symlink_fails
     let import_out = fixture.lattice_cmd().arg("import").arg(&workflow_path).output().expect("import");
     assert!(import_out.status.success());
 
-    // LAT-M5: running with --input without --allow-local-effects fails in preflight BEFORE reserving any run in Store!
+    // LAT-M5: running with --input without --allow-local-effects fails in preflight BEFORE reserving
+    // any run in Store!
     let inputs_path = fixture.root.path().join("empty-inputs.json");
     std::fs::write(&inputs_path, "{}\n").expect("write empty inputs");
     let denied = fixture
@@ -2133,16 +2177,12 @@ fn l1_relative_paths_rejected_without_root_and_l4_duplicate_ports_and_edge_contr
 
     // 2. LAT-L4a: duplicate output port labels resolve first-match consistently with runtime `.find()`.
     let mut dup_wf = Workflow::new("dup-port-wf", WorkflowTimestamp::epoch());
-    let producer_id = dup_wf.graph.add_node(
-        "producer @output_schema[/next_key]:schema.alpha.v1",
-        &[],
-        &[PortSpec::new("result", "json")],
-    );
-    let consumer_id = dup_wf.graph.add_node(
-        "consumer @input_schema[query]:schema.beta.v1",
-        &[],
-        &[PortSpec::new("result", "json")],
-    );
+    let producer_id = dup_wf
+        .graph
+        .add_node("producer @output_schema[/next_key]:schema.alpha.v1", &[], &[PortSpec::new("result", "json")]);
+    let consumer_id = dup_wf
+        .graph
+        .add_node("consumer @input_schema[query]:schema.beta.v1", &[], &[PortSpec::new("result", "json")]);
     dup_wf.set_node_config(
         consumer_id,
         NodeConfig::operation_pack(pack::OperationPackNodeConfig {
@@ -2152,14 +2192,11 @@ fn l1_relative_paths_rejected_without_root_and_l4_duplicate_ports_and_edge_contr
             instance_id: "acme-ro".to_string(),
             method: "inspect_state".to_string(),
             arguments: serde_json::json!({}),
-            input_bindings: BTreeMap::from([(
-                "query".to_string(),
-                pack::OperationPackInputBinding {
-                    source_node_id: producer_id.0,
-                    source_port: "result".to_string(),
-                    json_pointer: Some("/next_key".to_string()),
-                },
-            )]),
+            input_bindings: BTreeMap::from([("query".to_string(), pack::OperationPackInputBinding {
+                source_node_id: producer_id.0,
+                source_port: "result".to_string(),
+                json_pointer: Some("/next_key".to_string()),
+            })]),
             allow_licenses: vec!["Apache-2.0".to_string()],
             confirm_trust_local: true,
             confirm_read_only: true,
@@ -2185,7 +2222,8 @@ fn l1_relative_paths_rejected_without_root_and_l4_duplicate_ports_and_edge_contr
         "LAT-L4: duplicate output port labels must select the first port, matching runtime .find()"
     );
 
-    // 3. LAT-L4b: check_edge_contracts detects pointer-level schema mismatch on binding-only OperationPack edge!
+    // 3. LAT-L4b: check_edge_contracts detects pointer-level schema mismatch on binding-only
+    //    OperationPack edge!
     let contract_diags = lattice::shift_left::check_edge_contracts(&dup_wf);
     assert!(
         contract_diags

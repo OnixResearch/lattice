@@ -179,10 +179,7 @@ impl WorkflowTopology {
                     let source_node = NodeId(binding.source_node_id);
                     if source_node != target_node && display_names.contains_key(&source_node) {
                         let source_port = workflow.graph.node(source_node).and_then(|node| {
-                            node.output_ports
-                                .iter()
-                                .find(|port| port.label == binding.source_port)
-                                .map(|port| port.id)
+                            node.output_ports.iter().find(|port| port.label == binding.source_port).map(|port| port.id)
                         });
                         let edge = ImplicitBindingEdge {
                             source_node,

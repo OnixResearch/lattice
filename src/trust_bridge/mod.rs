@@ -2,13 +2,13 @@
 //! Noble `.nssa`/`.npkg` Gate Adapter, and Closed-Loop Failed-Run Incident Exporter.
 //!
 //! Architecture follows functional-core / imperative-shell separation:
-//! - Pure core functions validate canonical lowercase 64-hex BLAKE3 digests, derive
-//!   exact `valence-core::proof_cache` content-addressed keys, assemble signed receipts
-//!   and `valence.lineage-graph.v1` bundles, enforce strict Noble TCB non-fabrication,
-//!   and synthesize deterministic `mneme` + `sim` incident payloads.
-//! - Thin imperative adapters read/write single-file and O(1) sharded Valence stores
-//!   atomically, invoke `noble` directly without shell interpolation, and load failed
-//!   runs from Lattice's redb `Store`.
+//! - Pure core functions validate canonical lowercase 64-hex BLAKE3 digests, derive exact
+//!   `valence-core::proof_cache` content-addressed keys, assemble signed receipts and
+//!   `valence.lineage-graph.v1` bundles, enforce strict Noble TCB non-fabrication, and synthesize
+//!   deterministic `mneme` + `sim` incident payloads.
+//! - Thin imperative adapters read/write single-file and O(1) sharded Valence stores atomically,
+//!   invoke `noble` directly without shell interpolation, and load failed runs from Lattice's redb
+//!   `Store`.
 
 pub mod incident_export;
 pub mod noble_gate;
@@ -76,22 +76,15 @@ pub(crate) fn write_bytes_atomic(target: &Path, bytes: &[u8]) -> Result<(), Stri
     if let Ok(meta) = std::fs::symlink_metadata(target)
         && meta.file_type().is_symlink()
     {
-        return Err(format!(
-            "refusing atomic write to symlink destination `{}`",
-            target.display()
-        ));
+        return Err(format!("refusing atomic write to symlink destination `{}`", target.display()));
     }
 
     let parent = match target.parent() {
         Some(dir) if !dir.as_os_str().is_empty() => dir,
         _ => Path::new("."),
     };
-    std::fs::create_dir_all(parent).map_err(|error| {
-        format!(
-            "failed creating parent directory `{}`: {error}",
-            parent.display()
-        )
-    })?;
+    std::fs::create_dir_all(parent)
+        .map_err(|error| format!("failed creating parent directory `{}`: {error}", parent.display()))?;
 
     let file_name = target
         .file_name()
@@ -100,20 +93,12 @@ pub(crate) fn write_bytes_atomic(target: &Path, bytes: &[u8]) -> Result<(), Stri
     let seq = ATOMIC_WRITE_SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp_path = parent.join(format!(".{file_name}.{}.{seq}.tmp", std::process::id()));
 
-    std::fs::write(&tmp_path, bytes).map_err(|error| {
-        format!(
-            "failed writing temporary file `{}`: {error}",
-            tmp_path.display()
-        )
-    })?;
+    std::fs::write(&tmp_path, bytes)
+        .map_err(|error| format!("failed writing temporary file `{}`: {error}", tmp_path.display()))?;
 
     std::fs::rename(&tmp_path, target).map_err(|error| {
         let _ = std::fs::remove_file(&tmp_path);
-        format!(
-            "failed atomically renaming `{}` to `{}`: {error}",
-            tmp_path.display(),
-            target.display()
-        )
+        format!("failed atomically renaming `{}` to `{}`: {error}", tmp_path.display(), target.display())
     })
 }
 
@@ -140,12 +125,9 @@ mod tests {
 
     #[test]
     fn key_hash_matches_valence_proof_cache_golden_vectors() {
-        let lean_key = compute_valence_key_hash(&hex64('a'), &hex64('b'), &hex64('c'), "lean4_proof")
-            .expect("valid lean4 key");
-        assert_eq!(
-            lean_key,
-            "9e018c64cc47309a82b5a8c93921cca1e412c7a076be9d909270abdd4ae21c13"
-        );
+        let lean_key =
+            compute_valence_key_hash(&hex64('a'), &hex64('b'), &hex64('c'), "lean4_proof").expect("valid lean4 key");
+        assert_eq!(lean_key, "9e018c64cc47309a82b5a8c93921cca1e412c7a076be9d909270abdd4ae21c13");
 
         let noble_key = compute_valence_key_hash(
             "04c895effcfd7fd6ae28aa92ae1cdea8e60587e40abd25e0c5585196dba70865",
@@ -154,10 +136,7 @@ mod tests {
             "noble-npkg",
         )
         .expect("valid noble key");
-        assert_eq!(
-            noble_key,
-            "13d2460139fd555db599253dad53fd4aa20b617f881f7f63c41f302d053c2683"
-        );
+        assert_eq!(noble_key, "13d2460139fd555db599253dad53fd4aa20b617f881f7f63c41f302d053c2683");
     }
 
     #[test]
@@ -213,8 +192,8 @@ mod tests {
         let fn_hash = hex64('1');
         let contract_hash = hex64('2');
         let policy_hash = hex64('3');
-        let key_hash = compute_valence_key_hash(&fn_hash, &contract_hash, &policy_hash, "noble_npkg")
-            .expect("key hash");
+        let key_hash =
+            compute_valence_key_hash(&fn_hash, &contract_hash, &policy_hash, "noble_npkg").expect("key hash");
 
         let guard_json = serde_json::json!({
             "schema": "noble.guard-nssa.v1",
@@ -252,23 +231,14 @@ mod tests {
 
         // Rejects `verified` when no .npkg / evidence was supplied.
         assert!(
-            evaluate_noble_gate_payloads(
-                Path::new("kernel.nssa"),
-                &guard_json,
-                Some(&forged_export_json),
-                false,
-            )
-            .is_err()
+            evaluate_noble_gate_payloads(Path::new("kernel.nssa"), &guard_json, Some(&forged_export_json), false,)
+                .is_err()
         );
 
         // Accepts `verified` ONLY when real verification evidence was supplied and proof hash present.
-        let ok_report = evaluate_noble_gate_payloads(
-            Path::new("kernel.nssa"),
-            &guard_json,
-            Some(&forged_export_json),
-            true,
-        )
-        .expect("verified with evidence");
+        let ok_report =
+            evaluate_noble_gate_payloads(Path::new("kernel.nssa"), &guard_json, Some(&forged_export_json), true)
+                .expect("verified with evidence");
         assert!(ok_report.ok);
         assert_eq!(ok_report.verdict, ValenceVerdict::Verified);
     }
@@ -291,14 +261,11 @@ mod tests {
         assert_eq!(first.schema, "lattice.run-incident.v1");
         assert!(is_canonical_blake3_hex(&first.incident_blake3));
         assert_eq!(first.incident_blake3, first.mneme_incident.incident_blake3);
-        assert_eq!(
-            first.sim_regression,
-            SimRegressionFixture::FailAtNode {
-                node_id: "verify_npkg".to_owned(),
-                workflow_id: "deploy-verify".to_owned(),
-                expected_terminal_status: "failed".to_owned(),
-            }
-        );
+        assert_eq!(first.sim_regression, SimRegressionFixture::FailAtNode {
+            node_id: "verify_npkg".to_owned(),
+            workflow_id: "deploy-verify".to_owned(),
+            expected_terminal_status: "failed".to_owned(),
+        });
 
         let mut blank = facts;
         blank.error_message = "   ".to_owned();

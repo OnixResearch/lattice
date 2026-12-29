@@ -67,8 +67,8 @@ pub(super) fn project(
         "model_requests": model_requests,
     });
     if request.animus_implementation.is_some() {
-        inventory["agent_lineage"] = super::animus_implementation::retained(&request, &directory, &identity)
-            .unwrap_or(serde_json::Value::Null);
+        inventory["agent_lineage"] =
+            super::animus_implementation::retained(&request, &directory, &identity).unwrap_or(serde_json::Value::Null);
     }
     Ok(inventory)
 }
@@ -102,7 +102,9 @@ pub(super) fn profile_facts(
     let (network, isolation) = vm_facts(request.vm_profile.is_some());
     let (adapter, protocol_revision, executable_identity) = match (&request.omp, &request.animus_implementation) {
         (Some(omp), None) => ("omp-jsonl", omp.revision.as_str(), omp.executable_blake3.as_str()),
-        (None, Some(animus)) => ("animus-implementation", animus.adapter_revision.as_str(), animus.adapter_identity.as_str()),
+        (None, Some(animus)) => {
+            ("animus-implementation", animus.adapter_revision.as_str(), animus.adapter_identity.as_str())
+        }
         _ => return Err("exactly one implementation worker profile is required".into()),
     };
     lattice_core::execution_binding::projection::inventory::project_profile(

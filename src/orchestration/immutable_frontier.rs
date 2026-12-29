@@ -1,14 +1,13 @@
 //! `ImmutableTreeSnapshot(tree_id)` conflict-free ready-frontier scheduler and
 //! Cairn typed obligation -> `lattice.workflow-intent-plan.v1` compiler & comparator.
 //!
-//! - Dispatches downstream wave nodes the instant their exact parent `tree_id`
-//!   completes without blocking on unrelated parallel arms.
-//! - Treats `ImmutableTreeSnapshot(tree_id)` accesses as mutually non-conflicting
-//!   while retaining conservative conflict rules for mutable host file reads/writes
-//!   and rejecting undeclared mutable paths posing as immutable snapshots.
-//! - Compiles Cairn typed obligation graphs into canonical inert
-//!   `lattice.workflow-intent-plan.v1` plans and requires explicit owner readmission
-//!   on any obligation diff.
+//! - Dispatches downstream wave nodes the instant their exact parent `tree_id` completes without
+//!   blocking on unrelated parallel arms.
+//! - Treats `ImmutableTreeSnapshot(tree_id)` accesses as mutually non-conflicting while retaining
+//!   conservative conflict rules for mutable host file reads/writes and rejecting undeclared
+//!   mutable paths posing as immutable snapshots.
+//! - Compiles Cairn typed obligation graphs into canonical inert `lattice.workflow-intent-plan.v1`
+//!   plans and requires explicit owner readmission on any obligation diff.
 
 // r[impl derive.lattice.immutable_frontier]
 // r[impl derive.lattice.self_deriving_dag]
@@ -172,11 +171,15 @@ impl std::fmt::Display for ImmutableFrontierError {
                 obligation_id,
                 prerequisite,
             } => write!(formatter, "obligation `{obligation_id}` references missing prerequisite `{prerequisite}`"),
-            Self::CycleDetected(nodes) => write!(formatter, "obligation dependency cycle detected: {}", nodes.join(", ")),
+            Self::CycleDetected(nodes) => {
+                write!(formatter, "obligation dependency cycle detected: {}", nodes.join(", "))
+            }
             Self::InvalidDigest { field, value } => {
                 write!(formatter, "invalid b3:<64 hex> digest for `{field}`: {value}")
             }
-            Self::UnsupportedPlanSchema(schema) => write!(formatter, "unsupported workflow intent plan schema: {schema}"),
+            Self::UnsupportedPlanSchema(schema) => {
+                write!(formatter, "unsupported workflow intent plan schema: {schema}")
+            }
             Self::PlanTampered {
                 expected_plan_id,
                 observed_plan_id,
@@ -413,11 +416,8 @@ pub fn compile_cairn_obligations_to_intent_plan(
         }
     }
 
-    let mut ready: BTreeSet<String> = indegree
-        .iter()
-        .filter(|&(_, degree)| *degree == 0)
-        .map(|(id, _)| id.clone())
-        .collect();
+    let mut ready: BTreeSet<String> =
+        indegree.iter().filter(|&(_, degree)| *degree == 0).map(|(id, _)| id.clone()).collect();
 
     let mut ordered_nodes = Vec::with_capacity(by_id.len());
     while let Some(next_id) = ready.pop_first() {
@@ -450,11 +450,7 @@ pub fn compile_cairn_obligations_to_intent_plan(
     }
 
     if ordered_nodes.len() != by_id.len() {
-        let remaining: Vec<String> = indegree
-            .into_iter()
-            .filter(|(_, degree)| *degree > 0)
-            .map(|(id, _)| id)
-            .collect();
+        let remaining: Vec<String> = indegree.into_iter().filter(|(_, degree)| *degree > 0).map(|(id, _)| id).collect();
         return Err(ImmutableFrontierError::CycleDetected(remaining));
     }
 
@@ -484,16 +480,10 @@ pub fn compare_intent_plans(
     let proposed_map: BTreeMap<&str, &CompiledPlanNode> =
         proposed.nodes.iter().map(|node| (node.obligation_id.as_str(), node)).collect();
 
-    let added_obligations: Vec<String> = proposed_map
-        .keys()
-        .filter(|id| !base_map.contains_key(**id))
-        .map(|id| (*id).to_string())
-        .collect();
-    let removed_obligations: Vec<String> = base_map
-        .keys()
-        .filter(|id| !proposed_map.contains_key(**id))
-        .map(|id| (*id).to_string())
-        .collect();
+    let added_obligations: Vec<String> =
+        proposed_map.keys().filter(|id| !base_map.contains_key(**id)).map(|id| (*id).to_string()).collect();
+    let removed_obligations: Vec<String> =
+        base_map.keys().filter(|id| !proposed_map.contains_key(**id)).map(|id| (*id).to_string()).collect();
     let changed_obligations: Vec<String> = base_map
         .iter()
         .filter_map(|(id, base_node)| {

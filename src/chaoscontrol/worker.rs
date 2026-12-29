@@ -224,16 +224,12 @@ pub struct RepeatabilityGateReceipt {
 fn deserialize_optional_extra_cmdline<'de, D>(
     deserializer: D,
 ) -> Result<Option<super::route::ValidatedExtraCmdline>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
+where D: serde::Deserializer<'de> {
     let raw = <Option<String> as serde::Deserialize>::deserialize(deserializer)?;
     match raw {
         None => Ok(None),
         Some(text) if text.is_empty() => Ok(None),
-        Some(text) => super::route::ValidatedExtraCmdline::parse(&text)
-            .map(Some)
-            .map_err(serde::de::Error::custom),
+        Some(text) => super::route::ValidatedExtraCmdline::parse(&text).map(Some).map_err(serde::de::Error::custom),
     }
 }
 
@@ -276,9 +272,7 @@ fn build_run_process_request(
         cwd: Some(request.repository_root.into_inner()),
         env: std::collections::BTreeMap::new(),
         stdin: Vec::new(),
-        timeout_secs: request
-            .timeout_secs
-            .map_or(plan.bounds.timeout_seconds, super::route::BoundedTimeoutSecs::get),
+        timeout_secs: request.timeout_secs.map_or(plan.bounds.timeout_seconds, super::route::BoundedTimeoutSecs::get),
         output_limit_bytes: plan.bounds.output_bytes,
     })
 }
@@ -300,9 +294,7 @@ fn build_campaign_process_request(
         cwd: Some(request.repository_root.into_inner()),
         env: std::collections::BTreeMap::new(),
         stdin: Vec::new(),
-        timeout_secs: request
-            .timeout_secs
-            .map_or(plan.bounds.timeout_seconds, super::route::BoundedTimeoutSecs::get),
+        timeout_secs: request.timeout_secs.map_or(plan.bounds.timeout_seconds, super::route::BoundedTimeoutSecs::get),
         output_limit_bytes: plan.bounds.output_bytes,
     })
 }
@@ -326,9 +318,7 @@ fn build_repeatability_process_request(
         cwd: Some(request.repository_root.into_inner()),
         env: std::collections::BTreeMap::new(),
         stdin: Vec::new(),
-        timeout_secs: request
-            .timeout_secs
-            .map_or(plan.bounds.timeout_seconds, super::route::BoundedTimeoutSecs::get),
+        timeout_secs: request.timeout_secs.map_or(plan.bounds.timeout_seconds, super::route::BoundedTimeoutSecs::get),
         output_limit_bytes: plan.bounds.output_bytes,
     })
 }
@@ -833,9 +823,8 @@ fn validate_repeatability_receipt(
     let Ok(expected_rounds) = usize::try_from(request.rounds) else {
         return Err("chaoscontrol repeatability admitted rounds exceed platform range");
     };
-    let is_rounds_exact = expected_rounds > 0
-        && receipt.first.rounds == expected_rounds
-        && receipt.second.rounds == expected_rounds;
+    let is_rounds_exact =
+        expected_rounds > 0 && receipt.first.rounds == expected_rounds && receipt.second.rounds == expected_rounds;
     if !is_rounds_exact {
         return Err("chaoscontrol repeatability receipt rounds do not match admitted invocation");
     }
@@ -885,7 +874,9 @@ fn validate_repeatability_config(
         return Err("chaoscontrol repeatability receipt config ticks or bootstrap_budget do not match invocation");
     }
     if config.quantum != Some(request.quantum) {
-        return Err("chaoscontrol repeatability receipt config quantum is missing or does not match admitted invocation");
+        return Err(
+            "chaoscontrol repeatability receipt config quantum is missing or does not match admitted invocation",
+        );
     }
     if config.mode != Some(request.mode) {
         return Err("chaoscontrol repeatability receipt config mode is missing or does not match admitted invocation");
@@ -1071,10 +1062,7 @@ fn validate_campaign_seeds(
         return Err("chaoscontrol campaign expected seed set is invalid");
     };
     let expected_count = request.seed_spec.expected_seed_count();
-    debug_assert_eq!(
-        expected_seeds.len(),
-        usize::try_from(expected_count).unwrap_or(usize::MAX)
-    );
+    debug_assert_eq!(expected_seeds.len(), usize::try_from(expected_count).unwrap_or(usize::MAX));
     if summary.seeds_completed != expected_count || summary.seeds != expected_seeds {
         return Err("chaoscontrol campaign summary seeds_completed or seeds does not match admitted invocation");
     }

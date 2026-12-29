@@ -35,12 +35,7 @@ use lattice::pre_commit_semantic::run_impact_tests;
 use lattice::pre_commit_semantic::run_schema_diff;
 
 fn run_git(repo: &Path, args: &[&str]) -> String {
-    let output = Command::new("git")
-        .arg("-C")
-        .arg(repo)
-        .args(args)
-        .output()
-        .expect("spawn git");
+    let output = Command::new("git").arg("-C").arg(repo).args(args).output().expect("spawn git");
     assert!(
         output.status.success(),
         "git {:?} failed in {}: stdout={}, stderr={}",
@@ -88,10 +83,7 @@ fn prelude_write_check_drift_and_mutual_exclusion() {
     })
     .expect("write prelude");
     assert_eq!(code, 0);
-    assert_eq!(
-        fs::read_to_string(&prelude_path).expect("read prelude"),
-        PRE_COMMIT_PRELUDE_NCL
-    );
+    assert_eq!(fs::read_to_string(&prelude_path).expect("read prelude"), PRE_COMMIT_PRELUDE_NCL);
 
     // --check passes with exit code 0 when identical.
     let code = run_pre_commit_prelude(&PreCommitPreludeArgs {
@@ -133,22 +125,18 @@ fn fleet_sync_discovers_depth2_repos_respects_hooks_path_and_applies_idempotentl
     init_git_repo(&repo_b);
     init_git_repo(&repo_too_deep);
 
-    // repo_a has a custom core.hooksPath and an existing vein pre-commit hook + custom prepare-commit-msg.
+    // repo_a has a custom core.hooksPath and an existing vein pre-commit hook + custom
+    // prepare-commit-msg.
     run_git(&repo_a, &["config", "core.hooksPath", ".githooks"]);
-    write_file(
-        &repo_a.join(".githooks").join("pre-commit"),
-        "#!/bin/sh\nset -eu\nvein pre-commit || exit $?\n",
-    );
+    write_file(&repo_a.join(".githooks").join("pre-commit"), "#!/bin/sh\nset -eu\nvein pre-commit || exit $?\n");
     write_file(
         &repo_a.join(".githooks").join("prepare-commit-msg"),
         "#!/bin/sh\n# existing custom prepare-commit-msg\necho custom >/dev/null\n",
     );
-    write_file(
-        &repo_a.join("workflows").join("pre-commit.ncl"),
-        "# placeholder workflow\n",
-    );
+    write_file(&repo_a.join("workflows").join("pre-commit.ncl"), "# placeholder workflow\n");
 
-    // Check mode before apply: both discovered repos drift (missing lattice hooks); depth-3 repo ignored.
+    // Check mode before apply: both discovered repos drift (missing lattice hooks); depth-3 repo
+    // ignored.
     let before = inspect_and_sync_fleet(&[root.path().to_path_buf()], false).expect("check fleet");
     assert_eq!(before.schema, PRE_COMMIT_FLEET_SYNC_SCHEMA);
     assert_eq!(before.mode, "check");
@@ -170,11 +158,7 @@ fn fleet_sync_discovers_depth2_repos_respects_hooks_path_and_applies_idempotentl
     assert_eq!(applied.ready_count, 2);
     assert_eq!(applied.drifted_count, 0);
 
-    let rep_a = applied
-        .repos
-        .iter()
-        .find(|r| r.repo_path.ends_with("repo-a"))
-        .expect("repo-a report");
+    let rep_a = applied.repos.iter().find(|r| r.repo_path.ends_with("repo-a")).expect("repo-a report");
     assert_eq!(rep_a.core_hooks_path.as_deref(), Some(".githooks"));
     assert!(rep_a.has_vein_hook);
     assert!(rep_a.has_lattice_pre_commit_hook);
@@ -282,10 +266,7 @@ fn remediation_parses_all_formats_scrubs_secrets_and_writes_0600_mneme_bundle() 
     let octet_v = parse_node_violations("octet-guard", &octet_out, "", "", scrub_secret_markers);
     assert_eq!(octet_v.len(), 1);
     assert!(octet_v[0].auto_fixable);
-    assert_eq!(
-        octet_v[0].fix_command.as_deref(),
-        Some("cargo-octet fix crates/core/src/lib.rs")
-    );
+    assert_eq!(octet_v[0].fix_command.as_deref(), Some("cargo-octet fix crates/core/src/lib.rs"));
 
     // 4. cargo --message-format=json compiler errors (skips warnings & summary)
     let cargo_ndjson = [
@@ -337,9 +318,8 @@ fn remediation_parses_all_formats_scrubs_secrets_and_writes_0600_mneme_bundle() 
     assert!(!cargo_v[0].message.contains(fake_aws));
 
     // 5. Fallback violation with custom scrubber
-    let fallback_v = parse_node_violations("custom-gate", "", "", "secret=TOKEN_123", |s| {
-        s.replace("TOKEN_123", "[SCRUBBED]")
-    });
+    let fallback_v =
+        parse_node_violations("custom-gate", "", "", "secret=TOKEN_123", |s| s.replace("TOKEN_123", "[SCRUBBED]"));
     assert_eq!(fallback_v.len(), 1);
     assert_eq!(fallback_v[0].rule, "node-failure");
     assert_eq!(fallback_v[0].message, "secret=[SCRUBBED]");
@@ -667,18 +647,12 @@ fn impact_tests_extracts_crates_modules_functions_and_integration_targets() {
         &dir.path().join("crates/demo-core/Cargo.toml"),
         "[package]\nname = \"demo-core\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
     );
-    write_file(
-        &dir.path().join("src/alpha/beta.rs"),
-        "pub fn compute_sum(a: u64, b: u64) -> u64 {\n    a + b\n}\n",
-    );
+    write_file(&dir.path().join("src/alpha/beta.rs"), "pub fn compute_sum(a: u64, b: u64) -> u64 {\n    a + b\n}\n");
     write_file(
         &dir.path().join("crates/demo-core/src/gamma/mod.rs"),
         "pub async fn verify_contract() -> bool {\n    true\n}\n",
     );
-    write_file(
-        &dir.path().join("tests/test_smoke.rs"),
-        "#[test]\nfn smoke_works() {}\n",
-    );
+    write_file(&dir.path().join("tests/test_smoke.rs"), "#[test]\nfn smoke_works() {}\n");
     run_git(dir.path(), &["add", "."]);
 
     let report = analyze_impact_tests(dir.path()).expect("analyze impact");
@@ -688,11 +662,7 @@ fn impact_tests_extracts_crates_modules_functions_and_integration_targets() {
     assert_eq!(report.integration_tests.len(), 1);
     assert_eq!(report.integration_tests[0].test_target, "test_smoke");
 
-    let fn_names: Vec<&str> = report
-        .touched_functions
-        .iter()
-        .map(|f| f.function.as_str())
-        .collect();
+    let fn_names: Vec<&str> = report.touched_functions.iter().map(|f| f.function.as_str()).collect();
     assert!(fn_names.contains(&"compute_sum"), "fn_names={fn_names:?}");
     assert!(fn_names.contains(&"verify_contract"), "fn_names={fn_names:?}");
     assert!(fn_names.contains(&"smoke_works"), "fn_names={fn_names:?}");
@@ -702,11 +672,7 @@ fn impact_tests_extracts_crates_modules_functions_and_integration_targets() {
             .recommended_commands
             .contains(&"cargo test --locked -p demo-root --lib alpha::beta".to_owned())
     );
-    assert!(
-        report
-            .recommended_commands
-            .contains(&"cargo test --locked -p demo-core --lib gamma".to_owned())
-    );
+    assert!(report.recommended_commands.contains(&"cargo test --locked -p demo-core --lib gamma".to_owned()));
     assert!(
         report
             .recommended_commands

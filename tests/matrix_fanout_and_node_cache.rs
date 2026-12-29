@@ -173,10 +173,11 @@ fn matrix_fanout_expands_deterministically_with_identical_workflow_revision_and_
         .collect();
     assert_eq!(merge_configs.len(), 1);
     assert_eq!(merge_configs[0].policy, MergePolicy::All);
-    assert_eq!(
-        merge_configs[0].required_inputs,
-        vec!["lattice".to_string(), "octet".to_string(), "vein".to_string()]
-    );
+    assert_eq!(merge_configs[0].required_inputs, vec![
+        "lattice".to_string(),
+        "octet".to_string(),
+        "vein".to_string()
+    ]);
 
     // Identical inputs (and even reordered items) produce bit-for-bit identical workflow_revision.
     let rev_a1 = workflow_revision(&wf_a1).expect("rev a1");
@@ -276,7 +277,8 @@ fn content_addressed_node_cache_hits_replays_artifacts_and_invalidates_on_input_
     std::fs::remove_file(work_out.join("report.json")).expect("remove artifact");
     assert!(!work_out.join("report.json").exists());
 
-    // 2. Warm run with identical inputs: MUST hit cache, skip execution, replay artifact, record cache_hit == true.
+    // 2. Warm run with identical inputs: MUST hit cache, skip execution, replay artifact, record
+    //    cache_hit == true.
     let (second_output, second_receipt) = cache
         .execute_or_replay(&request, || {
             panic!("executor must not run on content-addressed cache hit");
@@ -286,10 +288,7 @@ fn content_addressed_node_cache_hits_replays_artifacts_and_invalidates_on_input_
     assert!(second_receipt.cache_hit);
     assert_eq!(second_output.stdout, first_output.stdout);
     assert_eq!(second_output.exit_code, 0);
-    assert_eq!(
-        std::fs::read_to_string(work_out.join("report.json")).expect("replayed artifact"),
-        "{\"drift\":0}\n"
-    );
+    assert_eq!(std::fs::read_to_string(work_out.join("report.json")).expect("replayed artifact"), "{\"drift\":0}\n");
 
     // 3. Modify source file in repo -> input tree digest changes -> MUST invalidate immediately!
     std::fs::write(repo_dir.join("lib.rs"), b"pub fn alpha() -> u32 { 2 }\n").expect("mutate source");
@@ -409,10 +408,7 @@ fn content_cache_rejects_tampered_entries_and_invalid_digests_fail_closed() {
 
     // Tampered on-disk entry fails closed.
     let mut good_inputs = BTreeMap::new();
-    good_inputs.insert(
-        "repo".to_string(),
-        format!("b3:{}", blake3::hash(b"clean-tree").to_hex()),
-    );
+    good_inputs.insert("repo".to_string(), format!("b3:{}", blake3::hash(b"clean-tree").to_hex()));
     let key_input = ContentCacheKeyInput {
         node_script: "echo ok",
         declared_input_hashes: &good_inputs,
@@ -442,11 +438,8 @@ fn content_cache_rejects_tampered_entries_and_invalid_digests_fail_closed() {
     let mut tampered_value: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(&entry_path).expect("read entry")).expect("parse json");
     tampered_value["stdout"] = serde_json::Value::String(format!("tampered:{}", entry.stdout));
-    std::fs::write(
-        &entry_path,
-        serde_json::to_vec_pretty(&tampered_value).expect("serialize tampered"),
-    )
-    .expect("write tampered entry");
+    std::fs::write(&entry_path, serde_json::to_vec_pretty(&tampered_value).expect("serialize tampered"))
+        .expect("write tampered entry");
 
     let tamper_err = cache.lookup(&key).expect_err("tampered entry must fail closed");
     assert!(matches!(tamper_err, ContentCacheError::TamperedEntry { .. }));
@@ -457,17 +450,12 @@ async fn cached_node_outputs_replay_through_executor_with_cache_hit_telemetry() 
     let temp = tempfile::tempdir().expect("tempdir");
     let cache = DiskContentCache::new(temp.path().join("cache"));
 
-    let mut workflow = lattice::engine::Workflow::new(
-        "cached-shell-replay",
-        lattice::engine::workflow::WorkflowTimestamp::epoch(),
-    );
+    let mut workflow =
+        lattice::engine::Workflow::new("cached-shell-replay", lattice::engine::workflow::WorkflowTimestamp::epoch());
     let node_id = workflow.add_shell_node("verify-repo", "printf 'should-not-run'");
 
     let mut inputs = BTreeMap::new();
-    inputs.insert(
-        "repo:vein".to_string(),
-        format!("b3:{}", blake3::hash(b"tree-v1").to_hex()),
-    );
+    inputs.insert("repo:vein".to_string(), format!("b3:{}", blake3::hash(b"tree-v1").to_hex()));
     let req = ContentCacheExecutionRequest {
         node_id: node_id.0,
         enabled: true,
@@ -506,10 +494,7 @@ async fn cached_node_outputs_replay_through_executor_with_cache_hit_telemetry() 
 
     assert_eq!(summary.cache_hits, 1);
     assert_eq!(summary.failures, 0);
-    assert!(matches!(
-        results[0].status,
-        NodeStatus::Completed { cached: true, .. }
-    ));
+    assert!(matches!(results[0].status, NodeStatus::Completed { cached: true, .. }));
 }
 
 #[tokio::test]

@@ -1281,10 +1281,7 @@ fn repeatability_gate_config_validates_pinned_optional_fields_fail_closed() {
         serde_json::from_value(with_fields["config"].clone()).expect("deserialize config with optional fields");
     assert_eq!(parsed_with.max_frontier.map(route::BoundedMaxFrontier::get), Some(128));
     assert_eq!(parsed_with.memory_mb.map(route::BoundedMemoryMb::get), Some(512));
-    assert_eq!(
-        parsed_with.extra_cmdline.as_ref().map(route::ValidatedExtraCmdline::as_str),
-        Some("raft_bug=none")
-    );
+    assert_eq!(parsed_with.extra_cmdline.as_ref().map(route::ValidatedExtraCmdline::as_str), Some("raft_bug=none"));
     let obs_with = worker::observe(&pinned_plan, &process_output(Some(0), serde_json::to_vec(&with_fields).unwrap()));
     assert_eq!(obs_with.class, crate::operation::runtime::ObservationClass::Completed);
 
@@ -1511,11 +1508,23 @@ fn receipt_types_enforce_schema_enums_digests_and_deny_unknown_fields() {
     let upper_hex = valid_hex.to_uppercase();
     let overlong_hex = format!("{valid_hex}0");
     let prefixed_hex = format!("b3:{valid_hex}");
-    for bad_hex in ["", "deadbeef", upper_hex.as_str(), overlong_hex.as_str(), prefixed_hex.as_str()] {
+    for bad_hex in [
+        "",
+        "deadbeef",
+        upper_hex.as_str(),
+        overlong_hex.as_str(),
+        prefixed_hex.as_str(),
+    ] {
         assert!(serde_json::from_value::<route::Blake3Hex>(serde_json::json!(bad_hex)).is_err());
     }
     let upper_pinned = format!("b3:{upper_hex}");
-    for bad_pinned in ["", valid_hex.as_str(), "sha256:0000", "b3:deadbeef", upper_pinned.as_str()] {
+    for bad_pinned in [
+        "",
+        valid_hex.as_str(),
+        "sha256:0000",
+        "b3:deadbeef",
+        upper_pinned.as_str(),
+    ] {
         assert!(serde_json::from_value::<route::PinnedBlake3Identity>(serde_json::json!(bad_pinned)).is_err());
     }
 
@@ -1523,7 +1532,12 @@ fn receipt_types_enforce_schema_enums_digests_and_deny_unknown_fields() {
     let run_schema: worker::RunSummarySchemaV1 =
         serde_json::from_value(serde_json::json!(SUMMARY_SCHEMA)).expect("valid run summary schema");
     assert_eq!(run_schema.as_str(), SUMMARY_SCHEMA);
-    for bad_run_schema in ["", "chaoscontrol.run-summary.v0", "chaoscontrol.run-summary.v2", REPEATABILITY_GATE_SCHEMA] {
+    for bad_run_schema in [
+        "",
+        "chaoscontrol.run-summary.v0",
+        "chaoscontrol.run-summary.v2",
+        REPEATABILITY_GATE_SCHEMA,
+    ] {
         assert!(serde_json::from_value::<worker::RunSummarySchemaV1>(serde_json::json!(bad_run_schema)).is_err());
     }
 
@@ -1621,8 +1635,13 @@ fn receipt_types_enforce_schema_enums_digests_and_deny_unknown_fields() {
 
     // Non-clean valid enum variants still deserialize cleanly as RunSummary and fail closed in observe.
     for (label, mutate) in [
-        ("valid bugs_found outcome", (|v: &mut serde_json::Value| v["outcome"] = serde_json::json!("bugs_found")) as JsonMutation),
-        ("valid assertion_floor_failed outcome", |v| v["outcome"] = serde_json::json!("assertion_floor_failed")),
+        (
+            "valid bugs_found outcome",
+            (|v: &mut serde_json::Value| v["outcome"] = serde_json::json!("bugs_found")) as JsonMutation,
+        ),
+        ("valid assertion_floor_failed outcome", |v| {
+            v["outcome"] = serde_json::json!("assertion_floor_failed")
+        }),
         ("valid pending catalog status", |v| v["assertion_catalog_status"] = serde_json::json!("pending")),
         ("valid legacy_ambiguous catalog status", |v| {
             v["assertion_catalog_status"] = serde_json::json!("legacy_ambiguous");
@@ -1801,7 +1820,19 @@ fn new_validated_types_enforce_scenario_seed_set_campaign_schema_and_bounds() {
     assert_eq!(route::ValidatedSeedSet::new(vec![]), Err(Error::InvalidArguments));
     assert_eq!(route::ValidatedSeedSet::new(vec![1, 2, 1]), Err(Error::InvalidArguments));
 
-    for bad_csv in ["", ",", "1,", ",1", "1,,2", "1, 2", "+1", "-1", "1,abc", "1,1", "18446744073709551616"] {
+    for bad_csv in [
+        "",
+        ",",
+        "1,",
+        ",1",
+        "1,,2",
+        "1, 2",
+        "+1",
+        "-1",
+        "1,abc",
+        "1,1",
+        "18446744073709551616",
+    ] {
         assert_eq!(
             route::ValidatedSeedSet::parse_csv(bad_csv),
             Err(Error::InvalidArguments),
@@ -1853,11 +1884,8 @@ fn run_disk_image_pinning_and_helical_scenario_arguments_and_fail_closed() {
     assert_eq!(request.args[disk_pos + 1], fixture.disk_image.to_str().unwrap());
     let sc_pos = request.args.iter().position(|arg| arg == "--scenario").expect("--scenario");
     assert_eq!(request.args[sc_pos + 1], "volatile-write-ring");
-    let ticks_pos = request
-        .args
-        .iter()
-        .position(|arg| arg == "--scenario-phase-ticks")
-        .expect("--scenario-phase-ticks");
+    let ticks_pos =
+        request.args.iter().position(|arg| arg == "--scenario-phase-ticks").expect("--scenario-phase-ticks");
     assert_eq!(request.args[ticks_pos + 1], "2500");
     let turns_pos = request.args.iter().position(|arg| arg == "--scenario-turns").expect("--scenario-turns");
     assert_eq!(request.args[turns_pos + 1], "8");
@@ -1866,7 +1894,12 @@ fn run_disk_image_pinning_and_helical_scenario_arguments_and_fail_closed() {
     // Omitting disk_image and scenario omits all 4 flags (backwards compatible).
     let base_plan = admit_fixture_plan(&fixture, &valid_arguments_json(&fixture));
     let base_req = worker::process_request(&base_plan).expect("base run");
-    for absent in ["--disk-image", "--scenario", "--scenario-phase-ticks", "--scenario-turns"] {
+    for absent in [
+        "--disk-image",
+        "--scenario",
+        "--scenario-phase-ticks",
+        "--scenario-turns",
+    ] {
         assert!(!base_req.args.iter().any(|arg| arg == absent), "unexpected flag {absent}");
     }
 
@@ -1882,7 +1915,10 @@ fn run_disk_image_pinning_and_helical_scenario_arguments_and_fail_closed() {
     // BLAKE3 mismatch on disk_image fails closed with IdentityMismatch.
     let mut wrong_disk_hash = args.clone();
     wrong_disk_hash["disk_image_blake3"] = serde_json::json!(raw_blake3(b"tampered-disk"));
-    assert_eq!(worker::process_request(&admit_fixture_plan(&fixture, &wrong_disk_hash)), Err(Error::IdentityMismatch));
+    assert_eq!(
+        worker::process_request(&admit_fixture_plan(&fixture, &wrong_disk_hash)),
+        Err(Error::IdentityMismatch)
+    );
 
     // Symlink disk_image fails closed with ArtifactUnavailable.
     #[cfg(unix)]
@@ -1899,7 +1935,11 @@ fn run_disk_image_pinning_and_helical_scenario_arguments_and_fail_closed() {
 
     // Invalid scenario / zero phase ticks / zero turns / scenario params without scenario fail closed.
     for (label, mutate) in [
-        ("unknown scenario", (|v: &mut serde_json::Value| v["scenario"] = serde_json::json!("unknown-ring")) as fn(&mut serde_json::Value)),
+        (
+            "unknown scenario",
+            (|v: &mut serde_json::Value| v["scenario"] = serde_json::json!("unknown-ring"))
+                as fn(&mut serde_json::Value),
+        ),
         ("scenario_phase_ticks == 0", |v| {
             v["scenario"] = serde_json::json!("network-ring");
             v["scenario_phase_ticks"] = serde_json::json!(0);
@@ -1929,7 +1969,8 @@ fn run_disk_image_pinning_and_helical_scenario_arguments_and_fail_closed() {
 fn campaign_process_request_range_and_explicit_seeds_and_validation() {
     let fixture = make_fixture();
 
-    // Range mode with disk_image, scenario, auto_minimize, bootstrap_budget, max_frontier, extra_cmdline.
+    // Range mode with disk_image, scenario, auto_minimize, bootstrap_budget, max_frontier,
+    // extra_cmdline.
     let mut range_args = valid_campaign_arguments_json(&fixture);
     range_args["disk_image"] = serde_json::json!(fixture.disk_image.to_str().unwrap());
     range_args["disk_image_blake3"] = serde_json::json!(fixture.disk_image_blake3);
@@ -2174,7 +2215,10 @@ fn campaign_observe_accepts_clean_and_fails_closed_on_bugs_forgeries_and_mismatc
 
     // Mismatched scenario / mismatched or missing disk_image_blake3 on pinned campaign fail closed.
     for (label, mutate) in [
-        ("scenario mismatch", (|v: &mut serde_json::Value| v["scenario"] = serde_json::json!("network-ring")) as CampaignMutation),
+        (
+            "scenario mismatch",
+            (|v: &mut serde_json::Value| v["scenario"] = serde_json::json!("network-ring")) as CampaignMutation,
+        ),
         ("scenario null when pinned", |v| v["scenario"] = serde_json::Value::Null),
         ("disk_image_blake3 mismatch", |v| {
             v["disk_image_blake3"] = serde_json::json!(raw_blake3(b"wrong-disk"));
@@ -2244,7 +2288,8 @@ fn campaign_cli_plan_workflow_promotion_and_isolated_output_dir_conflict_detecti
         crate::operation::promotion::workflow_for_plan(&one_shot_plan, "chaoscontrol-campaign").expect("promote");
     assert!(crate::workflow_validation::validate_workflow(&workflow).is_empty());
 
-    // isolated_output_dir normalizes campaign output_dir and detects collisions with run/campaign plans.
+    // isolated_output_dir normalizes campaign output_dir and detects collisions with run/campaign
+    // plans.
     let mut camp_a_args = valid_campaign_arguments_json(&fixture);
     camp_a_args["output_dir"] = serde_json::json!("/tmp/cc-camp-a");
     let mut camp_a_alias_args = valid_campaign_arguments_json(&fixture);
@@ -2424,11 +2469,8 @@ fn repeatability_gate_supports_pinned_disk_image_and_helical_scenario_and_fails_
     assert_eq!(request.args[disk_pos + 1], fixture.disk_image.to_str().unwrap());
     let sc_pos = request.args.iter().position(|arg| arg == "--scenario").expect("--scenario");
     assert_eq!(request.args[sc_pos + 1], "volatile-write-ring");
-    let ticks_pos = request
-        .args
-        .iter()
-        .position(|arg| arg == "--scenario-phase-ticks")
-        .expect("--scenario-phase-ticks");
+    let ticks_pos =
+        request.args.iter().position(|arg| arg == "--scenario-phase-ticks").expect("--scenario-phase-ticks");
     assert_eq!(request.args[ticks_pos + 1], "2500");
     let turns_pos = request.args.iter().position(|arg| arg == "--scenario-turns").expect("--scenario-turns");
     assert_eq!(request.args[turns_pos + 1], "8");
@@ -2438,7 +2480,12 @@ fn repeatability_gate_supports_pinned_disk_image_and_helical_scenario_and_fails_
     let base_plan = admit_repeatability_fixture_plan(&fixture, &valid_repeatability_arguments_json(&fixture));
     let base_req = worker::process_request(&base_plan).expect("base repeatability request");
     assert_eq!(base_req.timeout_secs, 600);
-    for absent in ["--disk-image", "--scenario", "--scenario-phase-ticks", "--scenario-turns"] {
+    for absent in [
+        "--disk-image",
+        "--scenario",
+        "--scenario-phase-ticks",
+        "--scenario-turns",
+    ] {
         assert!(!base_req.args.iter().any(|arg| arg == absent), "unexpected flag {absent}");
     }
 
@@ -2481,7 +2528,10 @@ fn repeatability_gate_supports_pinned_disk_image_and_helical_scenario_and_fails_
     // Invalid scenario / zero phase ticks / zero turns / scenario params without scenario fail closed.
     type ArgsMutation = fn(&mut serde_json::Value);
     for (label, mutate) in [
-        ("unknown scenario", (|v: &mut serde_json::Value| v["scenario"] = serde_json::json!("unknown-ring")) as ArgsMutation),
+        (
+            "unknown scenario",
+            (|v: &mut serde_json::Value| v["scenario"] = serde_json::json!("unknown-ring")) as ArgsMutation,
+        ),
         ("scenario_phase_ticks == 0", |v| {
             v["scenario"] = serde_json::json!("network-ring");
             v["scenario_phase_ticks"] = serde_json::json!(0);
@@ -2514,15 +2564,11 @@ fn repeatability_gate_supports_pinned_disk_image_and_helical_scenario_and_fails_
     matching_receipt["config"]["scenario_turns"] = serde_json::json!(8);
     let parsed_cfg: worker::RepeatabilityGateConfig =
         serde_json::from_value(matching_receipt["config"].clone()).expect("deserialize config with disk + scenario");
-    assert_eq!(
-        parsed_cfg.disk_image.as_ref().map(route::NormalizedAbsPath::as_str),
-        fixture.disk_image.to_str()
-    );
+    assert_eq!(parsed_cfg.disk_image.as_ref().map(route::NormalizedAbsPath::as_str), fixture.disk_image.to_str());
     assert_eq!(parsed_cfg.scenario, Some(route::ScenarioFamily::VolatileWriteRing));
     assert_eq!(parsed_cfg.scenario_phase_ticks, Some(2500));
     assert_eq!(parsed_cfg.scenario_turns, Some(8));
-    let obs_match =
-        worker::observe(&plan, &process_output(Some(0), serde_json::to_vec(&matching_receipt).unwrap()));
+    let obs_match = worker::observe(&plan, &process_output(Some(0), serde_json::to_vec(&matching_receipt).unwrap()));
     assert_eq!(obs_match.class, crate::operation::runtime::ObservationClass::Completed);
 
     // Observe fails closed when pinned disk_image or scenario* is omitted, mismatched, or forged.
@@ -2597,7 +2643,8 @@ fn repeatability_gate_supports_pinned_disk_image_and_helical_scenario_and_fails_
     }
 
     // When scenario is pinned without scenario_phase_ticks/scenario_turns, receipts omitting them
-    // are accepted, while unsolicited scenario_phase_ticks/scenario_turns (positive or zero) fail closed.
+    // are accepted, while unsolicited scenario_phase_ticks/scenario_turns (positive or zero) fail
+    // closed.
     let mut scenario_only_args = valid_repeatability_arguments_json(&fixture);
     scenario_only_args["scenario"] = serde_json::json!("degraded-io-ring");
     let scenario_only_plan = admit_repeatability_fixture_plan(&fixture, &scenario_only_args);
@@ -2625,16 +2672,22 @@ fn repeatability_gate_supports_pinned_disk_image_and_helical_scenario_and_fails_
     let mut receipt_zero_ticks = receipt_no_params.clone();
     receipt_zero_ticks["config"]["scenario_phase_ticks"] = serde_json::json!(0);
     assert_eq!(
-        worker::observe(&scenario_only_plan, &process_output(Some(0), serde_json::to_vec(&receipt_zero_ticks).unwrap()))
-            .class,
+        worker::observe(
+            &scenario_only_plan,
+            &process_output(Some(0), serde_json::to_vec(&receipt_zero_ticks).unwrap())
+        )
+        .class,
         crate::operation::runtime::ObservationClass::DeterministicFailure
     );
 
     let mut receipt_zero_turns = receipt_no_params;
     receipt_zero_turns["config"]["scenario_turns"] = serde_json::json!(0);
     assert_eq!(
-        worker::observe(&scenario_only_plan, &process_output(Some(0), serde_json::to_vec(&receipt_zero_turns).unwrap()))
-            .class,
+        worker::observe(
+            &scenario_only_plan,
+            &process_output(Some(0), serde_json::to_vec(&receipt_zero_turns).unwrap())
+        )
+        .class,
         crate::operation::runtime::ObservationClass::DeterministicFailure
     );
 }
@@ -2677,7 +2730,8 @@ fn frontier_policy_enum_and_campaign_receipt_gates_fail_closed() {
     let run_plan = admit_fixture_plan(&fixture, &valid_arguments_json(&fixture));
     let campaign_plan = admit_campaign_fixture_plan(&fixture, &valid_campaign_arguments_json(&fixture));
 
-    // Diagnostic policies deserialize cleanly as typed summaries but fail closed in both run and campaign observe.
+    // Diagnostic policies deserialize cleanly as typed summaries but fail closed in both run and
+    // campaign observe.
     for policy in ["legacy-diagnostic", "reward-ucb"] {
         let mut run_doc = clean_summary(&fixture);
         run_doc["frontier_policy"] = serde_json::json!(policy);
@@ -2709,7 +2763,8 @@ fn frontier_policy_enum_and_campaign_receipt_gates_fail_closed() {
         assert!(camp_obs.output_identity.is_none());
     }
 
-    // Unknown frontier_policy strings fail at Deserialize AND fail closed in observe for both run and campaign.
+    // Unknown frontier_policy strings fail at Deserialize AND fail closed in observe for both run and
+    // campaign.
     for bad_policy in ["bogus", "coverage_guided", "legacy"] {
         let mut run_doc = clean_summary(&fixture);
         run_doc["frontier_policy"] = serde_json::json!(bad_policy);
@@ -2731,7 +2786,8 @@ fn frontier_policy_enum_and_campaign_receipt_gates_fail_closed() {
         assert_eq!(camp_obs.class, crate::operation::runtime::ObservationClass::DeterministicFailure);
     }
 
-    // Swapped, duplicated, truncated, or mismatched seeds and mismatched min_assertion_exercise fail closed.
+    // Swapped, duplicated, truncated, or mismatched seeds and mismatched min_assertion_exercise fail
+    // closed.
     type CampaignMutation = fn(&mut serde_json::Value);
     let strict_range_rejections: [(&str, CampaignMutation); 6] = [
         ("swapped range seeds", |v| v["seeds"] = serde_json::json!([42, 44, 43])),
@@ -2755,7 +2811,8 @@ fn frontier_policy_enum_and_campaign_receipt_gates_fail_closed() {
         assert!(obs.output.is_none());
     }
 
-    // Explicit seed list with pinned disk_image: swapped seeds or missing/omitted/mismatched disk_image_blake3 fail closed.
+    // Explicit seed list with pinned disk_image: swapped seeds or missing/omitted/mismatched
+    // disk_image_blake3 fail closed.
     let mut explicit_pinned_args = valid_campaign_arguments_json(&fixture);
     explicit_pinned_args.as_object_mut().unwrap().remove("seed");
     explicit_pinned_args.as_object_mut().unwrap().remove("campaign_seeds");
@@ -2797,8 +2854,8 @@ fn frontier_policy_enum_and_campaign_receipt_gates_fail_closed() {
         );
     }
 
-    // Valid min_assertion_exercise == 0 permits unexercised assertions when assertion counts sum cleanly,
-    // while still requiring exact min_assertion_exercise equality.
+    // Valid min_assertion_exercise == 0 permits unexercised assertions when assertion counts sum
+    // cleanly, while still requiring exact min_assertion_exercise equality.
     let mut zero_floor_args = valid_campaign_arguments_json(&fixture);
     zero_floor_args["min_assertion_exercise"] = serde_json::json!(0);
     let zero_floor_plan = admit_campaign_fixture_plan(&fixture, &zero_floor_args);

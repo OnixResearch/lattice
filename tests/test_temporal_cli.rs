@@ -88,13 +88,7 @@ fn cli_record_and_replay_cassette_zero_side_effects_and_tamper_detection() {
 
     // 2. Replay run with matching --env FOO=bar succeeds and does not touch store or control DB
     let replay_out = lattice_cmd(&config_path)
-        .args([
-            "run",
-            "cassette-demo",
-            "--env",
-            "FOO=bar",
-            "--replay-cassette",
-        ])
+        .args(["run", "cassette-demo", "--env", "FOO=bar", "--replay-cassette"])
         .arg(&cassette_dir)
         .args(["--output", "json"])
         .output()
@@ -105,10 +99,7 @@ fn cli_record_and_replay_cassette_zero_side_effects_and_tamper_detection() {
         String::from_utf8_lossy(&replay_out.stdout),
         String::from_utf8_lossy(&replay_out.stderr),
     );
-    assert!(
-        !marker_file.exists(),
-        "replay MUST NOT execute live shell side effects"
-    );
+    assert!(!marker_file.exists(), "replay MUST NOT execute live shell side effects");
     let store_bytes_after = std::fs::read(data_dir.join(STORE_FILE_NAME)).expect("read store bytes after");
     assert_eq!(
         store_bytes_before, store_bytes_after,
@@ -126,21 +117,12 @@ fn cli_record_and_replay_cassette_zero_side_effects_and_tamper_detection() {
 
     // 3. Regression: replay with changed effective inputs (--env FOO=baz) MUST fail closed!
     let changed_env_out = lattice_cmd(&config_path)
-        .args([
-            "run",
-            "cassette-demo",
-            "--env",
-            "FOO=baz",
-            "--replay-cassette",
-        ])
+        .args(["run", "cassette-demo", "--env", "FOO=baz", "--replay-cassette"])
         .arg(&cassette_dir)
         .args(["--output", "json"])
         .output()
         .expect("run changed-env replay");
-    assert!(
-        !changed_env_out.status.success(),
-        "replay with changed effective inputs (--env) MUST fail closed"
-    );
+    assert!(!changed_env_out.status.success(), "replay with changed effective inputs (--env) MUST fail closed");
     let changed_env_err = String::from_utf8_lossy(&changed_env_out.stderr);
     assert!(
         changed_env_err.contains("inputs mismatch"),
@@ -152,24 +134,18 @@ fn cli_record_and_replay_cassette_zero_side_effects_and_tamper_detection() {
         "failed replay MUST still leave lattice.redb untouched"
     );
 
-    // 4. Forged cassette with recomputed self-signed manifest_blake3 MUST fail closed against trusted receipt!
+    // 4. Forged cassette with recomputed self-signed manifest_blake3 MUST fail closed against trusted
+    //    receipt!
     let cassette_file = cassette_dir.join("cassette.json");
     let raw = std::fs::read_to_string(&cassette_file).expect("read cassette");
-    let mut forged: lattice::temporal_runtime::CassetteManifest =
-        serde_json::from_str(&raw).expect("parse cassette");
+    let mut forged: lattice::temporal_runtime::CassetteManifest = serde_json::from_str(&raw).expect("parse cassette");
     forged.entries[0].node_label = "forged-label".to_string();
     forged.manifest_blake3 = forged.compute_blake3();
     std::fs::write(&cassette_file, serde_json::to_vec_pretty(&forged).expect("encode forged"))
         .expect("write forged cassette");
 
     let forged_out = lattice_cmd(&config_path)
-        .args([
-            "run",
-            "cassette-demo",
-            "--env",
-            "FOO=bar",
-            "--replay-cassette",
-        ])
+        .args(["run", "cassette-demo", "--env", "FOO=bar", "--replay-cassette"])
         .arg(&cassette_dir)
         .args(["--output", "json"])
         .output()
@@ -190,13 +166,7 @@ fn cli_record_and_replay_cassette_zero_side_effects_and_tamper_detection() {
     std::fs::write(&cassette_file, tampered).expect("write tampered cassette");
 
     let tampered_out = lattice_cmd(&config_path)
-        .args([
-            "run",
-            "cassette-demo",
-            "--env",
-            "FOO=bar",
-            "--replay-cassette",
-        ])
+        .args(["run", "cassette-demo", "--env", "FOO=bar", "--replay-cassette"])
         .arg(&cassette_dir)
         .args(["--output", "json"])
         .output()
@@ -253,10 +223,7 @@ fn cli_record_and_replay_cassette_zero_side_effects_and_tamper_detection() {
         .args(["--output", "json"])
         .output()
         .expect("replay without receipt");
-    assert!(
-        !unauth_out.status.success(),
-        "replay without trusted control receipt MUST fail closed"
-    );
+    assert!(!unauth_out.status.success(), "replay without trusted control receipt MUST fail closed");
 }
 
 #[test]
@@ -287,11 +254,7 @@ fn cli_search_attributes_and_runs_list_where_filtering() {
         ])
         .output()
         .expect("run 1");
-    assert!(
-        run1.status.success(),
-        "run1 failed: stderr={}",
-        String::from_utf8_lossy(&run1.stderr)
-    );
+    assert!(run1.status.success(), "run1 failed: stderr={}", String::from_utf8_lossy(&run1.stderr));
     let run1_json: serde_json::Value = serde_json::from_slice(&run1.stdout).expect("parse run1");
     let run1_id = run1_json["run_id"].as_u64().expect("run1 id");
 
@@ -310,11 +273,7 @@ fn cli_search_attributes_and_runs_list_where_filtering() {
         ])
         .output()
         .expect("run 2");
-    assert!(
-        run2.status.success(),
-        "run2 failed: stderr={}",
-        String::from_utf8_lossy(&run2.stderr)
-    );
+    assert!(run2.status.success(), "run2 failed: stderr={}", String::from_utf8_lossy(&run2.stderr));
 
     // Forbidden secret attribute key must fail closed.
     let bad_attr = lattice_cmd(&config_path)
@@ -337,11 +296,7 @@ fn cli_search_attributes_and_runs_list_where_filtering() {
         ])
         .output()
         .expect("runs list");
-    assert!(
-        list_out.status.success(),
-        "runs list failed: stderr={}",
-        String::from_utf8_lossy(&list_out.stderr)
-    );
+    assert!(list_out.status.success(), "runs list failed: stderr={}", String::from_utf8_lossy(&list_out.stderr));
     let rows: Vec<serde_json::Value> = serde_json::from_slice(&list_out.stdout).expect("parse runs list");
     assert_eq!(rows.len(), 1, "expected exactly 1 matching run: {rows:?}");
     assert_eq!(rows[0]["run_id"], serde_json::json!(run1_id));
@@ -349,7 +304,8 @@ fn cli_search_attributes_and_runs_list_where_filtering() {
     assert_eq!(rows[0]["search_attributes"]["gen"], serde_json::json!(2));
     assert_eq!(rows[0]["search_attributes"]["promoted"], serde_json::json!(true));
 
-    // Repeated conflicting --where keys MUST preserve conjunction (return 0 matches, not last-one-wins).
+    // Repeated conflicting --where keys MUST preserve conjunction (return 0 matches, not
+    // last-one-wins).
     let conflict_out = lattice_cmd(&config_path)
         .args([
             "runs",
@@ -551,9 +507,7 @@ fn cli_lineage_admit_chain_bounds_duplicate_fork_and_show() {
         .expect("empty lineage show");
     assert!(empty_show.status.success());
     assert!(
-        !data_dir
-            .join(lattice::temporal_control::TEMPORAL_CONTROL_DB_FILE)
-            .exists(),
+        !data_dir.join(lattice::temporal_control::TEMPORAL_CONTROL_DB_FILE).exists(),
         "read-only lineage show must never create a missing temporal_control.redb"
     );
 
@@ -562,9 +516,7 @@ fn cli_lineage_admit_chain_bounds_duplicate_fork_and_show() {
     let store = Store::new(data_dir.join(STORE_FILE_NAME)).expect("open store");
     let mut workflow = Workflow::new("rsi-wave", WorkflowTimestamp::epoch());
     workflow.add_shell_node("train", "printf 'ok'");
-    workflow.continue_as_new = Some(
-        lattice::temporal_control::ContinueAsNewPolicy::new(2, true).expect("policy"),
-    );
+    workflow.continue_as_new = Some(lattice::temporal_control::ContinueAsNewPolicy::new(2, true).expect("policy"));
     store.save_workflow(&workflow).expect("save rsi-wave");
     store
         .save_run(&lattice::store::RunRecord {
@@ -598,10 +550,7 @@ fn cli_lineage_admit_chain_bounds_duplicate_fork_and_show() {
         ])
         .output()
         .expect("unapproved admit");
-    assert!(
-        !unapproved.status.success(),
-        "pinned require_operator_approval=true must reject unapproved handoff"
-    );
+    assert!(!unapproved.status.success(), "pinned require_operator_approval=true must reject unapproved handoff");
 
     // G0 -> G1
     let g0 = lattice_cmd(&config_path)
@@ -624,11 +573,7 @@ fn cli_lineage_admit_chain_bounds_duplicate_fork_and_show() {
         ])
         .output()
         .expect("admit G0");
-    assert!(
-        g0.status.success(),
-        "G0 admit failed: stderr={}",
-        String::from_utf8_lossy(&g0.stderr)
-    );
+    assert!(g0.status.success(), "G0 admit failed: stderr={}", String::from_utf8_lossy(&g0.stderr));
     let g0_edge: serde_json::Value = serde_json::from_slice(&g0.stdout).expect("parse g0 edge");
     let child_1 = g0_edge["child_run_id"].as_u64().expect("child_1");
 
@@ -669,11 +614,7 @@ fn cli_lineage_admit_chain_bounds_duplicate_fork_and_show() {
         ])
         .output()
         .expect("admit G1");
-    assert!(
-        g1.status.success(),
-        "G1 admit failed: stderr={}",
-        String::from_utf8_lossy(&g1.stderr)
-    );
+    assert!(g1.status.success(), "G1 admit failed: stderr={}", String::from_utf8_lossy(&g1.stderr));
     let g1_edge: serde_json::Value = serde_json::from_slice(&g1.stdout).expect("parse g1 edge");
     let child_2 = g1_edge["child_run_id"].as_u64().expect("child_2");
 
@@ -789,13 +730,10 @@ fn cli_queue_enqueue_lease_heartbeat_complete_and_reclaim() {
         ])
         .output()
         .expect("enqueue item-1");
-    assert!(
-        enq.status.success(),
-        "enqueue failed: stderr={}",
-        String::from_utf8_lossy(&enq.stderr)
-    );
+    assert!(enq.status.success(), "enqueue failed: stderr={}", String::from_utf8_lossy(&enq.stderr));
 
-    // 2. Worker lacking nvme gets null lease (registers coordinator policy max_concurrent=2, lease_timeout_ms=30000)
+    // 2. Worker lacking nvme gets null lease (registers coordinator policy max_concurrent=2,
+    //    lease_timeout_ms=30000)
     let no_lease = lattice_cmd(&config_path)
         .args([
             "queue",
@@ -883,11 +821,7 @@ fn cli_queue_enqueue_lease_heartbeat_complete_and_reclaim() {
         ])
         .output()
         .expect("heartbeat");
-    assert!(
-        hb_out.status.success(),
-        "heartbeat failed: stderr={}",
-        String::from_utf8_lossy(&hb_out.stderr)
-    );
+    assert!(hb_out.status.success(), "heartbeat failed: stderr={}", String::from_utf8_lossy(&hb_out.stderr));
 
     // 5. Complete lease
     let done_out = lattice_cmd(&config_path)
@@ -903,11 +837,7 @@ fn cli_queue_enqueue_lease_heartbeat_complete_and_reclaim() {
         ])
         .output()
         .expect("complete");
-    assert!(
-        done_out.status.success(),
-        "complete failed: stderr={}",
-        String::from_utf8_lossy(&done_out.stderr)
-    );
+    assert!(done_out.status.success(), "complete failed: stderr={}", String::from_utf8_lossy(&done_out.stderr));
     let done_json: serde_json::Value = serde_json::from_slice(&done_out.stdout).expect("parse complete");
     assert_eq!(done_json["state"], serde_json::json!("Completed"));
     assert_eq!(done_json["output_digest"], serde_json::json!("abcdef0123456789"));
@@ -1019,7 +949,8 @@ fn cli_queue_enqueue_lease_heartbeat_complete_and_reclaim() {
         .output()
         .expect("failover lease");
     assert!(failover_lease.status.success());
-    let failover_json: serde_json::Value = serde_json::from_slice(&failover_lease.stdout).expect("parse failover lease");
+    let failover_json: serde_json::Value =
+        serde_json::from_slice(&failover_lease.stdout).expect("parse failover lease");
     assert_eq!(failover_json["item_id"], serde_json::json!("item-expire"));
     assert_eq!(failover_json["worker_id"], serde_json::json!("spark-6d1b"));
 }
@@ -1080,11 +1011,7 @@ fn cli_nickel_import_supports_temporal_fields_and_rejects_allow_on_replay() {
     )
     .expect("write persisted ncl");
 
-    let import_ok = lattice_cmd(&config_path)
-        .arg("import")
-        .arg(&valid_ncl)
-        .output()
-        .expect("import persisted ncl");
+    let import_ok = lattice_cmd(&config_path).arg("import").arg(&valid_ncl).output().expect("import persisted ncl");
     assert!(
         import_ok.status.success(),
         "valid temporal .ncl import failed: stdout={} stderr={}",
@@ -1099,23 +1026,16 @@ fn cli_nickel_import_supports_temporal_fields_and_rejects_allow_on_replay() {
     assert_eq!(reloaded.signals.len(), 1);
     assert_eq!(reloaded.signals[0].name, "approve");
     assert_eq!(reloaded.signals[0].required_keys, vec!["reviewer".to_string()]);
-    assert_eq!(
-        reloaded.continue_as_new.as_ref().map(|p| p.max_generations),
-        Some(5)
-    );
-    let rev_with_policy = lattice::orchestration::workflow_revision(&reloaded)
-        .expect("revision with policy")
-        .content_hash;
+    assert_eq!(reloaded.continue_as_new.as_ref().map(|p| p.max_generations), Some(5));
+    let rev_with_policy =
+        lattice::orchestration::workflow_revision(&reloaded).expect("revision with policy").content_hash;
     let mut without_policy = reloaded.clone();
     without_policy.signals.clear();
     without_policy.continue_as_new = None;
     let rev_without_policy = lattice::orchestration::workflow_revision(&without_policy)
         .expect("revision without policy")
         .content_hash;
-    assert_ne!(
-        rev_with_policy, rev_without_policy,
-        "persisted temporal policy MUST change workflow_revision"
-    );
+    assert_ne!(rev_with_policy, rev_without_policy, "persisted temporal policy MUST change workflow_revision");
 
     // Export with --expanded and verify round-trip preserves signals and continue_as_new.
     let exported_path = temp_dir.path().join("exported_persisted.ncl");
@@ -1124,17 +1044,10 @@ fn cli_nickel_import_supports_temporal_fields_and_rejects_allow_on_replay() {
         .arg(&exported_path)
         .output()
         .expect("export persisted");
-    assert!(
-        export_ok.status.success(),
-        "export failed: stderr={}",
-        String::from_utf8_lossy(&export_ok.stderr)
-    );
+    assert!(export_ok.status.success(), "export failed: stderr={}", String::from_utf8_lossy(&export_ok.stderr));
     let exported_text = std::fs::read_to_string(&exported_path).expect("read exported ncl");
     assert!(exported_text.contains("approve"), "exported ncl must preserve signals");
-    assert!(
-        exported_text.contains("max_generations"),
-        "exported ncl must preserve continue_as_new"
-    );
+    assert!(exported_text.contains("max_generations"), "exported ncl must preserve continue_as_new");
 
     // Re-import the exported --expanded .ncl into a fresh store and prove its Nickel contract
     // validates cleanly AND produces the exact same workflow_revision & expanded_identity!
@@ -1154,9 +1067,8 @@ fn cli_nickel_import_supports_temporal_fields_and_rejects_allow_on_replay() {
     let reimported = Store::load_workflow_read_only(&reimport_data.join(STORE_FILE_NAME), "temporal-persisted")
         .expect("load reimported")
         .expect("reimported workflow exists");
-    let rev_reimported = lattice::orchestration::workflow_revision(&reimported)
-        .expect("reimported revision")
-        .content_hash;
+    let rev_reimported =
+        lattice::orchestration::workflow_revision(&reimported).expect("reimported revision").content_hash;
     assert_eq!(rev_reimported, rev_with_policy, "re-imported expanded export must match revision");
     assert_ne!(
         lattice::authoring::expanded_identity(&reloaded).expect("id with policy"),
@@ -1217,11 +1129,8 @@ fn cli_nickel_import_supports_temporal_fields_and_rejects_allow_on_replay() {
     )
     .expect("write unwired ncl");
 
-    let import_unwired = lattice_cmd(&config_path)
-        .arg("import")
-        .arg(&unwired_ncl)
-        .output()
-        .expect("import unwired ncl");
+    let import_unwired =
+        lattice_cmd(&config_path).arg("import").arg(&unwired_ncl).output().expect("import unwired ncl");
     assert!(
         !import_unwired.status.success(),
         "import with un-wired task_queue MUST fail closed rather than silently discarding policy"
@@ -1280,18 +1189,8 @@ fn cli_nickel_import_supports_temporal_fields_and_rejects_allow_on_replay() {
     )
     .expect("write invalid ncl");
 
-    let import_err = lattice_cmd(&config_path)
-        .arg("import")
-        .arg(&invalid_ncl)
-        .output()
-        .expect("import invalid ncl");
-    assert!(
-        !import_err.status.success(),
-        "import with allow_on_replay=true MUST fail closed"
-    );
+    let import_err = lattice_cmd(&config_path).arg("import").arg(&invalid_ncl).output().expect("import invalid ncl");
+    assert!(!import_err.status.success(), "import with allow_on_replay=true MUST fail closed");
     let stderr = String::from_utf8_lossy(&import_err.stderr);
-    assert!(
-        stderr.contains("allow_on_replay"),
-        "stderr should cite allow_on_replay rejection: {stderr}"
-    );
+    assert!(stderr.contains("allow_on_replay"), "stderr should cite allow_on_replay rejection: {stderr}");
 }

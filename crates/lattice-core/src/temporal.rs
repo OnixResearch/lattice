@@ -25,10 +25,7 @@ pub const FORBIDDEN_SECRET_PATTERNS: &[&str] = &["token", "secret", "password", 
 
 fn find_forbidden_secret_pattern(input: &str) -> Option<&'static str> {
     let lower = input.to_ascii_lowercase();
-    FORBIDDEN_SECRET_PATTERNS
-        .iter()
-        .copied()
-        .find(|pattern| lower.contains(pattern))
+    FORBIDDEN_SECRET_PATTERNS.iter().copied().find(|pattern| lower.contains(pattern))
 }
 
 // ============================================================================
@@ -72,11 +69,24 @@ impl Default for RetryPolicy {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RetryError {
-    InvalidMaxAttempts { got: u32, min: u32, max: u32 },
-    InvalidAttemptNumber { got: u32 },
-    NonPositiveInterval { field: String },
-    MaxIntervalBelowInitial { initial_interval_ms: u64, max_interval_ms: u64 },
-    InvalidBackoffCoefficient { got: f64 },
+    InvalidMaxAttempts {
+        got: u32,
+        min: u32,
+        max: u32,
+    },
+    InvalidAttemptNumber {
+        got: u32,
+    },
+    NonPositiveInterval {
+        field: String,
+    },
+    MaxIntervalBelowInitial {
+        initial_interval_ms: u64,
+        max_interval_ms: u64,
+    },
+    InvalidBackoffCoefficient {
+        got: f64,
+    },
     EmptyErrorCode,
 }
 
@@ -95,10 +105,9 @@ impl fmt::Display for RetryError {
             Self::MaxIntervalBelowInitial {
                 initial_interval_ms,
                 max_interval_ms,
-            } => write!(
-                f,
-                "max_interval_ms ({max_interval_ms}) must be >= initial_interval_ms ({initial_interval_ms})"
-            ),
+            } => {
+                write!(f, "max_interval_ms ({max_interval_ms}) must be >= initial_interval_ms ({initial_interval_ms})")
+            }
             Self::InvalidBackoffCoefficient { got } => {
                 write!(f, "backoff_coefficient ({got}) must be finite and >= 1.0")
             }
@@ -147,11 +156,7 @@ impl RetryPolicy {
                 got: self.backoff_coefficient,
             });
         }
-        if self
-            .non_retryable_error_codes
-            .iter()
-            .any(|code| code.trim().is_empty())
-        {
+        if self.non_retryable_error_codes.iter().any(|code| code.trim().is_empty()) {
             return Err(RetryError::EmptyErrorCode);
         }
         Ok(())
@@ -180,8 +185,8 @@ pub enum RetryDecision {
 /// 2. `error_code` in `policy.non_retryable_error_codes` -> [`RetryDecision::StopNonRetryable`]
 /// 3. `attempt_number >= policy.max_attempts` -> [`RetryDecision::StopBudgetExhausted`]
 /// 4. Bounded exponential backoff (`initial * coeff^(attempt-1)` clamped to `max_interval_ms`),
-///    optionally perturbed by deterministic bounded jitter in `[-20%, +20%]` derived purely
-///    from `blake3(jitter_seed, attempt_number)` and clamped to `[1, max_interval_ms]`.
+///    optionally perturbed by deterministic bounded jitter in `[-20%, +20%]` derived purely from
+///    `blake3(jitter_seed, attempt_number)` and clamped to `[1, max_interval_ms]`.
 ///
 /// # Errors
 /// Returns [`RetryError`] if `policy` fails validation or `attempt_number == 0`.
@@ -199,11 +204,7 @@ pub fn evaluate_retry(
     if effect_uncertain {
         return Ok(RetryDecision::StopUncertainEffect);
     }
-    if policy
-        .non_retryable_error_codes
-        .iter()
-        .any(|code| code == error_code)
-    {
+    if policy.non_retryable_error_codes.iter().any(|code| code == error_code) {
         return Ok(RetryDecision::StopNonRetryable);
     }
     if attempt_number >= policy.max_attempts {
@@ -400,19 +401,13 @@ impl fmt::Display for ScatterError {
                 write!(f, "scatter item `{item_key}` contains an empty scope entry")
             }
             Self::InvalidScope { item_key, scope } => {
-                write!(
-                    f,
-                    "scatter item `{item_key}` contains non-canonical or unsafe scope `{scope}`"
-                )
+                write!(f, "scatter item `{item_key}` contains non-canonical or unsafe scope `{scope}`")
             }
             Self::ScopeCountExceeded { got, max } => {
                 write!(f, "scatter aggregate scope count ({got}) exceeds limit ({max})")
             }
             Self::PayloadBytesExceeded { got, max } => {
-                write!(
-                    f,
-                    "scatter aggregate payload size ({got} B) exceeds limit ({max} B)"
-                )
+                write!(f, "scatter aggregate payload size ({got} B) exceeds limit ({max} B)")
             }
             Self::OverlappingScope {
                 first_item_key,
@@ -459,10 +454,7 @@ impl ScatterPolicy {
 /// Fails closed on invalid policy bounds, empty or oversized item lists, blank or
 /// duplicate item keys, and (when `policy.require_disjoint_scopes` is true) missing,
 /// empty, or overlapping scopes across items.
-pub fn plan_scatter(
-    items: &[ScatterItem],
-    policy: &ScatterPolicy,
-) -> Result<ScatterPlan, ScatterError> {
+pub fn plan_scatter(items: &[ScatterItem], policy: &ScatterPolicy) -> Result<ScatterPlan, ScatterError> {
     policy.validate()?;
 
     if items.is_empty() {
@@ -491,9 +483,7 @@ pub fn plan_scatter(
             });
         }
 
-        let payload_len = serde_json::to_vec(&item.payload)
-            .map(|bytes| bytes.len())
-            .unwrap_or(0);
+        let payload_len = serde_json::to_vec(&item.payload).map(|bytes| bytes.len()).unwrap_or(0);
         total_payload_bytes = total_payload_bytes.saturating_add(payload_len);
         if total_payload_bytes > MAX_SCATTER_TOTAL_PAYLOAD_BYTES {
             return Err(ScatterError::PayloadBytesExceeded {
@@ -616,17 +606,10 @@ fn scopes_overlap(a: &str, b: &str) -> bool {
 }
 
 fn is_path_prefix(prefix: &str, candidate: &str) -> bool {
-    candidate
-        .strip_prefix(prefix)
-        .is_some_and(|rest| rest.starts_with('/'))
+    candidate.strip_prefix(prefix).is_some_and(|rest| rest.starts_with('/'))
 }
 
-fn compute_slice_id(
-    index: usize,
-    item_key: &str,
-    scopes: &[String],
-    payload: &serde_json::Value,
-) -> String {
+fn compute_slice_id(index: usize, item_key: &str, scopes: &[String], payload: &serde_json::Value) -> String {
     let mut hasher = blake3::Hasher::new();
     hasher.update(SCATTER_SLICE_DOMAIN);
     hasher.update(&(index as u64).to_le_bytes());
@@ -714,10 +697,7 @@ impl fmt::Display for HeartbeatError {
                 write!(f, "serialized heartbeat payload ({got} B) exceeds limit ({max} B)")
             }
             Self::ForbiddenSecretPattern { field, pattern } => {
-                write!(
-                    f,
-                    "heartbeat field `{field}` contains forbidden secret pattern `{pattern}`"
-                )
+                write!(f, "heartbeat field `{field}` contains forbidden secret pattern `{pattern}`")
             }
         }
     }
@@ -797,11 +777,7 @@ impl HeartbeatRecord {
 
 /// Evaluate heartbeat liveness using pure monotonic epoch-millisecond arithmetic.
 #[must_use]
-pub const fn evaluate_heartbeat(
-    last_beat_ms: u64,
-    now_ms: u64,
-    timeout_ms: u64,
-) -> HeartbeatStatus {
+pub const fn evaluate_heartbeat(last_beat_ms: u64, now_ms: u64, timeout_ms: u64) -> HeartbeatStatus {
     let elapsed = now_ms.saturating_sub(last_beat_ms);
     if elapsed < timeout_ms {
         HeartbeatStatus::Alive {
@@ -865,28 +841,16 @@ impl fmt::Display for SearchAttrError {
                 write!(f, "search attribute count ({got}) exceeds limit ({max})")
             }
             Self::InvalidKey { key } => {
-                write!(
-                    f,
-                    "search attribute key `{key}` does not match ^[a-z][a-z0-9_.-]{{0,63}}$"
-                )
+                write!(f, "search attribute key `{key}` does not match ^[a-z][a-z0-9_.-]{{0,63}}$")
             }
             Self::ForbiddenSecretKey { key, pattern } => {
-                write!(
-                    f,
-                    "search attribute key `{key}` contains forbidden secret pattern `{pattern}`"
-                )
+                write!(f, "search attribute key `{key}` contains forbidden secret pattern `{pattern}`")
             }
             Self::ValueTooLarge { key, got, max } => {
-                write!(
-                    f,
-                    "search attribute `{key}` string value ({got} B) exceeds limit ({max} B)"
-                )
+                write!(f, "search attribute `{key}` string value ({got} B) exceeds limit ({max} B)")
             }
             Self::UnsupportedValueType { key } => {
-                write!(
-                    f,
-                    "search attribute `{key}` must be a scalar string, signed integer, or boolean"
-                )
+                write!(f, "search attribute `{key}` must be a scalar string, signed integer, or boolean")
             }
         }
     }
@@ -909,11 +873,7 @@ impl SearchAttributes {
     /// Fails closed if `key` violates `^[a-z][a-z0-9_.-]{0,63}$`, matches a forbidden
     /// secret pattern (`token`/`secret`/`password`/`key`), exceeds the 32-attribute
     /// ceiling, or stores a string longer than 256 bytes.
-    pub fn insert(
-        &mut self,
-        key: impl Into<String>,
-        value: SearchAttributeValue,
-    ) -> Result<(), SearchAttrError> {
+    pub fn insert(&mut self, key: impl Into<String>, value: SearchAttributeValue) -> Result<(), SearchAttrError> {
         let key = key.into();
         validate_search_attr_entry(&key, &value)?;
         if !self.attributes.contains_key(&key) && self.attributes.len() >= MAX_SEARCH_ATTRIBUTES {
@@ -969,10 +929,9 @@ impl SearchAttributes {
     /// Construct validated [`SearchAttributes`] from a raw JSON attribute map.
     ///
     /// # Errors
-    /// Fails closed on any unsupported JSON type (null, float, array, object) or attribute bound violation.
-    pub fn try_from_json_map(
-        raw: &BTreeMap<String, serde_json::Value>,
-    ) -> Result<Self, SearchAttrError> {
+    /// Fails closed on any unsupported JSON type (null, float, array, object) or attribute bound
+    /// violation.
+    pub fn try_from_json_map(raw: &BTreeMap<String, serde_json::Value>) -> Result<Self, SearchAttrError> {
         let mut attrs = Self::new();
         for (key, value) in raw {
             let typed = match value {
@@ -984,9 +943,7 @@ impl SearchAttributes {
                     };
                     SearchAttributeValue::Int(i)
                 }
-                serde_json::Value::Null
-                | serde_json::Value::Array(_)
-                | serde_json::Value::Object(_) => {
+                serde_json::Value::Null | serde_json::Value::Array(_) | serde_json::Value::Object(_) => {
                     return Err(SearchAttrError::UnsupportedValueType { key: key.clone() });
                 }
             };
@@ -997,14 +954,9 @@ impl SearchAttributes {
     }
 }
 
-fn validate_search_attr_entry(
-    key: &str,
-    value: &SearchAttributeValue,
-) -> Result<(), SearchAttrError> {
+fn validate_search_attr_entry(key: &str, value: &SearchAttributeValue) -> Result<(), SearchAttrError> {
     if !is_valid_search_attr_key(key) {
-        return Err(SearchAttrError::InvalidKey {
-            key: key.to_owned(),
-        });
+        return Err(SearchAttrError::InvalidKey { key: key.to_owned() });
     }
     if let Some(pattern) = find_forbidden_secret_pattern(key) {
         return Err(SearchAttrError::ForbiddenSecretKey {
@@ -1040,7 +992,5 @@ fn is_valid_search_attr_key(key: &str) -> bool {
 /// Evaluate whether `attrs` satisfies every predicate in `filters` (logical AND).
 #[must_use]
 pub fn matches_filters(attrs: &SearchAttributes, filters: &[SearchFilter]) -> bool {
-    filters
-        .iter()
-        .all(|filter| attrs.get(&filter.key) == Some(&filter.expected))
+    filters.iter().all(|filter| attrs.get(&filter.key) == Some(&filter.expected))
 }

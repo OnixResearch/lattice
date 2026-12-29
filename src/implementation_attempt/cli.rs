@@ -1,6 +1,6 @@
 //! Operator-owned one-attempt shell over the existing isolated OMP worker.
-mod artifacts;
 pub mod animus_implementation;
+mod artifacts;
 mod binding;
 mod cancellation;
 mod execution;
@@ -255,8 +255,9 @@ impl Request {
 
     fn validate_paths(&self) -> Result<(), String> {
         if !self.workspace_root.is_absolute()
-            || (self.omp.is_some() && (!std::path::Path::new(&self.program).is_absolute()
-                || !std::path::Path::new(&self.sandbox_program).is_absolute()))
+            || (self.omp.is_some()
+                && (!std::path::Path::new(&self.program).is_absolute()
+                    || !std::path::Path::new(&self.sandbox_program).is_absolute()))
         {
             return Err("worker paths must be absolute".into());
         }
@@ -347,9 +348,21 @@ pub async fn run_command_with_animus_host(
     host: Box<dyn animus_implementation::Host>,
 ) -> Result<(), String> {
     match &args.command {
-        Command::Run { request, state, revision_store, .. } => {
-            execution::run_with(request, state, Some(ports), None,
-                session::revision::Store(revision_store.as_deref()), Some(host)).await
+        Command::Run {
+            request,
+            state,
+            revision_store,
+            ..
+        } => {
+            execution::run_with(
+                request,
+                state,
+                Some(ports),
+                None,
+                session::revision::Store(revision_store.as_deref()),
+                Some(host),
+            )
+            .await
         }
         _ => run_command_with_ports(args, ports).await,
     }

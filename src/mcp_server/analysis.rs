@@ -824,11 +824,8 @@ fn operation_pack_binding_edges(workflow: &Workflow) -> Vec<(NodeId, Option<Port
                 let Some(src_node) = workflow.graph.node(src) else {
                     continue;
                 };
-                let src_port = src_node
-                    .output_ports
-                    .iter()
-                    .find(|port| port.label == binding.source_port)
-                    .map(|port| port.id);
+                let src_port =
+                    src_node.output_ports.iter().find(|port| port.label == binding.source_port).map(|port| port.id);
                 edges.insert((src, src_port, node.id));
             }
         }

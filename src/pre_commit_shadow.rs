@@ -63,11 +63,7 @@ impl StagedShadowWorktree {
     ///
     /// Acquires an OS-level advisory lock at `<git-dir>/lattice-precommit-worktree.lock` and holds
     /// it until this guard is dropped.
-    pub fn sync(
-        repo_root: &Path,
-        tree_oid: &str,
-        git_env: &BTreeMap<String, String>,
-    ) -> Result<Self, String> {
+    pub fn sync(repo_root: &Path, tree_oid: &str, git_env: &BTreeMap<String, String>) -> Result<Self, String> {
         let git_dir = resolve_git_dir(repo_root, git_env)?;
         let git_index_file = resolve_git_index_file(repo_root, git_env)?;
         let shadow_dir = resolve_git_path(repo_root, git_env, SHADOW_DIR_NAME)?;
@@ -76,9 +72,8 @@ impl StagedShadowWorktree {
         let manifest_path = resolve_git_path(repo_root, git_env, SHADOW_MANIFEST_NAME)?;
 
         if let Some(parent) = lock_path.parent() {
-            fs::create_dir_all(parent).map_err(|error| {
-                format!("failed to create shadow lock parent dir {}: {error}", parent.display())
-            })?;
+            fs::create_dir_all(parent)
+                .map_err(|error| format!("failed to create shadow lock parent dir {}: {error}", parent.display()))?;
         }
         let lock_file = OpenOptions::new()
             .read(true)
@@ -91,9 +86,8 @@ impl StagedShadowWorktree {
             .lock()
             .map_err(|error| format!("failed to acquire shadow worktree lock {}: {error}", lock_path.display()))?;
 
-        fs::create_dir_all(&shadow_dir).map_err(|error| {
-            format!("failed to create shadow worktree dir {}: {error}", shadow_dir.display())
-        })?;
+        fs::create_dir_all(&shadow_dir)
+            .map_err(|error| format!("failed to create shadow worktree dir {}: {error}", shadow_dir.display()))?;
 
         // Clean up legacy in-worktree metadata files from pre-hardening runs so `git status` is clean.
         let _ = fs::remove_file(shadow_dir.join(LEGACY_SHADOW_TREE_OID_FILE));
@@ -414,13 +408,9 @@ fn clean_shadow_untracked(
     git_env: &BTreeMap<String, String>,
 ) -> Result<(), String> {
     let mut cmd = Command::new("git");
-    cmd.arg("-C")
-        .arg(shadow_dir)
-        .args(["clean", "-fdx", "-e", "/target"]);
+    cmd.arg("-C").arg(shadow_dir).args(["clean", "-fdx", "-e", "/target"]);
     apply_shadow_worktree_git_env(&mut cmd, git_dir, git_index_file, shadow_dir, git_env);
-    let out = cmd
-        .output()
-        .map_err(|error| format!("failed to clean untracked shadow files: {error}"))?;
+    let out = cmd.output().map_err(|error| format!("failed to clean untracked shadow files: {error}"))?;
     if !out.status.success() {
         return Err(format!(
             "git clean -fdx in shadow worktree failed: {}",
@@ -442,38 +432,27 @@ fn list_mutated_tracked_paths(
         .arg(shadow_dir)
         .args(["diff", "--no-ext-diff", "--no-renames", "--name-only", "-z"]);
     apply_shadow_worktree_git_env(&mut cmd, git_dir, git_index_file, shadow_dir, git_env);
-    let out = cmd
-        .output()
-        .map_err(|error| format!("failed to check shadow worktree mutations: {error}"))?;
+    let out = cmd.output().map_err(|error| format!("failed to check shadow worktree mutations: {error}"))?;
     if !out.status.success() {
-        return Err(format!(
-            "git diff in shadow worktree failed: {}",
-            String::from_utf8_lossy(&out.stderr).trim()
-        ));
+        return Err(format!("git diff in shadow worktree failed: {}", String::from_utf8_lossy(&out.stderr).trim()));
     }
     let mut paths = Vec::new();
     for raw in out.stdout.split(|&b| b == 0) {
         if raw.is_empty() {
             continue;
         }
-        let path = std::str::from_utf8(raw)
-            .map_err(|_| "shadow worktree git diff returned non-UTF-8 path".to_owned())?;
+        let path =
+            std::str::from_utf8(raw).map_err(|_| "shadow worktree git diff returned non-UTF-8 path".to_owned())?;
         paths.push(path.to_owned());
     }
     Ok(paths)
 }
 
-fn resolve_git_path(
-    repo_root: &Path,
-    git_env: &BTreeMap<String, String>,
-    subpath: &str,
-) -> Result<PathBuf, String> {
+fn resolve_git_path(repo_root: &Path, git_env: &BTreeMap<String, String>, subpath: &str) -> Result<PathBuf, String> {
     let mut cmd = Command::new("git");
     cmd.arg("-C").arg(repo_root).args(["rev-parse", "--git-path", subpath]);
     apply_git_env(&mut cmd, git_env);
-    let out = cmd
-        .output()
-        .map_err(|error| format!("failed to run git rev-parse --git-path {subpath}: {error}"))?;
+    let out = cmd.output().map_err(|error| format!("failed to run git rev-parse --git-path {subpath}: {error}"))?;
     if !out.status.success() {
         return Err(format!(
             "git rev-parse --git-path {subpath} failed: {}",
@@ -493,24 +472,16 @@ fn resolve_git_dir(repo_root: &Path, git_env: &BTreeMap<String, String>) -> Resu
     let mut cmd = Command::new("git");
     cmd.arg("-C").arg(repo_root).args(["rev-parse", "--git-dir"]);
     apply_git_env(&mut cmd, git_env);
-    let out = cmd
-        .output()
-        .map_err(|error| format!("failed to resolve git-dir: {error}"))?;
+    let out = cmd.output().map_err(|error| format!("failed to resolve git-dir: {error}"))?;
     if !out.status.success() {
-        return Err(format!(
-            "git rev-parse --git-dir failed: {}",
-            String::from_utf8_lossy(&out.stderr).trim()
-        ));
+        return Err(format!("git rev-parse --git-dir failed: {}", String::from_utf8_lossy(&out.stderr).trim()));
     }
     let raw = String::from_utf8_lossy(&out.stdout).trim().to_owned();
     let path = PathBuf::from(raw);
     Ok(if path.is_absolute() { path } else { repo_root.join(path) })
 }
 
-fn resolve_git_index_file(
-    repo_root: &Path,
-    git_env: &BTreeMap<String, String>,
-) -> Result<PathBuf, String> {
+fn resolve_git_index_file(repo_root: &Path, git_env: &BTreeMap<String, String>) -> Result<PathBuf, String> {
     if let Some(explicit) = git_env.get("GIT_INDEX_FILE").filter(|v| !v.is_empty()) {
         let path = PathBuf::from(explicit);
         return Ok(if path.is_absolute() { path } else { repo_root.join(path) });
@@ -525,14 +496,9 @@ fn list_staged_index_entries(
     let mut cmd = Command::new("git");
     cmd.arg("-C").arg(repo_root).args(["ls-files", "--stage", "-z"]);
     apply_git_env(&mut cmd, git_env);
-    let out = cmd
-        .output()
-        .map_err(|error| format!("failed to run git ls-files --stage -z: {error}"))?;
+    let out = cmd.output().map_err(|error| format!("failed to run git ls-files --stage -z: {error}"))?;
     if !out.status.success() {
-        return Err(format!(
-            "git ls-files --stage -z failed: {}",
-            String::from_utf8_lossy(&out.stderr).trim()
-        ));
+        return Err(format!("git ls-files --stage -z failed: {}", String::from_utf8_lossy(&out.stderr).trim()));
     }
     parse_ls_files_stage_z(&out.stdout)
 }
@@ -562,13 +528,10 @@ fn parse_ls_files_stage_z(bytes: &[u8]) -> Result<BTreeMap<String, StageIndexEnt
         if mode == "160000" || stage != "0" {
             continue;
         }
-        entries.insert(
-            path.to_owned(),
-            StageIndexEntry {
-                mode: mode.to_owned(),
-                oid: oid.to_owned(),
-            },
-        );
+        entries.insert(path.to_owned(), StageIndexEntry {
+            mode: mode.to_owned(),
+            oid: oid.to_owned(),
+        });
     }
     Ok(entries)
 }
@@ -581,8 +544,7 @@ fn is_safe_shadow_rel_path(rel_path: &str) -> bool {
     if path.is_absolute() {
         return false;
     }
-    path.components()
-        .all(|c| matches!(c, Component::Normal(_)))
+    path.components().all(|c| matches!(c, Component::Normal(_)))
 }
 
 fn remove_existing_path_if_present(path: &Path) -> Result<(), String> {
@@ -592,8 +554,7 @@ fn remove_existing_path_if_present(path: &Path) -> Result<(), String> {
                 fs::remove_dir_all(path)
                     .map_err(|error| format!("failed to remove directory {}: {error}", path.display()))?;
             } else {
-                fs::remove_file(path)
-                    .map_err(|error| format!("failed to remove file {}: {error}", path.display()))?;
+                fs::remove_file(path).map_err(|error| format!("failed to remove file {}: {error}", path.display()))?;
             }
             Ok(())
         }
@@ -625,8 +586,7 @@ fn clean_untracked_shadow_root(shadow_dir: &Path) -> Result<(), String> {
     let entries = fs::read_dir(shadow_dir)
         .map_err(|error| format!("failed to read shadow worktree dir {}: {error}", shadow_dir.display()))?;
     for entry_res in entries {
-        let entry = entry_res
-            .map_err(|error| format!("failed to read entry in {}: {error}", shadow_dir.display()))?;
+        let entry = entry_res.map_err(|error| format!("failed to read entry in {}: {error}", shadow_dir.display()))?;
         let name = entry.file_name();
         if name == "target" {
             continue;
@@ -690,10 +650,7 @@ fn checkout_index_paths(
                 }
                 p = dir.parent();
             }
-            if let Err(error) = stdin
-                .write_all(rel.as_bytes())
-                .and_then(|()| stdin.write_all(&[0]))
-            {
+            if let Err(error) = stdin.write_all(rel.as_bytes()).and_then(|()| stdin.write_all(&[0])) {
                 res = Err(format!("failed to stream paths to git checkout-index: {error}"));
                 break;
             }
@@ -703,12 +660,8 @@ fn checkout_index_paths(
         Ok(())
     };
 
-    let status = child
-        .wait()
-        .map_err(|error| format!("failed to wait for git checkout-index: {error}"))?;
-    let stderr_bytes = stderr_handle
-        .and_then(|h| h.join().ok())
-        .unwrap_or_default();
+    let status = child.wait().map_err(|error| format!("failed to wait for git checkout-index: {error}"))?;
+    let stderr_bytes = stderr_handle.and_then(|h| h.join().ok()).unwrap_or_default();
 
     write_res?;
     if !status.success() {
@@ -731,21 +684,15 @@ fn read_manifest(path: &Path) -> Option<BTreeMap<String, StageIndexEntry>> {
         let meta = std::str::from_utf8(&record[..tab]).ok()?;
         let rel = std::str::from_utf8(&record[tab + 1..]).ok()?;
         let (mode, oid) = meta.split_once(' ')?;
-        map.insert(
-            rel.to_owned(),
-            StageIndexEntry {
-                mode: mode.to_owned(),
-                oid: oid.to_owned(),
-            },
-        );
+        map.insert(rel.to_owned(), StageIndexEntry {
+            mode: mode.to_owned(),
+            oid: oid.to_owned(),
+        });
     }
     Some(map)
 }
 
-fn write_manifest_atomic(
-    path: &Path,
-    entries: &BTreeMap<String, StageIndexEntry>,
-) -> Result<(), String> {
+fn write_manifest_atomic(path: &Path, entries: &BTreeMap<String, StageIndexEntry>) -> Result<(), String> {
     let mut buf = Vec::with_capacity(entries.len() * 64);
     for (rel, entry) in entries {
         buf.extend_from_slice(entry.mode.as_bytes());
@@ -772,8 +719,7 @@ fn write_bytes_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
         seq
     );
     let tmp_path = path.with_file_name(tmp_name);
-    fs::write(&tmp_path, bytes)
-        .map_err(|error| format!("failed to write {}: {error}", tmp_path.display()))?;
+    fs::write(&tmp_path, bytes).map_err(|error| format!("failed to write {}: {error}", tmp_path.display()))?;
     fs::rename(&tmp_path, path)
         .map_err(|error| format!("failed to rename {} to {}: {error}", tmp_path.display(), path.display()))?;
     Ok(())
@@ -796,12 +742,7 @@ mod tests {
             .env("GIT_COMMITTER_EMAIL", "shadow@example.com")
             .output()
             .expect("git command");
-        assert!(
-            out.status.success(),
-            "git {:?} failed: {}",
-            args,
-            String::from_utf8_lossy(&out.stderr)
-        );
+        assert!(out.status.success(), "git {:?} failed: {}", args, String::from_utf8_lossy(&out.stderr));
         String::from_utf8_lossy(&out.stdout).trim().to_owned()
     }
 
@@ -870,7 +811,8 @@ mod tests {
             assert!(shadow.shadow_dir().join("target/keep.txt").is_file());
         }
 
-        // 3. Delete src/old.rs from staged index, update src/lib.rs, re-sync -> prunes old.rs and preserves target/.
+        // 3. Delete src/old.rs from staged index, update src/lib.rs, re-sync -> prunes old.rs and preserves
+        //    target/.
         git(repo, &["rm", "-q", "-f", "src/old.rs"]);
         fs::write(repo.join("src/lib.rs"), "pub fn ok() -> i32 { 99 }\n").expect("update lib");
         git(repo, &["add", "src/lib.rs"]);
@@ -885,10 +827,7 @@ mod tests {
                 fs::read_to_string(shadow.shadow_dir().join("src/lib.rs")).expect("read updated lib"),
                 "pub fn ok() -> i32 { 99 }\n"
             );
-            assert!(
-                !shadow.shadow_dir().join("src/old.rs").exists(),
-                "deleted staged file must be pruned from shadow"
-            );
+            assert!(!shadow.shadow_dir().join("src/old.rs").exists(), "deleted staged file must be pruned from shadow");
             assert!(
                 shadow.shadow_dir().join("target/keep.txt").is_file(),
                 "target/ must never be deleted by shadow sync"
@@ -896,10 +835,7 @@ mod tests {
         }
 
         // Working tree remains untouched.
-        assert_eq!(
-            fs::read_to_string(repo.join("src/lib.rs")).expect("read worktree"),
-            "STILL BROKEN UNSTAGED"
-        );
+        assert_eq!(fs::read_to_string(repo.join("src/lib.rs")).expect("read worktree"), "STILL BROKEN UNSTAGED");
     }
 
     #[test]
@@ -929,10 +865,7 @@ mod tests {
             let shadow = StagedShadowWorktree::sync(repo, &tree_oid, &empty_env).expect("sync repair");
             assert!(!shadow.reused(), "mutated shadow must repair tracked files");
             assert!(!shadow_dir.join("stray-output.tmp").exists(), "untracked file must be cleaned");
-            assert_eq!(
-                fs::read_to_string(shadow_dir.join("src/lib.rs")).unwrap(),
-                "pub fn clean() -> i32 { 1 }\n"
-            );
+            assert_eq!(fs::read_to_string(shadow_dir.join("src/lib.rs")).unwrap(), "pub fn clean() -> i32 { 1 }\n");
             assert!(shadow_dir.join("target/artifact").is_file(), "target/ must be preserved");
         }
 
@@ -945,10 +878,7 @@ mod tests {
             let shadow = StagedShadowWorktree::sync(repo, &tree_oid, &empty_env).expect("crash recovery");
             assert!(!shadow.reused());
             assert!(!shadow_dir.join("leftover.txt").exists(), "crash recovery must wipe leftover files");
-            assert_eq!(
-                fs::read_to_string(shadow_dir.join("src/lib.rs")).unwrap(),
-                "pub fn clean() -> i32 { 1 }\n"
-            );
+            assert_eq!(fs::read_to_string(shadow_dir.join("src/lib.rs")).unwrap(), "pub fn clean() -> i32 { 1 }\n");
             assert!(shadow_dir.join("target/artifact").is_file(), "crash recovery must preserve target/");
         }
     }
@@ -978,10 +908,7 @@ mod tests {
         let lazy = LazyShadowWorktree::new(repo.to_path_buf(), tree_oid, BTreeMap::new());
         let expected_shadow_dir = repo.join(".git").join(SHADOW_DIR_NAME);
         assert!(!lazy.was_synced());
-        assert!(
-            !expected_shadow_dir.exists(),
-            "constructing LazyShadowWorktree must not create shadow directory"
-        );
+        assert!(!expected_shadow_dir.exists(), "constructing LazyShadowWorktree must not create shadow directory");
 
         let paths_1 = lazy.ensure_synced().expect("first sync");
         assert!(lazy.was_synced());

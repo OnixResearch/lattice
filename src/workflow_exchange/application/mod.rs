@@ -17,7 +17,6 @@ pub(super) use worker::workflow_facts;
 
 pub(super) use super::AdmissionResolution;
 pub(super) use super::ApplicationError;
-pub(super) use super::ProfileLoadFailure;
 pub(super) use super::CompletionFacts;
 pub(super) use super::DurableExecutionState;
 pub(super) use super::DurableNodeResult;
@@ -26,6 +25,7 @@ pub(super) use super::ExecutionRecord;
 pub(super) use super::HANDLER_PROFILE_V2_SCHEMA;
 pub(super) use super::HandlerListener;
 pub(super) use super::HandlerProfile;
+pub(super) use super::ProfileLoadFailure;
 pub(super) use super::ReservationFence;
 pub(super) use super::RouteExactAuthorityProvider;
 pub(super) use super::VersionedHandlerProfile;

@@ -42,8 +42,12 @@ impl Profile {
 
 /// Separate profile domain; OMP's v3 framing and all historical bytes stay intact.
 pub(super) fn profile_revision(request: &super::Request, profile: &Profile) -> Result<String, String> {
-    let capability = request.worker_capability.as_ref().map(|declaration| declaration.canonical())
-        .transpose().map_err(|error| format!("unsupported Animus capability: {error:?}"))?;
+    let capability = request
+        .worker_capability
+        .as_ref()
+        .map(|declaration| declaration.canonical())
+        .transpose()
+        .map_err(|error| format!("unsupported Animus capability: {error:?}"))?;
     let compute = serde_json::to_value(&request.worker_compute).map_err(|error| error.to_string())?;
     let broker = &profile.model_broker;
     let framed = serde_json::json!({
@@ -214,8 +218,8 @@ struct Step {
 impl Step {
     fn observe(mut self, cancellation: &AtomicBool) -> Result<(), String> {
         let credentials = super::session::launch::credentials(&self.profile.model_broker)?;
-        let before = crate::candidate_capture::workspace(&self.worker.boundary.root)
-            .map_err(|error| error.to_string())?;
+        let before =
+            crate::candidate_capture::workspace(&self.worker.boundary.root).map_err(|error| error.to_string())?;
         let before_modes = crate::candidate_capture::snapshot_modes(&self.worker.boundary.root, &before)
             .map_err(|error| error.to_string())?;
         let base_identity = crate::candidate::snapshot_identity(&before).map_err(|error| error.to_string())?;
@@ -229,7 +233,10 @@ impl Step {
         let mut recorded;
         let gate: &mut dyn crate::candidate_worker::broker::ModelRequestGate = if admitted.serving.is_some() {
             let session = crate::execution_binding::serving::gate::Session::new(
-                admitted, self.receipt.request_identity(), self.serving.as_mut(), &mut files,
+                admitted,
+                self.receipt.request_identity(),
+                self.serving.as_mut(),
+                &mut files,
             )?;
             served = crate::candidate_worker::broker::OwnerGate {
                 session,
@@ -259,8 +266,8 @@ impl Step {
         // returned candidate is processed by the same publication/recovery
         // path as OMP; the lineage is independent observational metadata.
         let observation = self.host.run(&native, &self.worker, cancellation, services)?;
-        let outcome = verify_candidate(&self.request, &self.worker.boundary.root, &before, &before_modes,
-            observation.outcome);
+        let outcome =
+            verify_candidate(&self.request, &self.worker.boundary.root, &before, &before_modes, observation.outcome);
         if let Some(lineage) = &observation.lineage
             && lineage.validate(&native).is_ok()
         {
@@ -276,12 +283,15 @@ impl Step {
             draw.retain(&self.directory, &coverage)?;
         }
         if let crate::candidate_worker::Outcome::Unchanged { observation, .. } = &outcome {
-            super::artifacts::write_once(&self.directory.join("unchanged-observation.json"),
-                &serde_json::to_vec(observation).map_err(|error| error.to_string())?)?;
+            super::artifacts::write_once(
+                &self.directory.join("unchanged-observation.json"),
+                &serde_json::to_vec(observation).map_err(|error| error.to_string())?,
+            )?;
         }
         let outcome = crate::candidate_worker::publish_outcome(&self.worker, &self.store, outcome, None);
         crate::candidate_worker::AttemptResult::from_outcome(&outcome)
-            .validate().map_err(|error| error.to_string())
+            .validate()
+            .map_err(|error| error.to_string())
     }
 }
 
@@ -293,15 +303,17 @@ fn verify_candidate(
     outcome: crate::candidate_worker::Outcome,
 ) -> crate::candidate_worker::Outcome {
     let (receipt, changed_files, unchanged) = match &outcome {
-        crate::candidate_worker::Outcome::Produced { receipt, changed_files, .. } =>
-            (Some(receipt.as_ref()), Some(changed_files), None),
-        crate::candidate_worker::Outcome::Unchanged { observation, .. } =>
-            (None, None, Some(observation.as_ref())),
+        crate::candidate_worker::Outcome::Produced {
+            receipt, changed_files, ..
+        } => (Some(receipt.as_ref()), Some(changed_files), None),
+        crate::candidate_worker::Outcome::Unchanged { observation, .. } => (None, None, Some(observation.as_ref())),
         _ => return outcome,
     };
     let valid = crate::candidate_capture::workspace(root).ok().is_some_and(|after| {
         let modes_match = crate::candidate_capture::snapshot_modes(root, &after).ok().is_some_and(|after_modes| {
-            before_modes.iter().all(|(path, mode)| after_modes.get(path).is_none_or(|observed| observed == mode))
+            before_modes
+                .iter()
+                .all(|(path, mode)| after_modes.get(path).is_none_or(|observed| observed == mode))
         });
         let fence = request.envelope.fence.to_string();
         let bindings = crate::candidate::Bindings {
@@ -310,28 +322,38 @@ fn verify_candidate(
             fence: &fence,
             workspace_id: &request.envelope.workspace_id,
         };
-        modes_match && match (receipt, changed_files, unchanged) {
-            (Some(receipt), Some(changed_files), None) => {
-                crate::candidate::verify_receipt_from_snapshots(receipt, bindings, before, &after).is_ok()
-                    && changed_files.len() == receipt.changed_paths.iter().filter(|path| after.contains_key(*path)).count()
-                    && receipt.changed_paths.iter().all(|path| {
-                        after.get(path).map_or(!changed_files.contains_key(path), |bytes| changed_files.get(path) == Some(bytes))
-                    })
+        modes_match
+            && match (receipt, changed_files, unchanged) {
+                (Some(receipt), Some(changed_files), None) => {
+                    crate::candidate::verify_receipt_from_snapshots(receipt, bindings, before, &after).is_ok()
+                        && changed_files.len()
+                            == receipt.changed_paths.iter().filter(|path| after.contains_key(*path)).count()
+                        && receipt.changed_paths.iter().all(|path| {
+                            after.get(path).map_or(!changed_files.contains_key(path), |bytes| {
+                                changed_files.get(path) == Some(bytes)
+                            })
+                        })
+                }
+                (None, None, Some(observation)) => {
+                    request.allow_unchanged
+                        && crate::candidate::observe_unchanged_from_snapshots(bindings, before, &after)
+                            .is_ok_and(|expected| &expected == observation)
+                }
+                _ => false,
             }
-            (None, None, Some(observation)) => request.allow_unchanged
-                && crate::candidate::observe_unchanged_from_snapshots(bindings, before, &after)
-                    .is_ok_and(|expected| &expected == observation),
-            _ => false,
-        }
     });
-    if valid { return outcome; }
+    if valid {
+        return outcome;
+    }
     match outcome {
         crate::candidate_worker::Outcome::Produced { stdout, stderr, .. }
-        | crate::candidate_worker::Outcome::Unchanged { stdout, stderr, .. } =>
+        | crate::candidate_worker::Outcome::Unchanged { stdout, stderr, .. } => {
             crate::candidate_worker::Outcome::Unknown {
                 blocker: "Animus host candidate differs from independently captured workspace".into(),
-                stdout, stderr,
-            },
+                stdout,
+                stderr,
+            }
+        }
         other => other,
     }
 }
@@ -347,8 +369,17 @@ pub(super) async fn execute(
     host: Box<dyn Host>,
     directory: &std::path::Path,
 ) -> Result<(), String> {
-    let step = Step { request: request.clone(), worker, store, receipt, serving, draw, profile, host,
-        directory: directory.to_path_buf() };
+    let step = Step {
+        request: request.clone(),
+        worker,
+        store,
+        receipt,
+        serving,
+        draw,
+        profile,
+        host,
+        directory: directory.to_path_buf(),
+    };
     let cancellation = std::sync::Arc::new(AtomicBool::new(false));
     let identity = step.receipt.request_identity().to_owned();
     let signal_task = super::cancellation::watch(cancellation.clone(), directory.join("cancel.request"), identity);

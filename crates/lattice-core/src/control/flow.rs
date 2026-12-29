@@ -285,10 +285,10 @@ pub fn evaluate_condition(config: &ConditionNodeConfig, value: Option<&Value>) -
             matched.push(branch.label.clone());
         }
     }
-    if matched.is_empty() {
-        if let Some(label) = else_label {
-            matched.push(label.to_string());
-        }
+    if matched.is_empty()
+        && let Some(label) = else_label
+    {
+        matched.push(label.to_string());
     }
     matched
 }

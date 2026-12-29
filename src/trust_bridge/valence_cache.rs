@@ -56,11 +56,7 @@ const BY_FN_DIR: &str = "by-fn";
 /// Returns `true` iff `value` is a canonical lowercase 64-character hexadecimal BLAKE3 digest.
 #[must_use]
 pub fn is_canonical_blake3_hex(value: &str) -> bool {
-    value.len() == BLAKE3_HEX_LEN
-        && value
-            .as_bytes()
-            .iter()
-            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+    value.len() == BLAKE3_HEX_LEN && value.as_bytes().iter().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 /// Validates that `value` is a canonical lowercase 64-character BLAKE3 hex digest.
@@ -212,14 +208,13 @@ impl FromStr for ValenceVerdict {
             "verified" => Ok(Self::Verified),
             "refuted" => Ok(Self::Refuted),
             "unknown" => Ok(Self::Unknown),
-            _ => Err(format!(
-                "unknown verification verdict `{value}`; expected one of: verified, refuted, unknown"
-            )),
+            _ => Err(format!("unknown verification verdict `{value}`; expected one of: verified, refuted, unknown")),
         }
     }
 }
 
-/// Cryptographic attestation envelope compatible with `valence-core::proof_cache::ReceiptAttestation`.
+/// Cryptographic attestation envelope compatible with
+/// `valence-core::proof_cache::ReceiptAttestation`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ReceiptAttestation {
@@ -274,10 +269,7 @@ impl ValenceVerificationReceipt {
     /// non-empty metadata fields, and optional attestation payload consistency.
     pub fn validate(&self) -> Result<(), String> {
         if self.schema != VERIFICATION_RECEIPT_SCHEMA {
-            return Err(format!(
-                "invalid receipt schema `{}`; expected `{VERIFICATION_RECEIPT_SCHEMA}`",
-                self.schema
-            ));
+            return Err(format!("invalid receipt schema `{}`; expected `{VERIFICATION_RECEIPT_SCHEMA}`", self.schema));
         }
         let expected_key_hash = compute_valence_key_hash(
             &self.canonical_fn_blake3,
@@ -287,10 +279,7 @@ impl ValenceVerificationReceipt {
         )?;
         let canonical_kind = normalize_verifier_kind(&self.verifier_kind)?;
         if self.verifier_kind != canonical_kind {
-            return Err(format!(
-                "receipt verifier_kind `{}` must be canonical `{canonical_kind}`",
-                self.verifier_kind
-            ));
+            return Err(format!("receipt verifier_kind `{}` must be canonical `{canonical_kind}`", self.verifier_kind));
         }
         validate_blake3_hex("key_hash", &self.key_hash)?;
         if self.key_hash != expected_key_hash {
@@ -334,11 +323,7 @@ impl ValenceVerificationReceipt {
     }
 
     /// Signs this receipt using pure BLAKE3 keyed-MAC (`blake3-keyed-mac-v1`).
-    pub fn sign_blake3_mac(
-        &mut self,
-        key_id: impl Into<String>,
-        key_bytes: &[u8; 32],
-    ) -> Result<(), String> {
+    pub fn sign_blake3_mac(&mut self, key_id: impl Into<String>, key_bytes: &[u8; 32]) -> Result<(), String> {
         let key_id = key_id.into();
         if key_id.trim().is_empty() {
             return Err("attestation key_id must not be empty".to_owned());
@@ -346,9 +331,7 @@ impl ValenceVerificationReceipt {
         self.attestation = None;
         self.validate()?;
         let payload_blake3 = self.attestation_payload_blake3();
-        let signature_hex = blake3::keyed_hash(key_bytes, payload_blake3.as_bytes())
-            .to_hex()
-            .to_string();
+        let signature_hex = blake3::keyed_hash(key_bytes, payload_blake3.as_bytes()).to_hex().to_string();
         self.attestation = Some(ReceiptAttestation {
             algorithm: RECEIPT_ATTESTATION_ALG_BLAKE3_MAC.to_owned(),
             key_id,
@@ -485,12 +468,7 @@ pub struct ValenceGateQuery {
 impl ValenceGateQuery {
     /// Computes the canonical Valence key hash after validating all fields fail-closed.
     pub fn compute_key_hash(&self) -> Result<String, String> {
-        compute_valence_key_hash(
-            &self.canonical_fn_blake3,
-            &self.contract_hash,
-            &self.policy_hash,
-            &self.verifier_kind,
-        )
+        compute_valence_key_hash(&self.canonical_fn_blake3, &self.contract_hash, &self.policy_hash, &self.verifier_kind)
     }
 }
 
@@ -591,10 +569,7 @@ pub fn check_valence_short_circuit(
             ));
         }
         Err(error) => {
-            return Err(format!(
-                "failed inspecting valence proof cache `{}`: {error}",
-                store_path.display()
-            ));
+            return Err(format!("failed inspecting valence proof cache `{}`: {error}", store_path.display()));
         }
         Ok(meta) if meta.is_dir() => lookup_exact_in_sharded_dir(store_path, &key_hash, &query.canonical_fn_blake3)?,
         Ok(meta) if meta.is_file() => lookup_exact_in_single_file(store_path, &key_hash)?,
@@ -607,29 +582,19 @@ pub fn check_valence_short_circuit(
     };
 
     let Some(receipt) = receipt else {
-        return Ok(ValenceShortCircuitOutcome::miss(
-            key_hash,
-            "no matching receipt in valence proof cache",
-            false,
-        ));
+        return Ok(ValenceShortCircuitOutcome::miss(key_hash, "no matching receipt in valence proof cache", false));
     };
 
     match receipt.verdict {
         ValenceVerdict::Verified => Ok(ValenceShortCircuitOutcome::hit_from_receipt(&receipt)),
         ValenceVerdict::Refuted => Ok(ValenceShortCircuitOutcome::miss(
             key_hash,
-            format!(
-                "matching receipt is refuted ({})",
-                receipt.provenance_badge
-            ),
+            format!("matching receipt is refuted ({})", receipt.provenance_badge),
             true,
         )),
         ValenceVerdict::Unknown => Ok(ValenceShortCircuitOutcome::miss(
             key_hash,
-            format!(
-                "matching receipt verdict is unknown ({})",
-                receipt.provenance_badge
-            ),
+            format!("matching receipt verdict is unknown ({})", receipt.provenance_badge),
             false,
         )),
     }
@@ -646,10 +611,7 @@ pub fn lookup_valence_receipts_by_fn(
     let meta = match std::fs::metadata(store_path) {
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
         Err(error) => {
-            return Err(format!(
-                "failed inspecting valence proof cache `{}`: {error}",
-                store_path.display()
-            ));
+            return Err(format!("failed inspecting valence proof cache `{}`: {error}", store_path.display()));
         }
         Ok(meta) => meta,
     };
@@ -675,22 +637,15 @@ pub fn lookup_valence_receipts_by_fn(
     let Some(index_text) = read_optional_file(&index_path)? else {
         return Ok(Vec::new());
     };
-    let key_hashes: BTreeSet<String> = serde_json::from_str(&index_text).map_err(|error| {
-        format!(
-            "invalid sharded by-fn index `{}`: {error}",
-            index_path.display()
-        )
-    })?;
+    let key_hashes: BTreeSet<String> = serde_json::from_str(&index_text)
+        .map_err(|error| format!("invalid sharded by-fn index `{}`: {error}", index_path.display()))?;
 
     let mut receipts = Vec::with_capacity(key_hashes.len());
     for key_hash in key_hashes {
         validate_blake3_hex("by_fn.key_hash", &key_hash)?;
         let shard_path = receipt_shard_path(store_path, &key_hash)?;
         let Some(receipt_text) = read_optional_file(&shard_path)? else {
-            return Err(format!(
-                "dangling by-fn index entry `{key_hash}`: missing shard `{}`",
-                shard_path.display()
-            ));
+            return Err(format!("dangling by-fn index entry `{key_hash}`: missing shard `{}`", shard_path.display()));
         };
         let receipt = parse_validated_sharded_receipt(&receipt_text, &key_hash, &shard_path)?;
         if receipt.canonical_fn_blake3 != canonical_fn_blake3 {
@@ -767,7 +722,8 @@ pub struct GateReceiptInput {
     pub mac_signing_key: Option<MacSigningKey>,
 }
 
-/// Node in `valence.lineage-graph.v1` wire-compatible with `valence-core::lineage_graph::LineageNode`.
+/// Node in `valence.lineage-graph.v1` wire-compatible with
+/// `valence-core::lineage_graph::LineageNode`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ValenceLineageNode {
@@ -785,7 +741,8 @@ pub struct ValenceLineageNode {
     pub repo: Option<String>,
 }
 
-/// Edge in `valence.lineage-graph.v1` wire-compatible with `valence-core::lineage_graph::LineageEdge`.
+/// Edge in `valence.lineage-graph.v1` wire-compatible with
+/// `valence-core::lineage_graph::LineageEdge`.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ValenceLineageEdge {
@@ -823,12 +780,8 @@ pub fn emit_gate_receipt_bundle(input: &GateReceiptInput) -> Result<ValenceGateR
     }
     let normalized_revision = normalize_workflow_revision_hex(&input.workflow_revision)?;
     let canonical_kind = normalize_verifier_kind(&input.verifier_kind)?;
-    let key_hash = compute_valence_key_hash(
-        &input.canonical_fn_blake3,
-        &input.contract_hash,
-        &input.policy_hash,
-        canonical_kind,
-    )?;
+    let key_hash =
+        compute_valence_key_hash(&input.canonical_fn_blake3, &input.contract_hash, &input.policy_hash, canonical_kind)?;
 
     let provenance_badge = match &input.provenance_badge {
         Some(badge) if !badge.trim().is_empty() => badge.clone(),
@@ -865,36 +818,28 @@ pub fn emit_gate_receipt_bundle(input: &GateReceiptInput) -> Result<ValenceGateR
         None => format!("{}:{key_hash}", input.target_node_kind.as_valence_kind()),
     };
     if workflow_node_id == target_node_id {
-        return Err(format!(
-            "lineage target_node_id `{target_node_id}` must differ from workflow node id"
-        ));
+        return Err(format!("lineage target_node_id `{target_node_id}` must differ from workflow node id"));
     }
 
     let mut nodes = BTreeMap::new();
-    nodes.insert(
-        workflow_node_id.clone(),
-        ValenceLineageNode {
-            id: workflow_node_id.clone(),
-            kind: "artifact".to_owned(),
-            label: Some(format!("workflow {}", input.workflow_id.trim())),
-            canonical_fn_blake3: None,
-            contract_hash: Some(input.contract_hash.clone()),
-            source_path: input.source_path.clone(),
-            repo: primary_repo.clone(),
-        },
-    );
-    nodes.insert(
-        target_node_id.clone(),
-        ValenceLineageNode {
-            id: target_node_id.clone(),
-            kind: input.target_node_kind.as_valence_kind().to_owned(),
-            label: Some(receipt.provenance_badge.clone()),
-            canonical_fn_blake3: Some(input.canonical_fn_blake3.clone()),
-            contract_hash: Some(input.contract_hash.clone()),
-            source_path: input.source_path.clone(),
-            repo: primary_repo,
-        },
-    );
+    nodes.insert(workflow_node_id.clone(), ValenceLineageNode {
+        id: workflow_node_id.clone(),
+        kind: "artifact".to_owned(),
+        label: Some(format!("workflow {}", input.workflow_id.trim())),
+        canonical_fn_blake3: None,
+        contract_hash: Some(input.contract_hash.clone()),
+        source_path: input.source_path.clone(),
+        repo: primary_repo.clone(),
+    });
+    nodes.insert(target_node_id.clone(), ValenceLineageNode {
+        id: target_node_id.clone(),
+        kind: input.target_node_kind.as_valence_kind().to_owned(),
+        label: Some(receipt.provenance_badge.clone()),
+        canonical_fn_blake3: Some(input.canonical_fn_blake3.clone()),
+        contract_hash: Some(input.contract_hash.clone()),
+        source_path: input.source_path.clone(),
+        repo: primary_repo,
+    });
 
     let lineage = ValenceLineageGraph {
         schema: LINEAGE_GRAPH_SCHEMA.to_owned(),
@@ -919,11 +864,13 @@ pub fn emit_gate_receipt_bundle(input: &GateReceiptInput) -> Result<ValenceGateR
 /// Storage layout selector for [`write_receipt_to_store`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ValenceStoreLayout {
-    /// Detect automatically: existing directory -> `ShardedDir`; existing file or `.json` extension -> `SingleFile`; otherwise `ShardedDir`.
+    /// Detect automatically: existing directory -> `ShardedDir`; existing file or `.json` extension
+    /// -> `SingleFile`; otherwise `ShardedDir`.
     Auto,
     /// Single-file `valence.verification-cache.v1` JSON store.
     SingleFile,
-    /// O(1) sharded directory (`<dir>/<key[0..2]>/<key_hash>.json` + `<dir>/by-fn/<fn[0..2]>/<fn_hash>.json`).
+    /// O(1) sharded directory (`<dir>/<key[0..2]>/<key_hash>.json` +
+    /// `<dir>/by-fn/<fn[0..2]>/<fn_hash>.json`).
     ShardedDir,
 }
 
@@ -974,18 +921,14 @@ fn resolve_store_layout(store_path: &Path, layout: ValenceStoreLayout) -> Resolv
 
 fn normalize_workflow_revision_hex(raw: &str) -> Result<String, String> {
     let trimmed = raw.trim();
-    let stripped = trimmed
-        .strip_prefix("blake3:")
-        .or_else(|| trimmed.strip_prefix("b3:"))
-        .unwrap_or(trimmed);
+    let stripped = trimmed.strip_prefix("blake3:").or_else(|| trimmed.strip_prefix("b3:")).unwrap_or(trimmed);
     validate_blake3_hex("workflow_revision", stripped)?;
     Ok(stripped.to_owned())
 }
 
 fn hex_shard_prefix<'a>(field: &str, hex: &'a str) -> Result<&'a str, String> {
     validate_blake3_hex(field, hex)?;
-    hex.get(..2)
-        .ok_or_else(|| format!("digest `{hex}` is shorter than 2 characters"))
+    hex.get(..2).ok_or_else(|| format!("digest `{hex}` is shorter than 2 characters"))
 }
 
 fn receipt_shard_path(dir: &Path, key_hash: &str) -> Result<PathBuf, String> {
@@ -1015,10 +958,7 @@ fn read_single_file_store(path: &Path) -> Result<ValenceVerificationCache, Strin
     Ok(store)
 }
 
-fn lookup_exact_in_single_file(
-    path: &Path,
-    key_hash: &str,
-) -> Result<Option<ValenceVerificationReceipt>, String> {
+fn lookup_exact_in_single_file(path: &Path, key_hash: &str) -> Result<Option<ValenceVerificationReceipt>, String> {
     let store = read_single_file_store(path)?;
     Ok(store.entries.get(key_hash).cloned())
 }
@@ -1056,12 +996,8 @@ fn lookup_exact_in_sharded_dir(
     // silently treating a corrupted sharded store as a benign cache miss.
     let index_path = fn_index_shard_path(dir, canonical_fn_blake3)?;
     if let Some(index_text) = read_optional_file(&index_path)? {
-        let keys: BTreeSet<String> = serde_json::from_str(&index_text).map_err(|error| {
-            format!(
-                "invalid sharded by-fn index `{}`: {error}",
-                index_path.display()
-            )
-        })?;
+        let keys: BTreeSet<String> = serde_json::from_str(&index_text)
+            .map_err(|error| format!("invalid sharded by-fn index `{}`: {error}", index_path.display()))?;
         if keys.contains(key_hash) {
             return Err(format!(
                 "sharded store inconsistency: by-fn index `{}` references `{key_hash}` but shard `{}` is missing",
@@ -1074,18 +1010,11 @@ fn lookup_exact_in_sharded_dir(
     Ok(None)
 }
 
-fn write_receipt_single_file(
-    store_path: &Path,
-    receipt: &ValenceVerificationReceipt,
-) -> Result<bool, String> {
+fn write_receipt_single_file(store_path: &Path, receipt: &ValenceVerificationReceipt) -> Result<bool, String> {
     let mut store = match read_optional_file(store_path)? {
         Some(text) => {
-            let parsed: ValenceVerificationCache = serde_json::from_str(&text).map_err(|error| {
-                format!(
-                    "invalid existing valence cache JSON `{}`: {error}",
-                    store_path.display()
-                )
-            })?;
+            let parsed: ValenceVerificationCache = serde_json::from_str(&text)
+                .map_err(|error| format!("invalid existing valence cache JSON `{}`: {error}", store_path.display()))?;
             parsed.validate()?;
             parsed
         }
@@ -1094,18 +1023,15 @@ fn write_receipt_single_file(
 
     let changed = store.insert_or_merge(receipt.clone())?;
     if changed || !store_path.exists() {
-        let mut bytes = serde_json::to_vec_pretty(&store)
-            .map_err(|error| format!("failed serializing valence cache: {error}"))?;
+        let mut bytes =
+            serde_json::to_vec_pretty(&store).map_err(|error| format!("failed serializing valence cache: {error}"))?;
         bytes.push(b'\n');
         write_bytes_atomic(store_path, &bytes)?;
     }
     Ok(changed)
 }
 
-fn write_receipt_sharded_dir(
-    dir: &Path,
-    receipt: &ValenceVerificationReceipt,
-) -> Result<bool, String> {
+fn write_receipt_sharded_dir(dir: &Path, receipt: &ValenceVerificationReceipt) -> Result<bool, String> {
     let key_hash = &receipt.key_hash;
     let fn_hash = &receipt.canonical_fn_blake3;
     let shard_path = receipt_shard_path(dir, key_hash)?;
@@ -1131,12 +1057,8 @@ fn write_receipt_sharded_dir(
 
     let index_path = fn_index_shard_path(dir, fn_hash)?;
     let mut keys: BTreeSet<String> = match read_optional_file(&index_path)? {
-        Some(index_text) => serde_json::from_str(&index_text).map_err(|error| {
-            format!(
-                "invalid sharded by-fn index `{}`: {error}",
-                index_path.display()
-            )
-        })?,
+        Some(index_text) => serde_json::from_str(&index_text)
+            .map_err(|error| format!("invalid sharded by-fn index `{}`: {error}", index_path.display()))?,
         None => BTreeSet::new(),
     };
     if keys.insert(key_hash.clone()) || !index_path.exists() {

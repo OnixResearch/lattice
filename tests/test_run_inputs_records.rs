@@ -283,13 +283,11 @@ async fn an_orphaned_input_record_is_never_listed_or_shown_as_a_run() {
 fn bound_inputs_compose_with_allow_local_effects_root_and_resume_fail_closed() {
     let fixture = Fixture::with_workflow(fixture::PARAMS, |marker| {
         let mut workflow = fixture::template_workflow(marker);
-        // Add a second gated stage verifying resume + --root composition without mutating bound workflow env.
+        // Add a second gated stage verifying resume + --root composition without mutating bound workflow
+        // env.
         let gated_stage = workflow.add_shell_node(
             "gated-stage",
-            format!(
-                "test -f '{gate}' && printf 'gate-open'",
-                gate = marker.with_extension("gate").display()
-            ),
+            format!("test -f '{gate}' && printf 'gate-open'", gate = marker.with_extension("gate").display()),
         );
         let probe = workflow.graph.nodes().find(|node| node.label == fixture::PROBE).expect("probe").id;
         let probe_stdout = workflow.graph.node(probe).expect("probe").output_ports[0].id;
@@ -302,8 +300,8 @@ fn bound_inputs_compose_with_allow_local_effects_root_and_resume_fail_closed() {
     std::fs::create_dir_all(&custom_root).expect("custom root dir");
     let root_arg = format!("workspace={}", custom_root.display());
 
-    // 1. Fail-closed (H5): --input without --allow-local-effects (and no authority profile)
-    //    must fail closed BEFORE reserving a run id or writing any RUN_INPUTS row.
+    // 1. Fail-closed (H5): --input without --allow-local-effects (and no authority profile) must fail
+    //    closed BEFORE reserving a run id or writing any RUN_INPUTS row.
     let no_auth = fixture.cli(&["run", fixture::BUNDLE, "--input", "format=json", "--output", "json"]);
     assert!(!no_auth.status.success(), "must fail closed without --allow-local-effects");
     assert!(!fixture.marker.exists(), "no local effect should execute without authority");
@@ -313,7 +311,8 @@ fn bound_inputs_compose_with_allow_local_effects_root_and_resume_fail_closed() {
         "zero RUN_INPUTS rows must be written when --allow-local-effects is missing"
     );
 
-    // 2. Fail-closed (H3): --env LATTICE_PARAM_* is unconditionally rejected EVEN when --input is omitted.
+    // 2. Fail-closed (H3): --env LATTICE_PARAM_* is unconditionally rejected EVEN when --input is
+    //    omitted.
     let clobber_without_input = fixture.cli(&[
         "run",
         fixture::BUNDLE,
@@ -343,7 +342,10 @@ fn bound_inputs_compose_with_allow_local_effects_root_and_resume_fail_closed() {
         "--env",
         "CLI_EXTRA=from-cli",
     ]);
-    assert!(!env_with_input.status.success(), "--env alongside --input must be refused to prevent revision drift");
+    assert!(
+        !env_with_input.status.success(),
+        "--env alongside --input must be refused to prevent revision drift"
+    );
     assert!(
         String::from_utf8_lossy(&env_with_input.stderr).contains("bound workflow revision drift"),
         "stderr={}",
@@ -352,8 +354,8 @@ fn bound_inputs_compose_with_allow_local_effects_root_and_resume_fail_closed() {
     assert!(fixture.store().list_runs(32).unwrap().is_empty());
     assert!(fixture.store().load_run_inputs(lattice::engine::RunId(0)).unwrap().is_none());
 
-    // 4. --input + --allow-local-effects + --root runs probe & marker, then fails on
-    //    gated-stage because gate_file does not exist yet. Run id 0 must still be the first reserved id!
+    // 4. --input + --allow-local-effects + --root runs probe & marker, then fails on gated-stage
+    //    because gate_file does not exist yet. Run id 0 must still be the first reserved id!
     let first = fixture.cli(&[
         "run",
         fixture::BUNDLE,
@@ -406,7 +408,8 @@ fn bound_inputs_compose_with_allow_local_effects_root_and_resume_fail_closed() {
         String::from_utf8_lossy(&mismatched_resume.stderr)
     );
 
-    // 6. Fail-closed (H5): --input + --resume WITHOUT --allow-local-effects must fail BEFORE reserving run id 1.
+    // 6. Fail-closed (H5): --input + --resume WITHOUT --allow-local-effects must fail BEFORE reserving
+    //    run id 1.
     let resume_no_auth = fixture.cli(&[
         "run",
         fixture::BUNDLE,
@@ -459,11 +462,7 @@ fn bound_inputs_compose_with_allow_local_effects_root_and_resume_fail_closed() {
         "probe and marker should be restored from resume checkpoint: {resumed_summary}"
     );
     let details = fixture.store().load_run_details(resumed_run_id).unwrap().expect("resumed details");
-    let saw_gate = details
-        .nodes
-        .iter()
-        .flat_map(|node| &node.outputs)
-        .any(|output| output.text.trim() == "gate-open");
+    let saw_gate = details.nodes.iter().flat_map(|node| &node.outputs).any(|output| output.text.trim() == "gate-open");
     assert!(saw_gate, "gated stage must complete on resumed bound run; details={details:?}");
     let shown = fixture.cli(&["runs", "show", &resumed_run_id.0.to_string(), "--output", "json"]);
     assert!(shown.status.success());

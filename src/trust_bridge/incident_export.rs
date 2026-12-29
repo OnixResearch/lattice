@@ -1,13 +1,11 @@
 //! Pillar #6: Closed-Loop Failed-Run Incident Exporter (`mneme` + `sim`).
 //!
 //! Deterministically transforms a failed Lattice workflow run into:
-//! 1. `mneme_incident`: exact JSON payload wire-compatible with
-//!    `kiln-fleet mneme-record-incident --from-chaoscontrol` (`seed`, `invariant`,
-//!    `match_pattern`, `scope_glob`, `replacement_hint`, `rationale`) with a
-//!    deterministic `incident_blake3` digest.
-//! 2. `sim_regression`: deterministic `FailAtNode { node_id, workflow_id,
-//!    expected_terminal_status }` fixture so `lattice sim` can permanently replay
-//!    the exact failure path.
+//! 1. `mneme_incident`: exact JSON payload wire-compatible with `kiln-fleet mneme-record-incident
+//!    --from-chaoscontrol` (`seed`, `invariant`, `match_pattern`, `scope_glob`, `replacement_hint`,
+//!    `rationale`) with a deterministic `incident_blake3` digest.
+//! 2. `sim_regression`: deterministic `FailAtNode { node_id, workflow_id, expected_terminal_status
+//!    }` fixture so `lattice sim` can permanently replay the exact failure path.
 
 use serde::Deserialize;
 use serde::Serialize;
@@ -79,9 +77,7 @@ pub struct LatticeRunIncidentExport {
 /// Pure deterministic builder converting [`FailedRunFacts`] into a
 /// [`LatticeRunIncidentExport`] containing both a `mneme` playbook incident and
 /// a `sim` `FailAtNode` regression fixture.
-pub fn build_run_incident_export(
-    input: &FailedRunFacts,
-) -> Result<LatticeRunIncidentExport, String> {
+pub fn build_run_incident_export(input: &FailedRunFacts) -> Result<LatticeRunIncidentExport, String> {
     let run_id = require_non_empty("run_id", &input.run_id)?;
     let workflow_id = require_non_empty("workflow_id", &input.workflow_id)?;
     let workflow_revision = require_non_empty("workflow_revision", &input.workflow_revision)?;
@@ -89,25 +85,13 @@ pub fn build_run_incident_export(
     let failed_node_kind = require_non_empty("failed_node_kind", &input.failed_node_kind)?;
     let error_message = require_non_empty("error_message", &input.error_message)?;
 
-    let seed = derive_deterministic_seed(
-        run_id,
-        workflow_id,
-        workflow_revision,
-        failed_node_id,
-        error_message,
-    );
+    let seed = derive_deterministic_seed(run_id, workflow_id, workflow_revision, failed_node_id, error_message);
     let workflow_slug = sanitize_slug(workflow_id);
     let node_slug = sanitize_slug(failed_node_id);
     let kind_slug = sanitize_slug(failed_node_kind);
 
-    let invariant = format!(
-        "lattice.workflow.{workflow_slug}.node.{node_slug}.{kind_slug}_succeeds"
-    );
-    let match_pattern = derive_match_pattern(
-        input.command_or_pattern.as_deref(),
-        error_message,
-        failed_node_id,
-    );
+    let invariant = format!("lattice.workflow.{workflow_slug}.node.{node_slug}.{kind_slug}_succeeds");
+    let match_pattern = derive_match_pattern(input.command_or_pattern.as_deref(), error_message, failed_node_id);
     let scope_glob = derive_scope_glob(failed_node_kind);
     let replacement_hint = format!(
         "harden node `{failed_node_id}` ({failed_node_kind}) in workflow `{workflow_id}` and gate with `lattice sim` FailAtNode regression"
@@ -161,18 +145,12 @@ pub fn build_run_incident_export(
 /// [`LatticeRunIncidentExport`].
 ///
 /// Fails closed if `run_id` is malformed, not found in the store, or did not fail.
-pub fn export_incident_from_store_run(
-    store: &Store,
-    run_id: &str,
-) -> Result<LatticeRunIncidentExport, String> {
+pub fn export_incident_from_store_run(store: &Store, run_id: &str) -> Result<LatticeRunIncidentExport, String> {
     let trimmed = run_id.trim();
     if trimmed.is_empty() {
         return Err("run_id must not be empty".to_owned());
     }
-    let numeric = trimmed
-        .strip_prefix("run:")
-        .or_else(|| trimmed.strip_prefix("run-"))
-        .unwrap_or(trimmed);
+    let numeric = trimmed.strip_prefix("run:").or_else(|| trimmed.strip_prefix("run-")).unwrap_or(trimmed);
     let parsed_id: u64 = numeric
         .parse()
         .map_err(|_| format!("invalid Lattice run_id `{trimmed}`: expected unsigned integer"))?;
@@ -203,12 +181,7 @@ pub fn export_incident_from_store_run(
 
     let workflow = store
         .load_workflow(&record.workflow_name)
-        .map_err(|error| {
-            format!(
-                "failed loading workflow `{}` from store: {error}",
-                record.workflow_name
-            )
-        })?;
+        .map_err(|error| format!("failed loading workflow `{}` from store: {error}", record.workflow_name))?;
 
     let workflow_revision = match &workflow {
         Some(wf) => crate::orchestration::workflow_revision(wf)
@@ -224,12 +197,8 @@ pub fn export_incident_from_store_run(
             } else {
                 node.node_label.trim().to_owned()
             };
-            let node_config = workflow
-                .as_ref()
-                .and_then(|wf| wf.configs.get(&node.node_id.0));
-            let kind = node_config
-                .map(|cfg| cfg.kind_label().to_owned())
-                .unwrap_or_else(|| "Unknown".to_owned());
+            let node_config = workflow.as_ref().and_then(|wf| wf.configs.get(&node.node_id.0));
+            let kind = node_config.map(|cfg| cfg.kind_label().to_owned()).unwrap_or_else(|| "Unknown".to_owned());
             let command_or_pattern = node_config.and_then(extract_pattern_from_node_config);
             let err_msg = node
                 .error
@@ -243,10 +212,7 @@ pub fn export_incident_from_store_run(
         None => (
             "unknown_node".to_owned(),
             "Unknown".to_owned(),
-            format!(
-                "run `{parsed_id}` recorded {} failure(s) without per-node detail records",
-                record.failures
-            ),
+            format!("run `{parsed_id}` recorded {} failure(s) without per-node detail records", record.failures),
             None,
         ),
     };
@@ -286,11 +252,7 @@ fn sanitize_slug(raw: &str) -> String {
     while slug.ends_with('_') {
         slug.pop();
     }
-    if slug.is_empty() {
-        "unnamed".to_owned()
-    } else {
-        slug
-    }
+    if slug.is_empty() { "unnamed".to_owned() } else { slug }
 }
 
 fn derive_deterministic_seed(
@@ -314,11 +276,7 @@ fn derive_deterministic_seed(
     ])
 }
 
-fn derive_match_pattern(
-    command_or_pattern: Option<&str>,
-    error_message: &str,
-    failed_node_id: &str,
-) -> String {
+fn derive_match_pattern(command_or_pattern: Option<&str>, error_message: &str, failed_node_id: &str) -> String {
     if let Some(raw) = command_or_pattern {
         let trimmed = raw.trim();
         if !trimmed.is_empty() {
@@ -335,9 +293,7 @@ fn derive_match_pattern(
 
 fn derive_scope_glob(failed_node_kind: &str) -> String {
     match failed_node_kind.to_ascii_lowercase().as_str() {
-        "shell" | "operation" | "subworkflow" | "condition" | "merge" | "approval" => {
-            "workflows/**/*.ncl".to_owned()
-        }
+        "shell" | "operation" | "subworkflow" | "condition" | "merge" | "approval" => "workflows/**/*.ncl".to_owned(),
         "http" | "file" | "image input" | "agent" => "workflows/*.ncl".to_owned(),
         _ => "**/*.ncl".to_owned(),
     }

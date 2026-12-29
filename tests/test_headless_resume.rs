@@ -376,13 +376,9 @@ fn replay_cassette_and_resume_are_rejected_together() {
             ])
             .output()
             .expect("run --replay-cassette --resume");
+        assert!(!output.status.success(), "--replay-cassette with --resume {resume_target} must fail closed");
         assert!(
-            !output.status.success(),
-            "--replay-cassette with --resume {resume_target} must fail closed"
-        );
-        assert!(
-            String::from_utf8_lossy(&output.stderr)
-                .contains("--resume and --replay-cassette cannot be used together"),
+            String::from_utf8_lossy(&output.stderr).contains("--resume and --replay-cassette cannot be used together"),
             "stderr={}",
             String::from_utf8_lossy(&output.stderr)
         );
@@ -483,7 +479,8 @@ fn resume_subworkflow_fails_closed_on_env_or_child_edit_and_replays_when_matchin
     );
     assert!(!out_file.exists(), "stale child output must not be replayed under changed --env");
 
-    // Resume with MATCHING --env MODE=dry_run -> succeeds cleanly from checkpoint without re-running child!
+    // Resume with MATCHING --env MODE=dry_run -> succeeds cleanly from checkpoint without re-running
+    // child!
     let run3_matching = Command::new(env!("CARGO_BIN_EXE_lattice"))
         .args([
             "--config",
@@ -512,7 +509,8 @@ fn resume_subworkflow_fails_closed_on_env_or_child_edit_and_replays_when_matchin
     assert_eq!(line_count(&child_log), 1, "child subworkflow must be replayed from cache, not re-executed");
     assert_eq!(std::fs::read_to_string(&out_file).expect("read out_file"), "dry_run:dry_run");
 
-    // Edit the child workflow in the store, then attempt to resume Run 1 with matching --env -> MUST FAIL CLOSED!
+    // Edit the child workflow in the store, then attempt to resume Run 1 with matching --env -> MUST
+    // FAIL CLOSED!
     let store = Store::new(data_dir.join(STORE_FILE_NAME)).expect("reopen store");
     let mut edited_child = Workflow::new("resume-subwf-child", WorkflowTimestamp::epoch());
     edited_child.add_shell_node("emit", "printf 'edited:%s' \"$MODE\"");
@@ -535,10 +533,7 @@ fn resume_subworkflow_fails_closed_on_env_or_child_edit_and_replays_when_matchin
         ])
         .output()
         .expect("run 4 with edited child");
-    assert!(
-        !run4_child_edited.status.success(),
-        "resuming parent after editing child workflow MUST fail closed"
-    );
+    assert!(!run4_child_edited.status.success(), "resuming parent after editing child workflow MUST fail closed");
     assert!(
         String::from_utf8_lossy(&run4_child_edited.stderr).contains("stale resume checkpoint"),
         "stderr={}",

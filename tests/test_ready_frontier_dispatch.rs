@@ -353,7 +353,8 @@ async fn unaliased_sibling_shells_execute_concurrently_into_merge_all() {
     use std::time::Duration;
     use std::time::Instant;
 
-    let mut workflow = Workflow::new("unaliased-parallel-shells", lattice::engine::workflow::WorkflowTimestamp::epoch());
+    let mut workflow =
+        Workflow::new("unaliased-parallel-shells", lattice::engine::workflow::WorkflowTimestamp::epoch());
     let left = workflow.add_shell_node("left", "sleep 0.4; printf left");
     let right = workflow.add_shell_node("right", "sleep 0.4; printf right");
     let join = workflow.add_merge_node("join", lattice::control_flow::MergeNodeConfig {

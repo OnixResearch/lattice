@@ -171,7 +171,7 @@ async fn each_step_is_charged_the_requests_observed_in_its_own_index_range() {
         operated.run().await.expect("the loop reaches a disposition");
         let observation = operated.disposition();
         assert_eq!(observation["disposition"]["kind"], "repaired_candidate", "{observation}");
-    let max_requests = operated.request.omp.as_ref().unwrap().model_broker.max_requests;
+        let max_requests = operated.request.omp.as_ref().unwrap().model_broker.max_requests;
         assert_eq!(operated.indices(), [0, max_requests]);
         let [first, second] = step_usage(&observation).try_into().expect("two steps");
         if is_settled {

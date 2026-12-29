@@ -496,11 +496,7 @@ fn update_node_config_hash(hasher: &mut blake3::Hasher, config: &NodeConfig) {
                 update_str(hasher, HASH_TAG_OPERATION_PACK_BINDING_ARG, arg_name);
                 update_u64(hasher, HASH_TAG_OPERATION_PACK_BINDING_NODE, binding.source_node_id);
                 update_str(hasher, HASH_TAG_OPERATION_PACK_BINDING_PORT, &binding.source_port);
-                update_optional_str(
-                    hasher,
-                    HASH_TAG_OPERATION_PACK_BINDING_POINTER,
-                    binding.json_pointer.as_deref(),
-                );
+                update_optional_str(hasher, HASH_TAG_OPERATION_PACK_BINDING_POINTER, binding.json_pointer.as_deref());
             }
             update_string_list_hash(hasher, HASH_TAG_OPERATION_PACK_ALLOW_LICENSES, &pack_config.allow_licenses);
             update_bool(hasher, HASH_TAG_OPERATION_PACK_TRUST_LOCAL, pack_config.confirm_trust_local);
@@ -2696,11 +2692,8 @@ impl Executor {
                     .or_else(|| node.output_ports.first())
                     .map(|port| port.id)
                     .ok_or_else(|| "operation pack node output port is missing".to_string())?;
-                let resolved = crate::operation_pack::node::resolve_runtime_inputs(
-                    workflow,
-                    pack_config,
-                    expression_context,
-                )?;
+                let resolved =
+                    crate::operation_pack::node::resolve_runtime_inputs(workflow, pack_config, expression_context)?;
                 let output = self.dispatch_operation_pack(effect, node_id, pack_config, resolved).await?;
                 let mut outputs = HashMap::new();
                 outputs.insert(output_port, crate::engine::value::Value::from_json(output));

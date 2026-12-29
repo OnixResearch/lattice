@@ -160,10 +160,7 @@ fn pre_commit_fans_out_when_staged_helper_module_breaks_sibling_workflow() {
     fs::write(wf_dir.join("shared.ncl"), "{ cmd = \"echo ok\" }\n").expect("write shared");
     fs::write(
         wf_dir.join("uses_shared.ncl"),
-        format!(
-            "let s = import \"./shared.ncl\" in\n{}",
-            VALID_WORKFLOW.replace("\"echo ok\"", "s.cmd")
-        ),
+        format!("let s = import \"./shared.ncl\" in\n{}", VALID_WORKFLOW.replace("\"echo ok\"", "s.cmd")),
     )
     .expect("write consumer");
     git(repo, &["add", "workflows/shared.ncl", "workflows/uses_shared.ncl"]);
@@ -437,13 +434,9 @@ fn pre_commit_auto_runs_declarative_workflow_caches_identical_staged_tree_and_bl
     fs::write(repo.join("src/lib.rs"), "pub fn ok() -> u32 { 1 }\n").expect("write clean rs");
     git(repo, &["add", "workflows/pre-commit.ncl", "src/lib.rs"]);
 
-    // 1. First run: executes classify-staged -> route-rs -> check-rs -> merge-settled (skip-rs skipped).
-    let run1 = lattice_cmd()
-        .args(["pre-commit", "--repo"])
-        .arg(repo)
-        .arg("--json")
-        .output()
-        .expect("run1");
+    // 1. First run: executes classify-staged -> route-rs -> check-rs -> merge-settled (skip-rs
+    //    skipped).
+    let run1 = lattice_cmd().args(["pre-commit", "--repo"]).arg(repo).arg("--json").output().expect("run1");
     assert!(
         run1.status.success(),
         "run1 must pass: stdout={} stderr={}",
@@ -457,12 +450,7 @@ fn pre_commit_auto_runs_declarative_workflow_caches_identical_staged_tree_and_bl
     assert_eq!(r1["workflow_run"]["cache_hits"], 0);
 
     // 2. Second run on identical staged tree: content-addressed cache hits cleanly.
-    let run2 = lattice_cmd()
-        .args(["pre-commit", "--repo"])
-        .arg(repo)
-        .arg("--json")
-        .output()
-        .expect("run2");
+    let run2 = lattice_cmd().args(["pre-commit", "--repo"]).arg(repo).arg("--json").output().expect("run2");
     assert!(run2.status.success(), "run2 must pass");
     let r2: serde_json::Value = serde_json::from_slice(&run2.stdout).expect("json2");
     assert!(
@@ -473,12 +461,7 @@ fn pre_commit_auto_runs_declarative_workflow_caches_identical_staged_tree_and_bl
     // 3. Stage a forbidden token -> LATTICE_STAGED_KEY invalidates cache and check-rs fails closed.
     fs::write(repo.join("src/lib.rs"), "pub fn bad() { /* FORBIDDEN_TOKEN */ }\n").expect("write bad rs");
     git(repo, &["add", "src/lib.rs"]);
-    let run3 = lattice_cmd()
-        .args(["pre-commit", "--repo"])
-        .arg(repo)
-        .arg("--json")
-        .output()
-        .expect("run3");
+    let run3 = lattice_cmd().args(["pre-commit", "--repo"]).arg(repo).arg("--json").output().expect("run3");
     assert!(
         !run3.status.success(),
         "run3 with FORBIDDEN_TOKEN must fail closed: stdout={} stderr={}",
@@ -582,10 +565,10 @@ fn pre_commit_hygiene_scans_staged_blobs_custom_regex_and_diff_ratchets() {
     git(repo, &["add", "src/lib.rs"]);
     git(repo, &["commit", "-q", "-m", "initial"]);
 
-    // 1. Clean staged file + excluded test path containing synthetic host path + binary NUL blob -> PASS.
+    // 1. Clean staged file + excluded test path containing synthetic host path + binary NUL blob ->
+    //    PASS.
     let synthetic_host = concat!("/", "home", "/alice/project");
-    fs::write(repo.join("tests/fixture.txt"), format!("allowed test path: {synthetic_host}\n"))
-        .expect("write fixture");
+    fs::write(repo.join("tests/fixture.txt"), format!("allowed test path: {synthetic_host}\n")).expect("write fixture");
     fs::write(repo.join("src/blob.bin"), [0u8, 1, 2, 3, b'A', b'K', b'I', b'A']).expect("write bin");
     git(repo, &["add", "tests/fixture.txt", "src/blob.bin"]);
     // Also put a secret ONLY in the unstaged working tree to prove exact staged-blob scanning.
@@ -617,7 +600,8 @@ fn pre_commit_hygiene_scans_staged_blobs_custom_regex_and_diff_ratchets() {
         String::from_utf8_lossy(&clean_out.stderr),
     );
 
-    // 2. Stage host path, PEM secret, AKIA secret, Cargo.lock ssh://, custom regex, and ratchets -> FAIL.
+    // 2. Stage host path, PEM secret, AKIA secret, Cargo.lock ssh://, custom regex, and ratchets ->
+    //    FAIL.
     let synthetic_akia = concat!("AKIA", "0123456789ABCDEF");
     fs::write(
         repo.join("src/lib.rs"),
@@ -626,11 +610,8 @@ fn pre_commit_hygiene_scans_staged_blobs_custom_regex_and_diff_ratchets() {
         ),
     )
     .expect("write bad rs");
-    fs::write(
-        repo.join("Cargo.lock"),
-        "source = \"git+ssh://git@example.com/org/repo.git\"\n",
-    )
-    .expect("write bad lock");
+    fs::write(repo.join("Cargo.lock"), "source = \"git+ssh://git@example.com/org/repo.git\"\n")
+        .expect("write bad lock");
     git(repo, &["add", "src/lib.rs", "Cargo.lock"]);
 
     let fail_out = lattice_cmd()
@@ -678,11 +659,7 @@ fn pre_commit_cache_scope_survives_unrelated_edits_and_invalidates_on_scoped_edi
     git(repo, &["init", "-q"]);
 
     let bin_dir = Path::new(lattice_bin()).parent().expect("bin parent");
-    let path_env = format!(
-        "{}:{}",
-        bin_dir.display(),
-        std::env::var("PATH").unwrap_or_default()
-    );
+    let path_env = format!("{}:{}", bin_dir.display(), std::env::var("PATH").unwrap_or_default());
 
     let scoped_wf = r#"{
   meta = {
@@ -854,7 +831,8 @@ fn pre_commit_cache_scope_survives_unrelated_edits_and_invalidates_on_scoped_edi
     assert_eq!(log1.lines().count(), 1);
     assert!(log1.trim().starts_with("subtree:"), "expected subtree key, got: {log1}");
 
-    // Run 2: stage unrelated README.md (changes staged_count & full tree, NOT crates/core) -> check-core HITS CACHE!
+    // Run 2: stage unrelated README.md (changes staged_count & full tree, NOT crates/core) ->
+    // check-core HITS CACHE!
     fs::write(repo.join("README.md"), "# unrelated change\n").expect("write readme");
     git(repo, &["add", "README.md"]);
     let r2 = run();
@@ -890,12 +868,7 @@ fn pre_commit_emits_verifiable_receipt_and_failure_incident_and_supports_fix_fla
     git(repo, &["add", "workflows/pre-commit.ncl", "src/lib.rs"]);
 
     // 1. Run without --fix -> succeeds, writes receipt, no fix marker.
-    let run1 = lattice_cmd()
-        .args(["pre-commit", "--repo"])
-        .arg(repo)
-        .arg("--json")
-        .output()
-        .expect("run1");
+    let run1 = lattice_cmd().args(["pre-commit", "--repo"]).arg(repo).arg("--json").output().expect("run1");
     assert!(
         run1.status.success(),
         "run1 failed: stdout={} stderr={}",
@@ -904,9 +877,7 @@ fn pre_commit_emits_verifiable_receipt_and_failure_incident_and_supports_fix_fla
     );
     assert!(!repo.join(".git/fix-mode.marker").exists());
     let r1: serde_json::Value = serde_json::from_slice(&run1.stdout).expect("r1 json");
-    let receipt_path = r1["workflow_run"]["receipt_path"]
-        .as_str()
-        .expect("receipt_path in report");
+    let receipt_path = r1["workflow_run"]["receipt_path"].as_str().expect("receipt_path in report");
     assert!(Path::new(receipt_path).is_file(), "receipt file must exist at {receipt_path}");
 
     // Commit exact staged tree so HEAD^{tree} matches the receipt tree_oid!
@@ -963,11 +934,8 @@ fn pre_commit_emits_verifiable_receipt_and_failure_incident_and_supports_fix_fla
 
     // 5. Commit and verify `verify-receipt` inspects committed `<tree_oid>`, NOT unstaged worktree.
     git(repo, &["commit", "-q", "-m", "commit ok2"]);
-    fs::write(
-        repo.join("workflows/pre-commit.ncl"),
-        wf.replace("echo rs-skipped", "echo rs-skipped-v2"),
-    )
-    .expect("drift on-disk workflow");
+    fs::write(repo.join("workflows/pre-commit.ncl"), wf.replace("echo rs-skipped", "echo rs-skipped-v2"))
+        .expect("drift on-disk workflow");
     let verify_unstaged_drift = lattice_cmd()
         .args(["pre-commit", "verify-receipt", "--repo"])
         .arg(repo)
@@ -985,29 +953,19 @@ fn pre_commit_emits_verifiable_receipt_and_failure_incident_and_supports_fix_fla
     // even if a stale receipt from T_v1 is forged to claim tree_oid=T_v2 while disk is reverted to v1!
     let r2_receipt_path = {
         let fix_json: serde_json::Value = serde_json::from_slice(&fix_out.stdout).expect("fix json");
-        fix_json["workflow_run"]["receipt_path"]
-            .as_str()
-            .expect("fix receipt path")
-            .to_owned()
+        fix_json["workflow_run"]["receipt_path"].as_str().expect("fix receipt path").to_owned()
     };
     git(repo, &["add", "workflows/pre-commit.ncl"]);
     git(repo, &["commit", "-q", "-m", "commit modified workflow"]);
-    let new_tree = String::from_utf8(
-        git_cmd(repo)
-            .args(["rev-parse", "HEAD^{tree}"])
-            .output()
-            .expect("rev-parse tree")
-            .stdout,
-    )
-    .expect("utf8")
-    .trim()
-    .to_owned();
+    let new_tree =
+        String::from_utf8(git_cmd(repo).args(["rev-parse", "HEAD^{tree}"]).output().expect("rev-parse tree").stdout)
+            .expect("utf8")
+            .trim()
+            .to_owned();
     let mut forged_receipt: serde_json::Value =
         serde_json::from_str(&fs::read_to_string(&r2_receipt_path).expect("read r2 receipt")).expect("parse");
     forged_receipt["tree_oid"] = serde_json::json!(new_tree);
-    let forged_path = repo
-        .join(".git/lattice-precommit-store/receipts")
-        .join(format!("{new_tree}.json"));
+    let forged_path = repo.join(".git/lattice-precommit-store/receipts").join(format!("{new_tree}.json"));
     fs::write(&forged_path, serde_json::to_vec_pretty(&forged_receipt).unwrap()).expect("write forged");
     // Revert on-disk file back to v1 to prove verify-receipt checks `<tree_oid>` rather than disk.
     fs::write(repo.join("workflows/pre-commit.ncl"), &wf).expect("revert disk to v1");
@@ -1026,12 +984,7 @@ fn pre_commit_emits_verifiable_receipt_and_failure_incident_and_supports_fix_fla
     fs::write(repo.join("workflows/pre-commit.ncl"), &wf).expect("restore wf");
     fs::write(repo.join("src/lib.rs"), "pub fn bad() { /* FORBIDDEN_TOKEN */ }\n").expect("write bad");
     git(repo, &["add", "src/lib.rs"]);
-    let fail_out = lattice_cmd()
-        .args(["pre-commit", "--repo"])
-        .arg(repo)
-        .arg("--json")
-        .output()
-        .expect("run fail");
+    let fail_out = lattice_cmd().args(["pre-commit", "--repo"]).arg(repo).arg("--json").output().expect("run fail");
     assert!(!fail_out.status.success());
     let incident_path = repo.join(".git/lattice-precommit-store/incidents/last-failure.json");
     assert!(incident_path.is_file(), "incident JSON must be written on workflow failure");
@@ -1049,10 +1002,7 @@ fn pre_commit_step1_sim_blocks_deadlocking_workflow_unless_no_sim() {
     let repo = temp.path();
     git(repo, &["init", "-q"]);
 
-    let deadlocking_wf = ROUTED_PRE_COMMIT_WORKFLOW.replace(
-        "merge_policy = \"settled\"",
-        "merge_policy = \"all\"",
-    );
+    let deadlocking_wf = ROUTED_PRE_COMMIT_WORKFLOW.replace("merge_policy = \"settled\"", "merge_policy = \"all\"");
     fs::create_dir_all(repo.join("workflows")).expect("mkdir workflows");
     fs::write(repo.join("workflows/deadlock.ncl"), deadlocking_wf).expect("write deadlocking wf");
     git(repo, &["add", "workflows/deadlock.ncl"]);
@@ -1076,10 +1026,7 @@ fn pre_commit_step1_sim_blocks_deadlocking_workflow_unless_no_sim() {
         .iter()
         .filter_map(|d| d["code"].as_str())
         .collect();
-    assert!(
-        diag_codes.contains(&"SimDeadlock"),
-        "expected SimDeadlock diagnostic, got: {diag_codes:?}"
-    );
+    assert!(diag_codes.contains(&"SimDeadlock"), "expected SimDeadlock diagnostic, got: {diag_codes:?}");
 
     // With --no-sim, simulation telemetry and SimDeadlock diagnostic are omitted.
     let without_sim = lattice_cmd()
@@ -1104,12 +1051,7 @@ fn pre_commit_step1_sim_blocks_deadlocking_workflow_unless_no_sim() {
 
 fn git_stdout(repo: &Path, args: &[&str]) -> String {
     let out = git_cmd(repo).args(args).output().expect("git output");
-    assert!(
-        out.status.success(),
-        "git {:?} failed: {}",
-        args,
-        String::from_utf8_lossy(&out.stderr)
-    );
+    assert!(out.status.success(), "git {:?} failed: {}", args, String::from_utf8_lossy(&out.stderr));
     String::from_utf8(out.stdout).expect("utf8").trim().to_owned()
 }
 
@@ -1156,9 +1098,7 @@ fn pre_commit_verify_receipt_blocks_spoofed_workflow_missing_strict_sim_and_dele
     let vs_json: serde_json::Value = serde_json::from_slice(&verify_spoof.stdout).expect("vs json");
     assert_eq!(vs_json["verified"], false);
     assert!(
-        vs_json["reason"]
-            .as_str()
-            .is_some_and(|r| r.contains("workflow_path")),
+        vs_json["reason"].as_str().is_some_and(|r| r.contains("workflow_path")),
         "expected workflow_path mismatch reason, got {vs_json}"
     );
 
@@ -1195,19 +1135,12 @@ fn pre_commit_verify_receipt_blocks_spoofed_workflow_missing_strict_sim_and_dele
 
     // 3. Passing strict+sim run writes a valid receipt, then a later failure on the SAME tree
     // MUST delete that stale passing receipt so it cannot survive a later failure.
-    let toggle_wf = ROUTED_PRE_COMMIT_WORKFLOW.replace(
-        "echo rs-ok",
-        "if [ -f .git/force-fail ]; then echo forced-fail >&2; exit 1; fi; echo rs-ok",
-    );
+    let toggle_wf = ROUTED_PRE_COMMIT_WORKFLOW
+        .replace("echo rs-ok", "if [ -f .git/force-fail ]; then echo forced-fail >&2; exit 1; fi; echo rs-ok");
     fs::write(repo.join("workflows/pre-commit.ncl"), &toggle_wf).expect("write toggle wf");
     fs::write(repo.join("src/lib.rs"), "pub fn ok2() -> u32 { 2 }\n").expect("write rs2");
     git(repo, &["add", "workflows/pre-commit.ncl", "src/lib.rs"]);
-    let pass_run = lattice_cmd()
-        .args(["pre-commit", "--repo"])
-        .arg(repo)
-        .arg("--json")
-        .output()
-        .expect("pass run");
+    let pass_run = lattice_cmd().args(["pre-commit", "--repo"]).arg(repo).arg("--json").output().expect("pass run");
     assert!(pass_run.status.success());
     let pass_json: serde_json::Value = serde_json::from_slice(&pass_run.stdout).expect("pass json");
     let receipt_path = Path::new(pass_json["workflow_run"]["receipt_path"].as_str().expect("receipt_path"));
@@ -1293,12 +1226,8 @@ fn pre_commit_fix_restages_reruns_cleanly_emits_only_post_fix_receipt_and_never_
         "expected fix pass (fix=1) followed by clean verification pass (fix=0), got {log_lines:?}"
     );
 
-    let old_receipt = repo
-        .join(".git/lattice-precommit-store/receipts")
-        .join(format!("{tree_old}.json"));
-    let new_receipt = repo
-        .join(".git/lattice-precommit-store/receipts")
-        .join(format!("{tree_new}.json"));
+    let old_receipt = repo.join(".git/lattice-precommit-store/receipts").join(format!("{tree_old}.json"));
+    let new_receipt = repo.join(".git/lattice-precommit-store/receipts").join(format!("{tree_new}.json"));
     assert!(!old_receipt.exists(), "must NEVER emit passing receipt for broken T_old");
     assert!(new_receipt.is_file(), "must emit passing receipt for verified T_new");
 
@@ -1350,7 +1279,8 @@ fn pre_commit_detects_renames_deletes_type_changes_disguised_extensions_and_nopr
     git(repo, &["add", "crates/core/old.rs", "src/lib.rs", "src/link_target.txt"]);
     git(repo, &["commit", "-q", "-m", "initial"]);
 
-    // 1. Pure rename (R100): classify must trigger BOTH old and new rules, and hygiene must scan renamed destination!
+    // 1. Pure rename (R100): classify must trigger BOTH old and new rules, and hygiene must scan
+    //    renamed destination!
     git(repo, &["mv", "crates/core/old.rs", "crates/other/new.rs"]);
     let classify_mv = lattice_cmd()
         .args([
@@ -1382,10 +1312,7 @@ fn pre_commit_detects_renames_deletes_type_changes_disguised_extensions_and_nopr
         ])
         .output()
         .expect("hygiene mv");
-    assert!(
-        !hygiene_mv.status.success(),
-        "pure rename R100 of secret-bearing file must be caught by hygiene"
-    );
+    assert!(!hygiene_mv.status.success(), "pure rename R100 of secret-bearing file must be caught by hygiene");
 
     // 2. Delete (D): classify must trigger rule on deleted file!
     git(repo, &["commit", "-q", "-m", "renamed"]);
@@ -1413,11 +1340,8 @@ fn pre_commit_detects_renames_deletes_type_changes_disguised_extensions_and_nopr
     #[cfg(unix)]
     {
         fs::remove_file(repo.join("src/link_target.txt")).expect("rm plain");
-        std::os::unix::fs::symlink(
-            concat!("/", "home", "/alice/secret"),
-            repo.join("src/link_target.txt"),
-        )
-        .expect("create symlink");
+        std::os::unix::fs::symlink(concat!("/", "home", "/alice/secret"), repo.join("src/link_target.txt"))
+            .expect("create symlink");
     }
     fs::write(
         repo.join("src/lib.rs"),
@@ -1456,26 +1380,16 @@ pub unsafe async fn danger() {}\n\
     let h_json: serde_json::Value = serde_json::from_slice(&hygiene_out.stdout).expect("h json");
     let violations = h_json["violations"].as_array().expect("violations");
     assert!(
-        violations
-            .iter()
-            .any(|v| v["rule"] == "ban-secrets" && v["path"] == "src/disguised.png"),
+        violations.iter().any(|v| v["rule"] == "ban-secrets" && v["path"] == "src/disguised.png"),
         "UTF-8 secret disguised as .png must be caught: {h_json}"
     );
     #[cfg(unix)]
     assert!(
-        violations
-            .iter()
-            .any(|v| v["rule"] == "ban-host-paths" && v["path"] == "src/link_target.txt"),
+        violations.iter().any(|v| v["rule"] == "ban-host-paths" && v["path"] == "src/link_target.txt"),
         "type-changed symlink (T) must be scanned: {h_json}"
     );
-    let clippy_count = violations
-        .iter()
-        .filter(|v| v["rule"] == "ratchet-allow-clippy")
-        .count();
-    let unsafe_count = violations
-        .iter()
-        .filter(|v| v["rule"] == "ratchet-unsafe")
-        .count();
+    let clippy_count = violations.iter().filter(|v| v["rule"] == "ratchet-allow-clippy").count();
+    let unsafe_count = violations.iter().filter(|v| v["rule"] == "ratchet-unsafe").count();
     assert_eq!(
         clippy_count, 2,
         "expected #[expect(clippy::...)] and #[cfg_attr(..., allow(warnings))] under diff.noprefix=true: {h_json}"
@@ -1544,14 +1458,10 @@ fn pre_commit_dirty_scope_isolates_cache_and_allows_unrelated_dirty_files() {
     fs::write(repo.join("crates/core/lib.rs"), "pub fn v1() {}\n").expect("write core v1");
     git(repo, &["add", "workflows/pre-commit.ncl", "crates/core/lib.rs"]);
 
-    // 1. Introduce unstaged edit INSIDE crates/core -> dirty key, no clean cache write, worktree_clean=false!
+    // 1. Introduce unstaged edit INSIDE crates/core -> dirty key, no clean cache write,
+    //    worktree_clean=false!
     fs::write(repo.join("crates/core/lib.rs"), "pub fn v1_dirty() {}\n").expect("dirty core");
-    let dirty_run = lattice_cmd()
-        .args(["pre-commit", "--repo"])
-        .arg(repo)
-        .arg("--json")
-        .output()
-        .expect("dirty run");
+    let dirty_run = lattice_cmd().args(["pre-commit", "--repo"]).arg(repo).arg("--json").output().expect("dirty run");
     assert!(dirty_run.status.success());
     let log1 = fs::read_to_string(repo.join(".git/scope-runs.log")).expect("log1");
     assert!(
@@ -1564,14 +1474,10 @@ fn pre_commit_dirty_scope_isolates_cache_and_allows_unrelated_dirty_files() {
         serde_json::from_str(&fs::read_to_string(dirty_receipt_path).expect("read receipt")).expect("parse");
     assert_eq!(dirty_receipt["worktree_clean"], false);
 
-    // 2. Restore crates/core/lib.rs to match staged index (clean!) -> MUST NOT hit cache from dirty run!
+    // 2. Restore crates/core/lib.rs to match staged index (clean!) -> MUST NOT hit cache from dirty
+    //    run!
     git(repo, &["checkout", "--", "crates/core/lib.rs"]);
-    let clean_run = lattice_cmd()
-        .args(["pre-commit", "--repo"])
-        .arg(repo)
-        .arg("--json")
-        .output()
-        .expect("clean run");
+    let clean_run = lattice_cmd().args(["pre-commit", "--repo"]).arg(repo).arg("--json").output().expect("clean run");
     assert!(clean_run.status.success());
     let clean_json: serde_json::Value = serde_json::from_slice(&clean_run.stdout).expect("clean json");
     assert_eq!(
@@ -1583,7 +1489,8 @@ fn pre_commit_dirty_scope_isolates_cache_and_allows_unrelated_dirty_files() {
         serde_json::from_str(&fs::read_to_string(clean_receipt_path).expect("read receipt")).expect("parse");
     assert_eq!(clean_receipt["worktree_clean"], true);
 
-    // 3. Add an UNRELATED dirty unstaged file outside crates/core -> MUST still hit cache & keep worktree_clean=true!
+    // 3. Add an UNRELATED dirty unstaged file outside crates/core -> MUST still hit cache & keep
+    //    worktree_clean=true!
     fs::write(repo.join("UNRELATED_DIRTY.md"), "pre-existing dirty file\n").expect("unrelated dirty");
     let unrelated_run = lattice_cmd()
         .args(["pre-commit", "--repo"])
@@ -1592,8 +1499,7 @@ fn pre_commit_dirty_scope_isolates_cache_and_allows_unrelated_dirty_files() {
         .output()
         .expect("unrelated run");
     assert!(unrelated_run.status.success());
-    let unrelated_json: serde_json::Value =
-        serde_json::from_slice(&unrelated_run.stdout).expect("unrelated json");
+    let unrelated_json: serde_json::Value = serde_json::from_slice(&unrelated_run.stdout).expect("unrelated json");
     assert_eq!(
         unrelated_json["workflow_run"]["cache_hits"], 1,
         "unrelated dirty file outside LATTICE_CACHE_SCOPE must not break caching: {unrelated_json}"
@@ -1630,22 +1536,15 @@ fn pre_commit_step2_reads_tracked_index_and_writes_scrubbed_0600_incidents_for_s
         String::from_utf8_lossy(&step2_tracked.stderr),
     );
 
-    // 2. Stage a broken workflow containing synthetic secrets -> Step 1 fails AND writes scrubbed 0600 incident!
+    // 2. Stage a broken workflow containing synthetic secrets -> Step 1 fails AND writes scrubbed 0600
+    //    incident!
     let synthetic_akia = concat!("AKIA", "0123456789ABCDEF");
     let synthetic_ghp = concat!("ghp_", "abcdefghijklmnopqrstuvwxyz123456");
-    fs::write(
-        repo.join("workflows/broken.ncl"),
-        format!("{{ broken_{synthetic_akia}_{synthetic_ghp} = [\n"),
-    )
-    .expect("write broken wf");
+    fs::write(repo.join("workflows/broken.ncl"), format!("{{ broken_{synthetic_akia}_{synthetic_ghp} = [\n"))
+        .expect("write broken wf");
     git(repo, &["add", "workflows/broken.ncl"]);
 
-    let step1_fail = lattice_cmd()
-        .args(["pre-commit", "--repo"])
-        .arg(repo)
-        .arg("--json")
-        .output()
-        .expect("step1 fail");
+    let step1_fail = lattice_cmd().args(["pre-commit", "--repo"]).arg(repo).arg("--json").output().expect("step1 fail");
     assert!(!step1_fail.status.success());
 
     let incident_path = repo.join(".git/lattice-precommit-store/incidents/last-failure.json");
@@ -1657,22 +1556,17 @@ fn pre_commit_step2_reads_tracked_index_and_writes_scrubbed_0600_incidents_for_s
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt as _;
-        let mode = fs::metadata(&incident_path)
-            .expect("stat incident")
-            .permissions()
-            .mode()
-            & 0o777;
+        let mode = fs::metadata(&incident_path).expect("stat incident").permissions().mode() & 0o777;
         assert_eq!(mode, 0o600, "incident file permissions must be 0600, got {:o}", mode);
     }
 
-    // 3. Step 2 static-load failure whose error includes secret markers -> scrubbed in incidents/last-failure.json!
+    // 3. Step 2 static-load failure whose error includes secret markers -> scrubbed in
+    //    incidents/last-failure.json!
     git(repo, &["reset", "-q", "HEAD", "workflows/broken.ncl"]);
     fs::remove_file(repo.join("workflows/broken.ncl")).expect("rm broken");
     let synthetic_pem = concat!("-----BEGIN RSA ", "PRIVATE KEY-----");
-    let leak_wf = VALID_WORKFLOW.replace(
-        "kind = \"shell\",",
-        &format!("kind = \"bad_{synthetic_akia}_{synthetic_ghp}_{synthetic_pem}\","),
-    );
+    let leak_wf = VALID_WORKFLOW
+        .replace("kind = \"shell\",", &format!("kind = \"bad_{synthetic_akia}_{synthetic_ghp}_{synthetic_pem}\","));
     let leak_wf_path = repo.join("untracked_leak.ncl");
     fs::write(&leak_wf_path, leak_wf).expect("write leak wf");
 
@@ -1712,10 +1606,7 @@ fn pre_commit_overrides_inherited_fix_env_in_normal_and_pass2_runs() {
     let log_file = repo.join("fix_env.log");
     let wf = VALID_WORKFLOW.replace(
         "command = \"echo ok\",",
-        &format!(
-            "command = \"printf '%s\\n' \\\"${{LATTICE_PRE_COMMIT_FIX:-unset}}\\\" >> {}\",",
-            log_file.display()
-        ),
+        &format!("command = \"printf '%s\\n' \\\"${{LATTICE_PRE_COMMIT_FIX:-unset}}\\\" >> {}\",", log_file.display()),
     );
     fs::create_dir_all(repo.join("workflows")).expect("mkdir workflows");
     fs::write(repo.join("workflows/pre-commit.ncl"), wf).expect("write wf");
@@ -1826,9 +1717,7 @@ fn pre_commit_fix_marks_worktree_dirty_when_scoped_subtree_is_mutated_without_re
         String::from_utf8_lossy(&fix_out.stderr),
     );
     let parsed: serde_json::Value = serde_json::from_slice(&fix_out.stdout).expect("parse json");
-    let receipt_path = parsed["workflow_run"]["receipt_path"]
-        .as_str()
-        .expect("receipt written");
+    let receipt_path = parsed["workflow_run"]["receipt_path"].as_str().expect("receipt written");
     let receipt: serde_json::Value =
         serde_json::from_str(&fs::read_to_string(receipt_path).expect("read receipt")).expect("parse receipt");
     assert_eq!(
@@ -1861,7 +1750,8 @@ fn pre_commit_forwards_parent_workflow_flag_to_verify_receipt() {
     );
     git(repo, &["commit", "-q", "-m", "commit custom workflow"]);
 
-    // Verify receipt by passing `--workflow` on the parent `pre-commit` command (not on `verify-receipt`).
+    // Verify receipt by passing `--workflow` on the parent `pre-commit` command (not on
+    // `verify-receipt`).
     let verify = lattice_cmd()
         .args(["pre-commit", "--repo"])
         .arg(repo)
@@ -1887,7 +1777,8 @@ fn pre_commit_nickel_check_typechecks_libs_evals_json_assets_and_detects_failure
     fs::create_dir_all(repo.join("cairn-policy/contracts")).expect("mkdir contracts");
     fs::create_dir_all(repo.join("cairn-policy/generated")).expect("mkdir generated");
 
-    // 1. Contract schema library (contains functions/contracts that cannot be exported to JSON -> needs --typecheck).
+    // 1. Contract schema library (contains functions/contracts that cannot be exported to JSON -> needs
+    //    --typecheck).
     let schema_lib = r#"{
   PolicyContract = {
     name | String,
@@ -1896,7 +1787,8 @@ fn pre_commit_nickel_check_typechecks_libs_evals_json_assets_and_detects_failure
   is_strict : Number -> Bool = fun lvl => lvl >= 2,
 }
 "#;
-    // 2. Standalone contract file importing a JSON asset via relative path -> needs --eval + --include-asset.
+    // 2. Standalone contract file importing a JSON asset via relative path -> needs --eval +
+    //    --include-asset.
     let policy_eval = r#"let schema = import "./contracts/schema.ncl" in
 let data = import "./generated/policy.json" in
 let checked = data | schema.PolicyContract in
@@ -1906,23 +1798,18 @@ let checked = data | schema.PolicyContract in
 }
 "#;
     fs::write(repo.join("cairn-policy/contracts/schema.ncl"), schema_lib).expect("write schema");
-    fs::write(
-        repo.join("cairn-policy/generated/policy.json"),
-        r#"{"name":"prod-guard","level":3}"#,
-    )
-    .expect("write json asset");
+    fs::write(repo.join("cairn-policy/generated/policy.json"), r#"{"name":"prod-guard","level":3}"#)
+        .expect("write json asset");
     fs::write(repo.join("cairn-policy/policy.ncl"), policy_eval).expect("write policy");
-    git(
-        repo,
-        &[
-            "add",
-            "cairn-policy/contracts/schema.ncl",
-            "cairn-policy/generated/policy.json",
-            "cairn-policy/policy.ncl",
-        ],
-    );
+    git(repo, &[
+        "add",
+        "cairn-policy/contracts/schema.ncl",
+        "cairn-policy/generated/policy.json",
+        "cairn-policy/policy.ncl",
+    ]);
 
-    // Corrupt working tree WITHOUT staging to prove nickel-check inspects ONLY exact staged index blobs!
+    // Corrupt working tree WITHOUT staging to prove nickel-check inspects ONLY exact staged index
+    // blobs!
     fs::write(repo.join("cairn-policy/contracts/schema.ncl"), "{ broken = [").expect("corrupt worktree ncl");
     fs::write(repo.join("cairn-policy/generated/policy.json"), "{ not json").expect("corrupt worktree json");
 
@@ -1980,19 +1867,13 @@ let checked = data | schema.PolicyContract in
 
     // 4. Restore valid schema, stage broken JSON contract violation -> --eval must fail!
     fs::write(repo.join("cairn-policy/contracts/schema.ncl"), schema_lib).expect("restore schema");
-    fs::write(
-        repo.join("cairn-policy/generated/policy.json"),
-        r#"{"name":"prod-guard","level":"wrong-type"}"#,
-    )
-    .expect("write bad json");
-    git(
-        repo,
-        &[
-            "add",
-            "cairn-policy/contracts/schema.ncl",
-            "cairn-policy/generated/policy.json",
-        ],
-    );
+    fs::write(repo.join("cairn-policy/generated/policy.json"), r#"{"name":"prod-guard","level":"wrong-type"}"#)
+        .expect("write bad json");
+    git(repo, &[
+        "add",
+        "cairn-policy/contracts/schema.ncl",
+        "cairn-policy/generated/policy.json",
+    ]);
 
     let eval_fail = lattice_cmd()
         .args(["pre-commit", "nickel-check", "--repo"])
@@ -2021,7 +1902,8 @@ fn pre_commit_hygiene_check_vault_policy_and_expanded_ban_secrets() {
     let repo = temp.path();
     git(repo, &["init", "-q"]);
 
-    // 1. Valid secretspec.toml, valid workflow secret_env, and placeholder ASPEN_VAULT_MASTER_KEY -> PASS!
+    // 1. Valid secretspec.toml, valid workflow secret_env, and placeholder ASPEN_VAULT_MASTER_KEY ->
+    //    PASS!
     fs::create_dir_all(repo.join("workflows")).expect("mkdir workflows");
     fs::write(
         repo.join("secretspec.toml"),
@@ -2035,10 +1917,7 @@ fn pre_commit_hygiene_check_vault_policy_and_expanded_ban_secrets() {
     fs::write(repo.join("workflows/deploy.ncl"), valid_secret_wf).expect("write valid wf");
     fs::write(repo.join(".env.example"), "ASPEN_VAULT_MASTER_KEY=$ASPEN_VAULT_MASTER_KEY\n")
         .expect("write env example");
-    git(
-        repo,
-        &["add", "secretspec.toml", "workflows/deploy.ncl", ".env.example"],
-    );
+    git(repo, &["add", "secretspec.toml", "workflows/deploy.ncl", ".env.example"]);
 
     let pass_out = lattice_cmd()
         .args(["pre-commit", "hygiene", "--repo"])
@@ -2053,8 +1932,8 @@ fn pre_commit_hygiene_check_vault_policy_and_expanded_ban_secrets() {
         String::from_utf8_lossy(&pass_out.stderr),
     );
 
-    // 2. Stage hardcoded plaintext secret_env value, hardcoded secretspec value, AGE key,
-    //    PGP key, AWS STS ASIA key, Slack xoxb token, and non-placeholder ASPEN_VAULT_MASTER_KEY -> FAIL!
+    // 2. Stage hardcoded plaintext secret_env value, hardcoded secretspec value, AGE key, PGP key, AWS
+    //    STS ASIA key, Slack xoxb token, and non-placeholder ASPEN_VAULT_MASTER_KEY -> FAIL!
     let bad_wf = VALID_WORKFLOW.replace(
         "secret_env = [],",
         "secret_env = [{ name = \"DEPLOY_TOKEN\", provider = \"sops\", key = \"prod/deploy\", field = [\"token\"], value = \"plain-secret\" }],",
@@ -2065,10 +1944,7 @@ fn pre_commit_hygiene_check_vault_policy_and_expanded_ban_secrets() {
         "[secrets.DEPLOY_TOKEN]\nprovider = \"sops\"\nvalue = \"hardcoded-in-toml\"\n",
     )
     .expect("write bad secretspec");
-    let synthetic_age = concat!(
-        "AGE-SECRET-",
-        "KEY-1QQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQ"
-    );
+    let synthetic_age = concat!("AGE-SECRET-", "KEY-1QQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQ");
     let synthetic_pgp = concat!("-----BEGIN PGP ", "PRIVATE KEY BLOCK-----");
     let synthetic_asia = concat!("AS", "IA0123456789ABCDEF");
     let synthetic_slack = concat!("xox", "b-1234567890-abcdef123456");
@@ -2078,10 +1954,7 @@ fn pre_commit_hygiene_check_vault_policy_and_expanded_ban_secrets() {
         format!("{synthetic_age}\n{synthetic_pgp}\n{synthetic_asia}\n{synthetic_slack}\n{synthetic_aspen}\n"),
     )
     .expect("write leaks");
-    git(
-        repo,
-        &["add", "workflows/deploy.ncl", "secretspec.toml", "leaks.txt"],
-    );
+    git(repo, &["add", "workflows/deploy.ncl", "secretspec.toml", "leaks.txt"]);
 
     let fail_vault = lattice_cmd()
         .args(["pre-commit", "hygiene", "--repo"])
@@ -2196,9 +2069,7 @@ fn pre_commit_staged_sandbox_isolates_unstaged_worktree_and_emits_clean_receipt(
     let report: serde_json::Value = serde_json::from_slice(&out.stdout).expect("parse sandbox json");
     assert_eq!(report["status"], "pass");
     assert_eq!(report["used_daemon"], false);
-    let receipt_path = report["workflow_run"]["receipt_path"]
-        .as_str()
-        .expect("receipt path must be present");
+    let receipt_path = report["workflow_run"]["receipt_path"].as_str().expect("receipt path must be present");
     let receipt: serde_json::Value =
         serde_json::from_str(&fs::read_to_string(receipt_path).expect("read receipt")).expect("parse receipt");
     assert_eq!(
@@ -2232,9 +2103,7 @@ fn pre_commit_staged_sandbox_isolates_unstaged_worktree_and_emits_clean_receipt(
         String::from_utf8_lossy(&out2.stderr),
     );
     let report2: serde_json::Value = serde_json::from_slice(&out2.stdout).expect("parse node env json");
-    let receipt2_path = report2["workflow_run"]["receipt_path"]
-        .as_str()
-        .expect("receipt2 path");
+    let receipt2_path = report2["workflow_run"]["receipt_path"].as_str().expect("receipt2 path");
     let receipt2: serde_json::Value =
         serde_json::from_str(&fs::read_to_string(receipt2_path).expect("read receipt2")).expect("parse receipt2");
     assert_eq!(receipt2["worktree_clean"], true);
@@ -2403,7 +2272,8 @@ fn pre_commit_daemon_serves_warm_requests_in_process_builtins_and_falls_back_on_
     let _ = daemon.kill();
     let _ = daemon.wait();
 
-    // 3. Create a stale Unix socket file with no active listener -> must gracefully fall back in-process!
+    // 3. Create a stale Unix socket file with no active listener -> must gracefully fall back
+    //    in-process!
     let stale_sock = temp.path().join("stale-guardd.sock");
     {
         let _listener = UnixListener::bind(&stale_sock).expect("bind stale socket");
@@ -2586,22 +2456,14 @@ fn pre_commit_v4_cli_subcommands_and_structured_remediation_incident_with_mneme_
         .arg("--json")
         .output()
         .expect("run prelude --write");
-    assert!(
-        write_out.status.success(),
-        "prelude --write failed: {}",
-        String::from_utf8_lossy(&write_out.stderr)
-    );
+    assert!(write_out.status.success(), "prelude --write failed: {}", String::from_utf8_lossy(&write_out.stderr));
     let check_out = lattice_cmd()
         .args(["pre-commit", "prelude", "--check"])
         .arg(&prelude_path)
         .arg("--json")
         .output()
         .expect("run prelude --check");
-    assert!(
-        check_out.status.success(),
-        "prelude --check failed: {}",
-        String::from_utf8_lossy(&check_out.stderr)
-    );
+    assert!(check_out.status.success(), "prelude --check failed: {}", String::from_utf8_lossy(&check_out.stderr));
 
     // 2. Verify `fleet-sync` (audit -> drift, then `--apply` -> ready), `impact-tests` CLI wiring.
     let fleet_audit = lattice_cmd()
@@ -2611,8 +2473,7 @@ fn pre_commit_v4_cli_subcommands_and_structured_remediation_incident_with_mneme_
         .output()
         .expect("run fleet-sync audit");
     assert!(!fleet_audit.status.success(), "fresh repo without hooks should report drift");
-    let fleet_audit_json: serde_json::Value =
-        serde_json::from_slice(&fleet_audit.stdout).expect("fleet audit json");
+    let fleet_audit_json: serde_json::Value = serde_json::from_slice(&fleet_audit.stdout).expect("fleet audit json");
     assert_eq!(fleet_audit_json["schema"], "lattice.pre-commit-fleet-sync.v1");
     assert_eq!(fleet_audit_json["drifted_count"], 1);
 
@@ -2642,8 +2503,8 @@ fn pre_commit_v4_cli_subcommands_and_structured_remediation_incident_with_mneme_
     let impact_json: serde_json::Value = serde_json::from_slice(&impact_out.stdout).expect("impact json");
     assert_eq!(impact_json["schema"], "lattice.pre-commit-impact-tests.v1");
 
-    // 3. Trigger a failing hygiene node in Step 2 DAG -> verify `incidents/last-failure.json`
-    //    contains structured `violations[]` (with secrets scrubbed) + `mneme_bundle_path`!
+    // 3. Trigger a failing hygiene node in Step 2 DAG -> verify `incidents/last-failure.json` contains
+    //    structured `violations[]` (with secrets scrubbed) + `mneme_bundle_path`!
     let failing_wf = r#"{
   meta = {
     name = "v4-remediation-incident-test",
@@ -2702,14 +2563,9 @@ fn pre_commit_v4_cli_subcommands_and_structured_remediation_incident_with_mneme_
         .expect("run failing pre-commit");
     assert!(!fail_run.status.success(), "leaked AWS key must fail pre-commit");
     let fail_json: serde_json::Value = serde_json::from_slice(&fail_run.stdout).expect("parse fail json");
-    let incident_path = fail_json["workflow_run"]["incident_path"]
-        .as_str()
-        .expect("incident_path must be emitted");
+    let incident_path = fail_json["workflow_run"]["incident_path"].as_str().expect("incident_path must be emitted");
     let incident_raw = fs::read_to_string(incident_path).expect("read incident");
-    assert!(
-        !incident_raw.contains(fake_aws),
-        "incident must never contain raw secret: {incident_raw}"
-    );
+    assert!(!incident_raw.contains(fake_aws), "incident must never contain raw secret: {incident_raw}");
     let incident: serde_json::Value = serde_json::from_str(&incident_raw).expect("parse incident");
     let violations = incident["violations"].as_array().expect("violations array");
     assert!(!violations.is_empty(), "incident must include parsed violations[]: {incident}");
@@ -2717,9 +2573,7 @@ fn pre_commit_v4_cli_subcommands_and_structured_remediation_incident_with_mneme_
     assert_eq!(violations[0]["file"], "src/leak.txt");
     assert_eq!(violations[0]["line"], 1);
 
-    let bundle_path = incident["mneme_bundle_path"]
-        .as_str()
-        .expect("mneme_bundle_path must be written on failure");
+    let bundle_path = incident["mneme_bundle_path"].as_str().expect("mneme_bundle_path must be written on failure");
     let bundle_raw = fs::read_to_string(bundle_path).expect("read mneme bundle");
     let bundle: serde_json::Value = serde_json::from_str(&bundle_raw).expect("parse mneme bundle");
     assert_eq!(bundle["schema"], "mneme.lab-run.v1");
@@ -2784,7 +2638,8 @@ fn pre_commit_v4_hardening_cas_isolation_keyed_receipts_fix_mode_and_fleet_loop_
         )
     };
 
-    // 1. Cross-repo CAS isolation: two UNRELATED repos with identical workflow + files MUST NOT collide!
+    // 1. Cross-repo CAS isolation: two UNRELATED repos with identical workflow + files MUST NOT
+    //    collide!
     let repo_a = temp.path().join("repo-a");
     let repo_b = temp.path().join("repo-b");
     let wf_body = make_wf(
@@ -2866,7 +2721,8 @@ fn pre_commit_v4_hardening_cas_isolation_keyed_receipts_fix_mode_and_fleet_loop_
     assert!(proof_hash.starts_with("blake3:"));
     assert_eq!(proof_hash.len(), "blake3:".len() + 64);
 
-    // 3. `cas-export` + `cas-import` round-trip into a brand-new CAS dir, then `proof-attest` in fresh worktree!
+    // 3. `cas-export` + `cas-import` round-trip into a brand-new CAS dir, then `proof-attest` in fresh
+    //    worktree!
     let bundle_path = temp.path().join("cas-bundle.json");
     let export_out = lattice_cmd()
         .args(["pre-commit", "cas-export", "--shared-cas"])
@@ -2876,11 +2732,7 @@ fn pre_commit_v4_hardening_cas_isolation_keyed_receipts_fix_mode_and_fleet_loop_
         .arg("--json")
         .output()
         .unwrap();
-    assert!(
-        export_out.status.success(),
-        "cas-export failed: {}",
-        String::from_utf8_lossy(&export_out.stderr)
-    );
+    assert!(export_out.status.success(), "cas-export failed: {}", String::from_utf8_lossy(&export_out.stderr));
     let export_json: serde_json::Value = serde_json::from_slice(&export_out.stdout).unwrap();
     assert_eq!(export_json["schema"], "lattice.pre-commit-cas-export.v1");
     assert!(export_json["exported_nodes"].as_u64().unwrap() >= 1);
@@ -2895,11 +2747,7 @@ fn pre_commit_v4_hardening_cas_isolation_keyed_receipts_fix_mode_and_fleet_loop_
         .arg("--json")
         .output()
         .unwrap();
-    assert!(
-        import_out.status.success(),
-        "cas-import failed: {}",
-        String::from_utf8_lossy(&import_out.stderr)
-    );
+    assert!(import_out.status.success(), "cas-import failed: {}", String::from_utf8_lossy(&import_out.stderr));
     let import_json: serde_json::Value = serde_json::from_slice(&import_out.stdout).unwrap();
     assert_eq!(import_json["schema"], "lattice.pre-commit-cas-import.v1");
     assert!(import_json["imported_receipts"].as_u64().unwrap() >= 1);
@@ -2938,11 +2786,7 @@ fn pre_commit_v4_hardening_cas_isolation_keyed_receipts_fix_mode_and_fleet_loop_
         .args(["--fix", "--staged-sandbox", "--no-shared-cas", "--json"])
         .output()
         .unwrap();
-    assert!(
-        fix_run.status.success(),
-        "fix run failed: {}",
-        String::from_utf8_lossy(&fix_run.stderr)
-    );
+    assert!(fix_run.status.success(), "fix run failed: {}", String::from_utf8_lossy(&fix_run.stderr));
     assert!(
         fix_repo.join("healed.txt").is_file(),
         "--fix must suppress global --staged-sandbox for non-annotated fixers so they edit the real working tree"
@@ -2953,11 +2797,7 @@ fn pre_commit_v4_hardening_cas_isolation_keyed_receipts_fix_mode_and_fleet_loop_
     fs::create_dir_all(partial_repo.join("workflows")).unwrap();
     fs::create_dir_all(partial_repo.join("src")).unwrap();
     git(&partial_repo, &["init", "-q"]);
-    let builtin_only_wf = make_wf(
-        "index-only-clean",
-        "lattice pre-commit hygiene --ban-secrets --json",
-        "",
-    );
+    let builtin_only_wf = make_wf("index-only-clean", "lattice pre-commit hygiene --ban-secrets --json", "");
     fs::write(partial_repo.join("workflows/pre-commit.ncl"), &builtin_only_wf).unwrap();
     fs::write(partial_repo.join("src/app.rs"), "pub fn staged() {}\n").unwrap();
     git(&partial_repo, &["add", "workflows/pre-commit.ncl", "src/app.rs"]);
@@ -2975,11 +2815,8 @@ fn pre_commit_v4_hardening_cas_isolation_keyed_receipts_fix_mode_and_fleet_loop_
         String::from_utf8_lossy(&partial_run.stderr)
     );
     let partial_json: serde_json::Value = serde_json::from_slice(&partial_run.stdout).unwrap();
-    let receipt_path = partial_json["workflow_run"]["receipt_path"]
-        .as_str()
-        .expect("receipt_path");
-    let receipt: serde_json::Value =
-        serde_json::from_str(&fs::read_to_string(receipt_path).unwrap()).unwrap();
+    let receipt_path = partial_json["workflow_run"]["receipt_path"].as_str().expect("receipt_path");
+    let receipt: serde_json::Value = serde_json::from_str(&fs::read_to_string(receipt_path).unwrap()).unwrap();
     assert_eq!(
         receipt["worktree_clean"], true,
         "built-in index-only command must not poison worktree_clean under partial staging: {receipt}"
@@ -3010,11 +2847,7 @@ fn pre_commit_v4_hardening_cas_isolation_keyed_receipts_fix_mode_and_fleet_loop_
     let toggle_flag = temp.path().join("fail-now.flag");
     fs::create_dir_all(cas_del_repo.join("workflows")).unwrap();
     git(&cas_del_repo, &["init", "-q"]);
-    let toggle_wf = make_wf(
-        "cas-delete-stale-test",
-        &format!("test ! -f '{}'", toggle_flag.display()),
-        "",
-    );
+    let toggle_wf = make_wf("cas-delete-stale-test", &format!("test ! -f '{}'", toggle_flag.display()), "");
     fs::write(cas_del_repo.join("workflows/pre-commit.ncl"), &toggle_wf).unwrap();
     git(&cas_del_repo, &["add", "workflows/pre-commit.ncl"]);
     git(&cas_del_repo, &["commit", "-q", "-m", "init cas delete test"]);
@@ -3028,10 +2861,14 @@ fn pre_commit_v4_hardening_cas_isolation_keyed_receipts_fix_mode_and_fleet_loop_
         .unwrap();
     assert!(pass_out.status.success());
     let wt_cas_del = temp.path().join("wt-cas-del");
-    git(
-        &cas_del_repo,
-        &["worktree", "add", "-q", "--detach", wt_cas_del.to_str().unwrap(), "HEAD"],
-    );
+    git(&cas_del_repo, &[
+        "worktree",
+        "add",
+        "-q",
+        "--detach",
+        wt_cas_del.to_str().unwrap(),
+        "HEAD",
+    ]);
     // Verify receipt passes via shared CAS before failure.
     assert!(
         lattice_cmd()
@@ -3185,7 +3022,8 @@ let cfg = import "config.json" in
     );
     assert_eq!(j2["daemon_cache_hit"], false);
 
-    // 3. Request targeting nonexistent explicit workflow -> daemon returns ok=false and client returns error directly!
+    // 3. Request targeting nonexistent explicit workflow -> daemon returns ok=false and client returns
+    //    error directly!
     let err_out = lattice_cmd()
         .args(["pre-commit", "--repo"])
         .arg(&repo)
@@ -3209,11 +3047,7 @@ let cfg = import "config.json" in
     fs::create_dir_all(&fake_vault).unwrap();
     fs::write(fake_vault.join("ledger.sqlite3"), b"sqlite").unwrap();
     let fake_mneme = fake_bin.join("mneme");
-    fs::write(
-        &fake_mneme,
-        format!("#!/bin/sh\necho \"$*\" > '{}'\nexit 0\n", ingest_marker.display()),
-    )
-    .unwrap();
+    fs::write(&fake_mneme, format!("#!/bin/sh\necho \"$*\" > '{}'\nexit 0\n", ingest_marker.display())).unwrap();
     fs::set_permissions(&fake_mneme, fs::Permissions::from_mode(0o755)).unwrap();
 
     let fake_aws = concat!("AK", "IA0123456789ABCDEF");
@@ -3244,10 +3078,7 @@ let cfg = import "config.json" in
         }
         std::thread::sleep(Duration::from_millis(50));
     }
-    assert!(
-        ingested,
-        "lattice-guardd with LATTICE_MNEME_INGEST=1 must asynchronously invoke mneme lab ingest"
-    );
+    assert!(ingested, "lattice-guardd with LATTICE_MNEME_INGEST=1 must asynchronously invoke mneme lab ingest");
     let logged = fs::read_to_string(&ingest_marker).unwrap();
     assert!(logged.contains("lab ingest"), "unexpected mneme args: {logged}");
 
@@ -3424,7 +3255,8 @@ fn pre_commit_lazy_shadow_worktree_skips_sync_when_skipped_or_cached_and_syncs_o
     let shadow_dir = repo.join(".git/lattice-precommit-worktree");
     let shadow_lock = repo.join(".git/lattice-precommit-worktree.lock");
 
-    // 1. Stage ONLY a docs change -> `shadow-rs-check` is SKIPPED -> shadow worktree MUST NOT be created or synced!
+    // 1. Stage ONLY a docs change -> `shadow-rs-check` is SKIPPED -> shadow worktree MUST NOT be
+    //    created or synced!
     fs::write(repo.join("docs/README.md"), "hello v2\n").unwrap();
     git(repo, &["add", "docs/README.md"]);
     let skipped_run = lattice_cmd()
@@ -3452,7 +3284,8 @@ fn pre_commit_lazy_shadow_worktree_skips_sync_when_skipped_or_cached_and_syncs_o
         shadow_lock.display()
     );
 
-    // 2. Stage a Rust change AND pollute unstaged working tree with BROKEN_WIP -> cache miss MUST lazily sync & isolate!
+    // 2. Stage a Rust change AND pollute unstaged working tree with BROKEN_WIP -> cache miss MUST
+    //    lazily sync & isolate!
     fs::write(repo.join("src/lib.rs"), "pub fn clean_staged() -> u32 { 2 }\n").unwrap();
     git(repo, &["add", "src/lib.rs"]);
     fs::write(repo.join("src/lib.rs"), "BROKEN_WIP [[[\n").unwrap();
@@ -3476,7 +3309,8 @@ fn pre_commit_lazy_shadow_worktree_skips_sync_when_skipped_or_cached_and_syncs_o
         "cache-miss LATTICE_STAGED_WORKTREE=1 node must lazily materialize shadow worktree"
     );
 
-    // 3. Delete the shadow directory and re-run on the SAME staged tree -> cache HIT must NOT recreate shadow dir!
+    // 3. Delete the shadow directory and re-run on the SAME staged tree -> cache HIT must NOT recreate
+    //    shadow dir!
     fs::remove_dir_all(&shadow_dir).unwrap();
     let _ = fs::remove_file(&shadow_lock);
     let hit_run = lattice_cmd()
@@ -3496,10 +3330,7 @@ fn pre_commit_lazy_shadow_worktree_skips_sync_when_skipped_or_cached_and_syncs_o
         hit_json["workflow_run"]["cache_hits"].as_u64().unwrap_or(0) >= 1,
         "repeat run on same staged tree must hit cache: {hit_json}"
     );
-    assert!(
-        !shadow_dir.exists(),
-        "cache-hit LATTICE_STAGED_WORKTREE=1 node must NEVER recreate shadow worktree"
-    );
+    assert!(!shadow_dir.exists(), "cache-hit LATTICE_STAGED_WORKTREE=1 node must NEVER recreate shadow worktree");
 }
 
 #[test]
@@ -3539,23 +3370,13 @@ fn pre_commit_v5_signed_receipts_proof_attest_cas_share_pull_and_failure_bao_evi
         String::from_utf8_lossy(&pass_out.stderr),
     );
     let pass_json: serde_json::Value = serde_json::from_slice(&pass_out.stdout).unwrap();
-    let receipt_path = std::path::PathBuf::from(
-        pass_json["workflow_run"]["receipt_path"]
-            .as_str()
-            .expect("receipt_path"),
-    );
-    let receipt_json: serde_json::Value =
-        serde_json::from_str(&fs::read_to_string(&receipt_path).unwrap()).unwrap();
+    let receipt_path =
+        std::path::PathBuf::from(pass_json["workflow_run"]["receipt_path"].as_str().expect("receipt_path"));
+    let receipt_json: serde_json::Value = serde_json::from_str(&fs::read_to_string(&receipt_path).unwrap()).unwrap();
     assert_eq!(receipt_json["signature_alg"], "ed25519-blake3-v1");
-    let pubkey_hex = receipt_json["signer_pubkey_hex"]
-        .as_str()
-        .expect("signer_pubkey_hex")
-        .to_owned();
+    let pubkey_hex = receipt_json["signer_pubkey_hex"].as_str().expect("signer_pubkey_hex").to_owned();
     assert_eq!(pubkey_hex.len(), 64);
-    assert_eq!(
-        receipt_json["ed25519_signature_hex"].as_str().unwrap().len(),
-        128
-    );
+    assert_eq!(receipt_json["ed25519_signature_hex"].as_str().unwrap().len(), 128);
     assert_eq!(receipt_json["bao_root_blake3"].as_str().unwrap().len(), 64);
 
     // 2. `verify-receipt --require-signed --trusted-pubkey <pubkey>` passes; wrong pubkey fails closed!
@@ -3563,12 +3384,7 @@ fn pre_commit_v5_signed_receipts_proof_attest_cas_share_pull_and_failure_bao_evi
         .env("XDG_STATE_HOME", &state_home)
         .args(["pre-commit", "verify-receipt", "--repo"])
         .arg(&repo)
-        .args([
-            "--require-signed",
-            "--trusted-pubkey",
-            &pubkey_hex,
-            "--json",
-        ])
+        .args(["--require-signed", "--trusted-pubkey", &pubkey_hex, "--json"])
         .output()
         .expect("verify-receipt signed");
     assert!(
@@ -3588,18 +3404,10 @@ fn pre_commit_v5_signed_receipts_proof_attest_cas_share_pull_and_failure_bao_evi
         .env("XDG_STATE_HOME", &state_home)
         .args(["pre-commit", "verify-receipt", "--repo"])
         .arg(&repo)
-        .args([
-            "--require-signed",
-            "--trusted-pubkey",
-            &wrong_pubkey,
-            "--json",
-        ])
+        .args(["--require-signed", "--trusted-pubkey", &wrong_pubkey, "--json"])
         .output()
         .expect("verify-receipt untrusted");
-    assert!(
-        !verify_untrusted.status.success(),
-        "verify-receipt must fail closed on untrusted pubkey"
-    );
+    assert!(!verify_untrusted.status.success(), "verify-receipt must fail closed on untrusted pubkey");
 
     // 3. `proof-attest --sign --require-signed --json` emits signed_envelope!
     let attest_out = lattice_cmd()
@@ -3617,16 +3425,11 @@ fn pre_commit_v5_signed_receipts_proof_attest_cas_share_pull_and_failure_bao_evi
     );
     let attest_json: serde_json::Value = serde_json::from_slice(&attest_out.stdout).unwrap();
     assert_eq!(attest_json["verified"], true);
-    assert_eq!(
-        attest_json["signed_envelope"]["schema"],
-        "lattice.pre-commit-signed-proof.v1"
-    );
-    assert_eq!(
-        attest_json["signed_envelope"]["signer_pubkey_hex"],
-        pubkey_hex
-    );
+    assert_eq!(attest_json["signed_envelope"]["schema"], "lattice.pre-commit-signed-proof.v1");
+    assert_eq!(attest_json["signed_envelope"]["signer_pubkey_hex"], pubkey_hex);
 
-    // 4. `cas-share --no-serve --sign` -> `cas-pull --require-signed --trusted-pubkey` into fresh CAS B!
+    // 4. `cas-share --no-serve --sign` -> `cas-pull --require-signed --trusted-pubkey` into fresh CAS
+    //    B!
     let bundle_out = temp.path().join("shared-v5.bundle.json");
     let share_out = lattice_cmd()
         .env("XDG_STATE_HOME", &state_home)
@@ -3682,11 +3485,7 @@ fn pre_commit_v5_signed_receipts_proof_attest_cas_share_pull_and_failure_bao_evi
     // 5. Tampering with a signed receipt on disk MUST cause `verify-receipt` to fail closed!
     let mut tampered_receipt = receipt_json.clone();
     tampered_receipt["passed_nodes"] = serde_json::json!(["forged-gate"]);
-    fs::write(
-        &receipt_path,
-        serde_json::to_string_pretty(&tampered_receipt).unwrap(),
-    )
-    .unwrap();
+    fs::write(&receipt_path, serde_json::to_string_pretty(&tampered_receipt).unwrap()).unwrap();
     let verify_tampered = lattice_cmd()
         .env("XDG_STATE_HOME", &state_home)
         .args(["pre-commit", "verify-receipt", "--repo"])
@@ -3699,7 +3498,8 @@ fn pre_commit_v5_signed_receipts_proof_attest_cas_share_pull_and_failure_bao_evi
         "tampered signed receipt must fail closed even without --require-signed"
     );
 
-    // 6. Trigger Step 2 failure -> `incidents/last-failure.json` attaches `bao_evidence` over `0600` log!
+    // 6. Trigger Step 2 failure -> `incidents/last-failure.json` attaches `bao_evidence` over `0600`
+    //    log!
     fs::write(repo.join(".git/fail-v5"), "1").unwrap();
     let fail_out = lattice_cmd()
         .env("XDG_STATE_HOME", &state_home)
@@ -3711,33 +3511,20 @@ fn pre_commit_v5_signed_receipts_proof_attest_cas_share_pull_and_failure_bao_evi
         .expect("trigger v5 failure");
     assert!(!fail_out.status.success());
     let fail_json: serde_json::Value = serde_json::from_slice(&fail_out.stdout).unwrap();
-    let incident_path = fail_json["workflow_run"]["incident_path"]
-        .as_str()
-        .expect("incident_path");
-    let incident: serde_json::Value =
-        serde_json::from_str(&fs::read_to_string(incident_path).unwrap()).unwrap();
+    let incident_path = fail_json["workflow_run"]["incident_path"].as_str().expect("incident_path");
+    let incident: serde_json::Value = serde_json::from_str(&fs::read_to_string(incident_path).unwrap()).unwrap();
     let bao = &incident["bao_evidence"];
     assert_eq!(bao["schema"], "lattice.pre-commit-failure-bao-evidence.v1");
     let log_artifact = Path::new(bao["artifact_path"].as_str().expect("artifact_path"));
     let manifest_file = Path::new(bao["manifest_path"].as_str().expect("manifest_path"));
     assert!(log_artifact.is_file(), "failure log artifact must exist");
     assert!(manifest_file.is_file(), "Bao manifest file must exist");
-    assert!(
-        fs::read_to_string(log_artifact)
-            .unwrap()
-            .contains("V5_FAIL_LOG_LINE")
-    );
+    assert!(fs::read_to_string(log_artifact).unwrap().contains("V5_FAIL_LOG_LINE"));
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt as _;
-        assert_eq!(
-            fs::metadata(log_artifact).unwrap().permissions().mode() & 0o777,
-            0o600
-        );
-        assert_eq!(
-            fs::metadata(manifest_file).unwrap().permissions().mode() & 0o777,
-            0o600
-        );
+        assert_eq!(fs::metadata(log_artifact).unwrap().permissions().mode() & 0o777, 0o600);
+        assert_eq!(fs::metadata(manifest_file).unwrap().permissions().mode() & 0o777, 0o600);
     }
 }
 
@@ -3774,11 +3561,8 @@ fn pre_commit_v5_hardening_c1_c2_c3_h6_h8_regressions() {
         .expect("no-strict run");
     assert!(no_strict.status.success());
     let no_strict_json: serde_json::Value = serde_json::from_slice(&no_strict.stdout).unwrap();
-    let receipt_path = std::path::PathBuf::from(
-        no_strict_json["workflow_run"]["receipt_path"]
-            .as_str()
-            .expect("receipt_path"),
-    );
+    let receipt_path =
+        std::path::PathBuf::from(no_strict_json["workflow_run"]["receipt_path"].as_str().expect("receipt_path"));
     let no_strict_receipt: serde_json::Value =
         serde_json::from_str(&fs::read_to_string(&receipt_path).unwrap()).unwrap();
     assert!(
@@ -3799,17 +3583,14 @@ fn pre_commit_v5_hardening_c1_c2_c3_h6_h8_regressions() {
     assert!(pass_out.status.success());
     let valid_receipt_raw = fs::read_to_string(&receipt_path).unwrap();
     let valid_receipt: serde_json::Value = serde_json::from_str(&valid_receipt_raw).unwrap();
-    let victim_pubkey = valid_receipt["signer_pubkey_hex"]
-        .as_str()
-        .expect("victim pubkey")
-        .to_owned();
+    let victim_pubkey = valid_receipt["signer_pubkey_hex"].as_str().expect("victim pubkey").to_owned();
     assert_eq!(
         valid_receipt["timestamp_epoch_secs"], valid_receipt["signed_at_epoch_secs"],
         "C2: timestamp_epoch_secs must equal signed_at_epoch_secs"
     );
 
-    // C1a: verify-receipt --require-signed with NO --trusted-pubkey and NO local key (empty XDG_STATE_HOME)
-    // MUST FAIL CLOSED and MUST NOT auto-create a key!
+    // C1a: verify-receipt --require-signed with NO --trusted-pubkey and NO local key (empty
+    // XDG_STATE_HOME) MUST FAIL CLOSED and MUST NOT auto-create a key!
     let verify_no_trust = lattice_cmd()
         .env("XDG_STATE_HOME", &empty_state)
         .env_remove("LATTICE_TRUSTED_PUBKEYS")
@@ -3878,7 +3659,8 @@ fn pre_commit_v5_hardening_c1_c2_c3_h6_h8_regressions() {
         );
     }
 
-    // H8: Stale unsigned local receipt under --require-signed MUST fall back to valid signed CAS receipt!
+    // H8: Stale unsigned local receipt under --require-signed MUST fall back to valid signed CAS
+    // receipt!
     let mut unsigned_local = valid_receipt.clone();
     let obj = unsigned_local.as_object_mut().unwrap();
     obj.remove("signature_alg");
@@ -3905,8 +3687,9 @@ fn pre_commit_v5_hardening_c1_c2_c3_h6_h8_regressions() {
         String::from_utf8_lossy(&fallback_ok.stderr)
     );
 
-    // C3 LIVE TEST: cas-share --sign --no-serve --out a.json -> copy ONLY a.json to b.json (NO sidecar!)
-    // -> cas-pull b.json --require-signed --trusted-pubkey <pk> PASSES and imports cleanly into cas_b!
+    // C3 LIVE TEST: cas-share --sign --no-serve --out a.json -> copy ONLY a.json to b.json (NO
+    // sidecar!) -> cas-pull b.json --require-signed --trusted-pubkey <pk> PASSES and imports
+    // cleanly into cas_b!
     let bundle_a = temp.path().join("a.json");
     let bundle_b = temp.path().join("b.json");
     let share_out = lattice_cmd()
@@ -3950,7 +3733,8 @@ fn pre_commit_v5_hardening_c1_c2_c3_h6_h8_regressions() {
         "C3: self-contained signed bundle must unwrap and import receipts: {pull_b_json}"
     );
 
-    // H6: Large (>16 KiB) failure log emits preview_slice_range == "0:16384" that passes verify_bao_slice!
+    // H6: Large (>16 KiB) failure log emits preview_slice_range == "0:16384" that passes
+    // verify_bao_slice!
     fs::write(repo.join(".git/fail-big"), "1").unwrap();
     let fail_big = lattice_cmd()
         .env("XDG_STATE_HOME", &victim_state)
@@ -3961,17 +3745,13 @@ fn pre_commit_v5_hardening_c1_c2_c3_h6_h8_regressions() {
         .expect("fail big log");
     assert!(!fail_big.status.success());
     let fail_big_json: serde_json::Value = serde_json::from_slice(&fail_big.stdout).unwrap();
-    let incident_path = fail_big_json["workflow_run"]["incident_path"]
-        .as_str()
-        .expect("incident_path");
-    let incident: serde_json::Value =
-        serde_json::from_str(&fs::read_to_string(incident_path).unwrap()).unwrap();
+    let incident_path = fail_big_json["workflow_run"]["incident_path"].as_str().expect("incident_path");
+    let incident: serde_json::Value = serde_json::from_str(&fs::read_to_string(incident_path).unwrap()).unwrap();
     let bao = &incident["bao_evidence"];
     assert_eq!(bao["preview_slice_range"], "0:16384");
     let log_bytes = fs::read(bao["artifact_path"].as_str().unwrap()).unwrap();
     let manifest: lattice::pre_commit_mesh::BaoChunkManifest =
-        serde_json::from_str(&fs::read_to_string(bao["manifest_path"].as_str().unwrap()).unwrap())
-            .unwrap();
+        serde_json::from_str(&fs::read_to_string(bao["manifest_path"].as_str().unwrap()).unwrap()).unwrap();
     lattice::pre_commit_mesh::verify_bao_slice(&manifest, 0, &log_bytes[..16_384])
         .expect("H6: preview_slice_range 0:16384 must pass verify_bao_slice");
 }
@@ -4293,8 +4073,5 @@ fn pre_commit_fix_preserves_explicit_node_staged_worktree_and_blocks_toctou() {
         repo.join("healed.txt").is_file(),
         "non-annotated fixer must execute in real repo working tree even with --fix --staged-sandbox"
     );
-    assert_eq!(
-        fs::read_to_string(repo.join("src/target.txt")).unwrap(),
-        "GOOD\n"
-    );
+    assert_eq!(fs::read_to_string(repo.join("src/target.txt")).unwrap(), "GOOD\n");
 }

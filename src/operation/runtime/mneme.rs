@@ -185,18 +185,15 @@ mod tests {
         let mut args = BTreeMap::new();
         args.insert("scope".to_string(), serde_json::Value::String("project:mneme-ops".to_string()));
         let pb_args = build_mneme_arguments(MNEME_PLAYBOOKS_METHOD, &args, &empty, root).expect("playbooks args");
-        assert_eq!(
-            pb_args,
-            vec![
-                "playbook",
-                "list",
-                "--workspace",
-                "/tmp/mneme-repo/.runtime/dogfood-vault",
-                "--scope",
-                "project:mneme-ops",
-                "--json"
-            ]
-        );
+        assert_eq!(pb_args, vec![
+            "playbook",
+            "list",
+            "--workspace",
+            "/tmp/mneme-repo/.runtime/dogfood-vault",
+            "--scope",
+            "project:mneme-ops",
+            "--json"
+        ]);
 
         let frontier_args = build_mneme_arguments(MNEME_FRONTIER_METHOD, &empty, &empty, root).expect("frontier args");
         assert_eq!(frontier_args[0], "lab");

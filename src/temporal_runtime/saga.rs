@@ -107,10 +107,7 @@ impl SagaRollbackReport {
     #[must_use]
     pub fn all_succeeded(&self) -> bool {
         self.records.iter().all(|record| {
-            matches!(
-                record.outcome,
-                CompensationOutcome::Succeeded { .. } | CompensationOutcome::AlreadyCompensated
-            )
+            matches!(record.outcome, CompensationOutcome::Succeeded { .. } | CompensationOutcome::AlreadyCompensated)
         })
     }
 
@@ -118,20 +115,14 @@ impl SagaRollbackReport {
     #[must_use]
     pub fn has_failures(&self) -> bool {
         self.records.iter().any(|record| {
-            matches!(
-                record.outcome,
-                CompensationOutcome::Failed { .. } | CompensationOutcome::TimedOut { .. }
-            )
+            matches!(record.outcome, CompensationOutcome::Failed { .. } | CompensationOutcome::TimedOut { .. })
         })
     }
 
     /// Returns the step IDs in the exact order they were processed (LIFO).
     #[must_use]
     pub fn processed_step_ids(&self) -> Vec<&str> {
-        self.records
-            .iter()
-            .map(|record| record.step_id.as_str())
-            .collect()
+        self.records.iter().map(|record| record.step_id.as_str()).collect()
     }
 
     /// Counts how many compensations were suppressed due to replay mode.
@@ -181,9 +172,7 @@ impl SagaJournal {
         }
         spec.validate()?;
         if !self.recorded_step_ids.insert(spec.step_id.clone()) {
-            return Err(SagaValidationError::DuplicateStep {
-                step_id: spec.step_id,
-            });
+            return Err(SagaValidationError::DuplicateStep { step_id: spec.step_id });
         }
         self.completed_steps.push(spec);
         Ok(())
@@ -210,11 +199,7 @@ impl SagaJournal {
     /// Executes paired undo handlers strictly in reverse (LIFO) order ONLY for
     /// steps recorded as completed that have not already succeeded on an earlier pass.
     #[must_use]
-    pub fn compensate_lifo_with_mode(
-        &mut self,
-        mode: EffectExecutionMode,
-        ctx: &HookContext,
-    ) -> SagaRollbackReport {
+    pub fn compensate_lifo_with_mode(&mut self, mode: EffectExecutionMode, ctx: &HookContext) -> SagaRollbackReport {
         self.finalized = true;
         let mut report = SagaRollbackReport::default();
 
@@ -269,8 +254,7 @@ impl SagaJournal {
                 }
             };
 
-            let outcome = match run_bounded_shell_command(&spec.command, &payload, spec.timeout_secs)
-            {
+            let outcome = match run_bounded_shell_command(&spec.command, &payload, spec.timeout_secs) {
                 HookOutcome::Succeeded {
                     exit_code,
                     stdout,
@@ -294,9 +278,7 @@ impl SagaJournal {
                     stderr,
                     reason,
                 },
-                HookOutcome::TimedOut { timeout_secs } => {
-                    CompensationOutcome::TimedOut { timeout_secs }
-                }
+                HookOutcome::TimedOut { timeout_secs } => CompensationOutcome::TimedOut { timeout_secs },
                 HookOutcome::SuppressedReplay => CompensationOutcome::SuppressedReplay,
                 HookOutcome::DeniedAuthority => CompensationOutcome::DeniedAuthority,
                 HookOutcome::ValidationRejected { reason } => CompensationOutcome::Failed {
@@ -326,9 +308,6 @@ impl SagaJournal {
         is_replay: bool,
         ctx: &HookContext,
     ) -> SagaRollbackReport {
-        self.compensate_lifo_with_mode(
-            EffectExecutionMode::from_executor_flags(local_effects_allowed, is_replay),
-            ctx,
-        )
+        self.compensate_lifo_with_mode(EffectExecutionMode::from_executor_flags(local_effects_allowed, is_replay), ctx)
     }
 }

@@ -93,17 +93,11 @@ fn nickel_syntax_and_contract_errors_preserve_non_secret_diagnostics_without_dou
     assert_eq!(error, SafeFailure::Evaluation);
     let rendered = error.to_string();
     assert!(error.detail().is_some(), "expected structured detail, got: {rendered}");
-    assert!(
-        rendered.contains("evaluation error"),
-        "expected structured evaluation label, got: {rendered}"
-    );
+    assert!(rendered.contains("evaluation error"), "expected structured evaluation label, got: {rendered}");
     if let Some(line) = error.line() {
         assert!(line > 0, "line number must be 1-based when reported: {rendered}");
     }
-    assert!(
-        !rendered.contains(syntax_path.to_string_lossy().as_ref()),
-        "host path must not leak: {rendered}"
-    );
+    assert!(!rendered.contains(syntax_path.to_string_lossy().as_ref()), "host path must not leak: {rendered}");
     assert!(
         !rendered.contains("Nickel evaluation failed"),
         "SafeError must not repeat 'Nickel evaluation failed': {rendered}"
@@ -118,7 +112,9 @@ fn nickel_syntax_and_contract_errors_preserve_non_secret_diagnostics_without_dou
         "expected contract violation label, got: {contract_rendered}"
     );
     assert!(
-        contract_rendered.contains("Number") || contract_rendered.contains("blame") || contract_rendered.contains("contract"),
+        contract_rendered.contains("Number")
+            || contract_rendered.contains("blame")
+            || contract_rendered.contains("contract"),
         "expected actionable contract diagnostic, got: {contract_rendered}"
     );
 }
@@ -129,11 +125,8 @@ fn nickel_diagnostics_redact_secret_values_and_paths() {
     let secret_dir = dir.path().join("token=super_secret_value_123");
     std::fs::create_dir_all(&secret_dir).expect("create secret dir");
     let file_path = secret_dir.join("config.ncl");
-    std::fs::write(
-        &file_path,
-        "let x | Number = \"password=hunter2_secret_999\" in { value = x }",
-    )
-    .expect("write secret fixture");
+    std::fs::write(&file_path, "let x | Number = \"password=hunter2_secret_999\" in { value = x }")
+        .expect("write secret fixture");
 
     let error = lattice::nickel::evaluate_file(&file_path).expect_err("contract error must fail");
     let rendered = error.to_string();
@@ -154,7 +147,9 @@ fn json_to_nickel(value: &serde_json::Value) -> String {
         serde_json::Value::Object(map) => {
             let rendered: Vec<String> = map
                 .iter()
-                .map(|(key, val)| format!("{} = {}", serde_json::to_string(key).expect("json key"), json_to_nickel(val)))
+                .map(|(key, val)| {
+                    format!("{} = {}", serde_json::to_string(key).expect("json key"), json_to_nickel(val))
+                })
                 .collect();
             format!("{{ {} }}", rendered.join(", "))
         }
@@ -180,10 +175,7 @@ fn workflow_exchange_load_profile_preserves_stage_and_profile_error_variant() {
     );
     let ncl_display = ncl_err.to_string();
     assert!(ncl_display.contains("nickel evaluation"), "missing stage: {ncl_display}");
-    assert!(
-        !ncl_display.contains(broken_ncl.to_string_lossy().as_ref()),
-        "host path leaked: {ncl_display}"
-    );
+    assert!(!ncl_display.contains(broken_ncl.to_string_lossy().as_ref()), "host path leaked: {ncl_display}");
 
     // 2. JSON/serde decode stage (missing field)
     let missing_field = dir.path().join("missing-field.ncl");
@@ -196,10 +188,7 @@ fn workflow_exchange_load_profile_preserves_stage_and_profile_error_variant() {
     );
     let decode_display = decode_err.to_string();
     assert!(decode_display.contains("profile decode"), "missing stage: {decode_display}");
-    assert!(
-        decode_display.contains("missing field"),
-        "expected missing field detail, got: {decode_display}"
-    );
+    assert!(decode_display.contains("missing field"), "expected missing field detail, got: {decode_display}");
 
     // 3. Validation stage with exact ProfileError variant names
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
@@ -214,56 +203,32 @@ fn workflow_exchange_load_profile_preserves_stage_and_profile_error_variant() {
     let zero_active_path = dir.path().join("zero-active.ncl");
     write_profile_as_nickel(&zero_active_path, &zero_active_profile);
     let active_err = load_profile(&zero_active_path).expect_err("zero active profile must fail validation");
-    assert_eq!(
-        active_err,
-        ApplicationError::Profile(ProfileLoadFailure::Validation(ProfileError::ActiveLimit))
-    );
-    assert!(
-        active_err.to_string().contains("ActiveLimit"),
-        "expected ActiveLimit in Display: {active_err}"
-    );
+    assert_eq!(active_err, ApplicationError::Profile(ProfileLoadFailure::Validation(ProfileError::ActiveLimit)));
+    assert!(active_err.to_string().contains("ActiveLimit"), "expected ActiveLimit in Display: {active_err}");
 
     let mut empty_routes_profile = valid_profile.clone();
     empty_routes_profile.routes.clear();
     let empty_routes_path = dir.path().join("empty-routes.ncl");
     write_profile_as_nickel(&empty_routes_path, &empty_routes_profile);
     let route_err = load_profile(&empty_routes_path).expect_err("empty routes profile must fail validation");
-    assert_eq!(
-        route_err,
-        ApplicationError::Profile(ProfileLoadFailure::Validation(ProfileError::RouteLimit))
-    );
-    assert!(
-        route_err.to_string().contains("RouteLimit"),
-        "expected RouteLimit in Display: {route_err}"
-    );
+    assert_eq!(route_err, ApplicationError::Profile(ProfileLoadFailure::Validation(ProfileError::RouteLimit)));
+    assert!(route_err.to_string().contains("RouteLimit"), "expected RouteLimit in Display: {route_err}");
 
     let mut bad_socket_profile = valid_profile.clone();
     bad_socket_profile.socket_path = std::path::PathBuf::from("relative/workflow.sock");
     let bad_socket_path = dir.path().join("bad-socket.ncl");
     write_profile_as_nickel(&bad_socket_path, &bad_socket_profile);
     let socket_err = load_profile(&bad_socket_path).expect_err("relative socket must fail");
-    assert_eq!(
-        socket_err,
-        ApplicationError::Profile(ProfileLoadFailure::Validation(ProfileError::SocketPath))
-    );
-    assert!(
-        socket_err.to_string().contains("SocketPath"),
-        "expected SocketPath in Display: {socket_err}"
-    );
+    assert_eq!(socket_err, ApplicationError::Profile(ProfileLoadFailure::Validation(ProfileError::SocketPath)));
+    assert!(socket_err.to_string().contains("SocketPath"), "expected SocketPath in Display: {socket_err}");
 
     let mut bad_non_claims_profile = valid_profile.clone();
     bad_non_claims_profile.non_claims.pop();
     let bad_non_claims_path = dir.path().join("bad-non-claims.ncl");
     write_profile_as_nickel(&bad_non_claims_path, &bad_non_claims_profile);
     let non_claims_err = load_profile(&bad_non_claims_path).expect_err("missing non-claim must fail");
-    assert_eq!(
-        non_claims_err,
-        ApplicationError::Profile(ProfileLoadFailure::Validation(ProfileError::NonClaims))
-    );
-    assert!(
-        non_claims_err.to_string().contains("NonClaims"),
-        "expected NonClaims in Display: {non_claims_err}"
-    );
+    assert_eq!(non_claims_err, ApplicationError::Profile(ProfileLoadFailure::Validation(ProfileError::NonClaims)));
+    assert!(non_claims_err.to_string().contains("NonClaims"), "expected NonClaims in Display: {non_claims_err}");
 
     let mut dup_route_profile = valid_profile;
     let first_route = dup_route_profile.routes[0].clone();
@@ -271,10 +236,7 @@ fn workflow_exchange_load_profile_preserves_stage_and_profile_error_variant() {
     let dup_route_path = dir.path().join("dup-route.ncl");
     write_profile_as_nickel(&dup_route_path, &dup_route_profile);
     let route_order_err = load_profile(&dup_route_path).expect_err("duplicate route must fail RouteOrder");
-    assert_eq!(
-        route_order_err,
-        ApplicationError::Profile(ProfileLoadFailure::Validation(ProfileError::RouteOrder))
-    );
+    assert_eq!(route_order_err, ApplicationError::Profile(ProfileLoadFailure::Validation(ProfileError::RouteOrder)));
     assert!(
         route_order_err.to_string().contains("RouteOrder"),
         "expected RouteOrder in Display: {route_order_err}"
@@ -322,7 +284,8 @@ fn workflow_request_supports_non_kiln_consumers_without_forging_kiln_hashes() {
 
     // Changing consumer_ref without recomputing identity fails closed
     let mut tampered = non_kiln.clone();
-    tampered.consumer_ref = Some(SourceValue::new("rsi-lab/nemotron-phase3-fork-rsi/gen-2".to_string()).expect("valid ref"));
+    tampered.consumer_ref =
+        Some(SourceValue::new("rsi-lab/nemotron-phase3-fork-rsi/gen-2".to_string()).expect("valid ref"));
     let err = validate_request(&profile, &tampered).expect_err("tampered consumer_ref must fail identity check");
     assert_eq!(err.code, ErrorCode::RequestIdentityMismatch);
 

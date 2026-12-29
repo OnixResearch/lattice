@@ -6,9 +6,9 @@
 //!
 //! Strict TCB rule:
 //! - NEVER fabricates `verdict: "verified"`.
-//! - Passes through Noble's exact verdict (`verified` ONLY when a real `.npkg` v3 or
-//!   evidence verification succeeded and returned a canonical 64-hex `proof_artifact_hash`;
-//!   `unknown` for `.nssa`-only checks; `refuted` on tamper/guard error).
+//! - Passes through Noble's exact verdict (`verified` ONLY when a real `.npkg` v3 or evidence
+//!   verification succeeded and returned a canonical 64-hex `proof_artifact_hash`; `unknown` for
+//!   `.nssa`-only checks; `refuted` on tamper/guard error).
 
 use std::path::Path;
 use std::path::PathBuf;
@@ -114,9 +114,7 @@ pub fn evaluate_noble_gate(req: &NobleGateRequest) -> Result<NobleGateReport, St
         }
         (None, None) => {
             if req.npkg_path.is_some() || req.evidence_path.is_some() {
-                return Err(
-                    "`npkg_path` or `evidence_path` requires both `spec_id` and `contract_id`".to_owned(),
-                );
+                return Err("`npkg_path` or `evidence_path` requires both `spec_id` and `contract_id`".to_owned());
             }
             None
         }
@@ -131,26 +129,17 @@ pub fn evaluate_noble_gate(req: &NobleGateRequest) -> Result<NobleGateReport, St
         return Err("field `repo` must not be blank".to_owned());
     }
 
-    let noble_bin = req
-        .noble_bin
-        .as_deref()
-        .unwrap_or_else(|| Path::new(DEFAULT_NOBLE_BIN));
+    let noble_bin = req.noble_bin.as_deref().unwrap_or_else(|| Path::new(DEFAULT_NOBLE_BIN));
 
     let guard_output = Command::new(noble_bin)
         .arg("guard-nssa")
         .arg(&req.nssa_path)
         .arg("--json")
         .output()
-        .map_err(|error| {
-            format!(
-                "failed invoking `{}` guard-nssa: {error}",
-                noble_bin.display()
-            )
-        })?;
+        .map_err(|error| format!("failed invoking `{}` guard-nssa: {error}", noble_bin.display()))?;
 
-    let guard_stdout = String::from_utf8(guard_output.stdout).map_err(|error| {
-        format!("`noble guard-nssa` produced non-UTF-8 stdout: {error}")
-    })?;
+    let guard_stdout = String::from_utf8(guard_output.stdout)
+        .map_err(|error| format!("`noble guard-nssa` produced non-UTF-8 stdout: {error}"))?;
     let guard_stderr = String::from_utf8_lossy(&guard_output.stderr).trim().to_owned();
 
     if guard_stdout.trim().is_empty() {
@@ -169,23 +158,11 @@ pub fn evaluate_noble_gate(req: &NobleGateRequest) -> Result<NobleGateReport, St
     let has_verification_evidence = req.npkg_path.is_some() || req.evidence_path.is_some();
 
     if !guard_report.ok || !guard_output.status.success() {
-        return build_noble_gate_report(
-            &req.nssa_path,
-            guard_report,
-            None,
-            has_verification_evidence,
-            None,
-        );
+        return build_noble_gate_report(&req.nssa_path, guard_report, None, has_verification_evidence, None);
     }
 
     let Some((spec_id, contract_id)) = export_ids else {
-        return build_noble_gate_report(
-            &req.nssa_path,
-            guard_report,
-            None,
-            false,
-            None,
-        );
+        return build_noble_gate_report(&req.nssa_path, guard_report, None, false, None);
     };
 
     let mut export_cmd = Command::new(noble_bin);
@@ -208,16 +185,12 @@ pub fn evaluate_noble_gate(req: &NobleGateRequest) -> Result<NobleGateReport, St
     }
     export_cmd.arg("--json");
 
-    let export_output = export_cmd.output().map_err(|error| {
-        format!(
-            "failed invoking `{}` valence-export: {error}",
-            noble_bin.display()
-        )
-    })?;
+    let export_output = export_cmd
+        .output()
+        .map_err(|error| format!("failed invoking `{}` valence-export: {error}", noble_bin.display()))?;
 
-    let export_stdout = String::from_utf8(export_output.stdout).map_err(|error| {
-        format!("`noble valence-export` produced non-UTF-8 stdout: {error}")
-    })?;
+    let export_stdout = String::from_utf8(export_output.stdout)
+        .map_err(|error| format!("`noble valence-export` produced non-UTF-8 stdout: {error}"))?;
     let export_stderr = String::from_utf8_lossy(&export_output.stderr).trim().to_owned();
 
     if !export_output.status.success() {
@@ -226,28 +199,13 @@ pub fn evaluate_noble_gate(req: &NobleGateRequest) -> Result<NobleGateReport, St
         } else if !export_stdout.trim().is_empty() {
             export_stdout.trim().to_owned()
         } else {
-            format!(
-                "`noble valence-export` exited with status {}",
-                export_output.status
-            )
+            format!("`noble valence-export` exited with status {}", export_output.status)
         };
-        return build_noble_gate_report(
-            &req.nssa_path,
-            guard_report,
-            None,
-            has_verification_evidence,
-            Some(reason),
-        );
+        return build_noble_gate_report(&req.nssa_path, guard_report, None, has_verification_evidence, Some(reason));
     }
 
     let cache = parse_valence_export_json(&export_stdout)?;
-    build_noble_gate_report(
-        &req.nssa_path,
-        guard_report,
-        Some(cache),
-        has_verification_evidence,
-        None,
-    )
+    build_noble_gate_report(&req.nssa_path, guard_report, Some(cache), has_verification_evidence, None)
 }
 
 fn parse_guard_nssa_json(raw_json: &str) -> Result<RawGuardNssaReport, String> {
@@ -279,10 +237,7 @@ fn build_noble_gate_report(
     has_verification_evidence: bool,
     export_failure: Option<String>,
 ) -> Result<NobleGateReport, String> {
-    let canonical_fn_blake3 = guard
-        .functions
-        .first()
-        .map(|function| function.canonical_fn_blake3.clone());
+    let canonical_fn_blake3 = guard.functions.first().map(|function| function.canonical_fn_blake3.clone());
     let mut diagnostics = guard.diagnostics;
 
     if let Some(failure_msg) = export_failure {

@@ -170,7 +170,8 @@ fn flavor_label(flavor: WasmPackFlavor) -> &'static str {
 }
 
 impl WasmCommitPackRecipeV1 {
-    /// Validates locked content-addressed identities, canonical world target, and zero ambient imports.
+    /// Validates locked content-addressed identities, canonical world target, and zero ambient
+    /// imports.
     pub fn validate(&self) -> Result<(), WasmCommitPackError> {
         if self.schema != WASM_PACK_RECIPE_SCHEMA {
             return Err(WasmCommitPackError::UnsupportedSchema(self.schema.clone()));
@@ -419,26 +420,20 @@ mod tests {
         let arm = valid_exec(ARCH_AARCH64_LINUX, "britton-mac-pro", "output-tree", "receipt-v1");
 
         let err = verify_wasm_commit_pack_replay(&recipe, &x86, &arm).expect_err("must reject declared import");
-        assert!(matches!(
-            err,
-            WasmCommitPackError::AmbientHostImportsDetected {
-                source: "recipe.declared_imports",
-                ..
-            }
-        ));
+        assert!(matches!(err, WasmCommitPackError::AmbientHostImportsDetected {
+            source: "recipe.declared_imports",
+            ..
+        }));
 
         let clean_recipe = valid_recipe(WasmPackFlavor::CairnCheck);
         let mut tainted_arm = valid_exec(ARCH_AARCH64_LINUX, "britton-mac-pro", "output-tree", "receipt-v1");
         tainted_arm.observed_imports = vec!["wasi:clocks/wall-clock@0.2.0".to_string()];
         let err = verify_wasm_commit_pack_replay(&clean_recipe, &x86, &tainted_arm)
             .expect_err("must reject runtime observed import");
-        assert!(matches!(
-            err,
-            WasmCommitPackError::AmbientHostImportsDetected {
-                source: "aarch64.observed_imports",
-                ..
-            }
-        ));
+        assert!(matches!(err, WasmCommitPackError::AmbientHostImportsDetected {
+            source: "aarch64.observed_imports",
+            ..
+        }));
     }
 
     #[test]
@@ -449,25 +444,19 @@ mod tests {
         let arm = valid_exec(ARCH_AARCH64_LINUX, "britton-mac-pro", "output-tree", "receipt-v1");
 
         let err = verify_wasm_commit_pack_replay(&recipe, &x86, &arm).expect_err("must reject unlocked pack ref");
-        assert!(matches!(
-            err,
-            WasmCommitPackError::UnlockedPackReference {
-                field: "locked_pack_identity",
-                ..
-            }
-        ));
+        assert!(matches!(err, WasmCommitPackError::UnlockedPackReference {
+            field: "locked_pack_identity",
+            ..
+        }));
 
         // Uppercase or truncated hex is also rejected fail-closed
         let mut upper_recipe = valid_recipe(WasmPackFlavor::CustomLocked);
         upper_recipe.lock_identity = upper_recipe.lock_identity.to_uppercase();
         let err = upper_recipe.validate().expect_err("must reject uppercase hex");
-        assert!(matches!(
-            err,
-            WasmCommitPackError::UnlockedPackReference {
-                field: "lock_identity",
-                ..
-            }
-        ));
+        assert!(matches!(err, WasmCommitPackError::UnlockedPackReference {
+            field: "lock_identity",
+            ..
+        }));
     }
 
     #[test]

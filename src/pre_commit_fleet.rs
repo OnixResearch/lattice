@@ -2,15 +2,15 @@
 //! hook / daemon fleet synchronization (`lattice pre-commit fleet-sync`).
 //!
 //! Provides:
-//! - [`PRE_COMMIT_PRELUDE_NCL`]: versioned, strictly-linted Nickel prelude
-//!   exporting reusable Lattice workflow contracts, node/config constructors,
-//!   hardened shell guard builders, and `build_standard_workflow`.
-//! - [`run_pre_commit_prelude`]: prints, atomically writes (`--write`), or
-//!   verifies drift against (`--check`) the canonical fleet prelude.
-//! - [`run_pre_commit_fleet_sync`]: discovers git repositories under `--root`
-//!   (up to depth 2), audits `core.hooksPath`, `vein` + `lattice` pre-commit
-//!   hooks, `prepare-commit-msg` receipt trailer hooks, `workflows/pre-commit.ncl`,
-//!   and live guard daemon sockets, with `--apply` idempotent installation.
+//! - [`PRE_COMMIT_PRELUDE_NCL`]: versioned, strictly-linted Nickel prelude exporting reusable
+//!   Lattice workflow contracts, node/config constructors, hardened shell guard builders, and
+//!   `build_standard_workflow`.
+//! - [`run_pre_commit_prelude`]: prints, atomically writes (`--write`), or verifies drift against
+//!   (`--check`) the canonical fleet prelude.
+//! - [`run_pre_commit_fleet_sync`]: discovers git repositories under `--root` (up to depth 2),
+//!   audits `core.hooksPath`, `vein` + `lattice` pre-commit hooks, `prepare-commit-msg` receipt
+//!   trailer hooks, `workflows/pre-commit.ncl`, and live guard daemon sockets, with `--apply`
+//!   idempotent installation.
 
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
@@ -534,7 +534,8 @@ pub struct PreCommitPreludeArgs {
     #[arg(long)]
     pub write: Option<PathBuf>,
 
-    /// Verify that an existing prelude file matches the embedded canonical prelude (exits 1 on drift).
+    /// Verify that an existing prelude file matches the embedded canonical prelude (exits 1 on
+    /// drift).
     #[arg(long)]
     pub check: Option<PathBuf>,
 
@@ -546,7 +547,8 @@ pub struct PreCommitPreludeArgs {
 /// CLI arguments for `lattice pre-commit fleet-sync`.
 #[derive(Debug, Clone, Args)]
 pub struct PreCommitFleetSyncArgs {
-    /// Root directories to scan for git repositories (up to depth 2; defaults to current directory).
+    /// Root directories to scan for git repositories (up to depth 2; defaults to current
+    /// directory).
     #[arg(long = "root")]
     pub roots: Vec<PathBuf>,
 
@@ -664,11 +666,7 @@ pub fn run_pre_commit_prelude(args: &PreCommitPreludeArgs) -> Result<i32> {
             Ok(existing) => {
                 let actual = blake3::hash(existing.as_bytes()).to_hex().to_string();
                 let is_match = existing == PRE_COMMIT_PRELUDE_NCL;
-                (
-                    if is_match { "ok" } else { "drift" }.to_owned(),
-                    is_match,
-                    Some(actual),
-                )
+                (if is_match { "ok" } else { "drift" }.to_owned(), is_match, Some(actual))
             }
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => ("missing".to_owned(), false, None),
             Err(source) => return Err(Error::Io { source }),
@@ -689,10 +687,7 @@ pub fn run_pre_commit_prelude(args: &PreCommitPreludeArgs) -> Result<i32> {
             };
             print_json(&report)?;
         } else if matches {
-            println!(
-                "lattice pre-commit prelude: OK ({} matches {PRE_COMMIT_PRELUDE_VERSION})",
-                target.display()
-            );
+            println!("lattice pre-commit prelude: OK ({} matches {PRE_COMMIT_PRELUDE_VERSION})", target.display());
         } else {
             eprintln!(
                 "lattice pre-commit prelude [FAIL]: {} is {} (run `lattice pre-commit prelude --write {}`)",
@@ -808,10 +803,9 @@ pub fn merge_prepare_commit_msg_hook(existing: Option<&str>) -> String {
         return format!("#!/bin/sh\nset -eu\n\n{block}\n");
     }
 
-    if let (Some(start), Some(end_marker_start)) = (
-        content.find(LATTICE_COMMIT_MSG_BEGIN),
-        content.find(LATTICE_COMMIT_MSG_END),
-    ) && end_marker_start >= start
+    if let (Some(start), Some(end_marker_start)) =
+        (content.find(LATTICE_COMMIT_MSG_BEGIN), content.find(LATTICE_COMMIT_MSG_END))
+        && end_marker_start >= start
     {
         let end = end_marker_start + LATTICE_COMMIT_MSG_END.len();
         let mut out = String::with_capacity(content.len() + block.len());
@@ -945,10 +939,7 @@ fn discover_git_repos(dir: &Path, depth: usize, max_depth: usize, out: &mut BTre
 }
 
 fn should_skip_discovery_dir(name: &str) -> bool {
-    matches!(
-        name,
-        ".git" | "target" | "node_modules" | ".devenv" | ".direnv" | "vendor-cargo-deps" | ".cargo"
-    )
+    matches!(name, ".git" | "target" | "node_modules" | ".devenv" | ".direnv" | "vendor-cargo-deps" | ".cargo")
 }
 
 fn is_posix_shell_hook(content: &str) -> bool {
@@ -964,22 +955,14 @@ fn is_posix_shell_hook(content: &str) -> bool {
     let Some(interp) = parts.next() else {
         return true;
     };
-    let interp_base = Path::new(interp)
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or(interp);
+    let interp_base = Path::new(interp).file_name().and_then(|n| n.to_str()).unwrap_or(interp);
     let effective = if interp_base == "env" {
         let mut chosen = None;
         for arg in parts {
             if arg.starts_with('-') || arg.contains('=') {
                 continue;
             }
-            chosen = Some(
-                Path::new(arg)
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .unwrap_or(arg),
-            );
+            chosen = Some(Path::new(arg).file_name().and_then(|n| n.to_str()).unwrap_or(arg));
             break;
         }
         chosen.unwrap_or("")
@@ -1051,7 +1034,8 @@ fn inspect_or_apply_repo(repo_root: &Path, apply: bool) -> Result<FleetRepoRepor
         issues.push("missing `lattice pre-commit` hook block in active pre-commit hook".to_owned());
     }
     if !has_prepare_commit_msg {
-        issues.push("missing `lattice pre-commit commit-msg` trailer hook in active prepare-commit-msg hook".to_owned());
+        issues
+            .push("missing `lattice pre-commit commit-msg` trailer hook in active prepare-commit-msg hook".to_owned());
     }
     if !has_vein_hook {
         issues.push("missing `vein pre-commit` hook invocation in active pre-commit hook".to_owned());
@@ -1088,7 +1072,8 @@ fn content_has_lattice_pre_commit(content: Option<&str>) -> bool {
 }
 
 fn content_has_lattice_commit_msg(content: Option<&str>) -> bool {
-    content.is_some_and(|text| text.contains(LATTICE_COMMIT_MSG_BEGIN) || text.contains("lattice pre-commit commit-msg"))
+    content
+        .is_some_and(|text| text.contains(LATTICE_COMMIT_MSG_BEGIN) || text.contains("lattice pre-commit commit-msg"))
 }
 
 fn git_config_get_path(repo_root: &Path, key: &str) -> Result<Option<String>> {
@@ -1108,11 +1093,7 @@ fn git_config_get_path(repo_root: &Path, key: &str) -> Result<Option<String>> {
 fn resolve_hooks_dir(repo_root: &Path, configured: Option<&str>) -> Result<PathBuf> {
     if let Some(raw) = configured {
         let path = PathBuf::from(raw);
-        return Ok(if path.is_absolute() {
-            path
-        } else {
-            repo_root.join(path)
-        });
+        return Ok(if path.is_absolute() { path } else { repo_root.join(path) });
     }
 
     let output = Command::new("git")
@@ -1132,11 +1113,7 @@ fn resolve_hooks_dir(repo_root: &Path, configured: Option<&str>) -> Result<PathB
     }
     let rel = String::from_utf8_lossy(&output.stdout).trim().to_owned();
     let path = PathBuf::from(rel);
-    Ok(if path.is_absolute() {
-        path
-    } else {
-        repo_root.join(path)
-    })
+    Ok(if path.is_absolute() { path } else { repo_root.join(path) })
 }
 
 fn read_optional_file(path: &Path) -> Result<Option<String>> {
@@ -1152,9 +1129,7 @@ fn write_executable_hook(path: &Path, content: &str) -> Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt as _;
-        let mut perms = fs::metadata(path)
-            .map_err(|source| Error::Io { source })?
-            .permissions();
+        let mut perms = fs::metadata(path).map_err(|source| Error::Io { source })?.permissions();
         perms.set_mode(perms.mode() | 0o111);
         fs::set_permissions(path, perms).map_err(|source| Error::Io { source })?;
     }
@@ -1177,8 +1152,7 @@ fn write_text_atomic(path: &Path, content: &str) -> Result<()> {
         .truncate(true)
         .open(&tmp_path)
         .map_err(|source| Error::Io { source })?;
-    file.write_all(content.as_bytes())
-        .map_err(|source| Error::Io { source })?;
+    file.write_all(content.as_bytes()).map_err(|source| Error::Io { source })?;
     drop(file);
     fs::rename(&tmp_path, path).map_err(|source| Error::Io { source })?;
     Ok(())
@@ -1191,11 +1165,13 @@ pub struct PreCommitMnemeIngestArgs {
     #[arg(long, value_name = "DIR")]
     pub repo: Option<PathBuf>,
 
-    /// Pre-commit store directory containing `mneme-observations/*.json` (defaults to `<git-dir>/lattice-precommit-store`).
+    /// Pre-commit store directory containing `mneme-observations/*.json` (defaults to
+    /// `<git-dir>/lattice-precommit-store`).
     #[arg(long, value_name = "DIR")]
     pub store: Option<PathBuf>,
 
-    /// Mneme vault root directory containing `ledger.sqlite3` (defaults to `$MNEME_VAULT` or `~/.local/share/mneme/<vault>`).
+    /// Mneme vault root directory containing `ledger.sqlite3` (defaults to `$MNEME_VAULT` or
+    /// `~/.local/share/mneme/<vault>`).
     #[arg(long, value_name = "DIR")]
     pub vault: Option<PathBuf>,
 
@@ -1247,10 +1223,7 @@ pub fn run_pre_commit_mneme_ingest(args: &PreCommitMnemeIngestArgs) -> Result<i3
     if args.json {
         print_json(&report)?;
     } else if report.status == "skipped" {
-        println!(
-            "lattice pre-commit mneme-ingest: SKIPPED ({})",
-            report.reason.as_deref().unwrap_or("skipped")
-        );
+        println!("lattice pre-commit mneme-ingest: SKIPPED ({})", report.reason.as_deref().unwrap_or("skipped"));
     } else {
         println!(
             "lattice pre-commit mneme-ingest: {} (scanned={}, ingested={}, failed={})",
@@ -1266,7 +1239,8 @@ pub fn run_pre_commit_mneme_ingest(args: &PreCommitMnemeIngestArgs) -> Result<i3
     Ok(if report.failed.is_empty() { 0 } else { 1 })
 }
 
-/// Programmatic entry point scanning `<store_dir>/mneme-observations/*.json` (skipping `.ingested/`).
+/// Programmatic entry point scanning `<store_dir>/mneme-observations/*.json` (skipping
+/// `.ingested/`).
 pub fn ingest_mneme_observations_dir(
     store_dir: &Path,
     explicit_vault: Option<&Path>,
@@ -1328,18 +1302,11 @@ pub fn ingest_mneme_observations_dir(
     let mut ingested = Vec::new();
     let mut failed = Vec::new();
     for bundle_path in pending {
-        let name = bundle_path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("bundle.json")
-            .to_owned();
+        let name = bundle_path.file_name().and_then(|n| n.to_str()).unwrap_or("bundle.json").to_owned();
         match invoke_mneme_lab_ingest(&mneme_bin, &vault_root, &bundle_path, caller_env) {
             Ok(()) => {
                 if let Err(err) = move_bundle_to_ingested(&bundle_path) {
-                    failed.push(MnemeIngestFailure {
-                        file: name,
-                        error: err,
-                    });
+                    failed.push(MnemeIngestFailure { file: name, error: err });
                 } else {
                     ingested.push(name);
                 }
@@ -1385,15 +1352,10 @@ pub fn ingest_single_mneme_bundle_with_env(
 }
 
 fn find_mneme_binary(caller_env: &BTreeMap<String, String>) -> Option<PathBuf> {
-    let path_str = caller_env
-        .get("PATH")
-        .map(String::as_str)
-        .filter(|s| !s.is_empty());
+    let path_str = caller_env.get("PATH").map(String::as_str).filter(|s| !s.is_empty());
     let search_paths: Vec<PathBuf> = match path_str {
         Some(p) => std::env::split_paths(p).collect(),
-        None => std::env::var_os("PATH")
-            .map(|p| std::env::split_paths(&p).collect())
-            .unwrap_or_default(),
+        None => std::env::var_os("PATH").map(|p| std::env::split_paths(&p).collect()).unwrap_or_default(),
     };
     for dir in search_paths {
         let candidate = dir.join("mneme");
@@ -1418,10 +1380,7 @@ fn is_valid_mneme_vault(dir: &Path) -> bool {
     dir.is_dir() && dir.join("ledger.sqlite3").is_file()
 }
 
-fn resolve_mneme_vault_root(
-    explicit: Option<&Path>,
-    caller_env: &BTreeMap<String, String>,
-) -> Option<PathBuf> {
+fn resolve_mneme_vault_root(explicit: Option<&Path>, caller_env: &BTreeMap<String, String>) -> Option<PathBuf> {
     if let Some(dir) = explicit
         && is_valid_mneme_vault(dir)
     {
@@ -1446,11 +1405,8 @@ fn resolve_mneme_vault_root(
         return Some(mneme_root);
     }
     if let Ok(entries) = fs::read_dir(&mneme_root) {
-        let mut candidates: Vec<PathBuf> = entries
-            .flatten()
-            .map(|e| e.path())
-            .filter(|p| is_valid_mneme_vault(p))
-            .collect();
+        let mut candidates: Vec<PathBuf> =
+            entries.flatten().map(|e| e.path()).filter(|p| is_valid_mneme_vault(p)).collect();
         candidates.sort();
         if candidates.len() == 1 {
             return candidates.into_iter().next();
@@ -1465,18 +1421,15 @@ fn invoke_mneme_lab_ingest(
     bundle_path: &Path,
     caller_env: &BTreeMap<String, String>,
 ) -> std::result::Result<(), String> {
-    let raw_bytes = fs::read(bundle_path)
-        .map_err(|error| format!("failed to read {}: {error}", bundle_path.display()))?;
+    let raw_bytes =
+        fs::read(bundle_path).map_err(|error| format!("failed to read {}: {error}", bundle_path.display()))?;
     let bundle_val: serde_json::Value = serde_json::from_slice(&raw_bytes)
         .map_err(|error| format!("invalid Mneme bundle JSON {}: {error}", bundle_path.display()))?;
     let idempotency_key = blake3::hash(&raw_bytes).to_hex().to_string();
 
     static STAGING_SEQ: AtomicU64 = AtomicU64::new(0);
     let seq = STAGING_SEQ.fetch_add(1, Ordering::Relaxed);
-    let run_dir = std::env::temp_dir().join(format!(
-        "lattice-mneme-ingest-{}-{seq}",
-        std::process::id()
-    ));
+    let run_dir = std::env::temp_dir().join(format!("lattice-mneme-ingest-{}-{seq}", std::process::id()));
     fs::create_dir_all(&run_dir)
         .map_err(|error| format!("failed to create staging run dir {}: {error}", run_dir.display()))?;
 
@@ -1490,8 +1443,8 @@ fn invoke_mneme_lab_ingest(
             "workflow_revision": bundle_val.get("workflow_revision").and_then(serde_json::Value::as_str).unwrap_or(""),
             "timestamp_epoch_secs": bundle_val.get("timestamp_epoch_secs").and_then(serde_json::Value::as_u64).unwrap_or(0),
         });
-        let inputs_bytes = serde_json::to_vec_pretty(&inputs)
-            .map_err(|error| format!("failed to serialize inputs.json: {error}"))?;
+        let inputs_bytes =
+            serde_json::to_vec_pretty(&inputs).map_err(|error| format!("failed to serialize inputs.json: {error}"))?;
         fs::write(run_dir.join("inputs.json"), inputs_bytes)
             .map_err(|error| format!("failed to write inputs.json: {error}"))?;
         fs::write(run_dir.join("results.json"), &raw_bytes)
@@ -1517,9 +1470,7 @@ fn invoke_mneme_lab_ingest(
         if let Some(path_val) = caller_env.get("PATH").filter(|v| !v.is_empty()) {
             cmd.env("PATH", path_val);
         }
-        let out = cmd
-            .output()
-            .map_err(|error| format!("failed to invoke {}: {error}", mneme_bin.display()))?;
+        let out = cmd.output().map_err(|error| format!("failed to invoke {}: {error}", mneme_bin.display()))?;
         if !out.status.success() {
             let stderr = String::from_utf8_lossy(&out.stderr).trim().to_owned();
             let stdout = String::from_utf8_lossy(&out.stdout).trim().to_owned();
@@ -1550,11 +1501,7 @@ fn move_bundle_to_ingested(bundle_path: &Path) -> std::result::Result<PathBuf, S
         .ok_or_else(|| format!("bundle {} has no file name", bundle_path.display()))?;
     let dest = ingested_dir.join(file_name);
     fs::rename(bundle_path, &dest).map_err(|error| {
-        format!(
-            "failed to move ingested bundle {} to {}: {error}",
-            bundle_path.display(),
-            dest.display()
-        )
+        format!("failed to move ingested bundle {} to {}: {error}", bundle_path.display(), dest.display())
     })?;
     Ok(dest)
 }
@@ -1581,11 +1528,7 @@ fn resolve_default_store_dir(explicit_repo: Option<&Path>) -> Result<PathBuf> {
     }
     let raw = String::from_utf8_lossy(&output.stdout).trim().to_owned();
     let path = PathBuf::from(raw);
-    Ok(if path.is_absolute() {
-        path
-    } else {
-        base.join(path)
-    })
+    Ok(if path.is_absolute() { path } else { base.join(path) })
 }
 
 fn print_json<T: Serialize>(value: &T) -> Result<()> {
@@ -1701,22 +1644,16 @@ p.build_standard_workflow {
 
         let workflow = load_workflow_from_nickel_file(&workflow_path).expect("consumer workflow must load");
         let validation = validate_workflow(&workflow);
-        let fatals: Vec<_> = validation
-            .iter()
-            .filter(|d| d.severity == DiagnosticSeverity::Fatal)
-            .collect();
+        let fatals: Vec<_> = validation.iter().filter(|d| d.severity == DiagnosticSeverity::Fatal).collect();
         assert!(fatals.is_empty(), "unexpected validation fatals: {fatals:?}");
 
         let lint = lint_workflow_with_options(&workflow, LintOptions { strict: true });
         assert_eq!(lint.fatal_count, 0, "unexpected lint fatals: {:?}", lint.diagnostics);
         assert_eq!(lint.warning_count, 0, "unexpected lint warnings: {:?}", lint.diagnostics);
 
-        let sim = simulate_workflow(
-            &workflow,
-            SimulationMode::AllBranches {
-                max_scenarios: crate::shift_left::DEFAULT_MAX_SCENARIOS,
-            },
-        );
+        let sim = simulate_workflow(&workflow, SimulationMode::AllBranches {
+            max_scenarios: crate::shift_left::DEFAULT_MAX_SCENARIOS,
+        });
         assert_eq!(sim.deadlocked_scenarios, 0, "unexpected simulation deadlocks: {sim:?}");
 
         // Helper to find shell command by node label (workflow loader assigns sequential NodeIds).
@@ -1734,10 +1671,7 @@ p.build_standard_workflow {
 
         // Verify zero-fork dispatch triggers on build_standard_workflow classify node!
         let classify_cmd = shell_cmd_by_label("classify-staged");
-        assert!(
-            !classify_cmd.starts_with("set -eu"),
-            "classify command must not start with set -eu: {classify_cmd}"
-        );
+        assert!(!classify_cmd.starts_with("set -eu"), "classify command must not start with set -eu: {classify_cmd}");
         assert!(
             crate::pre_commit_daemon::parse_builtin_pre_commit_command(&classify_cmd).is_some(),
             "classify command from prelude must trigger zero-fork builtin dispatch: {classify_cmd}"
@@ -1765,12 +1699,7 @@ p.build_standard_workflow {
         let temp = tempfile::tempdir().expect("tempdir");
         let repo = temp.path().join("py-hook-repo");
         fs::create_dir_all(&repo).unwrap();
-        let status = Command::new("git")
-            .arg("-C")
-            .arg(&repo)
-            .args(["init", "-q"])
-            .status()
-            .unwrap();
+        let status = Command::new("git").arg("-C").arg(&repo).args(["init", "-q"]).status().unwrap();
         assert!(status.success());
 
         let hook_path = repo.join(".git").join("hooks").join("pre-commit");
@@ -1800,10 +1729,7 @@ p.build_standard_workflow {
                 let _stale_listener = UnixListener::bind(&stale_sock).unwrap();
             }
             assert!(stale_sock.exists());
-            assert!(
-                !check_socket(&stale_sock).live,
-                "stale unbound socket must report live=false"
-            );
+            assert!(!check_socket(&stale_sock).live, "stale unbound socket must report live=false");
         }
     }
 
@@ -1854,21 +1780,12 @@ p.build_standard_workflow {
             fs::write(vault_dir.join("ledger.sqlite3"), b"sqlite").unwrap();
 
             let fake_mneme = bin_dir.join("mneme");
-            fs::write(
-                &fake_mneme,
-                format!(
-                    "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nexit 0\n",
-                    args_log.display()
-                ),
-            )
-            .unwrap();
+            fs::write(&fake_mneme, format!("#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nexit 0\n", args_log.display()))
+                .unwrap();
             fs::set_permissions(&fake_mneme, fs::Permissions::from_mode(0o755)).unwrap();
 
             let mut env = BTreeMap::new();
-            env.insert(
-                "PATH".to_owned(),
-                format!("{}:/usr/bin:/bin", bin_dir.display()),
-            );
+            env.insert("PATH".to_owned(), format!("{}:/usr/bin:/bin", bin_dir.display()));
             env.insert("MNEME_VAULT".to_owned(), vault_dir.display().to_string());
 
             let report = ingest_mneme_observations_dir(&store_dir, None, &env).expect("ingest");

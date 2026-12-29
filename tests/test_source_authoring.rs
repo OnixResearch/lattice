@@ -1241,6 +1241,7 @@ mod source_edit_owner {
     }
 
     // r[verify lattice.source_edit.view]
+    // r[verify lattice.source_edit.view.scenario.selected]
     #[test]
     fn exact_source_owner_inspects_and_views_without_initializing_or_writing() {
         let directory = tempfile::tempdir().unwrap();
@@ -1279,6 +1280,7 @@ mod source_edit_owner {
     }
 
     // r[verify lattice.source_edit.save]
+    // r[verify lattice.source_edit.save.scenario.concurrent]
     #[test]
     fn exact_source_owner_rejects_implicit_or_wrong_draft_cas_and_invalid_source() {
         let directory = tempfile::tempdir().unwrap();
@@ -1301,6 +1303,7 @@ mod source_edit_owner {
     }
 
     // r[verify lattice.source_edit.receipt]
+    // r[verify lattice.source_edit.receipt.scenario.unchanged]
     #[test]
     #[ignore = "requires exact captured native worker; host qualification runs ignored tests"]
     fn exact_source_owner_native_receipt_binds_only_the_saved_draft() {

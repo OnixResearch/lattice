@@ -32,7 +32,8 @@ pub enum EffectExecutionMode {
 }
 
 impl EffectExecutionMode {
-    /// Derives the typed mode from explicit executor flags (replay always overrides live authority).
+    /// Derives the typed mode from explicit executor flags (replay always overrides live
+    /// authority).
     #[must_use]
     pub const fn from_executor_flags(local_effects_allowed: bool, is_replay: bool) -> Self {
         if is_replay {
@@ -194,9 +195,7 @@ impl HookExecutionReport {
     /// Returns `true` if every recorded hook succeeded.
     #[must_use]
     pub fn all_succeeded(&self) -> bool {
-        self.records
-            .iter()
-            .all(|record| matches!(record.outcome, HookOutcome::Succeeded { .. }))
+        self.records.iter().all(|record| matches!(record.outcome, HookOutcome::Succeeded { .. }))
     }
 
     /// Returns `true` if any hook failed, timed out, or was rejected.
@@ -205,9 +204,7 @@ impl HookExecutionReport {
         self.records.iter().any(|record| {
             matches!(
                 record.outcome,
-                HookOutcome::Failed { .. }
-                    | HookOutcome::TimedOut { .. }
-                    | HookOutcome::ValidationRejected { .. }
+                HookOutcome::Failed { .. } | HookOutcome::TimedOut { .. } | HookOutcome::ValidationRejected { .. }
             )
         })
     }
@@ -215,19 +212,13 @@ impl HookExecutionReport {
     /// Counts how many hooks were suppressed due to replay mode.
     #[must_use]
     pub fn suppressed_count(&self) -> usize {
-        self.records
-            .iter()
-            .filter(|record| matches!(record.outcome, HookOutcome::SuppressedReplay))
-            .count()
+        self.records.iter().filter(|record| matches!(record.outcome, HookOutcome::SuppressedReplay)).count()
     }
 
     /// Counts how many hooks were denied due to missing local-effects authority.
     #[must_use]
     pub fn denied_count(&self) -> usize {
-        self.records
-            .iter()
-            .filter(|record| matches!(record.outcome, HookOutcome::DeniedAuthority))
-            .count()
+        self.records.iter().filter(|record| matches!(record.outcome, HookOutcome::DeniedAuthority)).count()
     }
 
     /// Counts how many hooks actually spawned a process (succeeded, failed, or timed out).
@@ -238,9 +229,7 @@ impl HookExecutionReport {
             .filter(|record| {
                 matches!(
                     record.outcome,
-                    HookOutcome::Succeeded { .. }
-                        | HookOutcome::Failed { .. }
-                        | HookOutcome::TimedOut { .. }
+                    HookOutcome::Succeeded { .. } | HookOutcome::Failed { .. } | HookOutcome::TimedOut { .. }
                 )
             })
             .count()
@@ -263,10 +252,7 @@ pub struct HookDispatcher {
 impl HookDispatcher {
     /// Creates a new `HookDispatcher` with an explicit typed [`EffectExecutionMode`],
     /// validating all hook specs upfront.
-    pub fn with_mode(
-        hooks: Vec<LifecycleHookSpec>,
-        mode: EffectExecutionMode,
-    ) -> Result<Self, HookValidationError> {
+    pub fn with_mode(hooks: Vec<LifecycleHookSpec>, mode: EffectExecutionMode) -> Result<Self, HookValidationError> {
         for hook in &hooks {
             hook.validate()?;
         }
@@ -279,10 +265,7 @@ impl HookDispatcher {
         local_effects_allowed: bool,
         is_replay: bool,
     ) -> Result<Self, HookValidationError> {
-        Self::with_mode(
-            hooks,
-            EffectExecutionMode::from_executor_flags(local_effects_allowed, is_replay),
-        )
+        Self::with_mode(hooks, EffectExecutionMode::from_executor_flags(local_effects_allowed, is_replay))
     }
 
     /// Returns the typed execution authority mode.
@@ -440,11 +423,7 @@ impl FinallyGuard {
     /// Explicitly finishes the guard, dispatching all `OnRunFinally` hooks with
     /// the provided terminal `run_status` and optional `error_code`.
     #[must_use]
-    pub fn finish(
-        mut self,
-        run_status: impl Into<String>,
-        error_code: Option<String>,
-    ) -> HookExecutionReport {
+    pub fn finish(mut self, run_status: impl Into<String>, error_code: Option<String>) -> HookExecutionReport {
         self.disarmed = true;
         let mut ctx = self.base_context.clone();
         ctx.event = LifecycleEvent::OnRunFinally;
@@ -472,11 +451,7 @@ impl Drop for FinallyGuard {
 /// (`crate::process::shell::run_bounded_clear_environment_observed_with_cancellation`)
 /// with a cleared/admitted minimal environment, strict byte limits, process-group
 /// teardown on timeout, and redacted JSON on stdin.
-pub(crate) fn run_bounded_shell_command(
-    command: &str,
-    stdin_payload: &str,
-    timeout_secs: u64,
-) -> HookOutcome {
+pub(crate) fn run_bounded_shell_command(command: &str, stdin_payload: &str, timeout_secs: u64) -> HookOutcome {
     if timeout_secs == 0 || timeout_secs > MAX_HOOK_TIMEOUT_SECS {
         return HookOutcome::ValidationRejected {
             reason: format!("timeout_secs={timeout_secs} outside 1..={MAX_HOOK_TIMEOUT_SECS}"),
@@ -498,11 +473,7 @@ pub(crate) fn run_bounded_shell_command(
         output_limit_bytes: MAX_HOOK_OUTPUT_BYTES,
     };
 
-    match crate::process::shell::run_bounded_clear_environment_observed_with_cancellation(
-        &request,
-        &config,
-        None,
-    ) {
+    match crate::process::shell::run_bounded_clear_environment_observed_with_cancellation(&request, &config, None) {
         Ok(observation) => {
             let stdout = redact_secrets(&String::from_utf8_lossy(&observation.output.stdout));
             let stderr = redact_secrets(&String::from_utf8_lossy(&observation.output.stderr));
@@ -520,9 +491,7 @@ pub(crate) fn run_bounded_shell_command(
                         reason: format!("command exited with status {code:?}"),
                     },
                 },
-                Some(crate::agent_node::ProcessError::Timeout) => {
-                    HookOutcome::TimedOut { timeout_secs }
-                }
+                Some(crate::agent_node::ProcessError::Timeout) => HookOutcome::TimedOut { timeout_secs },
                 Some(err) => HookOutcome::Failed {
                     exit_code: observation.output.status_code,
                     stdout,

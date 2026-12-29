@@ -231,11 +231,17 @@ impl Context {
     ) -> Result<(), String> {
         if let Some(profile) = &self.request.animus_implementation {
             return super::animus_implementation::execute(
-                &self.request, worker, store, receipt, serving,
+                &self.request,
+                worker,
+                store,
+                receipt,
+                serving,
                 super::binding::draw::SingleShot::of(&self.request),
-                profile.clone(), host.ok_or("Animus implementation host adapter unavailable")?,
+                profile.clone(),
+                host.ok_or("Animus implementation host adapter unavailable")?,
                 &self.directory,
-            ).await;
+            )
+            .await;
         }
         let execution = super::session::launch::WorkerStep {
             worker,

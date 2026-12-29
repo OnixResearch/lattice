@@ -215,8 +215,7 @@ pub(crate) fn validate_observed_directory_no_symlinks(raw: &str) -> Result<(), &
     let mut prefix = std::path::PathBuf::new();
     for component in path.components() {
         prefix.push(component.as_os_str());
-        let metadata =
-            std::fs::symlink_metadata(&prefix).map_err(|_| "operation repository root is unavailable")?;
+        let metadata = std::fs::symlink_metadata(&prefix).map_err(|_| "operation repository root is unavailable")?;
         if metadata.file_type().is_symlink() || !metadata.is_dir() {
             return Err("operation repository root is unsafe");
         }

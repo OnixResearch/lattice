@@ -105,36 +105,26 @@ pub fn scrub_secret_markers(text: &str) -> String {
         ))
         .expect("valid unclosed PEM regex")
     });
-    let aws_key_re = AWS_KEY_RE.get_or_init(|| {
-        Regex::new(concat!("(?:AK", "IA|AS", "IA)[0-9A-Z]{16}")).expect("valid AWS key regex")
-    });
+    let aws_key_re = AWS_KEY_RE
+        .get_or_init(|| Regex::new(concat!("(?:AK", "IA|AS", "IA)[0-9A-Z]{16}")).expect("valid AWS key regex"));
     let gh_token_re = GH_TOKEN_RE.get_or_init(|| {
-        Regex::new(concat!(
-            "(?:gh[pousr]_",
-            "[A-Za-z0-9_]{10,}|github_pat_",
-            "[A-Za-z0-9_]{10,})"
-        ))
-        .expect("valid GitHub token regex")
+        Regex::new(concat!("(?:gh[pousr]_", "[A-Za-z0-9_]{10,}|github_pat_", "[A-Za-z0-9_]{10,})"))
+            .expect("valid GitHub token regex")
     });
-    let slack_token_re = SLACK_TOKEN_RE.get_or_init(|| {
-        Regex::new(concat!("xox", "[baprs]-[A-Za-z0-9-]{10,}")).expect("valid Slack token regex")
-    });
-    let age_key_re = AGE_KEY_RE.get_or_init(|| {
-        Regex::new(concat!("AGE-SECRET-", "KEY-1[0-9A-Z]{40,}")).expect("valid Age secret key regex")
-    });
-    let api_key_re = API_KEY_RE.get_or_init(|| {
-        Regex::new(concat!("sk", "-(?:ant-|proj-)?[A-Za-z0-9_-]{20,}")).expect("valid API key regex")
-    });
+    let slack_token_re = SLACK_TOKEN_RE
+        .get_or_init(|| Regex::new(concat!("xox", "[baprs]-[A-Za-z0-9-]{10,}")).expect("valid Slack token regex"));
+    let age_key_re = AGE_KEY_RE
+        .get_or_init(|| Regex::new(concat!("AGE-SECRET-", "KEY-1[0-9A-Z]{40,}")).expect("valid Age secret key regex"));
+    let api_key_re = API_KEY_RE
+        .get_or_init(|| Regex::new(concat!("sk", "-(?:ant-|proj-)?[A-Za-z0-9_-]{20,}")).expect("valid API key regex"));
     let auth_scheme_re = AUTH_SCHEME_RE.get_or_init(|| {
         Regex::new(r"(?i)(Authorization\s*:\s*(?:Basic|Token)\s+)[A-Za-z0-9._~+/=-]{8,}")
             .expect("valid Authorization Basic/Token regex")
     });
-    let bearer_re = BEARER_RE.get_or_init(|| {
-        Regex::new(r"(?i)Bearer\s+[A-Za-z0-9._~+/=-]{16,}").expect("valid Bearer token regex")
-    });
-    let jwt_re = JWT_RE.get_or_init(|| {
-        Regex::new(r"eyJ[A-Za-z0-9_-]+\.eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+").expect("valid JWT regex")
-    });
+    let bearer_re = BEARER_RE
+        .get_or_init(|| Regex::new(r"(?i)Bearer\s+[A-Za-z0-9._~+/=-]{16,}").expect("valid Bearer token regex"));
+    let jwt_re = JWT_RE
+        .get_or_init(|| Regex::new(r"eyJ[A-Za-z0-9_-]+\.eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+").expect("valid JWT regex"));
     let secret_env_assign_re = SECRET_ENV_ASSIGN_RE.get_or_init(|| {
         Regex::new(concat!(
             r#"(?i)\b([A-Z0-9_]*(?:_SECRET|_TOKEN|_PASSWORD)|AWS_SECRET_"#,
@@ -142,8 +132,8 @@ pub fn scrub_secret_markers(text: &str) -> String {
         ))
         .expect("valid secret env assignment regex")
     });
-    let url_creds_re = URL_CREDS_RE
-        .get_or_init(|| Regex::new(r"://[^:/@\s]+:[^/@\s]+@").expect("valid URL credentials regex"));
+    let url_creds_re =
+        URL_CREDS_RE.get_or_init(|| Regex::new(r"://[^:/@\s]+:[^/@\s]+@").expect("valid URL credentials regex"));
 
     let s = pem_block_re.replace_all(text, "[REDACTED_PRIVATE_KEY]");
     let s = pem_unclosed_re.replace_all(&s, "[REDACTED_PRIVATE_KEY]");
@@ -163,9 +153,7 @@ pub fn scrub_secret_markers(text: &str) -> String {
             format!("{}{}[REDACTED_SECRET]", &caps[1], &caps[2])
         }
     });
-    url_creds_re
-        .replace_all(&s, "://[REDACTED_CREDENTIALS]@")
-        .into_owned()
+    url_creds_re.replace_all(&s, "://[REDACTED_CREDENTIALS]@").into_owned()
 }
 
 /// Parse structured JSON or text diagnostics from a failed pre-commit node into
@@ -219,12 +207,7 @@ pub fn parse_node_violations(
     let mut cleaned = Vec::with_capacity(raw.len());
     for violation in raw {
         let scrubbed = scrub_violation(violation, &scrub);
-        let dedup_key = (
-            scrubbed.file.clone(),
-            scrubbed.line,
-            scrubbed.rule.clone(),
-            scrubbed.message.clone(),
-        );
+        let dedup_key = (scrubbed.file.clone(), scrubbed.line, scrubbed.rule.clone(), scrubbed.message.clone());
         if seen.insert(dedup_key) {
             cleaned.push(scrubbed);
         }
@@ -236,43 +219,21 @@ pub fn parse_node_violations(
 /// `<store_dir>/mneme-observations/<timestamp>-<tree_oid>.json` (mode `0600` on Unix)
 /// with all string fields scrubbed of secret markers.
 pub fn write_mneme_lab_bundle(store_dir: &Path, incident_json: &Value) -> Result<PathBuf> {
-    let timestamp_epoch_secs = incident_json
-        .get("timestamp_epoch_secs")
-        .and_then(Value::as_u64)
-        .unwrap_or_else(current_epoch_secs);
+    let timestamp_epoch_secs =
+        incident_json.get("timestamp_epoch_secs").and_then(Value::as_u64).unwrap_or_else(current_epoch_secs);
 
-    let raw_tree_oid = incident_json
-        .get("tree_oid")
-        .and_then(Value::as_str)
-        .unwrap_or("unknown");
+    let raw_tree_oid = incident_json.get("tree_oid").and_then(Value::as_str).unwrap_or("unknown");
     let safe_tree_oid = sanitize_filename_token(raw_tree_oid);
     let workflow_path = scrub_secret_markers(
-        incident_json
-            .get("workflow_path")
-            .and_then(Value::as_str)
-            .unwrap_or("workflows/pre-commit.ncl"),
+        incident_json.get("workflow_path").and_then(Value::as_str).unwrap_or("workflows/pre-commit.ncl"),
     );
-    let workflow_name = scrub_secret_markers(
-        incident_json
-            .get("workflow_name")
-            .and_then(Value::as_str)
-            .unwrap_or("pre-commit"),
-    );
-    let workflow_revision = scrub_secret_markers(
-        incident_json
-            .get("workflow_revision")
-            .and_then(Value::as_str)
-            .unwrap_or(""),
-    );
+    let workflow_name =
+        scrub_secret_markers(incident_json.get("workflow_name").and_then(Value::as_str).unwrap_or("pre-commit"));
+    let workflow_revision =
+        scrub_secret_markers(incident_json.get("workflow_revision").and_then(Value::as_str).unwrap_or(""));
     let run_id = incident_json.get("run_id").and_then(Value::as_u64);
-    let staged_key = incident_json
-        .get("staged_key")
-        .and_then(Value::as_str)
-        .map(scrub_secret_markers);
-    let replay_hint = incident_json
-        .get("replay_hint")
-        .and_then(Value::as_str)
-        .map(scrub_secret_markers);
+    let staged_key = incident_json.get("staged_key").and_then(Value::as_str).map(scrub_secret_markers);
+    let replay_hint = incident_json.get("replay_hint").and_then(Value::as_str).map(scrub_secret_markers);
 
     let mut violations = extract_incident_violations(incident_json);
     let mut failed_node_set = BTreeSet::new();
@@ -323,9 +284,7 @@ pub fn write_mneme_lab_bundle(store_dir: &Path, incident_json: &Value) -> Result
         replay_hint,
     };
 
-    let out_path = store_dir
-        .join("mneme-observations")
-        .join(format!("{timestamp_epoch_secs}-{safe_tree_oid}.json"));
+    let out_path = store_dir.join("mneme-observations").join(format!("{timestamp_epoch_secs}-{safe_tree_oid}.json"));
     write_json_atomic_0600(&out_path, &bundle)?;
     Ok(out_path)
 }
@@ -354,13 +313,7 @@ fn extract_incident_violations(incident_json: &Value) -> Vec<RemediationViolatio
             let stdout = node.get("stdout").and_then(Value::as_str).unwrap_or("");
             let stderr = node.get("stderr").and_then(Value::as_str).unwrap_or("");
             let error = node.get("error").and_then(Value::as_str).unwrap_or("");
-            out.extend(parse_node_violations(
-                label,
-                stdout,
-                stderr,
-                error,
-                scrub_secret_markers,
-            ));
+            out.extend(parse_node_violations(label, stdout, stderr, error, scrub_secret_markers));
         }
     }
     out
@@ -431,10 +384,7 @@ fn extract_json_values(text: &str) -> Vec<Value> {
     let mut offset = 0usize;
     while offset < bytes.len() {
         let line_start = offset;
-        let line_end = bytes[offset..]
-            .iter()
-            .position(|&b| b == b'\n')
-            .map_or(bytes.len(), |rel| offset + rel);
+        let line_end = bytes[offset..].iter().position(|&b| b == b'\n').map_or(bytes.len(), |rel| offset + rel);
         let line = text[line_start..line_end].trim();
 
         if line.starts_with('{') || line.starts_with('[') {
@@ -511,27 +461,15 @@ fn parse_json_value(node_label: &str, value: &Value, out: &mut Vec<RemediationVi
     }
 }
 
-fn parse_hygiene_json(
-    node_label: &str,
-    obj: &serde_json::Map<String, Value>,
-    out: &mut Vec<RemediationViolation>,
-) {
+fn parse_hygiene_json(node_label: &str, obj: &serde_json::Map<String, Value>, out: &mut Vec<RemediationViolation>) {
     let Some(violations) = obj.get("violations").and_then(Value::as_array) else {
         return;
     };
     for item in violations {
-        let rule = item
-            .get("rule")
-            .and_then(Value::as_str)
-            .unwrap_or("hygiene")
-            .to_owned();
+        let rule = item.get("rule").and_then(Value::as_str).unwrap_or("hygiene").to_owned();
         let file = item.get("path").and_then(Value::as_str).map(ToOwned::to_owned);
         let line = item.get("line").and_then(Value::as_u64);
-        let message = item
-            .get("message")
-            .and_then(Value::as_str)
-            .unwrap_or("hygiene violation")
-            .to_owned();
+        let message = item.get("message").and_then(Value::as_str).unwrap_or("hygiene violation").to_owned();
         out.push(RemediationViolation {
             node_label: node_label.to_owned(),
             file,
@@ -558,11 +496,7 @@ fn parse_nickel_check_json(
         }
         let mode = item.get("mode").and_then(Value::as_str).unwrap_or("check");
         let file = item.get("path").and_then(Value::as_str).map(ToOwned::to_owned);
-        let message = item
-            .get("error")
-            .and_then(Value::as_str)
-            .unwrap_or("nickel-check failed")
-            .to_owned();
+        let message = item.get("error").and_then(Value::as_str).unwrap_or("nickel-check failed").to_owned();
         let line = extract_line_hint(&message);
         out.push(RemediationViolation {
             node_label: node_label.to_owned(),
@@ -606,15 +540,14 @@ fn relative_path_candidate(raw: &str, repo_root: Option<&str>) -> Option<String>
     }
     if let Some(root) = repo_root {
         let root = root.trim().trim_end_matches('/');
-        if !root.is_empty() {
-            if let Some(rest) = raw
+        if !root.is_empty()
+            && let Some(rest) = raw
                 .strip_prefix(root)
                 .and_then(|rest| rest.strip_prefix('/'))
                 .map(str::trim)
                 .filter(|rest| !rest.is_empty())
-            {
-                return Some(rest.to_owned());
-            }
+        {
+            return Some(rest.to_owned());
         }
     }
     if Path::new(raw).is_absolute() {
@@ -675,29 +608,20 @@ fn find_matching_vein_finding(
             }
             score += 4;
         }
-        if let Some(kind) = remediation_kind {
-            if let Some(finding_kind) = finding.get("kind").and_then(Value::as_str) {
-                if finding_kind != kind {
-                    continue;
-                }
-                score += 2;
-            }
+        match (remediation_kind, finding.get("kind").and_then(Value::as_str)) {
+            (Some(kind), Some(finding_kind)) if finding_kind != kind => continue,
+            (Some(_), Some(_)) => score += 2,
+            _ => {}
         }
-        if let Some(line) = remediation_line {
-            if let Some(finding_line) = finding.get("line").and_then(Value::as_u64) {
-                if finding_line != line {
-                    continue;
-                }
-                score += 2;
-            }
+        match (remediation_line, finding.get("line").and_then(Value::as_u64)) {
+            (Some(line), Some(finding_line)) if finding_line != line => continue,
+            (Some(_), Some(_)) => score += 2,
+            _ => {}
         }
-        if let Some(symbol) = remediation_symbol {
-            if let Some(finding_symbol) = finding.get("symbol").and_then(Value::as_str) {
-                if finding_symbol != symbol {
-                    continue;
-                }
-                score += 1;
-            }
+        match (remediation_symbol, finding.get("symbol").and_then(Value::as_str)) {
+            (Some(symbol), Some(finding_symbol)) if finding_symbol != symbol => continue,
+            (Some(_), Some(_)) => score += 1,
+            _ => {}
         }
         if score == 0 {
             continue;
@@ -731,10 +655,8 @@ fn merge_remediation_with_finding(remediation: &Value, finding: Option<&Value>) 
     let remediation_has_message = ["message", "detail", "summary", "action"]
         .iter()
         .any(|key| remediation_obj.get(*key).and_then(Value::as_str).is_some_and(|text| !text.trim().is_empty()));
-    if !remediation_has_message {
-        if let Some(message) = finding_obj.get("message") {
-            merged.insert("message".to_owned(), message.clone());
-        }
+    if !remediation_has_message && let Some(message) = finding_obj.get("message") {
+        merged.insert("message".to_owned(), message.clone());
     }
     Value::Object(merged)
 }
@@ -845,11 +767,7 @@ fn parse_vein_json(node_label: &str, obj: &serde_json::Map<String, Value>, out: 
     }
 }
 
-fn parse_schema_diff_json(
-    node_label: &str,
-    obj: &serde_json::Map<String, Value>,
-    out: &mut Vec<RemediationViolation>,
-) {
+fn parse_schema_diff_json(node_label: &str, obj: &serde_json::Map<String, Value>, out: &mut Vec<RemediationViolation>) {
     let Some(changes) = obj.get("changes").and_then(Value::as_array) else {
         return;
     };
@@ -860,10 +778,7 @@ fn parse_schema_diff_json(
         let file = change.get("file").and_then(Value::as_str).map(ToOwned::to_owned);
         let pointer = change.get("pointer").and_then(Value::as_str).unwrap_or("/");
         let kind = change.get("kind").and_then(Value::as_str).unwrap_or("breaking");
-        let detail = change
-            .get("detail")
-            .and_then(Value::as_str)
-            .unwrap_or("breaking schema change");
+        let detail = change.get("detail").and_then(Value::as_str).unwrap_or("breaking schema change");
         out.push(RemediationViolation {
             node_label: node_label.to_owned(),
             file,
@@ -876,11 +791,7 @@ fn parse_schema_diff_json(
     }
 }
 
-fn parse_claim_fence_json(
-    node_label: &str,
-    obj: &serde_json::Map<String, Value>,
-    out: &mut Vec<RemediationViolation>,
-) {
+fn parse_claim_fence_json(node_label: &str, obj: &serde_json::Map<String, Value>, out: &mut Vec<RemediationViolation>) {
     let Some(outside) = obj.get("outside_fence").and_then(Value::as_array) else {
         return;
     };
@@ -901,9 +812,7 @@ fn parse_claim_fence_json(
 }
 
 fn looks_like_octet_object(obj: &serde_json::Map<String, Value>) -> bool {
-    if obj.get("findings").is_some_and(Value::is_array)
-        || obj.get("diagnostics").is_some_and(Value::is_array)
-    {
+    if obj.get("findings").is_some_and(Value::is_array) || obj.get("diagnostics").is_some_and(Value::is_array) {
         return true;
     }
     let has_rule = obj.contains_key("lint") || obj.contains_key("rule") || obj.contains_key("code");
@@ -911,20 +820,9 @@ fn looks_like_octet_object(obj: &serde_json::Map<String, Value>) -> bool {
     has_rule && has_msg && (obj.contains_key("file") || obj.contains_key("path") || obj.contains_key("fixable"))
 }
 
-fn parse_octet_json(
-    node_label: &str,
-    obj: &serde_json::Map<String, Value>,
-    out: &mut Vec<RemediationViolation>,
-) {
-    if let Some(items) = obj
-        .get("findings")
-        .or_else(|| obj.get("diagnostics"))
-        .and_then(Value::as_array)
-    {
-        let fallback_file = obj
-            .get("file")
-            .or_else(|| obj.get("path"))
-            .and_then(Value::as_str);
+fn parse_octet_json(node_label: &str, obj: &serde_json::Map<String, Value>, out: &mut Vec<RemediationViolation>) {
+    if let Some(items) = obj.get("findings").or_else(|| obj.get("diagnostics")).and_then(Value::as_array) {
+        let fallback_file = obj.get("file").or_else(|| obj.get("path")).and_then(Value::as_str);
         for item in items {
             if let Some(entry) = item.as_object() {
                 push_octet_entry(node_label, entry, fallback_file, out);
@@ -971,16 +869,13 @@ fn push_octet_entry(
         .and_then(Value::as_str)
         .filter(|s| !s.trim().is_empty())
         .map(ToOwned::to_owned);
-    let auto_fixable = entry
-        .get("auto_fixable")
-        .or_else(|| entry.get("fixable"))
-        .and_then(Value::as_bool)
-        .unwrap_or(false)
-        || explicit_fix_cmd.is_some()
-        || entry
-            .get("suggested_fix")
-            .or_else(|| entry.get("fix"))
-            .is_some_and(|v| !v.is_null() && v != &Value::Bool(false));
+    let auto_fixable =
+        entry.get("auto_fixable").or_else(|| entry.get("fixable")).and_then(Value::as_bool).unwrap_or(false)
+            || explicit_fix_cmd.is_some()
+            || entry
+                .get("suggested_fix")
+                .or_else(|| entry.get("fix"))
+                .is_some_and(|v| !v.is_null() && v != &Value::Bool(false));
 
     let fix_command = if let Some(cmd) = explicit_fix_cmd {
         Some(cmd)
@@ -1016,11 +911,7 @@ fn parse_cargo_compiler_message(
         return;
     }
 
-    let message_text = msg
-        .get("message")
-        .and_then(Value::as_str)
-        .unwrap_or("compiler error")
-        .to_owned();
+    let message_text = msg.get("message").and_then(Value::as_str).unwrap_or("compiler error").to_owned();
     let spans = msg.get("spans").and_then(Value::as_array);
     let primary_span = spans.and_then(|arr| {
         arr.iter()
@@ -1033,13 +924,8 @@ fn parse_cargo_compiler_message(
         return;
     }
 
-    let file = primary_span
-        .and_then(|s| s.get("file_name"))
-        .and_then(Value::as_str)
-        .map(ToOwned::to_owned);
-    let line = primary_span
-        .and_then(|s| s.get("line_start"))
-        .and_then(Value::as_u64);
+    let file = primary_span.and_then(|s| s.get("file_name")).and_then(Value::as_str).map(ToOwned::to_owned);
+    let line = primary_span.and_then(|s| s.get("line_start")).and_then(Value::as_u64);
     let rule = msg
         .get("code")
         .and_then(|c| c.get("code"))
@@ -1086,9 +972,7 @@ fn spans_have_machine_applicable(spans: Option<&Value>) -> bool {
         return false;
     };
     arr.iter().any(|span| {
-        span.get("suggested_replacement")
-            .and_then(Value::as_str)
-            .is_some()
+        span.get("suggested_replacement").and_then(Value::as_str).is_some()
             && span.get("suggestion_applicability").and_then(Value::as_str) == Some("MachineApplicable")
     })
 }
@@ -1107,9 +991,7 @@ fn parse_hygiene_text(node_label: &str, text: &str, out: &mut Vec<RemediationVio
         let file = caps.get(1).map(|m| m.as_str().to_owned());
         let line_no = caps.get(2).and_then(|m| m.as_str().parse::<u64>().ok());
         let rule = caps.get(3).map_or_else(|| "hygiene".to_owned(), |m| m.as_str().to_owned());
-        let message = caps
-            .get(4)
-            .map_or_else(|| "hygiene violation".to_owned(), |m| m.as_str().to_owned());
+        let message = caps.get(4).map_or_else(|| "hygiene violation".to_owned(), |m| m.as_str().to_owned());
         out.push(RemediationViolation {
             node_label: node_label.to_owned(),
             file,
@@ -1135,9 +1017,7 @@ fn parse_nickel_check_text(node_label: &str, text: &str, out: &mut Vec<Remediati
         };
         let file = caps.get(1).map(|m| m.as_str().to_owned());
         let mode = caps.get(2).map_or("check", |m| m.as_str());
-        let message = caps
-            .get(3)
-            .map_or_else(|| "nickel-check failed".to_owned(), |m| m.as_str().to_owned());
+        let message = caps.get(3).map_or_else(|| "nickel-check failed".to_owned(), |m| m.as_str().to_owned());
         let line_no = extract_line_hint(&message);
         out.push(RemediationViolation {
             node_label: node_label.to_owned(),
@@ -1211,8 +1091,10 @@ fn parse_octet_text(node_label: &str, text: &str, out: &mut Vec<RemediationViola
     static BRACKET_RE: OnceLock<Regex> = OnceLock::new();
 
     let colon_re = COLON_RE.get_or_init(|| {
-        Regex::new(r"^([^\s:]+):(\d+)(?::\d+)?:\s*(?:error|warning|finding)?\s*\[?(?:octet::)?([a-zA-Z0-9_:-]+)\]?:\s*(.+)$")
-            .expect("valid octet colon regex")
+        Regex::new(
+            r"^([^\s:]+):(\d+)(?::\d+)?:\s*(?:error|warning|finding)?\s*\[?(?:octet::)?([a-zA-Z0-9_:-]+)\]?:\s*(.+)$",
+        )
+        .expect("valid octet colon regex")
     });
     let bracket_re = BRACKET_RE.get_or_init(|| {
         Regex::new(r"^(?:cargo-octet|octet)\s+\[([^\]]+)\]\s+([^\s:]+):(\d+)(?::\d+)?\s*(?::|-)\s*(.+)$")
@@ -1225,9 +1107,7 @@ fn parse_octet_text(node_label: &str, text: &str, out: &mut Vec<RemediationViola
             let rule = caps.get(1).map_or("cargo-octet", |m| m.as_str()).to_owned();
             let file = caps.get(2).map(|m| m.as_str().to_owned());
             let line_no = caps.get(3).and_then(|m| m.as_str().parse::<u64>().ok());
-            let message = caps
-                .get(4)
-                .map_or_else(|| "cargo-octet finding".to_owned(), |m| m.as_str().to_owned());
+            let message = caps.get(4).map_or_else(|| "cargo-octet finding".to_owned(), |m| m.as_str().to_owned());
             let auto_fixable = trimmed.to_ascii_lowercase().contains("fixable");
             let fix_command = auto_fixable.then(|| match &file {
                 Some(f) => format!("cargo-octet fix {f}"),
@@ -1252,9 +1132,7 @@ fn parse_octet_text(node_label: &str, text: &str, out: &mut Vec<RemediationViola
             let file = caps.get(1).map(|m| m.as_str().to_owned());
             let line_no = caps.get(2).and_then(|m| m.as_str().parse::<u64>().ok());
             let rule = caps.get(3).map_or("cargo-octet", |m| m.as_str()).to_owned();
-            let message = caps
-                .get(4)
-                .map_or_else(|| "cargo-octet finding".to_owned(), |m| m.as_str().to_owned());
+            let message = caps.get(4).map_or_else(|| "cargo-octet finding".to_owned(), |m| m.as_str().to_owned());
             let auto_fixable = trimmed.to_ascii_lowercase().contains("fixable");
             let fix_command = auto_fixable.then(|| match &file {
                 Some(f) => format!("cargo-octet fix {f}"),
@@ -1283,11 +1161,8 @@ fn extract_line_hint(text: &str) -> Option<u64> {
 }
 
 fn sanitize_filename_token(raw: &str) -> String {
-    let cleaned: String = raw
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
-        .take(64)
-        .collect();
+    let cleaned: String =
+        raw.chars().filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_')).take(64).collect();
     if cleaned.is_empty() {
         "unknown".to_owned()
     } else {
@@ -1296,10 +1171,7 @@ fn sanitize_filename_token(raw: &str) -> String {
 }
 
 fn current_epoch_secs() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
 }
 
 fn write_json_atomic_0600<T: Serialize>(path: &Path, value: &T) -> Result<()> {
@@ -1331,8 +1203,7 @@ fn write_json_atomic_0600<T: Serialize>(path: &Path, value: &T) -> Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt as _;
-        fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600))
-            .map_err(|source| Error::Io { source })?;
+        fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600)).map_err(|source| Error::Io { source })?;
     }
 
     fs::rename(&tmp_path, path).map_err(|source| Error::Io { source })?;

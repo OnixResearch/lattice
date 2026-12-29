@@ -1,10 +1,19 @@
 use std::collections::BTreeMap;
 
-use lattice::temporal_control::{
-    ContinueAsNewError, ContinueAsNewHandoff, ContinueAsNewLedger, ContinueAsNewPolicy,
-    FleetTaskQueue, QueuedWorkItem, RunSearchRecord, SignalError, SignalQueryStore, SignalSpec,
-    TaskQueueConfig, TaskQueueError, WorkItemState, open_shared_database,
-};
+use lattice::temporal_control::ContinueAsNewError;
+use lattice::temporal_control::ContinueAsNewHandoff;
+use lattice::temporal_control::ContinueAsNewLedger;
+use lattice::temporal_control::ContinueAsNewPolicy;
+use lattice::temporal_control::FleetTaskQueue;
+use lattice::temporal_control::QueuedWorkItem;
+use lattice::temporal_control::RunSearchRecord;
+use lattice::temporal_control::SignalError;
+use lattice::temporal_control::SignalQueryStore;
+use lattice::temporal_control::SignalSpec;
+use lattice::temporal_control::TaskQueueConfig;
+use lattice::temporal_control::TaskQueueError;
+use lattice::temporal_control::WorkItemState;
+use lattice::temporal_control::open_shared_database;
 use serde_json::json;
 use tempfile::tempdir;
 
@@ -12,16 +21,8 @@ use tempfile::tempdir;
 fn continue_as_new_policy_bounds_and_multi_generation_lineage_persist() {
     let dir = tempdir().expect("tempdir");
 
-    assert_eq!(
-        ContinueAsNewPolicy::new(0, false),
-        Err(ContinueAsNewError::InvalidPolicy { max_generations: 0 })
-    );
-    assert_eq!(
-        ContinueAsNewPolicy::new(101, true),
-        Err(ContinueAsNewError::InvalidPolicy {
-            max_generations: 101
-        })
-    );
+    assert_eq!(ContinueAsNewPolicy::new(0, false), Err(ContinueAsNewError::InvalidPolicy { max_generations: 0 }));
+    assert_eq!(ContinueAsNewPolicy::new(101, true), Err(ContinueAsNewError::InvalidPolicy { max_generations: 101 }));
 
     let policy = ContinueAsNewPolicy::new(3, true).expect("valid policy");
     let root_run_id = 100;
@@ -74,9 +75,7 @@ fn continue_as_new_policy_bounds_and_multi_generation_lineage_persist() {
     let chain = reopened.lineage(root_run_id).expect("lineage");
     assert_eq!(chain, vec![edge1.clone(), edge2.clone()]);
     assert_eq!(
-        reopened
-            .child_inputs(edge2.child_run_id)
-            .expect("child inputs"),
+        reopened.child_inputs(edge2.child_run_id).expect("child inputs"),
         Some(json!({ "epoch": 2, "checkpoint": "g2" }))
     );
 }
@@ -136,13 +135,10 @@ fn continue_as_new_enforces_limits_budget_approval_and_single_fork() {
             &policy,
         )
         .expect_err("must reject generation_index >= max_generations");
-    assert_eq!(
-        err,
-        ContinueAsNewError::MaxGenerationsReached {
-            generation_index: 2,
-            max_generations: 2
-        }
-    );
+    assert_eq!(err, ContinueAsNewError::MaxGenerationsReached {
+        generation_index: 2,
+        max_generations: 2
+    });
 
     // First valid handoff succeeds
     let edge = ledger
@@ -193,13 +189,7 @@ fn signals_auth_validation_deterministic_order_and_readonly_queries() {
 
         // Fail closed when unauthorized
         assert_eq!(
-            store.send_signal(
-                42,
-                &spec,
-                json!({ "approver": "alice", "ticket": "OPS-1" }),
-                1_000,
-                false,
-            ),
+            store.send_signal(42, &spec, json!({ "approver": "alice", "ticket": "OPS-1" }), 1_000, false,),
             Err(SignalError::Unauthorized {
                 run_id: 42,
                 signal_name: "approve_deploy".to_string(),
@@ -223,34 +213,16 @@ fn signals_auth_validation_deterministic_order_and_readonly_queries() {
         // Oversized payload
         let huge = "x".repeat(200);
         let err = store
-            .send_signal(
-                42,
-                &spec,
-                json!({ "approver": "alice", "ticket": huge }),
-                1_003,
-                true,
-            )
+            .send_signal(42, &spec, json!({ "approver": "alice", "ticket": huge }), 1_003, true)
             .expect_err("oversized payload must fail");
         assert!(matches!(err, SignalError::PayloadTooLarge { .. }));
 
         // Valid ordered signals
         let s1 = store
-            .send_signal(
-                42,
-                &spec,
-                json!({ "approver": "alice", "ticket": "OPS-1" }),
-                2_000,
-                true,
-            )
+            .send_signal(42, &spec, json!({ "approver": "alice", "ticket": "OPS-1" }), 2_000, true)
             .expect("signal 1");
         let s2 = store
-            .send_signal(
-                42,
-                &spec,
-                json!({ "approver": "bob", "ticket": "OPS-2" }),
-                2_500,
-                true,
-            )
+            .send_signal(42, &spec, json!({ "approver": "bob", "ticket": "OPS-2" }), 2_500, true)
             .expect("signal 2");
         assert_eq!(s1.seq, 1);
         assert_eq!(s2.seq, 2);
@@ -262,10 +234,7 @@ fn signals_auth_validation_deterministic_order_and_readonly_queries() {
                 run_id: 42,
                 workflow_name: "deploy-fleet".to_string(),
                 status: "running".to_string(),
-                search_attributes: BTreeMap::from([
-                    ("env".to_string(), json!("prod")),
-                    ("tier".to_string(), json!(1)),
-                ]),
+                search_attributes: BTreeMap::from([("env".to_string(), json!("prod")), ("tier".to_string(), json!(1))]),
                 latest_heartbeat: Some(json!({ "step": "canary", "pct": 50 })),
             })
             .expect("upsert run record");
@@ -282,14 +251,10 @@ fn signals_auth_validation_deterministic_order_and_readonly_queries() {
     assert_eq!(status["status"], json!("running"));
     assert_eq!(status["workflow_name"], json!("deploy-fleet"));
 
-    let pending = reopened
-        .query_run(42, "pending_signals")
-        .expect("pending_signals query");
+    let pending = reopened.query_run(42, "pending_signals").expect("pending_signals query");
     assert_eq!(pending["count"], json!(2));
 
-    let hb = reopened
-        .query_run(42, "latest_heartbeat")
-        .expect("latest_heartbeat query");
+    let hb = reopened.query_run(42, "latest_heartbeat").expect("latest_heartbeat query");
     assert_eq!(hb["latest_heartbeat"]["pct"], json!(50));
 
     let full = reopened.query_run(42, "full").expect("full query");
@@ -302,10 +267,7 @@ fn signals_auth_validation_deterministic_order_and_readonly_queries() {
             query_name: "nonexistent".to_string(),
         })
     );
-    assert_eq!(
-        reopened.query_run(999, "status"),
-        Err(SignalError::RunNotFound { run_id: 999 })
-    );
+    assert_eq!(reopened.query_run(999, "status"), Err(SignalError::RunNotFound { run_id: 999 }));
 }
 
 #[test]
@@ -382,12 +344,7 @@ fn indexed_run_search_attributes_filter_and_reindex_on_update() {
     assert_eq!(ids, vec![1, 2]);
 
     let staging_only = BTreeMap::from([("env".to_string(), json!("staging"))]);
-    assert!(
-        store
-            .query_runs_where(&staging_only)
-            .expect("query staging")
-            .is_empty()
-    );
+    assert!(store.query_runs_where(&staging_only).expect("query staging").is_empty());
 }
 
 #[test]
@@ -435,12 +392,7 @@ fn fleet_task_queue_capabilities_concurrency_heartbeats_completion_and_failover(
 
         // CPU worker lacks gpu:gb10 capability -> gets None
         let cpu_caps = vec!["cpu:x86_64".to_string()];
-        assert_eq!(
-            queue
-                .lease_next("aspen3-cpu", &cpu_caps, &gpu_queue_cfg, 1_100)
-                .expect("lease_next cpu"),
-            None
-        );
+        assert_eq!(queue.lease_next("aspen3-cpu", &cpu_caps, &gpu_queue_cfg, 1_100).expect("lease_next cpu"), None);
 
         // Spark worker with full capabilities gets job-001 pinned to rev-sha256-aaa
         let spark_caps = vec!["gpu:gb10".to_string(), "cuda:12".to_string()];
@@ -455,9 +407,7 @@ fn fleet_task_queue_capabilities_concurrency_heartbeats_completion_and_failover(
 
         // max_concurrent = 1 blocks second spark worker while lease1 is active
         assert_eq!(
-            queue
-                .lease_next("spark-6d1b", &spark_caps, &gpu_queue_cfg, 2_000)
-                .expect("lease_next blocked"),
+            queue.lease_next("spark-6d1b", &spark_caps, &gpu_queue_cfg, 2_000).expect("lease_next blocked"),
             None
         );
 
@@ -524,10 +474,7 @@ fn fleet_task_queue_capabilities_concurrency_heartbeats_completion_and_failover(
         .expect("reclaim_expired_leases_for_queue");
     assert_eq!(reclaimed, vec!["job-001".to_string()]);
 
-    let rec = reopened
-        .get_item("job-001")
-        .expect("get_item")
-        .expect("record exists");
+    let rec = reopened.get_item("job-001").expect("get_item").expect("record exists");
     assert_eq!(rec.state, WorkItemState::Queued);
     assert_eq!(rec.progress, Some(json!({ "batch": 40, "loss": 0.42 })));
 
@@ -551,12 +498,7 @@ fn fleet_task_queue_capabilities_concurrency_heartbeats_completion_and_failover(
 
     // Healthy worker completes job-001, freeing concurrency slot for job-002
     let completed = reopened
-        .complete_lease(
-            &failover_lease.item_id,
-            &failover_lease.lease_token,
-            "blake3-out-001",
-            9_200,
-        )
+        .complete_lease(&failover_lease.item_id, &failover_lease.lease_token, "blake3-out-001", 9_200)
         .expect("complete_lease");
     assert_eq!(completed.state, WorkItemState::Completed);
     assert_eq!(completed.output_digest.as_deref(), Some("blake3-out-001"));
@@ -621,11 +563,6 @@ fn shared_temporal_control_database_hosts_all_three_subsystems() {
         .expect("enqueue");
 
     assert_eq!(ledger.lineage(1).expect("lineage").len(), 1);
-    assert_eq!(
-        signals
-            .query_run(edge.child_run_id, "status")
-            .expect("query")["status"],
-        json!("queued")
-    );
+    assert_eq!(signals.query_run(edge.child_run_id, "status").expect("query")["status"], json!("queued"));
     assert_eq!(queue.list_queue_items("cpu:x86_64").expect("list").len(), 1);
 }

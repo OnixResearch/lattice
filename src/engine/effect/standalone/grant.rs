@@ -44,9 +44,7 @@ pub fn parse_ttl_millis(raw: &str) -> Result<u64, String> {
     if digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
         return Err(format!("invalid --ttl `{raw}`: expected positive duration (e.g. 30m, 24h, 30d, or seconds)"));
     }
-    let count: u64 = digits
-        .parse()
-        .map_err(|_| format!("invalid --ttl `{raw}`: duration exceeds supported range"))?;
+    let count: u64 = digits.parse().map_err(|_| format!("invalid --ttl `{raw}`: duration exceeds supported range"))?;
     let ttl_ms = count
         .checked_mul(unit_multiplier_ms)
         .ok_or_else(|| format!("invalid --ttl `{raw}`: duration exceeds supported range"))?;
@@ -77,9 +75,7 @@ pub fn parse_root_binding_entry(entry: &str) -> Result<(String, PathBuf), String
     }
     let path = PathBuf::from(raw_path);
     if !path.is_absolute() || path.components().any(|component| matches!(component, Component::ParentDir)) {
-        return Err(format!(
-            "invalid --root path `{raw_path}` for `{name}`: must be an absolute path without `..`"
-        ));
+        return Err(format!("invalid --root path `{raw_path}` for `{name}`: must be an absolute path without `..`"));
     }
     Ok((name.to_owned(), path))
 }
@@ -170,12 +166,14 @@ fn validate_required_file_roots(workflow: &Workflow, roots: &BTreeMap<String, Pa
 
 /// Render a standalone authority profile as pretty JSON.
 pub fn render_profile_json(profile: &core::Profile) -> Result<String, String> {
-    serde_json::to_string_pretty(profile).map_err(|error| format!("failed to serialize authority profile as JSON: {error}"))
+    serde_json::to_string_pretty(profile)
+        .map_err(|error| format!("failed to serialize authority profile as JSON: {error}"))
 }
 
 /// Render a standalone authority profile as a self-contained Nickel record.
 pub fn render_profile_nickel(profile: &core::Profile) -> Result<String, String> {
-    nickel_eval::to_nickel(profile).map_err(|error| format!("failed to render authority profile as Nickel: {error}"))
+    crate::nickel::render_value(profile)
+        .map_err(|error| format!("failed to render authority profile as Nickel: {error}"))
 }
 
 /// Render a ready-to-use Lattice `config.ncl` pointing `data_dir` at `abs_data_dir`
@@ -191,12 +189,8 @@ pub fn render_config_nickel(
     if !abs_authority_path.is_absolute() {
         return Err("effect_authority must be an absolute path when writing config".to_owned());
     }
-    let data_dir = abs_data_dir
-        .to_str()
-        .ok_or_else(|| "data_dir is not valid UTF-8".to_owned())?;
-    let authority = abs_authority_path
-        .to_str()
-        .ok_or_else(|| "effect_authority path is not valid UTF-8".to_owned())?;
+    let data_dir = abs_data_dir.to_str().ok_or_else(|| "data_dir is not valid UTF-8".to_owned())?;
+    let authority = abs_authority_path.to_str().ok_or_else(|| "effect_authority path is not valid UTF-8".to_owned())?;
 
     let mut object = serde_json::Map::new();
     object.insert("data_dir".to_owned(), serde_json::Value::String(data_dir.to_owned()));
@@ -219,7 +213,7 @@ pub fn render_config_nickel(
             .map_err(|error| format!("failed to serialize credential_hosts: {error}"))?;
         object.insert("credential_hosts".to_owned(), hosts);
     }
-    nickel_eval::to_nickel(&serde_json::Value::Object(object))
+    crate::nickel::render_value(&serde_json::Value::Object(object))
         .map_err(|error| format!("failed to render Lattice config as Nickel: {error}"))
 }
 
@@ -242,7 +236,22 @@ mod tests {
         assert_eq!(parse_ttl_millis("30d"), Ok(2_592_000_000));
         assert_eq!(parse_ttl_millis("1w"), Ok(604_800_000));
 
-        for bad in ["", " ", "0", "0s", "0m", "0h", "0d", "0ms", "-1", "-5m", "1.5h", "10y", "h", "999999999999999999d"] {
+        for bad in [
+            "",
+            " ",
+            "0",
+            "0s",
+            "0m",
+            "0h",
+            "0d",
+            "0ms",
+            "-1",
+            "-5m",
+            "1.5h",
+            "10y",
+            "h",
+            "999999999999999999d",
+        ] {
             assert!(parse_ttl_millis(bad).is_err(), "expected `{bad}` to be rejected");
         }
     }

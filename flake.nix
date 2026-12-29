@@ -310,7 +310,9 @@
           path: pkgs.lib.hasPrefix "${sourceRoot}/builtins/agent-evaluations/" (toString path);
         isOperationAssetPath =
           path: pkgs.lib.hasPrefix "${sourceRoot}/builtins/operations/" (toString path);
-        isRepositoryValidationAssetPath = path: toString path == "${sourceRoot}/.gitignore";
+        isRepositoryValidationAssetPath =
+          path: toString path == "${sourceRoot}/.gitignore" || toString path == "${sourceRoot}/.gitattributes";
+        isVendorSnapshotPath = path: pkgs.lib.hasPrefix "${sourceRoot}/vendor-cargo-deps/" (toString path);
         isWorkflowContractAssetPath =
           path:
           pkgs.lib.hasInfix "/crates/lattice-workflow-contract/" (toString path)
@@ -348,6 +350,7 @@
               || isAgentEvaluationAssetPath path
               || isOperationAssetPath path
               || isRepositoryValidationAssetPath path
+              || isVendorSnapshotPath path
               || isWorkflowContractAssetPath path
               || isIdentityAuditAssetPath path
             );
@@ -1295,10 +1298,12 @@
             # root-owned worker, so captured-worker and v3 cases run in the host app.
             LATTICE_CAIRN_BIN = "${cairnNative}/bin/cairn";
             LATTICE_NOBLE_BIN = pkgs.lib.optionalString (nobleNative != null) "${nobleNative}/bin/noble";
+            # The sandbox has no host mantle executable; those four tests run in the host gate.
             # Without the pinned Noble package the real-worker fixtures are absent, not substituted.
             cargoNextestExtraArgs =
-              "--test-threads 1"
-              + pkgs.lib.optionalString (nobleNative == null) " -E 'not binary(test_pure_inet_worker)'";
+              "--test-threads 1 -E 'not (binary(test_mantle_operation) and (test(=real_mantle_binary_verifies_all_six_methods_and_security_invariants) or test(=execute_authorized_node_enforces_process_mutate_and_confined_default_build_dirs) or test(=executor_honors_disabled_cache_policy_and_reruns_edited_mantle_eval) or test(=runtime_confinement_closes_high5_and_low4)))"
+              + pkgs.lib.optionalString (nobleNative == null) " and not binary(test_pure_inet_worker)"
+              + "'";
             partitions = 1;
             partitionType = "count";
           };

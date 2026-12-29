@@ -4,23 +4,26 @@ use std::collections::BTreeSet;
 use std::path::Path;
 use std::sync::Arc;
 
-use redb::{Database, ReadableDatabase, ReadableTable, TableDefinition, TableError};
-use serde::{Deserialize, Serialize};
+use redb::Database;
+use redb::ReadableDatabase;
+use redb::ReadableTable;
+use redb::TableDefinition;
+use redb::TableError;
+use serde::Deserialize;
+use serde::Serialize;
 use thiserror::Error;
 
-use super::{TEMPORAL_CONTROL_DB_FILE, open_redb_file};
+use super::TEMPORAL_CONTROL_DB_FILE;
+use super::open_redb_file;
 
 /// Minimum allowed value for [`ContinueAsNewPolicy::max_generations`].
 pub const MIN_MAX_GENERATIONS: u32 = 1;
 /// Maximum allowed value for [`ContinueAsNewPolicy::max_generations`].
 pub const MAX_MAX_GENERATIONS: u32 = 100;
 
-const CAN_EDGES_BY_PARENT: TableDefinition<u64, &[u8]> =
-    TableDefinition::new("temporal_can_edges_by_parent_v1");
-const CAN_PARENT_BY_CHILD: TableDefinition<u64, u64> =
-    TableDefinition::new("temporal_can_parent_by_child_v1");
-const CAN_HANDOFF_INPUTS: TableDefinition<u64, &[u8]> =
-    TableDefinition::new("temporal_can_handoff_inputs_v1");
+const CAN_EDGES_BY_PARENT: TableDefinition<u64, &[u8]> = TableDefinition::new("temporal_can_edges_by_parent_v1");
+const CAN_PARENT_BY_CHILD: TableDefinition<u64, u64> = TableDefinition::new("temporal_can_parent_by_child_v1");
+const CAN_HANDOFF_INPUTS: TableDefinition<u64, &[u8]> = TableDefinition::new("temporal_can_handoff_inputs_v1");
 const CAN_COUNTERS: TableDefinition<&str, u64> = TableDefinition::new("temporal_can_counters_v1");
 
 const NEXT_CHILD_RUN_ID_KEY: &str = "next_child_run_id";
@@ -36,10 +39,7 @@ pub struct ContinueAsNewPolicy {
 
 impl ContinueAsNewPolicy {
     /// Constructs and validates a [`ContinueAsNewPolicy`].
-    pub fn new(
-        max_generations: u32,
-        require_operator_approval: bool,
-    ) -> Result<Self, ContinueAsNewError> {
+    pub fn new(max_generations: u32, require_operator_approval: bool) -> Result<Self, ContinueAsNewError> {
         let policy = Self {
             max_generations,
             require_operator_approval,
@@ -92,9 +92,7 @@ pub enum ContinueAsNewError {
     InvalidPolicy { max_generations: u32 },
     #[error("invalid continue-as-new handoff: {0}")]
     InvalidHandoff(String),
-    #[error(
-        "max generations reached: generation_index={generation_index} >= max_generations={max_generations}"
-    )]
+    #[error("max generations reached: generation_index={generation_index} >= max_generations={max_generations}")]
     MaxGenerationsReached {
         generation_index: u32,
         max_generations: u32,
@@ -138,25 +136,14 @@ impl ContinueAsNewLedger {
 
     /// Wraps an already-opened `redb` database handle.
     pub fn from_database(db: Arc<Database>) -> Result<Self, ContinueAsNewError> {
-        let txn = db
-            .begin_write()
-            .map_err(|err| ContinueAsNewError::Storage(err.to_string()))?;
+        let txn = db.begin_write().map_err(|err| ContinueAsNewError::Storage(err.to_string()))?;
         {
-            let _ = txn
-                .open_table(CAN_EDGES_BY_PARENT)
-                .map_err(|err| ContinueAsNewError::Storage(err.to_string()))?;
-            let _ = txn
-                .open_table(CAN_PARENT_BY_CHILD)
-                .map_err(|err| ContinueAsNewError::Storage(err.to_string()))?;
-            let _ = txn
-                .open_table(CAN_HANDOFF_INPUTS)
-                .map_err(|err| ContinueAsNewError::Storage(err.to_string()))?;
-            let _ = txn
-                .open_table(CAN_COUNTERS)
-                .map_err(|err| ContinueAsNewError::Storage(err.to_string()))?;
+            let _ = txn.open_table(CAN_EDGES_BY_PARENT).map_err(|err| ContinueAsNewError::Storage(err.to_string()))?;
+            let _ = txn.open_table(CAN_PARENT_BY_CHILD).map_err(|err| ContinueAsNewError::Storage(err.to_string()))?;
+            let _ = txn.open_table(CAN_HANDOFF_INPUTS).map_err(|err| ContinueAsNewError::Storage(err.to_string()))?;
+            let _ = txn.open_table(CAN_COUNTERS).map_err(|err| ContinueAsNewError::Storage(err.to_string()))?;
         }
-        txn.commit()
-            .map_err(|err| ContinueAsNewError::Storage(err.to_string()))?;
+        txn.commit().map_err(|err| ContinueAsNewError::Storage(err.to_string()))?;
         Ok(Self { db })
     }
 
@@ -170,14 +157,10 @@ impl ContinueAsNewLedger {
         policy.validate()?;
 
         if handoff.workflow_name.trim().is_empty() {
-            return Err(ContinueAsNewError::InvalidHandoff(
-                "workflow_name must not be empty".to_string(),
-            ));
+            return Err(ContinueAsNewError::InvalidHandoff("workflow_name must not be empty".to_string()));
         }
         if handoff.workflow_revision.trim().is_empty() {
-            return Err(ContinueAsNewError::InvalidHandoff(
-                "workflow_revision must not be empty".to_string(),
-            ));
+            return Err(ContinueAsNewError::InvalidHandoff("workflow_revision must not be empty".to_string()));
         }
         if handoff.generation_index >= policy.max_generations {
             return Err(ContinueAsNewError::MaxGenerationsReached {
@@ -200,24 +183,17 @@ impl ContinueAsNewLedger {
             .map_err(|err| ContinueAsNewError::Serialization(err.to_string()))?;
         let handoff_blake3 = compute_handoff_blake3(&handoff, &inputs_bytes);
 
-        let txn = self
-            .db
-            .begin_write()
-            .map_err(|err| ContinueAsNewError::Storage(err.to_string()))?;
+        let txn = self.db.begin_write().map_err(|err| ContinueAsNewError::Storage(err.to_string()))?;
 
         let edge = {
-            let mut edges = txn
-                .open_table(CAN_EDGES_BY_PARENT)
-                .map_err(|err| ContinueAsNewError::Storage(err.to_string()))?;
-            let mut parent_by_child = txn
-                .open_table(CAN_PARENT_BY_CHILD)
-                .map_err(|err| ContinueAsNewError::Storage(err.to_string()))?;
-            let mut handoff_inputs = txn
-                .open_table(CAN_HANDOFF_INPUTS)
-                .map_err(|err| ContinueAsNewError::Storage(err.to_string()))?;
-            let mut counters = txn
-                .open_table(CAN_COUNTERS)
-                .map_err(|err| ContinueAsNewError::Storage(err.to_string()))?;
+            let mut edges =
+                txn.open_table(CAN_EDGES_BY_PARENT).map_err(|err| ContinueAsNewError::Storage(err.to_string()))?;
+            let mut parent_by_child =
+                txn.open_table(CAN_PARENT_BY_CHILD).map_err(|err| ContinueAsNewError::Storage(err.to_string()))?;
+            let mut handoff_inputs =
+                txn.open_table(CAN_HANDOFF_INPUTS).map_err(|err| ContinueAsNewError::Storage(err.to_string()))?;
+            let mut counters =
+                txn.open_table(CAN_COUNTERS).map_err(|err| ContinueAsNewError::Storage(err.to_string()))?;
 
             if edges
                 .get(handoff.parent_run_id)
@@ -237,9 +213,8 @@ impl ContinueAsNewLedger {
             {
                 let grandparent_id = grandparent_guard.value();
                 drop(grandparent_guard);
-                if let Some(prev_raw) = edges
-                    .get(grandparent_id)
-                    .map_err(|err| ContinueAsNewError::Storage(err.to_string()))?
+                if let Some(prev_raw) =
+                    edges.get(grandparent_id).map_err(|err| ContinueAsNewError::Storage(err.to_string()))?
                 {
                     let prev_edge: GenerationEdge = serde_json::from_slice(prev_raw.value())
                         .map_err(|err| ContinueAsNewError::Serialization(err.to_string()))?;
@@ -250,10 +225,8 @@ impl ContinueAsNewLedger {
                             handoff.parent_run_id, prev_edge.workflow_name, handoff.workflow_name
                         )));
                     }
-                    let expected_gen = prev_edge
-                        .generation_index
-                        .checked_add(1)
-                        .ok_or(ContinueAsNewError::RunIdExhausted)?;
+                    let expected_gen =
+                        prev_edge.generation_index.checked_add(1).ok_or(ContinueAsNewError::RunIdExhausted)?;
                     if handoff.generation_index != expected_gen {
                         return Err(ContinueAsNewError::LineageConsistencyViolation(format!(
                             "expected generation_index={expected_gen} after parent G{}, got {}",
@@ -275,23 +248,15 @@ impl ContinueAsNewLedger {
                 .map(|guard| guard.value())
                 .unwrap_or(1);
 
-            let min_next = handoff
-                .parent_run_id
-                .checked_add(1)
-                .ok_or(ContinueAsNewError::RunIdExhausted)?;
+            let min_next = handoff.parent_run_id.checked_add(1).ok_or(ContinueAsNewError::RunIdExhausted)?;
             let child_run_id = current_next.max(min_next);
-            let next_counter = child_run_id
-                .checked_add(1)
-                .ok_or(ContinueAsNewError::RunIdExhausted)?;
+            let next_counter = child_run_id.checked_add(1).ok_or(ContinueAsNewError::RunIdExhausted)?;
 
             if parent_by_child
                 .get(child_run_id)
                 .map_err(|err| ContinueAsNewError::Storage(err.to_string()))?
                 .is_some()
-                || edges
-                    .get(child_run_id)
-                    .map_err(|err| ContinueAsNewError::Storage(err.to_string()))?
-                    .is_some()
+                || edges.get(child_run_id).map_err(|err| ContinueAsNewError::Storage(err.to_string()))?.is_some()
             {
                 return Err(ContinueAsNewError::ChildRunIdOccupied { child_run_id });
             }
@@ -306,8 +271,8 @@ impl ContinueAsNewLedger {
                 handoff_blake3,
             };
 
-            let edge_bytes = serde_json::to_vec(&edge)
-                .map_err(|err| ContinueAsNewError::Serialization(err.to_string()))?;
+            let edge_bytes =
+                serde_json::to_vec(&edge).map_err(|err| ContinueAsNewError::Serialization(err.to_string()))?;
 
             edges
                 .insert(edge.parent_run_id, edge_bytes.as_slice())
@@ -325,8 +290,7 @@ impl ContinueAsNewLedger {
             edge
         };
 
-        txn.commit()
-            .map_err(|err| ContinueAsNewError::Storage(err.to_string()))?;
+        txn.commit().map_err(|err| ContinueAsNewError::Storage(err.to_string()))?;
         Ok(edge)
     }
 
@@ -336,29 +300,21 @@ impl ContinueAsNewLedger {
         db: &redb::ReadOnlyDatabase,
         root_run_id: u64,
     ) -> Result<Vec<GenerationEdge>, ContinueAsNewError> {
-        let txn = db
-            .begin_read()
-            .map_err(|err| ContinueAsNewError::Storage(err.to_string()))?;
+        let txn = db.begin_read().map_err(|err| ContinueAsNewError::Storage(err.to_string()))?;
         read_lineage_in_txn(&txn, root_run_id)
     }
 
-    /// Returns the incoming edge that produced `run_id`, if `run_id` was admitted via Continue-As-New.
-    pub fn incoming_edge_for_child(
-        &self,
-        child_run_id: u64,
-    ) -> Result<Option<GenerationEdge>, ContinueAsNewError> {
-        let txn = self
-            .db
-            .begin_read()
-            .map_err(|err| ContinueAsNewError::Storage(err.to_string()))?;
+    /// Returns the incoming edge that produced `run_id`, if `run_id` was admitted via
+    /// Continue-As-New.
+    pub fn incoming_edge_for_child(&self, child_run_id: u64) -> Result<Option<GenerationEdge>, ContinueAsNewError> {
+        let txn = self.db.begin_read().map_err(|err| ContinueAsNewError::Storage(err.to_string()))?;
         let parent_by_child = match txn.open_table(CAN_PARENT_BY_CHILD) {
             Ok(table) => table,
             Err(TableError::TableDoesNotExist(_)) => return Ok(None),
             Err(err) => return Err(ContinueAsNewError::Storage(err.to_string())),
         };
-        let Some(parent_guard) = parent_by_child
-            .get(child_run_id)
-            .map_err(|err| ContinueAsNewError::Storage(err.to_string()))?
+        let Some(parent_guard) =
+            parent_by_child.get(child_run_id).map_err(|err| ContinueAsNewError::Storage(err.to_string()))?
         else {
             return Ok(None);
         };
@@ -368,73 +324,49 @@ impl ContinueAsNewLedger {
             Err(TableError::TableDoesNotExist(_)) => return Ok(None),
             Err(err) => return Err(ContinueAsNewError::Storage(err.to_string())),
         };
-        let Some(raw) = edges
-            .get(parent_id)
-            .map_err(|err| ContinueAsNewError::Storage(err.to_string()))?
-        else {
+        let Some(raw) = edges.get(parent_id).map_err(|err| ContinueAsNewError::Storage(err.to_string()))? else {
             return Ok(None);
         };
-        let edge: GenerationEdge = serde_json::from_slice(raw.value())
-            .map_err(|err| ContinueAsNewError::Serialization(err.to_string()))?;
+        let edge: GenerationEdge =
+            serde_json::from_slice(raw.value()).map_err(|err| ContinueAsNewError::Serialization(err.to_string()))?;
         Ok(Some(edge))
     }
 
     /// Returns the ordered `G0 -> G1 -> G2 ...` generation chain starting at `root_run_id`.
     pub fn lineage(&self, root_run_id: u64) -> Result<Vec<GenerationEdge>, ContinueAsNewError> {
-        let txn = self
-            .db
-            .begin_read()
-            .map_err(|err| ContinueAsNewError::Storage(err.to_string()))?;
+        let txn = self.db.begin_read().map_err(|err| ContinueAsNewError::Storage(err.to_string()))?;
         read_lineage_in_txn(&txn, root_run_id)
     }
 
     /// Returns the direct outgoing [`GenerationEdge`] for `parent_run_id`, if any.
-    pub fn get_edge(
-        &self,
-        parent_run_id: u64,
-    ) -> Result<Option<GenerationEdge>, ContinueAsNewError> {
-        let txn = self
-            .db
-            .begin_read()
-            .map_err(|err| ContinueAsNewError::Storage(err.to_string()))?;
+    pub fn get_edge(&self, parent_run_id: u64) -> Result<Option<GenerationEdge>, ContinueAsNewError> {
+        let txn = self.db.begin_read().map_err(|err| ContinueAsNewError::Storage(err.to_string()))?;
         let edges = match txn.open_table(CAN_EDGES_BY_PARENT) {
             Ok(table) => table,
             Err(TableError::TableDoesNotExist(_)) => return Ok(None),
             Err(err) => return Err(ContinueAsNewError::Storage(err.to_string())),
         };
-        let Some(raw) = edges
-            .get(parent_run_id)
-            .map_err(|err| ContinueAsNewError::Storage(err.to_string()))?
-        else {
+        let Some(raw) = edges.get(parent_run_id).map_err(|err| ContinueAsNewError::Storage(err.to_string()))? else {
             return Ok(None);
         };
-        let edge: GenerationEdge = serde_json::from_slice(raw.value())
-            .map_err(|err| ContinueAsNewError::Serialization(err.to_string()))?;
+        let edge: GenerationEdge =
+            serde_json::from_slice(raw.value()).map_err(|err| ContinueAsNewError::Serialization(err.to_string()))?;
         Ok(Some(edge))
     }
 
     /// Returns the persisted `next_inputs` payload handed off to `child_run_id`, if present.
-    pub fn child_inputs(
-        &self,
-        child_run_id: u64,
-    ) -> Result<Option<serde_json::Value>, ContinueAsNewError> {
-        let txn = self
-            .db
-            .begin_read()
-            .map_err(|err| ContinueAsNewError::Storage(err.to_string()))?;
+    pub fn child_inputs(&self, child_run_id: u64) -> Result<Option<serde_json::Value>, ContinueAsNewError> {
+        let txn = self.db.begin_read().map_err(|err| ContinueAsNewError::Storage(err.to_string()))?;
         let inputs = match txn.open_table(CAN_HANDOFF_INPUTS) {
             Ok(table) => table,
             Err(TableError::TableDoesNotExist(_)) => return Ok(None),
             Err(err) => return Err(ContinueAsNewError::Storage(err.to_string())),
         };
-        let Some(raw) = inputs
-            .get(child_run_id)
-            .map_err(|err| ContinueAsNewError::Storage(err.to_string()))?
-        else {
+        let Some(raw) = inputs.get(child_run_id).map_err(|err| ContinueAsNewError::Storage(err.to_string()))? else {
             return Ok(None);
         };
-        let value: serde_json::Value = serde_json::from_slice(raw.value())
-            .map_err(|err| ContinueAsNewError::Serialization(err.to_string()))?;
+        let value: serde_json::Value =
+            serde_json::from_slice(raw.value()).map_err(|err| ContinueAsNewError::Serialization(err.to_string()))?;
         Ok(Some(value))
     }
 }
@@ -454,14 +386,11 @@ fn read_lineage_in_txn(
     let mut cursor = root_run_id;
 
     while visited.insert(cursor) {
-        let Some(raw) = edges
-            .get(cursor)
-            .map_err(|err| ContinueAsNewError::Storage(err.to_string()))?
-        else {
+        let Some(raw) = edges.get(cursor).map_err(|err| ContinueAsNewError::Storage(err.to_string()))? else {
             break;
         };
-        let edge: GenerationEdge = serde_json::from_slice(raw.value())
-            .map_err(|err| ContinueAsNewError::Serialization(err.to_string()))?;
+        let edge: GenerationEdge =
+            serde_json::from_slice(raw.value()).map_err(|err| ContinueAsNewError::Serialization(err.to_string()))?;
         cursor = edge.child_run_id;
         chain.push(edge);
     }

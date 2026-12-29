@@ -84,7 +84,8 @@ pub struct SimCommandArgs {
 /// CLI arguments for `lattice mcp`.
 #[derive(Args, Debug)]
 pub struct McpCommandArgs {
-    /// Workspace root directory confining all on-disk workflow reads (defaults to current directory)
+    /// Workspace root directory confining all on-disk workflow reads (defaults to current
+    /// directory)
     #[arg(long, value_name = "DIR")]
     pub root: Option<PathBuf>,
 }
@@ -144,7 +145,8 @@ pub enum ValenceGateSubcommand {
         #[arg(long)]
         json: bool,
     },
-    /// Evaluate a Noble `.nssa` kernel (and optional `.npkg` v3) via `noble guard-nssa` / `valence-export`
+    /// Evaluate a Noble `.nssa` kernel (and optional `.npkg` v3) via `noble guard-nssa` /
+    /// `valence-export`
     Noble {
         #[arg(long, value_name = "FILE")]
         nssa: PathBuf,
@@ -171,7 +173,8 @@ pub struct ExportIncidentArgs {
     /// Persisted run ID of the failed workflow run
     #[arg(long = "run-id")]
     pub run_id: u64,
-    /// Optional path to write the `mneme` incident JSON (accepted by `kiln-fleet mneme-record-incident --from-chaoscontrol`)
+    /// Optional path to write the `mneme` incident JSON (accepted by `kiln-fleet
+    /// mneme-record-incident --from-chaoscontrol`)
     #[arg(long = "out", value_name = "PATH")]
     pub out: Option<PathBuf>,
     /// Optional path to write the deterministic `lattice sim` regression fixture JSON
@@ -198,10 +201,7 @@ fn mcp_shift_left_lint(workflow: &Workflow, strict: bool) -> Result<serde_json::
     serde_json::to_value(report).map_err(|error| format!("serialize lint report: {error}"))
 }
 
-fn mcp_shift_left_sim(
-    workflow: &Workflow,
-    request: &SimulationRequest,
-) -> Result<serde_json::Value, String> {
+fn mcp_shift_left_sim(workflow: &Workflow, request: &SimulationRequest) -> Result<serde_json::Value, String> {
     let mode = match request.mode {
         SimulationModeKind::AllBranches => SimulationMode::AllBranches {
             max_scenarios: request.max_scenarios,
@@ -373,12 +373,12 @@ pub fn run_valence_gate(args: &ValenceGateCommandArgs) -> ExitCode {
                         }
                     } else {
                         match &outcome.decision {
-                            ValenceShortCircuitDecision::Hit {
-                                provenance_badge, ..
-                            } => println!("HIT: {provenance_badge}"),
-                            ValenceShortCircuitDecision::Miss {
-                                reason, refuted, ..
-                            } => println!("MISS (refuted={refuted}): {reason}"),
+                            ValenceShortCircuitDecision::Hit { provenance_badge, .. } => {
+                                println!("HIT: {provenance_badge}")
+                            }
+                            ValenceShortCircuitDecision::Miss { reason, refuted, .. } => {
+                                println!("MISS (refuted={refuted}): {reason}")
+                            }
                         }
                     }
                     ExitCode::SUCCESS
@@ -549,10 +549,7 @@ pub fn run_export_incident(store_path: &Path, args: &ExportIncidentArgs) -> Exit
     } else {
         println!(
             "Exported incident {} for failed run {} (node={}, pattern='{}')",
-            export.incident_blake3,
-            export.run_id,
-            export.failed_node_id,
-            export.mneme_incident.match_pattern
+            export.incident_blake3, export.run_id, export.failed_node_id, export.mneme_incident.match_pattern
         );
     }
     ExitCode::SUCCESS
@@ -563,9 +560,7 @@ fn parse_verdict(raw: &str) -> Result<ValenceVerdict, String> {
         "verified" => Ok(ValenceVerdict::Verified),
         "refuted" => Ok(ValenceVerdict::Refuted),
         "unknown" => Ok(ValenceVerdict::Unknown),
-        other => Err(format!(
-            "invalid verdict `{other}`; expected `verified`, `refuted`, or `unknown`"
-        )),
+        other => Err(format!("invalid verdict `{other}`; expected `verified`, `refuted`, or `unknown`")),
     }
 }
 
@@ -576,11 +571,9 @@ fn write_json_file<T: Serialize>(path: &Path, value: &T) -> Result<(), String> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
-        std::fs::create_dir_all(parent)
-            .map_err(|error| format!("create parent dir {}: {error}", parent.display()))?;
+        std::fs::create_dir_all(parent).map_err(|error| format!("create parent dir {}: {error}", parent.display()))?;
     }
-    std::fs::write(path, rendered.as_bytes())
-        .map_err(|error| format!("write {}: {error}", path.display()))
+    std::fs::write(path, rendered.as_bytes()).map_err(|error| format!("write {}: {error}", path.display()))
 }
 
 fn print_json_pretty<T: Serialize>(label: &str, value: &T) -> bool {

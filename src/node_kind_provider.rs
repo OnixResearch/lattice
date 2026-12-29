@@ -416,7 +416,12 @@ pub fn validate_config_for_kind(node_label: &str, config: &NodeConfig) -> Vec<No
                 crate::operation_pack::node::validate_node_config(config)
                     .into_iter()
                     .take(MAX_NODE_KIND_VALIDATION_ISSUES)
-                    .map(|message| issue(NodeKindValidationCode::InvalidOperationPack, format!("operation pack node '{node_label}': {message}"))),
+                    .map(|message| {
+                        issue(
+                            NodeKindValidationCode::InvalidOperationPack,
+                            format!("operation pack node '{node_label}': {message}"),
+                        )
+                    }),
             );
         }
         NodeConfig::Condition(config) => {

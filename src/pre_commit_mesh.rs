@@ -3,9 +3,9 @@
 //! and live Iroh P2P QUIC + Mantle CA store + Aspen lease-pin (`cas-share` / `cas-pull`).
 //!
 //! All native Ed25519 signing/verifying uses the Verus-verified primitives in
-//! `basalt::ucan::verified` (<1ms, zero subprocess), while Aspen (`aspen receipts sign/verify-signed`
-//! and `aspen mantle-coord lease-pin`) and Mantle (`mantle store add-path`, `mantle share`,
-//! `mantle pull`) are invoked via bounded, timeout-enforced CLI adapters.
+//! `basalt::ucan::verified` (<1ms, zero subprocess), while Aspen (`aspen receipts
+//! sign/verify-signed` and `aspen mantle-coord lease-pin`) and Mantle (`mantle store add-path`,
+//! `mantle share`, `mantle pull`) are invoked via bounded, timeout-enforced CLI adapters.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -64,19 +64,22 @@ pub const PRE_COMMIT_CAS_SHARE_SCHEMA: &str = "lattice.pre-commit-cas-share.v1";
 /// Wire schema identifier for `lattice pre-commit cas-pull --json` verification reports.
 pub const PRE_COMMIT_CAS_PULL_SCHEMA: &str = "lattice.pre-commit-cas-pull.v1";
 
-/// Wire schema identifier for signed CAS bundle signature envelopes (embedded or legacy `.sig.json`).
+/// Wire schema identifier for signed CAS bundle signature envelopes (embedded or legacy
+/// `.sig.json`).
 pub const PRE_COMMIT_BUNDLE_SIGNATURE_SCHEMA: &str = "lattice.pre-commit-bundle-signature.v1";
 
 /// Wire schema identifier for self-contained signed CAS bundles transmitted over Iroh P2P.
 pub const PRE_COMMIT_SIGNED_CAS_BUNDLE_SCHEMA: &str = "lattice.pre-commit-signed-cas-bundle.v1";
 
-/// Environment variable providing comma/whitespace-separated trusted Ed25519 public key hex entries.
+/// Environment variable providing comma/whitespace-separated trusted Ed25519 public key hex
+/// entries.
 pub const LATTICE_TRUSTED_PUBKEYS_ENV: &str = "LATTICE_TRUSTED_PUBKEYS";
 
 /// Environment variable opting failure Bao evidence into Mantle CA store ingestion (`1` / `true`).
 pub const LATTICE_MANTLE_FAILURE_INGEST_ENV: &str = "LATTICE_MANTLE_FAILURE_INGEST";
 
-/// Environment variable explicitly allowing Aspen's default `"local-dev-key"` during `--verify-aspen`.
+/// Environment variable explicitly allowing Aspen's default `"local-dev-key"` during
+/// `--verify-aspen`.
 pub const LATTICE_ALLOW_LOCAL_DEV_ASPEN_KEY_ENV: &str = "LATTICE_ALLOW_LOCAL_DEV_ASPEN_KEY";
 
 /// Environment variable configuring the Aspen signing/verification key.
@@ -126,7 +129,8 @@ pub struct AspenOptions {
 
 impl AspenOptions {
     /// Resolve Aspen options from explicit CLI overrides and either explicit `caller_env`
-    /// (zero ambient daemon env fallback!) or the current process environment when `caller_env` is `None`.
+    /// (zero ambient daemon env fallback!) or the current process environment when `caller_env` is
+    /// `None`.
     #[must_use]
     pub fn from_cli_and_env(
         key: Option<&str>,
@@ -137,14 +141,8 @@ impl AspenOptions {
     ) -> Self {
         let env_str = |name: &str| -> Option<String> {
             match caller_env {
-                Some(map) => map
-                    .get(name)
-                    .map(|v| v.trim().to_owned())
-                    .filter(|v| !v.is_empty()),
-                None => std::env::var(name)
-                    .ok()
-                    .map(|v| v.trim().to_owned())
-                    .filter(|v| !v.is_empty()),
+                Some(map) => map.get(name).map(|v| v.trim().to_owned()).filter(|v| !v.is_empty()),
+                None => std::env::var(name).ok().map(|v| v.trim().to_owned()).filter(|v| !v.is_empty()),
             }
         };
         let resolved_key = key
@@ -166,8 +164,7 @@ impl AspenOptions {
             .filter(|s| !s.is_empty())
             .map(ToOwned::to_owned)
             .or_else(|| env_str(LATTICE_ASPEN_SIGNER_ENV));
-        let allow_local_dev_key = env_str(LATTICE_ALLOW_LOCAL_DEV_ASPEN_KEY_ENV)
-            .is_some_and(|v| env_val_truthy(&v));
+        let allow_local_dev_key = env_str(LATTICE_ALLOW_LOCAL_DEV_ASPEN_KEY_ENV).is_some_and(|v| env_val_truthy(&v));
 
         Self {
             key: resolved_key,
@@ -264,7 +261,8 @@ struct CanonicalProofPayload<'a> {
     signed_at_epoch_secs: u64,
 }
 
-/// All security-critical fields of a `PreCommitReceipt` bound under `lattice.pre-commit-signed-receipt.v2`.
+/// All security-critical fields of a `PreCommitReceipt` bound under
+/// `lattice.pre-commit-signed-receipt.v2`.
 #[derive(Debug, Clone, Copy)]
 pub struct SignedReceiptInput<'a> {
     pub tree_oid: &'a str,
@@ -336,7 +334,8 @@ pub struct FailureBaoEvidence {
     pub preview_slice_range: String,
 }
 
-/// Ed25519 (+ optional Aspen) signature envelope for a shared CAS bundle (embedded or legacy sidecar).
+/// Ed25519 (+ optional Aspen) signature envelope for a shared CAS bundle (embedded or legacy
+/// sidecar).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct SignedBundleEnvelope {
     pub schema: String,
@@ -433,7 +432,8 @@ pub struct PreCommitCasShareArgs {
     #[arg(long, value_name = "DIR")]
     pub cas_dir: Option<PathBuf>,
 
-    /// Compute Bao manifest + Mantle store ingest + optional Aspen lease-pin without blocking on a live Iroh listener.
+    /// Compute Bao manifest + Mantle store ingest + optional Aspen lease-pin without blocking on a
+    /// live Iroh listener.
     #[arg(long)]
     pub no_serve: bool,
 
@@ -453,11 +453,13 @@ pub struct PreCommitCasShareArgs {
     #[arg(long, default_value_t = 86_400, value_name = "SECS")]
     pub ttl_secs: u64,
 
-    /// Embed a native Ed25519 signature envelope inside the shared bundle (`lattice.pre-commit-signed-cas-bundle.v1`).
+    /// Embed a native Ed25519 signature envelope inside the shared bundle
+    /// (`lattice.pre-commit-signed-cas-bundle.v1`).
     #[arg(long)]
     pub sign: bool,
 
-    /// Also co-sign the bundle signature payload with Aspen (`aspen receipts sign --purpose pre-commit-proof`).
+    /// Also co-sign the bundle signature payload with Aspen (`aspen receipts sign --purpose
+    /// pre-commit-proof`).
     #[arg(long)]
     pub aspen_sign: bool,
 
@@ -500,7 +502,8 @@ pub struct PreCommitCasPullArgs {
     #[arg(long, value_name = "OFFSET:LEN")]
     pub range: Option<String>,
 
-    /// Fail closed unless a valid Ed25519 signature envelope is present and verified against a non-empty trust allowlist.
+    /// Fail closed unless a valid Ed25519 signature envelope is present and verified against a
+    /// non-empty trust allowlist.
     #[arg(long)]
     pub require_signed: bool,
 
@@ -545,14 +548,10 @@ pub struct PreCommitCasPullArgs {
 /// (with zero ambient daemon fallback), or process environment when `caller_env` is `None`:
 /// `$XDG_STATE_HOME/lattice/precommit-signing-key.ed25519` or
 /// `$HOME/.local/state/lattice/precommit-signing-key.ed25519`.
-pub fn resolve_default_signing_key_path_with_env(
-    caller_env: Option<&BTreeMap<String, String>>,
-) -> Result<PathBuf> {
+pub fn resolve_default_signing_key_path_with_env(caller_env: Option<&BTreeMap<String, String>>) -> Result<PathBuf> {
     if let Some(env) = caller_env {
         if let Some(xdg) = env.get("XDG_STATE_HOME").map(String::as_str).filter(|v| !v.is_empty()) {
-            return Ok(PathBuf::from(xdg)
-                .join("lattice")
-                .join(DEFAULT_SIGNING_KEY_FILENAME));
+            return Ok(PathBuf::from(xdg).join("lattice").join(DEFAULT_SIGNING_KEY_FILENAME));
         }
         if let Some(home) = env.get("HOME").map(String::as_str).filter(|v| !v.is_empty()) {
             return Ok(PathBuf::from(home)
@@ -568,18 +567,12 @@ pub fn resolve_default_signing_key_path_with_env(
     }
 
     if let Some(xdg) = std::env::var_os("XDG_STATE_HOME").filter(|v| !v.is_empty()) {
-        return Ok(PathBuf::from(xdg)
-            .join("lattice")
-            .join(DEFAULT_SIGNING_KEY_FILENAME));
+        return Ok(PathBuf::from(xdg).join("lattice").join(DEFAULT_SIGNING_KEY_FILENAME));
     }
     let home = home::home_dir().ok_or_else(|| Error::Config {
         message: "unable to resolve default Ed25519 signing key path (set XDG_STATE_HOME or pass --key)".to_owned(),
     })?;
-    Ok(home
-        .join(".local")
-        .join("state")
-        .join("lattice")
-        .join(DEFAULT_SIGNING_KEY_FILENAME))
+    Ok(home.join(".local").join("state").join("lattice").join(DEFAULT_SIGNING_KEY_FILENAME))
 }
 
 /// Resolve the default host Ed25519 signing key path from the current process environment.
@@ -644,8 +637,8 @@ pub fn load_existing_host_signing_pubkey(
 
 /// Resolve the effective trust allowlist for `--require-signed` verification:
 /// - If `explicit` (`--trusted-pubkey`) is non-empty, returns it verbatim.
-/// - Otherwise combines `$LATTICE_TRUSTED_PUBKEYS` (from `caller_env` or process env)
-///   PLUS the existing local host signing key's public key (loaded strictly read-only).
+/// - Otherwise combines `$LATTICE_TRUSTED_PUBKEYS` (from `caller_env` or process env) PLUS the
+///   existing local host signing key's public key (loaded strictly read-only).
 pub fn resolve_effective_trusted_pubkeys(
     explicit: &[String],
     key_path: Option<&Path>,
@@ -655,10 +648,7 @@ pub fn resolve_effective_trusted_pubkeys(
         return Ok(explicit.to_vec());
     }
     let mut allowlist = match caller_env {
-        Some(env) => env
-            .get(LATTICE_TRUSTED_PUBKEYS_ENV)
-            .map(|raw| parse_trusted_pubkeys_env(raw))
-            .unwrap_or_default(),
+        Some(env) => env.get(LATTICE_TRUSTED_PUBKEYS_ENV).map(|raw| parse_trusted_pubkeys_env(raw)).unwrap_or_default(),
         None => std::env::var(LATTICE_TRUSTED_PUBKEYS_ENV)
             .map(|raw| parse_trusted_pubkeys_env(&raw))
             .unwrap_or_default(),
@@ -671,8 +661,8 @@ pub fn resolve_effective_trusted_pubkeys(
     Ok(allowlist)
 }
 
-/// Load an existing Ed25519 host signing key or atomically create a new one (`0700` dir, `0600` file),
-/// using explicit `caller_env` when resolving the default path.
+/// Load an existing Ed25519 host signing key or atomically create a new one (`0700` dir, `0600`
+/// file), using explicit `caller_env` when resolving the default path.
 pub fn load_or_create_host_signing_key_with_env(
     key_path: Option<&Path>,
     caller_env: Option<&BTreeMap<String, String>>,
@@ -723,9 +713,11 @@ pub fn load_or_create_host_signing_key_with_env(
     }
 }
 
-/// Load an existing Ed25519 host signing key or atomically create a new one (`0700` dir, `0600` file).
+/// Load an existing Ed25519 host signing key or atomically create a new one (`0700` dir, `0600`
+/// file).
 ///
-/// Refuses symlinks and overly permissive key files fail-closed and handles concurrent creation races.
+/// Refuses symlinks and overly permissive key files fail-closed and handles concurrent creation
+/// races.
 pub fn load_or_create_host_signing_key(key_path: Option<&Path>) -> Result<(PathBuf, HostSigningKey)> {
     load_or_create_host_signing_key_with_env(key_path, None)
 }
@@ -737,10 +729,7 @@ fn read_signing_key_file(path: &Path) -> Result<HostSigningKey> {
     let meta = file.metadata().map_err(|source| Error::Io { source })?;
     if !meta.is_file() {
         return Err(Error::Config {
-            message: format!(
-                "{KEY_SECURITY_ERROR_PREFIX} refusing non-regular Ed25519 key file {}",
-                path.display()
-            ),
+            message: format!("{KEY_SECURITY_ERROR_PREFIX} refusing non-regular Ed25519 key file {}", path.display()),
         });
     }
     #[cfg(unix)]
@@ -773,10 +762,7 @@ fn read_signing_key_file(path: &Path) -> Result<HostSigningKey> {
         })?);
         if decoded.len() != 32 {
             return Err(Error::Config {
-                message: format!(
-                    "invalid Ed25519 key length in {} (expected 32 bytes / 64 hex chars)",
-                    path.display()
-                ),
+                message: format!("invalid Ed25519 key length in {} (expected 32 bytes / 64 hex chars)", path.display()),
             });
         }
         seed.copy_from_slice(&decoded);
@@ -859,12 +845,8 @@ pub fn sign_receipt_ed25519(
             message: "receipt timestamp_epoch_secs must equal signed_at_epoch_secs when signing".to_owned(),
         });
     }
-    let expected_proof = compute_proof_attest_blake3(
-        input.tree_oid,
-        input.workflow_path,
-        input.workflow_revision,
-        input.passed_nodes,
-    );
+    let expected_proof =
+        compute_proof_attest_blake3(input.tree_oid, input.workflow_path, input.workflow_revision, input.passed_nodes);
     if input.proof_blake3 != expected_proof {
         return Err(Error::Config {
             message: format!(
@@ -902,10 +884,11 @@ pub fn sign_payload_with_aspen(
     maybe_sign_with_aspen(payload_bytes, bao_root_hex, out_dir, aspen_opts, caller_env)
 }
 
-/// Verify a full-field `PreCommitReceipt` signature (`lattice.pre-commit-signed-receipt.v2`) fail-closed.
+/// Verify a full-field `PreCommitReceipt` signature (`lattice.pre-commit-signed-receipt.v2`)
+/// fail-closed.
 ///
-/// Requires `input.timestamp_epoch_secs == input.signed_at_epoch_secs` and cryptographically verifies
-/// ALL receipt fields (`succeeded`, `strict`, `run_sim`, `worktree_clean`, `passed_nodes`,
+/// Requires `input.timestamp_epoch_secs == input.signed_at_epoch_secs` and cryptographically
+/// verifies ALL receipt fields (`succeeded`, `strict`, `run_sim`, `worktree_clean`, `passed_nodes`,
 /// `skipped_nodes`, `timestamp_epoch_secs`, `proof_blake3`, `signed_at_epoch_secs`).
 #[allow(clippy::too_many_arguments)]
 pub fn verify_signed_receipt_payload(
@@ -932,12 +915,8 @@ pub fn verify_signed_receipt_payload(
     if input.timestamp_epoch_secs != input.signed_at_epoch_secs {
         return Ok(false);
     }
-    let expected_proof = compute_proof_attest_blake3(
-        input.tree_oid,
-        input.workflow_path,
-        input.workflow_revision,
-        input.passed_nodes,
-    );
+    let expected_proof =
+        compute_proof_attest_blake3(input.tree_oid, input.workflow_path, input.workflow_revision, input.passed_nodes);
     if input.proof_blake3 != expected_proof {
         return Ok(false);
     }
@@ -961,8 +940,8 @@ pub fn verify_signed_receipt_payload(
     let Ok(sig_bytes) = hex::decode(ed25519_signature_hex) else {
         return Ok(false);
     };
-    let sig_ok = basalt::ucan::verified::verify_ed25519_signature(&pubkey_bytes, &payload_bytes, &sig_bytes)
-        .unwrap_or(false);
+    let sig_ok =
+        basalt::ucan::verified::verify_ed25519_signature(&pubkey_bytes, &payload_bytes, &sig_bytes).unwrap_or(false);
     if !sig_ok {
         return Ok(false);
     }
@@ -971,8 +950,7 @@ pub fn verify_signed_receipt_payload(
         let Some(aspen_path_str) = aspen_signed_path.filter(|s| !s.trim().is_empty()) else {
             return Ok(false);
         };
-        let aspen_ok =
-            verify_aspen_signed_receipt(Path::new(aspen_path_str), &payload_bytes, aspen_opts, caller_env)?;
+        let aspen_ok = verify_aspen_signed_receipt(Path::new(aspen_path_str), &payload_bytes, aspen_opts, caller_env)?;
         if !aspen_ok {
             return Ok(false);
         }
@@ -1028,10 +1006,7 @@ pub fn sign_proof_payload_with_options(
     let aspen_signed_path = if aspen_sign {
         let out_dir = match aspen_out_dir {
             Some(dir) => dir.to_path_buf(),
-            None => resolved_key_path
-                .parent()
-                .unwrap_or_else(|| Path::new("."))
-                .join("aspen-receipts"),
+            None => resolved_key_path.parent().unwrap_or_else(|| Path::new(".")).join("aspen-receipts"),
         };
         maybe_sign_with_aspen(&payload_bytes, &bao_manifest.root_blake3, &out_dir, aspen_opts, caller_env)?
     } else {
@@ -1081,7 +1056,8 @@ pub fn sign_proof_payload(
     )
 }
 
-/// Verify a [`SignedProofEnvelope`] fail-closed with explicit Aspen verification options and caller env.
+/// Verify a [`SignedProofEnvelope`] fail-closed with explicit Aspen verification options and caller
+/// env.
 pub fn verify_signed_proof_envelope_with_options(
     env: &SignedProofEnvelope,
     trusted_pubkeys_hex: &[String],
@@ -1092,19 +1068,13 @@ pub fn verify_signed_proof_envelope_with_options(
     if env.schema != PRE_COMMIT_SIGNED_PROOF_SCHEMA || env.signature_alg != PRE_COMMIT_SIGNATURE_ALG {
         return Ok(false);
     }
-    if env.tree_oid.trim().is_empty()
-        || env.workflow_path.trim().is_empty()
-        || env.workflow_revision.trim().is_empty()
+    if env.tree_oid.trim().is_empty() || env.workflow_path.trim().is_empty() || env.workflow_revision.trim().is_empty()
     {
         return Ok(false);
     }
 
-    let expected_proof = compute_proof_attest_blake3(
-        &env.tree_oid,
-        &env.workflow_path,
-        &env.workflow_revision,
-        &env.passed_nodes,
-    );
+    let expected_proof =
+        compute_proof_attest_blake3(&env.tree_oid, &env.workflow_path, &env.workflow_revision, &env.passed_nodes);
     if env.proof_blake3 != expected_proof {
         return Ok(false);
     }
@@ -1138,8 +1108,8 @@ pub fn verify_signed_proof_envelope_with_options(
         return Ok(false);
     };
 
-    let sig_ok = basalt::ucan::verified::verify_ed25519_signature(&pubkey_bytes, &payload_bytes, &sig_bytes)
-        .unwrap_or(false);
+    let sig_ok =
+        basalt::ucan::verified::verify_ed25519_signature(&pubkey_bytes, &payload_bytes, &sig_bytes).unwrap_or(false);
     if !sig_ok {
         return Ok(false);
     }
@@ -1148,8 +1118,7 @@ pub fn verify_signed_proof_envelope_with_options(
         let Some(aspen_path_str) = env.aspen_signed_path.as_deref().filter(|s| !s.trim().is_empty()) else {
             return Ok(false);
         };
-        let aspen_ok =
-            verify_aspen_signed_receipt(Path::new(aspen_path_str), &payload_bytes, aspen_opts, caller_env)?;
+        let aspen_ok = verify_aspen_signed_receipt(Path::new(aspen_path_str), &payload_bytes, aspen_opts, caller_env)?;
         if !aspen_ok {
             return Ok(false);
         }
@@ -1312,16 +1281,15 @@ fn maybe_sign_with_aspen(
     let tmp_out = unique_temp_path(out_dir, "aspen-signed", "tmp");
 
     create_new_file_0600(&tmp_payload, payload_bytes).map_err(|source| Error::Io { source })?;
-    // Pre-create tmp_out with 0600 + create_new so Aspen never writes to a world-readable file or symlink.
+    // Pre-create tmp_out with 0600 + create_new so Aspen never writes to a world-readable file or
+    // symlink.
     if let Err(source) = create_new_file_0600(&tmp_out, &[]) {
         let _ = fs::remove_file(&tmp_payload);
         return Err(Error::Io { source });
     }
 
     let mut cmd = Command::new(&aspen_bin);
-    cmd.args(["receipts", "sign", "--out"])
-        .arg(&tmp_out)
-        .args(["--purpose", ASPEN_PROOF_PURPOSE]);
+    cmd.args(["receipts", "sign", "--out"]).arg(&tmp_out).args(["--purpose", ASPEN_PROOF_PURPOSE]);
     if let Some(key) = aspen_opts.key.as_deref() {
         cmd.args(["--key", key]);
     }
@@ -1375,7 +1343,8 @@ fn verify_aspen_signed_receipt(
     aspen_opts: &AspenOptions,
     caller_env: Option<&BTreeMap<String, String>>,
 ) -> Result<bool> {
-    // Reject default hardcoded "local-dev-key" unless explicitly opted in or explicit key/ledger configured.
+    // Reject default hardcoded "local-dev-key" unless explicitly opted in or explicit key/ledger
+    // configured.
     if aspen_opts.key.is_none() && aspen_opts.key_ledger.is_none() && !aspen_opts.allow_local_dev_key {
         return Err(Error::Config {
             message: format!(
@@ -1516,9 +1485,7 @@ pub fn compute_bao_manifest_from_reader<R: std::io::Read>(reader: &mut R) -> Res
     loop {
         let mut filled = 0usize;
         while filled < BAO_CHUNK_BYTES {
-            let n = reader
-                .read(&mut buf[filled..])
-                .map_err(|source| Error::Io { source })?;
+            let n = reader.read(&mut buf[filled..]).map_err(|source| Error::Io { source })?;
             if n == 0 {
                 break;
             }
@@ -1555,18 +1522,12 @@ pub fn compute_bao_manifest_from_reader<R: std::io::Read>(reader: &mut R) -> Res
 pub fn verify_bao_slice(manifest: &BaoChunkManifest, offset: u64, slice: &[u8]) -> Result<()> {
     if manifest.schema != BAO_MANIFEST_SCHEMA {
         return Err(Error::Config {
-            message: format!(
-                "invalid Bao manifest schema '{}' (expected '{}')",
-                manifest.schema, BAO_MANIFEST_SCHEMA
-            ),
+            message: format!("invalid Bao manifest schema '{}' (expected '{}')", manifest.schema, BAO_MANIFEST_SCHEMA),
         });
     }
     if manifest.chunk_bytes != BAO_CHUNK_BYTES {
         return Err(Error::Config {
-            message: format!(
-                "unsupported Bao chunk size {} (expected {BAO_CHUNK_BYTES})",
-                manifest.chunk_bytes
-            ),
+            message: format!("unsupported Bao chunk size {} (expected {BAO_CHUNK_BYTES})", manifest.chunk_bytes),
         });
     }
 
@@ -1625,10 +1586,7 @@ pub fn verify_bao_slice(manifest: &BaoChunkManifest, offset: u64, slice: &[u8]) 
     })?;
     if end > manifest.total_bytes {
         return Err(Error::Config {
-            message: format!(
-                "Bao slice [{offset}..{end}) exceeds manifest total_bytes {}",
-                manifest.total_bytes
-            ),
+            message: format!("Bao slice [{offset}..{end}) exceeds manifest total_bytes {}", manifest.total_bytes),
         });
     }
 
@@ -1643,10 +1601,7 @@ pub fn verify_bao_slice(manifest: &BaoChunkManifest, offset: u64, slice: &[u8]) 
 
     if end < manifest.total_bytes && !slice.len().is_multiple_of(BAO_CHUNK_BYTES) {
         return Err(Error::Config {
-            message: format!(
-                "non-EOF Bao slice length {} must be a multiple of {BAO_CHUNK_BYTES} bytes",
-                slice.len()
-            ),
+            message: format!("non-EOF Bao slice length {} must be a multiple of {BAO_CHUNK_BYTES} bytes", slice.len()),
         });
     }
 
@@ -1676,7 +1631,8 @@ pub fn verify_bao_slice(manifest: &BaoChunkManifest, offset: u64, slice: &[u8]) 
 /// Compute a 16 KiB Bao manifest for `artifact_path`, atomically write
 /// `<store_dir>/bao-manifests/<root_prefix>.json` (`0600`), optionally ingest into the local Mantle
 /// CA store ONLY when `LATTICE_MANTLE_FAILURE_INGEST=1` (default OFF so normal local failures never
-/// spawn `mantle`), and return [`FailureBaoEvidence`] ready to attach to `incidents/last-failure.json`.
+/// spawn `mantle`), and return [`FailureBaoEvidence`] ready to attach to
+/// `incidents/last-failure.json`.
 pub fn write_bao_evidence_for_file_with_env(
     store_dir: &Path,
     artifact_path: &Path,
@@ -1705,8 +1661,7 @@ pub fn write_bao_evidence_for_file_with_env(
             None => std::env::var(name).ok(),
         }
     };
-    let want_mantle_ingest = env_lookup(LATTICE_MANTLE_FAILURE_INGEST_ENV)
-        .is_some_and(|v| env_val_truthy(&v))
+    let want_mantle_ingest = env_lookup(LATTICE_MANTLE_FAILURE_INGEST_ENV).is_some_and(|v| env_val_truthy(&v))
         && !env_lookup(NO_MANTLE_CAS_ENV).is_some_and(|v| env_val_truthy(&v));
 
     let mantle_store_path = if want_mantle_ingest {
@@ -1756,10 +1711,8 @@ pub fn sign_bundle_bytes_with_options(
 ) -> Result<SignedBundleEnvelope> {
     let (resolved_key_path, signing_key) = load_or_create_host_signing_key_with_env(key_path, caller_env)?;
     let manifest = compute_bao_manifest(bundle_bytes);
-    let bundle_blake3 = manifest
-        .content_blake3
-        .clone()
-        .unwrap_or_else(|| blake3::hash(bundle_bytes).to_hex().to_string());
+    let bundle_blake3 =
+        manifest.content_blake3.clone().unwrap_or_else(|| blake3::hash(bundle_bytes).to_hex().to_string());
     let signed_at_epoch_secs = current_epoch_secs();
 
     let payload = CanonicalBundleSigPayload {
@@ -1777,10 +1730,7 @@ pub fn sign_bundle_bytes_with_options(
     let aspen_signed_path = if aspen_sign {
         let out_dir = match aspen_out_dir {
             Some(dir) => dir.to_path_buf(),
-            None => resolved_key_path
-                .parent()
-                .unwrap_or_else(|| Path::new("."))
-                .join("aspen-receipts"),
+            None => resolved_key_path.parent().unwrap_or_else(|| Path::new(".")).join("aspen-receipts"),
         };
         maybe_sign_with_aspen(&payload_bytes, &manifest.root_blake3, &out_dir, aspen_opts, caller_env)?
     } else {
@@ -1855,22 +1805,17 @@ pub fn verify_signed_bundle_envelope_with_options(
     let Ok(sig_bytes) = hex::decode(&envelope.ed25519_signature_hex) else {
         return Ok(false);
     };
-    let sig_ok = basalt::ucan::verified::verify_ed25519_signature(&pubkey_bytes, &payload_bytes, &sig_bytes)
-        .unwrap_or(false);
+    let sig_ok =
+        basalt::ucan::verified::verify_ed25519_signature(&pubkey_bytes, &payload_bytes, &sig_bytes).unwrap_or(false);
     if !sig_ok {
         return Ok(false);
     }
 
     if verify_aspen {
-        let Some(aspen_path_str) = envelope
-            .aspen_signed_path
-            .as_deref()
-            .filter(|s| !s.trim().is_empty())
-        else {
+        let Some(aspen_path_str) = envelope.aspen_signed_path.as_deref().filter(|s| !s.trim().is_empty()) else {
             return Ok(false);
         };
-        let aspen_ok =
-            verify_aspen_signed_receipt(Path::new(aspen_path_str), &payload_bytes, aspen_opts, caller_env)?;
+        let aspen_ok = verify_aspen_signed_receipt(Path::new(aspen_path_str), &payload_bytes, aspen_opts, caller_env)?;
         if !aspen_ok {
             return Ok(false);
         }
@@ -1886,14 +1831,7 @@ pub fn verify_signed_bundle_envelope(
     trusted_pubkeys_hex: &[String],
 ) -> Result<bool> {
     let aspen_opts = AspenOptions::from_cli_and_env(None, None, None, None, None);
-    verify_signed_bundle_envelope_with_options(
-        bundle_bytes,
-        envelope,
-        trusted_pubkeys_hex,
-        false,
-        &aspen_opts,
-        None,
-    )
+    verify_signed_bundle_envelope_with_options(bundle_bytes, envelope, trusted_pubkeys_hex, false, &aspen_opts, None)
 }
 
 /// Read a verified CAS bundle file and unwrap `SignedCasBundleWrapper.bundle` if it is a
@@ -1914,7 +1852,8 @@ pub fn unwrap_signed_cas_bundle_value(path: &Path) -> Result<serde_json::Value> 
 }
 
 /// Ingest a local regular file into Mantle's local CA store via `mantle store add-path --json`,
-/// using explicit `caller_env` when provided (refusing symlinks fail-closed and enforcing a timeout).
+/// using explicit `caller_env` when provided (refusing symlinks fail-closed and enforcing a
+/// timeout).
 pub fn ingest_mantle_store_path_with_env(
     artifact_path: &Path,
     state_dir: Option<&Path>,
@@ -2032,10 +1971,8 @@ pub fn pin_mantle_store_lease(
             message: "aspen mantle-coord lease-pin JSON missing non-empty 'path'".to_owned(),
         })?;
     let lease = parsed.get("lease");
-    let created_at_ms = lease
-        .and_then(|l| l.get("created_at_ms"))
-        .and_then(serde_json::Value::as_u64)
-        .unwrap_or(now_ms);
+    let created_at_ms =
+        lease.and_then(|l| l.get("created_at_ms")).and_then(serde_json::Value::as_u64).unwrap_or(now_ms);
     let expires_at_ms = lease
         .and_then(|l| l.get("expires_at_ms"))
         .and_then(serde_json::Value::as_u64)
@@ -2054,14 +1991,11 @@ pub fn pin_mantle_store_lease(
 /// Share a local CAS bundle: optionally embed a self-contained Ed25519 (+ optional `--aspen-sign`)
 /// signature inside the shared bundle file (`lattice.pre-commit-signed-cas-bundle.v1`), compute its
 /// 16 KiB Bao manifest + standard `content_blake3`, optionally ingest into Mantle CA store,
-/// optionally pin an Aspen GC lease, and unless `--no-serve`, publish via live `mantle share --json`
-/// and immediately print+flush the `CasShareReport` BEFORE waiting for `--serve-secs`.
+/// optionally pin an Aspen GC lease, and unless `--no-serve`, publish via live `mantle share
+/// --json` and immediately print+flush the `CasShareReport` BEFORE waiting for `--serve-secs`.
 pub fn share_cas_bundle(args: &PreCommitCasShareArgs, bundle_path: &Path) -> Result<CasShareReport> {
     let raw_input_bytes = read_regular_nofollow_bytes(bundle_path).map_err(|error| Error::Config {
-        message: format!(
-            "refusing to share symlink or unreadable bundle {}: {error}",
-            bundle_path.display()
-        ),
+        message: format!("refusing to share symlink or unreadable bundle {}: {error}", bundle_path.display()),
     })?;
 
     let target_path = args.out.as_deref().unwrap_or(bundle_path);
@@ -2142,10 +2076,8 @@ pub fn share_cas_bundle(args: &PreCommitCasShareArgs, bundle_path: &Path) -> Res
     };
 
     let manifest = compute_bao_manifest(&shared_bytes);
-    let content_blake3 = manifest
-        .content_blake3
-        .clone()
-        .unwrap_or_else(|| blake3::hash(&shared_bytes).to_hex().to_string());
+    let content_blake3 =
+        manifest.content_blake3.clone().unwrap_or_else(|| blake3::hash(&shared_bytes).to_hex().to_string());
     let bao_sidecar_path = sidecar_path_for(target_path, "bao.json");
     write_json_atomic_0600(&bao_sidecar_path, &manifest)?;
 
@@ -2219,7 +2151,8 @@ pub fn share_cas_bundle(args: &PreCommitCasShareArgs, bundle_path: &Path) -> Res
     Ok(report)
 }
 
-/// CLI entrypoint for `lattice pre-commit cas-share` when given an exported or existing bundle path.
+/// CLI entrypoint for `lattice pre-commit cas-share` when given an exported or existing bundle
+/// path.
 ///
 /// Emits `lattice.pre-commit-cas-share.v1` JSON when `args.json` is true (or a concise human
 /// summary otherwise) and returns `Ok(0)` on success.
@@ -2497,10 +2430,7 @@ pub fn pull_cas_bundle(args: &PreCommitCasPullArgs) -> Result<(PathBuf, CasPullV
     let source_path = Path::new(source_trimmed);
     let (local_bundle_path, fetched_via_iroh, sidecar_origin_path) = if source_path.exists() {
         let raw_source_bytes = read_regular_nofollow_bytes(source_path).map_err(|error| Error::Config {
-            message: format!(
-                "refusing to pull symlink or unreadable bundle {}: {error}",
-                source_path.display()
-            ),
+            message: format!("refusing to pull symlink or unreadable bundle {}: {error}", source_path.display()),
         })?;
 
         if let Some((offset, len)) = parsed_range {
@@ -2559,12 +2489,7 @@ pub fn pull_cas_bundle(args: &PreCommitCasPullArgs) -> Result<(PathBuf, CasPullV
             let stderr = String::from_utf8_lossy(&output.stderr);
             let stdout = String::from_utf8_lossy(&output.stdout);
             return Err(Error::Config {
-                message: format!(
-                    "mantle pull failed (status {}): {} {}",
-                    output.status,
-                    stderr.trim(),
-                    stdout.trim()
-                ),
+                message: format!("mantle pull failed (status {}): {} {}", output.status, stderr.trim(), stdout.trim()),
             });
         }
         set_file_mode_0600(&dest)?;
@@ -2579,10 +2504,8 @@ pub fn pull_cas_bundle(args: &PreCommitCasPullArgs) -> Result<(PathBuf, CasPullV
 
     let bundle_bytes = read_regular_nofollow_bytes(&local_bundle_path)?;
     let manifest = compute_bao_manifest(&bundle_bytes);
-    let content_blake3 = manifest
-        .content_blake3
-        .clone()
-        .unwrap_or_else(|| blake3::hash(&bundle_bytes).to_hex().to_string());
+    let content_blake3 =
+        manifest.content_blake3.clone().unwrap_or_else(|| blake3::hash(&bundle_bytes).to_hex().to_string());
 
     let mut bao_verified = fetched_via_iroh;
     let mut reported_bao_root = manifest.root_blake3.clone();
@@ -2627,10 +2550,8 @@ pub fn pull_cas_bundle(args: &PreCommitCasPullArgs) -> Result<(PathBuf, CasPullV
                 });
             };
             let matches_bao = sidecar.root_blake3.eq_ignore_ascii_case(expected_root);
-            let matches_content = sidecar
-                .content_blake3
-                .as_deref()
-                .is_some_and(|c| c.eq_ignore_ascii_case(expected_root));
+            let matches_content =
+                sidecar.content_blake3.as_deref().is_some_and(|c| c.eq_ignore_ascii_case(expected_root));
             if !(matches_bao || matches_content) {
                 return Err(Error::Config {
                     message: format!(
@@ -2683,7 +2604,9 @@ pub fn pull_cas_bundle(args: &PreCommitCasPullArgs) -> Result<(PathBuf, CasPullV
     let embedded_wrapper: Option<SignedCasBundleWrapper> = if parsed_range.is_none() {
         serde_json::from_slice::<serde_json::Value>(&bundle_bytes)
             .ok()
-            .filter(|v| v.get("schema").and_then(serde_json::Value::as_str) == Some(PRE_COMMIT_SIGNED_CAS_BUNDLE_SCHEMA))
+            .filter(|v| {
+                v.get("schema").and_then(serde_json::Value::as_str) == Some(PRE_COMMIT_SIGNED_CAS_BUNDLE_SCHEMA)
+            })
             .map(|v| {
                 serde_json::from_value::<SignedCasBundleWrapper>(v).map_err(|error| Error::Config {
                     message: format!(
@@ -2869,23 +2792,15 @@ fn env_val_truthy(raw: &str) -> bool {
 }
 
 fn is_canonical_hex(value: &str, expected_len: usize) -> bool {
-    value.len() == expected_len
-        && value
-            .bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    value.len() == expected_len && value.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
 fn is_pubkey_trusted(signer_pubkey_hex: &str, trusted_pubkeys_hex: &[String]) -> bool {
-    trusted_pubkeys_hex
-        .iter()
-        .any(|candidate| candidate.trim().eq_ignore_ascii_case(signer_pubkey_hex))
+    trusted_pubkeys_hex.iter().any(|candidate| candidate.trim().eq_ignore_ascii_case(signer_pubkey_hex))
 }
 
 fn current_epoch_secs() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
 }
 
 fn current_epoch_millis() -> u64 {
@@ -2921,10 +2836,7 @@ pub fn ensure_dir_0700(dir: &Path) -> Result<()> {
     if let Ok(meta) = fs::symlink_metadata(dir) {
         if meta.file_type().is_symlink() {
             return Err(Error::Config {
-                message: format!(
-                    "{KEY_SECURITY_ERROR_PREFIX} refusing to use symlinked directory {}",
-                    dir.display()
-                ),
+                message: format!("{KEY_SECURITY_ERROR_PREFIX} refusing to use symlinked directory {}", dir.display()),
             });
         }
         if !meta.is_dir() {
@@ -2937,10 +2849,7 @@ pub fn ensure_dir_0700(dir: &Path) -> Result<()> {
     let meta = fs::symlink_metadata(dir).map_err(|source| Error::Io { source })?;
     if meta.file_type().is_symlink() || !meta.is_dir() {
         return Err(Error::Config {
-            message: format!(
-                "{KEY_SECURITY_ERROR_PREFIX} refusing symlinked or non-directory path {}",
-                dir.display()
-            ),
+            message: format!("{KEY_SECURITY_ERROR_PREFIX} refusing symlinked or non-directory path {}", dir.display()),
         });
     }
     #[cfg(unix)]
@@ -2985,10 +2894,7 @@ fn create_new_file_0600(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 }
 
 fn write_bytes_atomic_0600(path: &Path, bytes: &[u8]) -> Result<()> {
-    let parent = path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
+    let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
     fs::create_dir_all(parent).map_err(|source| Error::Io { source })?;
     let stem = path.file_name().and_then(|n| n.to_str()).unwrap_or("mesh");
     let tmp = unique_temp_path(parent, stem, "tmp");
@@ -3022,18 +2928,13 @@ mod tests {
         assert_eq!(manifest.chunk_bytes, BAO_CHUNK_BYTES);
         assert!(manifest.chunk_hashes.is_empty());
         assert_eq!(manifest.root_blake3.len(), 64);
-        assert_eq!(
-            manifest.content_blake3.as_deref(),
-            Some(blake3::hash(&[]).to_hex().as_str())
-        );
+        assert_eq!(manifest.content_blake3.as_deref(), Some(blake3::hash(&[]).to_hex().as_str()));
         verify_bao_slice(&manifest, 0, &[]).expect("empty slice verifies empty manifest");
     }
 
     #[test]
     fn bao_multichunk_streaming_matches_in_memory() {
-        let data: Vec<u8> = (0..(BAO_CHUNK_BYTES * 3 + 777))
-            .map(|i| (i.wrapping_mul(31) & 0xff) as u8)
-            .collect();
+        let data: Vec<u8> = (0..(BAO_CHUNK_BYTES * 3 + 777)).map(|i| (i.wrapping_mul(31) & 0xff) as u8).collect();
         let mem = compute_bao_manifest(&data);
         let mut cursor = std::io::Cursor::new(&data);
         let streamed = compute_bao_manifest_from_reader(&mut cursor).expect("streamed manifest");
@@ -3076,9 +2977,6 @@ mod tests {
     #[test]
     fn aspen_subject_ref_matches_canonical_preserves_hash() {
         let ref_val = compute_aspen_subject_ref(br#"{"hello":"world"}"#).expect("subject ref");
-        assert_eq!(
-            ref_val,
-            "blake3:2960650d78e0a3b84f5d701a34b300f00d2b569ccc972577f8781cd859194ccf"
-        );
+        assert_eq!(ref_val, "blake3:2960650d78e0a3b84f5d701a34b300f00d2b569ccc972577f8781cd859194ccf");
     }
 }

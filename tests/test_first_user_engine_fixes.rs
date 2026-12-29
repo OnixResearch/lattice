@@ -52,9 +52,12 @@ async fn condition_non_matching_branch_skips_downstream_effectful_nodes() {
             },
         ],
     });
-    let branch_a = workflow.add_shell_node("branch_a", format!("touch '{}' && printf A", a_file.display()));
-    let branch_b = workflow.add_shell_node("branch_b", format!("touch '{}' && printf B", b_file.display()));
-    let branch_b2 = workflow.add_shell_node("branch_b2", format!("touch '{}' && printf B2", b2_file.display()));
+    let branch_a =
+        workflow.add_shell_node("branch_a", format!("cat > /dev/null; touch '{}' && printf A", a_file.display()));
+    let branch_b =
+        workflow.add_shell_node("branch_b", format!("cat > /dev/null; touch '{}' && printf B", b_file.display()));
+    let branch_b2 =
+        workflow.add_shell_node("branch_b2", format!("cat > /dev/null; touch '{}' && printf B2", b2_file.display()));
 
     let src_stdout = workflow.graph.node(src).expect("src").output_ports[0].id;
     let cond_in = workflow.graph.node(cond).expect("cond").input_ports[0].id;
@@ -104,8 +107,8 @@ async fn condition_no_match_skips_all_downstream_branches() {
             },
         ],
     });
-    let branch_a = workflow.add_shell_node("branch_a", format!("touch '{}'", a_file.display()));
-    let branch_b = workflow.add_shell_node("branch_b", format!("touch '{}'", b_file.display()));
+    let branch_a = workflow.add_shell_node("branch_a", format!("cat > /dev/null; touch '{}'", a_file.display()));
+    let branch_b = workflow.add_shell_node("branch_b", format!("cat > /dev/null; touch '{}'", b_file.display()));
 
     let src_stdout = workflow.graph.node(src).expect("src").output_ports[0].id;
     let cond_in = workflow.graph.node(cond).expect("cond").input_ports[0].id;
@@ -147,8 +150,9 @@ async fn condition_exclusive_branches_join_cleanly_at_merge_first_and_skip_at_me
             },
         ],
     });
-    let branch_a = workflow.add_shell_node("branch_a", "printf ACTIVE_A");
-    let branch_b = workflow.add_shell_node("branch_b", format!("touch '{}' && printf ACTIVE_B", b_file.display()));
+    let branch_a = workflow.add_shell_node("branch_a", "cat > /dev/null; printf ACTIVE_A");
+    let branch_b = workflow
+        .add_shell_node("branch_b", format!("cat > /dev/null; touch '{}' && printf ACTIVE_B", b_file.display()));
     let merge = workflow.add_merge_node("join", MergeNodeConfig {
         policy: MergePolicy::First,
         required_inputs: vec!["left".to_string(), "right".to_string()],
@@ -271,7 +275,7 @@ async fn portable_import_remaps_expression_node_and_port_ids_and_preserves_escap
             {
                 "node_id": 7,
                 "kind": "shell",
-                "command": "printf '\\{{.Fmt\\}}:%s:%s' '{{ node:5:port:51 | trim }}' \"$VAL\"",
+                "command": "cat > /dev/null; printf '\\{{.Fmt\\}}:%s:%s' '{{ node:5:port:51 | trim }}' \"$VAL\"",
                 "env": [
                     { "key": "VAL", "value": "{{ node:5:port:51 | trim | upper }}" }
                 ]
@@ -588,7 +592,7 @@ fn build_chained_conditional_merge_workflow(
         ],
         "configs": [
             { "node_id": 0, "kind": "shell", "command": format!("printf '%s' '{}'", ws.display()) },
-            { "node_id": 1, "kind": "shell", "command": format!("printf '%s' '{gate1_decision}'") },
+            { "node_id": 1, "kind": "shell", "command": format!("cat > /dev/null; printf '%s' '{gate1_decision}'") },
             {
                 "node_id": 2,
                 "kind": "condition",
@@ -597,8 +601,8 @@ fn build_chained_conditional_merge_workflow(
                     { "label": "hold", "predicate": "eq:HOLD" }
                 ]
             },
-            { "node_id": 3, "kind": "shell", "command": "W='{{ node:0:port:1|trim }}'; touch \"$W/promote1.marker\"; printf 'G2_PROMOTED'" },
-            { "node_id": 4, "kind": "shell", "command": "W='{{ node:0:port:1|trim }}'; touch \"$W/hold1.marker\"; printf 'G1_HELD'" },
+            { "node_id": 3, "kind": "shell", "command": "cat > /dev/null; W='{{ node:0:port:1|trim }}'; touch \"$W/promote1.marker\"; printf 'G2_PROMOTED'" },
+            { "node_id": 4, "kind": "shell", "command": "cat > /dev/null; W='{{ node:0:port:1|trim }}'; touch \"$W/hold1.marker\"; printf 'G1_HELD'" },
             { "node_id": 5, "kind": "merge", "merge_policy": "first", "merge_required_inputs": [] },
             { "node_id": 6, "kind": "shell", "command": format!("W='{{{{ node:0:port:1|trim }}}}'; cat > \"$W/controls_in.txt\"; printf '%s' '{gate2_decision}'") },
             {
@@ -609,8 +613,8 @@ fn build_chained_conditional_merge_workflow(
                     { "label": "hold", "predicate": "eq:HOLD" }
                 ]
             },
-            { "node_id": 8, "kind": "shell", "command": "W='{{ node:0:port:1|trim }}'; touch \"$W/promote2.marker\"; printf 'LOCKBOX_GRADED'" },
-            { "node_id": 9, "kind": "shell", "command": "W='{{ node:0:port:1|trim }}'; touch \"$W/hold2.marker\"; printf 'LOCKBOX_HELD'" },
+            { "node_id": 8, "kind": "shell", "command": "cat > /dev/null; W='{{ node:0:port:1|trim }}'; touch \"$W/promote2.marker\"; printf 'LOCKBOX_GRADED'" },
+            { "node_id": 9, "kind": "shell", "command": "cat > /dev/null; W='{{ node:0:port:1|trim }}'; touch \"$W/hold2.marker\"; printf 'LOCKBOX_HELD'" },
             { "node_id": 10, "kind": "merge", "merge_policy": "first", "merge_required_inputs": [] },
             { "node_id": 11, "kind": "shell", "command": "W='{{ node:0:port:1|trim }}'; IN=$(cat); printf '%s' \"$IN\" > \"$W/summary.txt\"; printf '%s' \"$IN\"" }
         ]
@@ -710,8 +714,8 @@ async fn authorized_merge_policies_last_collect_and_all_respect_skipped_branches
                 },
             ],
         });
-        let branch_a = workflow.add_shell_node("branch_a", "printf FROM_A");
-        let branch_b = workflow.add_shell_node("branch_b", "printf FROM_B");
+        let branch_a = workflow.add_shell_node("branch_a", "cat > /dev/null; printf FROM_A");
+        let branch_b = workflow.add_shell_node("branch_b", "cat > /dev/null; printf FROM_B");
         let merge = workflow.add_merge_node("join", MergeNodeConfig {
             policy,
             required_inputs: vec!["left".to_string(), "right".to_string()],
@@ -753,7 +757,11 @@ async fn authorized_merge_policies_last_collect_and_all_respect_skipped_branches
         let (_run_id, results) = executor.run_authorized(&workflow, &HashMap::new(), &context).await;
 
         assert!(matches!(step_status(&results, branch_a), NodeStatus::Skipped));
-        assert!(matches!(step_status(&results, branch_b), NodeStatus::Completed { .. }));
+        assert!(
+            matches!(step_status(&results, branch_b), NodeStatus::Completed { .. }),
+            "branch_b must complete, got {:?}",
+            step_status(&results, branch_b)
+        );
         if expect_completed {
             assert!(
                 matches!(step_status(&results, merge), NodeStatus::Completed { .. }),
@@ -792,7 +800,7 @@ async fn authorized_merge_first_blocks_on_branch_failure_and_on_no_match() {
                 },
             ],
         });
-        let branch_a = workflow.add_shell_node("branch_a", "printf OK");
+        let branch_a = workflow.add_shell_node("branch_a", "cat > /dev/null; printf OK");
         if fail_branch_a {
             workflow.set_node_config(branch_a, NodeConfig::Shell {
                 command: "printf OK".to_string(),
@@ -802,7 +810,7 @@ async fn authorized_merge_first_blocks_on_branch_failure_and_on_no_match() {
                 pipe_stdin: true,
             });
         }
-        let branch_b = workflow.add_shell_node("branch_b", "printf B");
+        let branch_b = workflow.add_shell_node("branch_b", "cat > /dev/null; printf B");
         let merge = workflow.add_merge_node("join", MergeNodeConfig {
             policy: MergePolicy::First,
             required_inputs: vec!["left".to_string(), "right".to_string()],
@@ -880,8 +888,8 @@ async fn merge_settled_parses_from_nickel_and_json_runs_cleanup_on_failure_and_p
     let marker_fail = temp.path().join("restore_on_fail.marker");
     let stdin_fail = temp.path().join("restore_on_fail_stdin.txt");
 
-    // 1. Parse MergePolicy::Settled from JSON -> export to Nickel -> re-import from Nickel.
-    //    Linear pipeline without Condition: experiment (exit 1) -> join (settled) -> restore_fleet.
+    // 1. Parse MergePolicy::Settled from JSON -> export to Nickel -> re-import from Nickel. Linear
+    //    pipeline without Condition: experiment (exit 1) -> join (settled) -> restore_fleet.
     let portable_json = serde_json::json!({
         "meta": {
             "name": "settled-cleanup-pipeline",
@@ -1009,15 +1017,16 @@ async fn merge_settled_parses_from_nickel_and_json_runs_cleanup_on_failure_and_p
         lattice::headless::HeadlessProcessResult::Failure
     );
 
-    // 2. Checkpoint resume downstream of Merge(Settled) after upstream failure still executes restore-fleet
-    //    and preserves overall Failed status.
+    // 2. Checkpoint resume downstream of Merge(Settled) after upstream failure still executes
+    //    restore-fleet and preserves overall Failed status.
     let join_pos = results.iter().position(|step| step.node_id == join_id).expect("join step");
     let checkpoint = results[..=join_pos].to_vec();
     let _ = std::fs::remove_file(&marker_fail);
     let resume_ctx = authorized_context(&workflow, lattice::engine::executor::RunId(2), temp.path());
     let mut resume_executor = Executor::new().with_required_shell_success();
-    let resumed =
-        resume_executor.run_authorized_from_checkpoint(&workflow, &HashMap::new(), &resume_ctx, &checkpoint).await;
+    let resumed = resume_executor
+        .run_authorized_from_checkpoint(&workflow, &HashMap::new(), &resume_ctx, &checkpoint)
+        .await;
     assert!(matches!(step_status(&resumed.results, restore_id), NodeStatus::Completed { .. }));
     assert_eq!(std::fs::read_to_string(&marker_fail).expect("resumed marker"), "RESTORED");
     let resumed_summary = lattice::headless::summarize_run(resumed.run_id, &workflow, &resumed.results);
@@ -1068,10 +1077,10 @@ async fn merge_settled_parses_from_nickel_and_json_runs_cleanup_on_failure_and_p
     assert_eq!(parallel_summary.status, lattice::headless::HeadlessRunStatus::Failed);
     assert_eq!(parallel_summary.failures, 1);
 
-    // 4. Conditional branches with Merge(Settled):
-    //    (a) one active + one skipped -> cleanup runs with active payload, run SUCCEEDS
-    //    (b) all skipped (no condition match) -> cleanup runs with empty string, run SUCCEEDS
-    //    (c) active branch fails + other skipped -> cleanup runs with empty string, run FAILS
+    // 4. Conditional branches with Merge(Settled): (a) one active + one skipped -> cleanup runs with
+    //    active payload, run SUCCEEDS (b) all skipped (no condition match) -> cleanup runs with empty
+    //    string, run SUCCEEDS (c) active branch fails + other skipped -> cleanup runs with empty
+    //    string, run FAILS
     for (src_val, fail_branch_a, expected_payload, expected_status) in [
         ("PROMOTE", false, "FROM_A", lattice::headless::HeadlessRunStatus::Succeeded),
         ("NEITHER", false, "", lattice::headless::HeadlessRunStatus::Succeeded),
@@ -1091,8 +1100,15 @@ async fn merge_settled_parses_from_nickel_and_json_runs_cleanup_on_failure_and_p
                 },
             ],
         });
-        let branch_a = cond_wf.add_shell_node("branch_a", if fail_branch_a { "exit 1" } else { "printf FROM_A" });
-        let branch_b = cond_wf.add_shell_node("branch_b", "printf FROM_B");
+        let branch_a = cond_wf.add_shell_node(
+            "branch_a",
+            if fail_branch_a {
+                "exit 1"
+            } else {
+                "cat > /dev/null; printf FROM_A"
+            },
+        );
+        let branch_b = cond_wf.add_shell_node("branch_b", "cat > /dev/null; printf FROM_B");
         let merge = cond_wf.add_merge_node("join", MergeNodeConfig {
             policy: MergePolicy::Settled,
             required_inputs: vec!["left".to_string(), "right".to_string()],
@@ -1127,7 +1143,10 @@ async fn merge_settled_parses_from_nickel_and_json_runs_cleanup_on_failure_and_p
 
         assert!(matches!(step_status(&cond_results, merge), NodeStatus::Completed { .. }));
         let NodeStatus::Completed { outputs, .. } = step_status(&cond_results, after) else {
-            panic!("after should complete for ({src_val}, {fail_branch_a}), got {:?}", step_status(&cond_results, after));
+            panic!(
+                "after should complete for ({src_val}, {fail_branch_a}), got {:?}",
+                step_status(&cond_results, after)
+            );
         };
         assert_eq!(outputs.get(&after_out).expect("after stdout").as_display_string(), expected_payload);
         let cond_summary = lattice::headless::summarize_run(cond_run_id, &cond_wf, &cond_results);
@@ -1140,7 +1159,10 @@ async fn branch_aware_settled_workflow_executes_sibling_shells_concurrently() {
     use std::time::Duration;
     use std::time::Instant;
 
-    fn build_branch_settled_fanout(delay_a: &str, delay_b: &str) -> (
+    fn build_branch_settled_fanout(
+        delay_a: &str,
+        delay_b: &str,
+    ) -> (
         Workflow,
         lattice::engine::workflow::NodeId,
         lattice::engine::workflow::NodeId,
@@ -1202,9 +1224,10 @@ async fn branch_aware_settled_workflow_executes_sibling_shells_concurrently() {
         (wf, arm_a, arm_b, cleanup, cleanup_out)
     }
 
-    // 1. Two 0.4s sibling shells behind Condition + Merge("all") + Merge("settled") run concurrently (< 0.65s vs >= 0.8s serial).
+    // 1. Two 1.0s sibling shells behind Condition + Merge("all") + Merge("settled") run concurrently (<
+    //    1.75s vs >= 2.0s serial).
     let temp = tempfile::tempdir().expect("tempdir");
-    let (wf, arm_a, arm_b, cleanup, cleanup_out) = build_branch_settled_fanout("0.4", "0.4");
+    let (wf, arm_a, arm_b, cleanup, cleanup_out) = build_branch_settled_fanout("1.0", "1.0");
     let policy = lattice::engine::frontier::capacity_policy(4, &lattice::engine::frontier::uniform_lane_limits(4))
         .expect("4-slot frontier policy");
     let ctx = authorized_context(&wf, lattice::engine::executor::RunId(1), temp.path());
@@ -1217,8 +1240,8 @@ async fn branch_aware_settled_workflow_executes_sibling_shells_concurrently() {
     let parallel_elapsed = started.elapsed();
 
     assert!(
-        parallel_elapsed < Duration::from_millis(650),
-        "sibling 0.4s shells must run concurrently in < 650ms, took {parallel_elapsed:?}"
+        parallel_elapsed < Duration::from_millis(1750),
+        "sibling 1.0s shells must run concurrently in < 1750ms, took {parallel_elapsed:?}"
     );
     assert!(matches!(step_status(&results, arm_a), NodeStatus::Completed { .. }));
     assert!(matches!(step_status(&results, arm_b), NodeStatus::Completed { .. }));
@@ -1231,8 +1254,9 @@ async fn branch_aware_settled_workflow_executes_sibling_shells_concurrently() {
         "cleanup output must contain both merged branch payloads: {cleanup_stdout}"
     );
 
-    // 2. Asymmetric delays verify reverse completion order is observed while canonical result order stays stable.
-    let (asym_wf, slow_a, fast_b, asym_cleanup, asym_cleanup_out) = build_branch_settled_fanout("0.35", "0.05");
+    // 2. Asymmetric delays verify reverse completion order is observed while canonical result order
+    //    stays stable.
+    let (asym_wf, slow_a, fast_b, asym_cleanup, asym_cleanup_out) = build_branch_settled_fanout("0.6", "0.1");
     let asym_ctx = authorized_context(&asym_wf, lattice::engine::executor::RunId(2), temp.path());
     let mut asym_exec = Executor::new()
         .with_frontier_policy(policy)
@@ -1261,7 +1285,7 @@ async fn branch_aware_settled_workflow_executes_sibling_shells_concurrently() {
     let pos_b = asym_stdout.find("ARM_B").expect("ARM_B in merged payload");
     assert!(pos_a < pos_b, "Merge(All) output order must follow port order, not completion order: {asym_stdout}");
 
-    // 3. Capacity-1 serial policy still enforces strict serial execution (>= 0.75s for two 0.4s shells).
+    // 3. Capacity-1 serial policy still enforces strict serial execution (>= 1.8s for two 1.0s shells).
     let serial_ctx = authorized_context(&wf, lattice::engine::executor::RunId(3), temp.path());
     let mut serial_exec = Executor::new().with_required_shell_success();
     let serial_started = Instant::now();
@@ -1269,8 +1293,8 @@ async fn branch_aware_settled_workflow_executes_sibling_shells_concurrently() {
     let serial_elapsed = serial_started.elapsed();
     assert!(matches!(step_status(&serial_results, cleanup), NodeStatus::Completed { .. }));
     assert!(
-        serial_elapsed >= Duration::from_millis(750),
-        "capacity-1 serial policy must execute sequentially (>= 750ms), took {serial_elapsed:?}"
+        serial_elapsed >= Duration::from_millis(1800),
+        "capacity-1 serial policy must execute sequentially (>= 1800ms), took {serial_elapsed:?}"
     );
 }
 
@@ -1301,8 +1325,8 @@ fn headless_cli_allow_local_effects_executes_branch_settled_siblings_concurrentl
             },
         ],
     });
-    let s1 = wf.add_shell_node("spark1", "sleep 0.45; printf S1");
-    let s2 = wf.add_shell_node("spark2", "sleep 0.45; printf S2");
+    let s1 = wf.add_shell_node("spark1", "sleep 1.5; printf S1");
+    let s2 = wf.add_shell_node("spark2", "sleep 1.5; printf S2");
     let join_all = wf.add_merge_node("join_all", MergeNodeConfig {
         policy: MergePolicy::All,
         required_inputs: vec!["s1".to_string(), "s2".to_string()],
@@ -1368,8 +1392,8 @@ fn headless_cli_allow_local_effects_executes_branch_settled_siblings_concurrentl
     assert_eq!(summary.status, lattice::headless::HeadlessRunStatus::Succeeded);
     assert_eq!(summary.failures, 0);
     assert!(
-        elapsed < Duration::from_millis(800),
-        "CLI run of two 0.45s parallel sibling shells must finish well under 0.9s serial sum, took {elapsed:?}"
+        elapsed < Duration::from_millis(2800),
+        "CLI run of two 1.5s parallel sibling shells must finish well under 3.0s serial sum, took {elapsed:?}"
     );
     assert!(cassette_dir.join("cassette.json").exists(), "cassette recording must still succeed");
 }
