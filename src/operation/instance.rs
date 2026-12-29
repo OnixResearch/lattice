@@ -259,13 +259,14 @@ fn validate_cairn_target(
     let repository_root = instance
         .target
         .get(super::runtime::REPOSITORY_ROOT_TARGET)
-        .and_then(serde_json::Value::as_str)
-        .map(std::path::Path::new);
-    if instance.target.len() != 1 || repository_root.is_none_or(|root| !root.is_absolute()) {
+        .and_then(serde_json::Value::as_str);
+    if instance.target.len() != 1
+        || repository_root.is_none_or(|root| !super::runtime::is_clean_absolute_path(root))
+    {
         diagnostics.push(super::diagnostic(
             super::model::DiagnosticCode::InvalidValue,
             format!("{path}.target"),
-            "Cairn operation target must contain only one absolute repository_root string",
+            "Cairn operation target must contain only one clean absolute repository_root string without traversal",
         ));
     }
 }

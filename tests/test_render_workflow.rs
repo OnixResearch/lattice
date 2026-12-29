@@ -603,3 +603,44 @@ fn expired_original_budget_cancels_without_new_submit_or_late_acceptance() {
     assert_eq!(batch.cancels, 1);
     assert!(receipt.accepted_manifest.is_none());
 }
+
+#[test]
+fn render_plan_side_effect_downgrade_is_always_classified_mutating_and_rejected() {
+    let f = fixture();
+    let executable = std::path::PathBuf::from(std::env::var_os("LATTICE_CAIRN_BIN").expect("pinned native fixture"));
+    let binding_file = f._root.path().join("binding.json");
+    std::fs::write(&binding_file, serde_json::to_vec(&f.request).unwrap()).unwrap();
+    let catalog = render::operation::catalog(&executable).unwrap();
+    let instances = render::operation::instance(&catalog, f._root.path(), &binding_file, f.request.id().unwrap());
+    let (plan, _) = render::cli::admitted_graph(&catalog, &instances, &executable, "advance").unwrap();
+    assert_eq!(plan.side_effect, lattice::operation::model::SideEffectClass::Mutation);
+    assert!(lattice::operation::runtime::is_mutating_plan(&plan));
+    assert!(render::operation::planned_request(&plan).is_ok());
+
+    // Forge a downgraded plan with side_effect = ReadOnly and re-computed invocation identity.
+    let mut downgraded = plan.clone();
+    downgraded.side_effect = lattice::operation::model::SideEffectClass::ReadOnly;
+    downgraded.identity = lattice::operation::identity::invocation(&downgraded).unwrap();
+    assert!(
+        lattice::operation::runtime::is_mutating_plan(&downgraded),
+        "molten.render plan must always be classified as mutating even if side_effect is downgraded"
+    );
+    assert!(
+        render::operation::planned_request(&downgraded).is_err(),
+        "molten.render planned_request must reject side_effect = ReadOnly"
+    );
+    assert!(
+        lattice::operation::runtime::process_request_plan(&downgraded).is_err(),
+        "molten.render process_request_plan must reject side_effect = ReadOnly"
+    );
+
+    // Omitting `side_effect` in JSON (which defaults to ReadOnly) must also be classified mutating and rejected.
+    let mut plan_json = serde_json::to_value(&plan).unwrap();
+    plan_json.as_object_mut().unwrap().remove("side_effect");
+    let mut omitted: lattice::operation::InvocationPlan = serde_json::from_value(plan_json).unwrap();
+    assert_eq!(omitted.side_effect, lattice::operation::model::SideEffectClass::ReadOnly);
+    omitted.identity = lattice::operation::identity::invocation(&omitted).unwrap();
+    assert!(lattice::operation::runtime::is_mutating_plan(&omitted));
+    assert!(render::operation::planned_request(&omitted).is_err());
+    assert!(lattice::operation::runtime::process_request_plan(&omitted).is_err());
+}

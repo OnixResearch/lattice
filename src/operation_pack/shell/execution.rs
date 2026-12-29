@@ -219,6 +219,12 @@ fn admitted_pack_bindings(
     admitted: &super::super::model::AdmittedPack,
     catalog_content_id: &str,
 ) -> Result<Vec<crate::operation::AdmittedPackBinding>, super::super::Error> {
+    let canonical_pack_root =
+        std::fs::canonicalize(pack_root).map_err(|_| super::super::Error::Io("pack root canonicalization"))?;
+    let pack_root_text =
+        canonical_pack_root.to_str().ok_or(super::super::Error::Invalid("pack root path"))?.to_string();
+    let catalog_path = super::content_path(pack_root, &admitted.candidate, catalog_content_id)?;
+    let decoded_catalog = crate::operation::format::decode_catalog(&catalog_path)?;
     let manifest = &admitted.candidate.manifest;
     let mut bindings = Vec::new();
     for binding in &manifest.operations {
@@ -241,13 +247,27 @@ fn admitted_pack_bindings(
         let executor_identity = crate::operation::identity::executor_file(&executable_path)?;
         let executable_text =
             executable_path.to_str().ok_or(super::super::Error::Invalid("pack runtime executable path"))?.to_string();
+        let mut method_side_effects = std::collections::BTreeMap::new();
+        if let Some(op_type) = decoded_catalog
+            .types
+            .iter()
+            .find(|op_type| op_type.id == binding.type_id && op_type.revision == binding.type_revision)
+        {
+            for method in &op_type.methods {
+                if binding.methods.iter().any(|declared| declared == &method.name) {
+                    method_side_effects.insert(method.name.clone(), method.side_effect);
+                }
+            }
+        }
         bindings.push(crate::operation::AdmittedPackBinding {
             type_id: binding.type_id.clone(),
             type_revision: binding.type_revision.clone(),
             launch_label: binding.launch_label.clone(),
+            pack_root: pack_root_text.clone(),
             executable_path: executable_text,
             executor_identity,
             methods: binding.methods.clone(),
+            method_side_effects,
             capabilities: runtime.capabilities.clone(),
             timeout_secs: runtime.timeout_seconds,
             input_bytes: runtime.input_bytes,

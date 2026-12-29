@@ -146,8 +146,12 @@ fn validate_admitted_pack_profile(
         && definition.bounds.timeout_seconds <= binding.timeout_secs
         && definition.bounds.input_bytes <= binding.input_bytes
         && definition.bounds.output_bytes <= binding.output_bytes;
+    let pack_root_ok = super::runtime::is_clean_absolute_path(&binding.pack_root);
     let methods_ok = definition.methods.iter().all(|method| {
-        if !super::runtime::pack::valid_pack_identifier(&method.name) {
+        if !super::runtime::pack::valid_pack_identifier(&method.name)
+            || !binding.methods.iter().any(|declared| declared == &method.name)
+            || binding.method_side_effect(&method.name) != Some(method.side_effect)
+        {
             return false;
         }
         if method.side_effect == super::model::SideEffectClass::Mutation {
@@ -165,7 +169,7 @@ fn validate_admitted_pack_profile(
             true
         }
     });
-    if !execution_ok || !capabilities_ok || !bounds_ok || !methods_ok {
+    if !execution_ok || !capabilities_ok || !bounds_ok || !pack_root_ok || !methods_ok {
         diagnostics.push(super::diagnostic(
             super::model::DiagnosticCode::RuntimeUnavailable,
             format!("{path}.runtime"),

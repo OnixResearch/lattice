@@ -79,20 +79,23 @@ pub fn plan_matches_binding(
 ) -> bool {
     uses_runtime(plan)
         && valid_pack_identifier(&plan.method)
+        && super::is_clean_absolute_path(&binding.pack_root)
         && binding.type_id == plan.type_id
         && binding.type_revision == plan.type_revision
         && binding.launch_label == plan.runtime.key
         && binding.executable_path == plan.runtime.executable_path
         && binding.executor_identity == plan.runtime.executor_identity
         && binding.methods.iter().any(|method| method == &plan.method)
+        && binding.method_side_effect(&plan.method) == Some(plan.side_effect)
         && plan.capabilities.iter().all(|capability| binding.capabilities.contains(capability))
         && plan.bounds.timeout_seconds <= binding.timeout_secs
         && plan.bounds.input_bytes <= binding.input_bytes
         && plan.bounds.output_bytes <= binding.output_bytes
 }
 
-pub fn process_request(
+pub(super) fn process_request(
     plan: &crate::operation::model::InvocationPlan,
+    binding: &crate::operation::model::AdmittedPackBinding,
 ) -> Result<crate::agent_node::ProcessRequest, super::Observation> {
     if !uses_runtime(plan) {
         return Err(super::deterministic("operation runtime binding is unsupported"));
@@ -107,7 +110,7 @@ pub fn process_request(
         return Err(super::deterministic("operation pack executable path must be absolute"));
     }
     validate_bounds(plan)?;
-    let cwd = resolve_working_directory(plan)?;
+    let cwd = resolve_working_directory(plan, binding)?;
     let envelope = PackInvocationEnvelopeRef {
         schema: PACK_INVOCATION_SCHEMA,
         type_id: &plan.type_id,
@@ -156,7 +159,10 @@ fn validate_bounds(plan: &crate::operation::model::InvocationPlan) -> Result<(),
     Ok(())
 }
 
-fn resolve_working_directory(plan: &crate::operation::model::InvocationPlan) -> Result<String, super::Observation> {
+fn resolve_working_directory(
+    plan: &crate::operation::model::InvocationPlan,
+    binding: &crate::operation::model::AdmittedPackBinding,
+) -> Result<String, super::Observation> {
     let executable = Path::new(&plan.runtime.executable_path);
     if let Some(raw) = plan.target.get(super::REPOSITORY_ROOT_TARGET) {
         let Some(root) = raw.as_str() else {
@@ -164,17 +170,7 @@ fn resolve_working_directory(plan: &crate::operation::model::InvocationPlan) -> 
         };
         super::validate_observed_directory_no_symlinks(root).map_err(super::deterministic)?;
         if plan.side_effect == crate::operation::model::SideEffectClass::Mutation {
-            let Some(exec_dir) = executable.parent() else {
-                return Err(super::deterministic("operation pack executable parent directory is unavailable"));
-            };
-            let canonical_exec_dir = std::fs::canonicalize(exec_dir)
-                .map_err(|_| super::deterministic("operation pack directory could not be canonicalized"))?;
-            let root_path = Path::new(root);
-            if root_path.starts_with(&canonical_exec_dir) || canonical_exec_dir.starts_with(root_path) {
-                return Err(super::deterministic(
-                    "mutating operation pack working directory must not be inside or enclose the pack directory",
-                ));
-            }
+            ensure_mutation_root_outside_pack(Path::new(root), executable, &binding.pack_root)?;
         }
         return Ok(root.to_string());
     }
@@ -191,6 +187,31 @@ fn resolve_working_directory(plan: &crate::operation::model::InvocationPlan) -> 
     };
     super::validate_observed_directory_no_symlinks(parent_text).map_err(super::deterministic)?;
     Ok(parent_text.to_string())
+}
+
+fn ensure_mutation_root_outside_pack(
+    root_path: &Path,
+    executable: &Path,
+    pack_root: &str,
+) -> Result<(), super::Observation> {
+    if !super::is_clean_absolute_path(pack_root) {
+        return Err(super::deterministic("operation pack root must be a clean absolute path"));
+    }
+    let canonical_pack_root = std::fs::canonicalize(pack_root)
+        .map_err(|_| super::deterministic("operation pack root could not be canonicalized"))?;
+    let Some(exec_dir) = executable.parent() else {
+        return Err(super::deterministic("operation pack executable parent directory is unavailable"));
+    };
+    let canonical_exec_dir = std::fs::canonicalize(exec_dir)
+        .map_err(|_| super::deterministic("operation pack directory could not be canonicalized"))?;
+    let overlaps_pack_root = root_path.starts_with(&canonical_pack_root) || canonical_pack_root.starts_with(root_path);
+    let overlaps_exec_dir = root_path.starts_with(&canonical_exec_dir) || canonical_exec_dir.starts_with(root_path);
+    if overlaps_pack_root || overlaps_exec_dir {
+        return Err(super::deterministic(
+            "mutating operation pack working directory must not be inside or enclose the pack directory",
+        ));
+    }
+    Ok(())
 }
 
 #[cfg(test)]

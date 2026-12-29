@@ -491,14 +491,21 @@ impl PackFixture {
         let instances_path = root.path().join("instances.ncl");
         std::fs::write(&instances_path, nickel(&instances)).expect("write instances");
 
+        let canonical_pack_root = std::fs::canonicalize(&pack_root).unwrap_or_else(|_| pack_root.clone());
+        let pack_root_text = canonical_pack_root.to_string_lossy().into_owned();
         let pack_bindings = vec![
             operation::AdmittedPackBinding {
                 type_id: ro_type.id.clone(),
                 type_revision: ro_type.revision.clone(),
                 launch_label: "acme-inspect-v1".to_string(),
+                pack_root: pack_root_text.clone(),
                 executable_path: ro_exec.to_string_lossy().into_owned(),
                 executor_identity: ro_type.runtime.executor_identity.clone(),
                 methods: vec!["inspect_state".to_string()],
+                method_side_effects: BTreeMap::from([(
+                    "inspect_state".to_string(),
+                    operation::model::SideEffectClass::ReadOnly,
+                )]),
                 capabilities: vec![operation::CapabilityClass::ProcessRead],
                 timeout_secs: 60,
                 input_bytes: 65_536,
@@ -508,9 +515,14 @@ impl PackFixture {
                 type_id: mut_type.id.clone(),
                 type_revision: mut_type.revision.clone(),
                 launch_label: "acme-mutate-v1".to_string(),
+                pack_root: pack_root_text,
                 executable_path: mut_exec.to_string_lossy().into_owned(),
                 executor_identity: mut_type.runtime.executor_identity.clone(),
                 methods: vec!["apply_change".to_string()],
+                method_side_effects: BTreeMap::from([(
+                    "apply_change".to_string(),
+                    operation::model::SideEffectClass::Mutation,
+                )]),
                 capabilities: vec![operation::CapabilityClass::ProcessRead, operation::CapabilityClass::FileRead],
                 timeout_secs: 60,
                 input_bytes: 65_536,
@@ -2442,4 +2454,726 @@ fn cli_pack_preview_reports_exact_required_flag_for_mutating_and_read_only_metho
     let ro_json: serde_json::Value = serde_json::from_slice(&ro_preview.stdout).expect("ro preview json");
     assert_eq!(ro_json["executed"], serde_json::json!(false));
     assert_eq!(ro_json["required_flag"], serde_json::json!("--confirm-read-only"));
+}
+
+#[test]
+fn read_only_op_with_undeclared_approval_digest_fails_before_redb_claim_and_never_burns_digest() {
+    let fixture = PackFixture::build(PackFixtureConfig {
+        catalog_runtime_kind: "bounded_process",
+        read_only_script: VALID_READ_ONLY_SCRIPT,
+        mutating_script: VALID_MUTATING_SCRIPT,
+        read_only_deny_unknown_output: true,
+        read_only_input_bytes: 65_536,
+        mutating_binds_approval_field: true,
+        include_repository_root_target: true,
+    });
+    let catalog = operation::format::load_catalog_for_pack(
+        &fixture.pack_root.join("operation-catalog.ncl"),
+        &fixture.pack_bindings,
+    )
+    .expect("catalog");
+    let mut instances = operation::format::load_instances(&fixture.instances_path, &catalog).expect("instances");
+    let ro_instance = instances.remove("acme-ro-instance").expect("ro instance");
+    let mut_instance = instances.remove("acme-mut-instance").expect("mut instance");
+    let ro_type = &catalog.types["acme.inspect"].definition;
+    let mut_type = &catalog.types["acme.mutate"].definition;
+    let valid_digest = operation::identity::hash_bytes("test.p3.h2.no-burn", b"ticket-999");
+
+    // 1. Even with deny_unknown_fields = false, undeclared approval digest keys (even carrying a valid BLAKE3 digest)
+    //    and undeclared secret-bearing keys are unconditionally rejected by schema validation.
+    let open_contract = operation::model::RecordContract {
+        fields: vec![operation::model::FieldContract {
+            name: "query".to_string(),
+            value_type: operation::model::ValueType::String,
+            required: true,
+            max_bytes: 128,
+        }],
+        deny_unknown_fields: false,
+    };
+    for forbidden_key in [
+        "approval_token_digest",
+        "mutation_approval_digest",
+        "approval_digest",
+        "api_key",
+        "secret_note",
+    ] {
+        let diags = operation::schema::validate_value(
+            &open_contract,
+            &serde_json::json!({
+                "query": "status",
+                forbidden_key: valid_digest,
+            }),
+            "args",
+            operation::model::DiagnosticCode::InvalidValue,
+        );
+        assert!(
+            !diags.is_empty(),
+            "undeclared key {forbidden_key:?} must be rejected even when deny_unknown_fields = false"
+        );
+    }
+
+    // 2. Forged read-only InvocationPlan carrying any approval digest key fails store::begin_operation_run
+    //    and MUST NOT burn the valid digest in operation_approval_digests_v1.
+    let base_ro_plan = operation::planning::plan(operation::PlanRequest {
+        catalog: &catalog,
+        instance: &ro_instance,
+        method: "inspect_state",
+        arguments: BTreeMap::from([("query".to_string(), serde_json::json!("status"))]),
+        expected_catalog_identity: &catalog.identity,
+        expected_instance_identity: &ro_instance.identity,
+        runtime: operation::RuntimeFact {
+            kind: ro_type.runtime.kind.clone(),
+            key: ro_type.runtime.key.clone(),
+            executor_identity: ro_type.runtime.executor_identity.clone(),
+            executable_path: fixture.pack_root.join("acme-read-only-runtime").to_string_lossy().into_owned(),
+            available: true,
+            maximum_bounds: ro_type.bounds,
+        },
+        policy: operation::CapabilityPolicy {
+            allowed: ro_type.capabilities.clone(),
+            allow_mutation: false,
+        },
+        preflight: operation::PreflightFacts {
+            executable_available: true,
+            repository_root_admitted: true,
+            credential_references_valid: true,
+        },
+    })
+    .expect("base ro plan");
+
+    let store = lattice::store::Store::new(fixture.root.path().join("p3-h2.redb")).expect("store");
+    for key in ["approval_token_digest", "mutation_approval_digest", "approval_digest", "Approval_Digest"] {
+        let mut forged_ro = base_ro_plan.clone();
+        forged_ro.arguments.insert(key.to_string(), serde_json::json!(valid_digest));
+        forged_ro.arguments_identity = operation::identity::arguments(&forged_ro.arguments).expect("args id");
+        forged_ro.identity = operation::identity::invocation(&forged_ro).expect("plan id");
+        let err = store
+            .begin_operation_run(&forged_ro, 1_700_000_000_000)
+            .expect_err("read-only plan with approval digest must fail before redb claim");
+        assert!(
+            err.to_string().contains("read-only"),
+            "expected read-only conflict error for {key}, got {err}"
+        );
+    }
+
+    // 3. The legitimate mutating plan can still claim the exact same valid_digest because nothing burned it.
+    let valid_mut_plan = operation::planning::plan(operation::PlanRequest {
+        catalog: &catalog,
+        instance: &mut_instance,
+        method: "apply_change",
+        arguments: BTreeMap::from([
+            ("approval_token_digest".to_string(), serde_json::json!(valid_digest)),
+            ("target_key".to_string(), serde_json::json!("chunk-unburned")),
+        ]),
+        expected_catalog_identity: &catalog.identity,
+        expected_instance_identity: &mut_instance.identity,
+        runtime: operation::RuntimeFact {
+            kind: mut_type.runtime.kind.clone(),
+            key: mut_type.runtime.key.clone(),
+            executor_identity: mut_type.runtime.executor_identity.clone(),
+            executable_path: fixture.pack_root.join("acme-mutating-runtime").to_string_lossy().into_owned(),
+            available: true,
+            maximum_bounds: mut_type.bounds,
+        },
+        policy: operation::CapabilityPolicy {
+            allowed: mut_type.capabilities.clone(),
+            allow_mutation: true,
+        },
+        preflight: operation::PreflightFacts {
+            executable_available: true,
+            repository_root_admitted: true,
+            credential_references_valid: true,
+        },
+    })
+    .expect("valid mut plan");
+    let started = store
+        .begin_operation_run(&valid_mut_plan, 1_700_000_001_000)
+        .expect("unburned approval digest must still be claimable by legitimate mutating plan");
+    assert_eq!(started.state, operation::RunState::Started);
+}
+
+#[test]
+fn plaintext_secret_under_mutation_approval_digest_and_approval_digest_blocked_everywhere() {
+    let fixture = PackFixture::build(PackFixtureConfig {
+        catalog_runtime_kind: "bounded_process",
+        read_only_script: VALID_READ_ONLY_SCRIPT,
+        mutating_script: VALID_MUTATING_SCRIPT,
+        read_only_deny_unknown_output: true,
+        read_only_input_bytes: 65_536,
+        mutating_binds_approval_field: true,
+        include_repository_root_target: true,
+    });
+    let catalog = operation::format::load_catalog_for_pack(
+        &fixture.pack_root.join("operation-catalog.ncl"),
+        &fixture.pack_bindings,
+    )
+    .expect("catalog");
+    let mut instances = operation::format::load_instances(&fixture.instances_path, &catalog).expect("instances");
+    let mut_instance = instances.remove("acme-mut-instance").expect("mut instance");
+    let ro_instance = instances.remove("acme-ro-instance").expect("ro instance");
+    let mut_type = &catalog.types["acme.mutate"].definition;
+    let valid_digest = operation::identity::hash_bytes("test.p3.h2.keys", b"ok");
+    let valid_mut_plan = operation::planning::plan(operation::PlanRequest {
+        catalog: &catalog,
+        instance: &mut_instance,
+        method: "apply_change",
+        arguments: BTreeMap::from([
+            ("approval_token_digest".to_string(), serde_json::json!(valid_digest)),
+            ("target_key".to_string(), serde_json::json!("chunk-01")),
+        ]),
+        expected_catalog_identity: &catalog.identity,
+        expected_instance_identity: &mut_instance.identity,
+        runtime: operation::RuntimeFact {
+            kind: mut_type.runtime.kind.clone(),
+            key: mut_type.runtime.key.clone(),
+            executor_identity: mut_type.runtime.executor_identity.clone(),
+            executable_path: fixture.pack_root.join("acme-mutating-runtime").to_string_lossy().into_owned(),
+            available: true,
+            maximum_bounds: mut_type.bounds,
+        },
+        policy: operation::CapabilityPolicy {
+            allowed: mut_type.capabilities.clone(),
+            allow_mutation: true,
+        },
+        preflight: operation::PreflightFacts {
+            executable_available: true,
+            repository_root_admitted: true,
+            credential_references_valid: true,
+        },
+    })
+    .expect("valid mut plan");
+
+    for key in ["mutation_approval_digest", "approval_digest"] {
+        // 1. instance.target rejects key.
+        let mut bad_target_inst = ro_instance.definition.clone();
+        bad_target_inst.target.insert(key.to_string(), serde_json::json!("sk-plaintext-secret"));
+        assert!(
+            operation::instance::validate(
+                operation::InstanceFile {
+                    schema: operation::model::INSTANCE_SCHEMA.to_string(),
+                    instances: vec![bad_target_inst],
+                },
+                &catalog,
+            )
+            .is_err(),
+            "instance.target must reject {key}"
+        );
+
+        // 2. instance.tags rejects key.
+        let mut bad_tag_inst = ro_instance.definition.clone();
+        bad_tag_inst.tags.insert(key.to_string(), "sk-plaintext-secret".to_string());
+        assert!(
+            operation::instance::validate(
+                operation::InstanceFile {
+                    schema: operation::model::INSTANCE_SCHEMA.to_string(),
+                    instances: vec![bad_tag_inst],
+                },
+                &catalog,
+            )
+            .is_err(),
+            "instance.tags must reject {key}"
+        );
+
+        // 3. Nested object in arguments rejected by promotion.
+        let mut nested_obj_plan = valid_mut_plan.clone();
+        nested_obj_plan.arguments.insert("target_key".to_string(), serde_json::json!({ key: "sk-plaintext-secret" }));
+        nested_obj_plan.arguments_identity = operation::identity::arguments(&nested_obj_plan.arguments).expect("args");
+        nested_obj_plan.identity = operation::identity::invocation(&nested_obj_plan).expect("plan");
+        assert!(
+            operation::promotion::workflow_for_plan(&nested_obj_plan, "nested-obj-secret").is_err(),
+            "nested object {key} must be rejected by promotion"
+        );
+
+        // 4. Nested array in arguments rejected by promotion.
+        let mut nested_arr_plan = valid_mut_plan.clone();
+        nested_arr_plan
+            .arguments
+            .insert("target_key".to_string(), serde_json::json!([{ key: "sk-plaintext-secret" }]));
+        nested_arr_plan.arguments_identity = operation::identity::arguments(&nested_arr_plan.arguments).expect("args");
+        nested_arr_plan.identity = operation::identity::invocation(&nested_arr_plan).expect("plan");
+        assert!(
+            operation::promotion::workflow_for_plan(&nested_arr_plan, "nested-arr-secret").is_err(),
+            "nested array {key} must be rejected by promotion"
+        );
+
+        // 5. Target field in forged plan rejected by promotion.
+        let mut target_plan = valid_mut_plan.clone();
+        target_plan.target.insert(key.to_string(), serde_json::json!("sk-plaintext-secret"));
+        target_plan.identity = operation::identity::invocation(&target_plan).expect("plan");
+        assert!(
+            operation::promotion::workflow_for_plan(&target_plan, "target-secret").is_err(),
+            "target {key} must be rejected by promotion"
+        );
+
+        // 6. Process output JSON containing key (top-level and nested) is rejected.
+        for stdout in [
+            format!(r#"{{"applied":true,"change_ref":"ok","{key}":"sk-leaked"}}"#),
+            format!(r#"{{"applied":true,"change_ref":"ok","nested":[{{"{key}":"sk-leaked"}}]}}"#),
+        ] {
+            let output = lattice::agent_node::ProcessOutput {
+                status_code: Some(0),
+                stdout: stdout.into_bytes(),
+                stderr: Vec::new(),
+            };
+            assert!(
+                operation::runtime::classify_process_output(&valid_mut_plan, output, &[], None).is_err(),
+                "output containing {key} must be rejected"
+            );
+        }
+    }
+}
+
+#[test]
+fn mutating_pack_with_nested_bin_executable_rejects_sibling_pack_subdirectory_as_repository_root() {
+    let root = tempfile::tempdir().expect("tempdir");
+    let pack_root = root.path().join("pack");
+    let bin_dir = pack_root.join("bin");
+    let catalog_dir = pack_root.join("catalog");
+    let external_repo = root.path().join("external-repo");
+    let data_dir = root.path().join("data");
+    std::fs::create_dir_all(&bin_dir).expect("bin dir");
+    std::fs::create_dir_all(&catalog_dir).expect("catalog dir");
+    std::fs::create_dir_all(&external_repo).expect("external repo");
+
+    let worker_exec = bin_dir.join("worker");
+    write_executable(&worker_exec, VALID_MUTATING_SCRIPT);
+    let worker_exec_id = operation::identity::executor_file(&worker_exec).expect("exec id");
+
+    let mut mut_type = operation::OperationType {
+        id: "acme.nested".to_string(),
+        schema_version: operation::model::TYPE_SCHEMA_VERSION,
+        revision: String::new(),
+        description: "Mutating pack with nested bin/worker executable".to_string(),
+        tags: vec!["acme".to_string(), "mutation".to_string()],
+        methods: vec![operation::model::Method {
+            name: "apply_change".to_string(),
+            description: "Apply change with approval digest".to_string(),
+            arguments: operation::model::RecordContract {
+                fields: vec![
+                    operation::model::FieldContract {
+                        name: "approval_token_digest".to_string(),
+                        value_type: operation::model::ValueType::String,
+                        required: true,
+                        max_bytes: 69,
+                    },
+                    operation::model::FieldContract {
+                        name: "target_key".to_string(),
+                        value_type: operation::model::ValueType::String,
+                        required: true,
+                        max_bytes: 128,
+                    },
+                ],
+                deny_unknown_fields: true,
+            },
+            output: operation::model::RecordContract {
+                fields: vec![
+                    operation::model::FieldContract {
+                        name: "applied".to_string(),
+                        value_type: operation::model::ValueType::Boolean,
+                        required: true,
+                        max_bytes: 16,
+                    },
+                    operation::model::FieldContract {
+                        name: "change_ref".to_string(),
+                        value_type: operation::model::ValueType::String,
+                        required: true,
+                        max_bytes: 256,
+                    },
+                ],
+                deny_unknown_fields: true,
+            },
+            preflight: vec![
+                operation::model::PreflightCheck::RuntimeAvailable,
+                operation::model::PreflightCheck::ExecutableAvailable,
+                operation::model::PreflightCheck::RepositoryRootAdmitted,
+                operation::model::PreflightCheck::CredentialReferencesValid,
+            ],
+            capabilities: vec![operation::CapabilityClass::ProcessRead, operation::CapabilityClass::FileRead],
+            side_effect: operation::model::SideEffectClass::Mutation,
+        }],
+        runtime: operation::model::RuntimeRequirement {
+            kind: "bounded_process".to_string(),
+            key: "acme-nested-v1".to_string(),
+            executor_identity: worker_exec_id,
+        },
+        execution_requirements: operation::backend::ExecutionRequirements {
+            format: operation::backend::ExecutionFormat::NativeBinary,
+            filesystem: operation::backend::FilesystemSemantics::WritableWorkspace,
+            network: operation::backend::NetworkPosture::NetworkDenied,
+            process: operation::backend::ProcessModel::SingleProcess,
+            terminal: operation::backend::TerminalNeed::NoTerminal,
+            peripheral: operation::backend::PeripheralNeed::NoPeripheral,
+            persistence: operation::backend::PersistenceNeed::DurableWorkspace,
+            isolation: operation::backend::IsolationClaim::GuardedProcessIsolation,
+            resources: operation::backend::ResourceRequirements {
+                memory_bytes: 64 * 1024 * 1024,
+                storage_bytes: 64 * 1024 * 1024,
+                cpu_milliseconds: 10_000,
+                wall_milliseconds: 30_000,
+            },
+        },
+        capabilities: vec![operation::CapabilityClass::ProcessRead, operation::CapabilityClass::FileRead],
+        credential_bindings: Vec::new(),
+        bounds: operation::model::Bounds {
+            timeout_seconds: 30,
+            input_bytes: 65_536,
+            output_bytes: 65_536,
+            artifact_bytes: 65_536,
+        },
+        required_non_claims: operation::model::REQUIRED_NON_CLAIMS.iter().map(|s| (*s).to_string()).collect(),
+    };
+    mut_type.revision = operation::identity::type_revision(&mut_type).expect("rev");
+
+    let catalog = operation::Catalog {
+        schema: operation::model::CATALOG_SCHEMA.to_string(),
+        types: vec![mut_type.clone()],
+    };
+    let catalog_path = catalog_dir.join("operation-catalog.ncl");
+    std::fs::write(&catalog_path, nickel(&catalog)).expect("write catalog");
+
+    let catalog_bytes = std::fs::read(&catalog_path).expect("read catalog");
+    let worker_bytes = std::fs::read(&worker_exec).expect("read worker");
+    let platform = pack::shell::platform_label();
+    let manifest = pack::Manifest {
+        schema: pack::MANIFEST_SCHEMA.to_string(),
+        pack_id: "acme.nested-pack".to_string(),
+        description: "Nested executable pack confinement fixture".to_string(),
+        contents: vec![
+            pack::ContentItem {
+                id: "operation-catalog".to_string(),
+                role: pack::ContentRole::OperationCatalog,
+                path: "catalog/operation-catalog.ncl".to_string(),
+                content_identity: pack::content_identity(&catalog_bytes),
+                byte_length: catalog_bytes.len() as u64,
+                media_class: "nickel".to_string(),
+            },
+            pack::ContentItem {
+                id: "runtime-worker".to_string(),
+                role: pack::ContentRole::RuntimeArtifact,
+                path: "bin/worker".to_string(),
+                content_identity: pack::content_identity(&worker_bytes),
+                byte_length: worker_bytes.len() as u64,
+                media_class: "executable".to_string(),
+            },
+        ],
+        operations: vec![pack::OperationBinding {
+            type_id: mut_type.id.clone(),
+            type_revision: mut_type.revision.clone(),
+            catalog_content_id: "operation-catalog".to_string(),
+            runtime_id: "acme-worker-runtime".to_string(),
+            launch_label: "acme-nested-v1".to_string(),
+            methods: vec!["apply_change".to_string()],
+        }],
+        runtimes: vec![pack::RuntimeArtifact {
+            id: "acme-worker-runtime".to_string(),
+            content_id: "runtime-worker".to_string(),
+            kind: "bounded_process".to_string(),
+            launch_labels: vec!["acme-nested-v1".to_string()],
+            platforms: vec![platform.clone()],
+            capabilities: vec![operation::CapabilityClass::ProcessRead, operation::CapabilityClass::FileRead],
+            timeout_seconds: 60,
+            input_bytes: 65_536,
+            output_bytes: 65_536,
+            clear_environment: true,
+            wasm: None,
+        }],
+        analyzers: Vec::new(),
+        skills: Vec::new(),
+        dependencies: Vec::new(),
+        platforms: vec![platform.clone()],
+        admission: pack::AdmissionProfile {
+            identity: pack::content_identity(b"acme-nested-admission"),
+            required_evidence: Vec::new(),
+            allowed_licenses: vec![PACK_LICENSE.to_string()],
+            allowed_capabilities: vec![operation::CapabilityClass::ProcessRead, operation::CapabilityClass::FileRead],
+        },
+        release: pack::ReleaseMetadata {
+            display_version: "1.0.0".to_string(),
+            channel: pack::ReleaseChannel::Beta,
+            deprecated: false,
+            superseded_by: None,
+            publication_epoch_seconds: None,
+        },
+        licenses: vec![PACK_LICENSE.to_string()],
+        probe: None,
+        required_non_claims: pack::model::REQUIRED_NON_CLAIMS.iter().map(|s| (*s).to_string()).collect(),
+        workflow_bundles: Vec::new(),
+    };
+    std::fs::write(pack_root.join("manifest.ncl"), nickel(&manifest)).expect("write manifest");
+
+    let candidate = pack::shell::load(&pack_root).expect("load nested pack");
+    let facts = pack::AdmissionFacts {
+        trusted_pack_identity: candidate.pack_identity.clone(),
+        platform,
+        dependency_identities: BTreeMap::new(),
+        allowed_licenses: vec![PACK_LICENSE.to_string()],
+        allowed_capabilities: candidate.manifest.admission.allowed_capabilities.clone(),
+        evidence: BTreeMap::new(),
+    };
+    let lock = pack::create_lock(&candidate, &facts).expect("create lock");
+    let admitted = pack::admit(&candidate, &lock, &facts).expect("admit nested pack");
+    let app_config = lattice::config::AppConfig {
+        data_dir,
+        ..lattice::config::AppConfig::default()
+    };
+
+    let write_instances = |name: &str, repo_root: &Path| {
+        let instances = operation::InstanceFile {
+            schema: operation::model::INSTANCE_SCHEMA.to_string(),
+            instances: vec![operation::OperationInstance {
+                id: "nested-mut".to_string(),
+                display_alias: "Nested mutating instance".to_string(),
+                type_id: mut_type.id.clone(),
+                type_revision: mut_type.revision.clone(),
+                target: BTreeMap::from([(
+                    operation::runtime::REPOSITORY_ROOT_TARGET.to_string(),
+                    serde_json::json!(repo_root.to_string_lossy().into_owned()),
+                )]),
+                tags: BTreeMap::new(),
+                method_defaults: BTreeMap::new(),
+                credentials: BTreeMap::new(),
+            }],
+        };
+        let path = root.path().join(name);
+        std::fs::write(&path, nickel(&instances)).expect("write instances");
+        path
+    };
+
+    // 1. Sibling subdirectory `<pack_root>/catalog` MUST be rejected even though executable is in `<pack_root>/bin/worker`.
+    let digest = operation::identity::hash_bytes("test.p3.m3", b"sibling-block");
+    let args = format!(r#"{{"approval_token_digest":"{digest}","target_key":"chunk-sibling"}}"#);
+    let sibling_instances = write_instances("instances-sibling.ncl", &catalog_dir);
+    assert!(
+        pack::shell::execution::run(pack::shell::execution::Request {
+            app_config: &app_config,
+            pack_root: &pack_root,
+            admitted: &admitted,
+            instances_path: &sibling_instances,
+            instance_id: "nested-mut",
+            method: "apply_change",
+            arguments_json: &args,
+            sequence: 1,
+            prohibited_fragments: &[],
+            cancellation: None,
+            mutation_approval_digest: Some(&digest),
+        })
+        .is_err(),
+        "mutating pack must reject sibling subdirectory <pack_root>/catalog as repository_root"
+    );
+
+    // 2. Pack root itself and parent enclosing pack_root MUST be rejected.
+    for (idx, bad_dir) in [pack_root.as_path(), root.path()].into_iter().enumerate() {
+        let bad_instances = write_instances(&format!("instances-bad-{idx}.ncl"), bad_dir);
+        assert!(
+            pack::shell::execution::run(pack::shell::execution::Request {
+                app_config: &app_config,
+                pack_root: &pack_root,
+                admitted: &admitted,
+                instances_path: &bad_instances,
+                instance_id: "nested-mut",
+                method: "apply_change",
+                arguments_json: &args,
+                sequence: 2 + idx as u64,
+                prohibited_fragments: &[],
+                cancellation: None,
+                mutation_approval_digest: Some(&digest),
+            })
+            .is_err(),
+            "mutating pack must reject {bad_dir:?} as repository_root"
+        );
+    }
+
+    // 3. External repository_root outside <pack_root> succeeds with the exact unburned digest.
+    let ok_instances = write_instances("instances-external.ncl", &external_repo);
+    let report = pack::shell::execution::run(pack::shell::execution::Request {
+        app_config: &app_config,
+        pack_root: &pack_root,
+        admitted: &admitted,
+        instances_path: &ok_instances,
+        instance_id: "nested-mut",
+        method: "apply_change",
+        arguments_json: &args,
+        sequence: 10,
+        prohibited_fragments: &[],
+        cancellation: None,
+        mutation_approval_digest: Some(&digest),
+    })
+    .expect("mutating pack with external repository_root must succeed");
+    assert_eq!(report.status, pack::shell::execution::Status::Completed);
+}
+
+#[test]
+fn forged_side_effect_downgrade_fails_plan_matches_binding_and_defense_in_depth_checks() {
+    let fixture = PackFixture::build(PackFixtureConfig {
+        catalog_runtime_kind: "bounded_process",
+        read_only_script: VALID_READ_ONLY_SCRIPT,
+        mutating_script: VALID_MUTATING_SCRIPT,
+        read_only_deny_unknown_output: true,
+        read_only_input_bytes: 65_536,
+        mutating_binds_approval_field: true,
+        include_repository_root_target: true,
+    });
+    let catalog = operation::format::load_catalog_for_pack(
+        &fixture.pack_root.join("operation-catalog.ncl"),
+        &fixture.pack_bindings,
+    )
+    .expect("catalog");
+    let mut instances = operation::format::load_instances(&fixture.instances_path, &catalog).expect("instances");
+    let mut_instance = instances.remove("acme-mut-instance").expect("mut instance");
+    let mut_type = &catalog.types["acme.mutate"].definition;
+    let approval_digest = operation::identity::hash_bytes("test.p3.m4", b"forged-downgrade");
+    let mut_plan = operation::planning::plan(operation::PlanRequest {
+        catalog: &catalog,
+        instance: &mut_instance,
+        method: "apply_change",
+        arguments: BTreeMap::from([
+            ("approval_token_digest".to_string(), serde_json::json!(approval_digest)),
+            ("target_key".to_string(), serde_json::json!("chunk-m4")),
+        ]),
+        expected_catalog_identity: &catalog.identity,
+        expected_instance_identity: &mut_instance.identity,
+        runtime: operation::RuntimeFact {
+            kind: mut_type.runtime.kind.clone(),
+            key: mut_type.runtime.key.clone(),
+            executor_identity: mut_type.runtime.executor_identity.clone(),
+            executable_path: fixture.pack_root.join("acme-mutating-runtime").to_string_lossy().into_owned(),
+            available: true,
+            maximum_bounds: mut_type.bounds,
+        },
+        policy: operation::CapabilityPolicy {
+            allowed: mut_type.capabilities.clone(),
+            allow_mutation: true,
+        },
+        preflight: operation::PreflightFacts {
+            executable_available: true,
+            repository_root_admitted: true,
+            credential_references_valid: true,
+        },
+    })
+    .expect("mut plan");
+
+    // 1. M-4: Authentic mutating plan matches binding; forged side_effect=ReadOnly plan fails plan_matches_binding.
+    assert!(operation::runtime::pack::plan_matches_binding(&mut_plan, &fixture.pack_bindings[1]));
+    let mut forged = mut_plan.clone();
+    forged.side_effect = operation::model::SideEffectClass::ReadOnly;
+    forged.identity = operation::identity::invocation(&forged).expect("rehash forged plan");
+    assert!(
+        !operation::runtime::pack::plan_matches_binding(&forged, &fixture.pack_bindings[1]),
+        "forged InvocationPlan with side_effect=ReadOnly for mutating method must fail plan_matches_binding"
+    );
+    assert!(
+        operation::runtime::process_request_plan_with_pack_bindings(&forged, &BTreeMap::new(), &fixture.pack_bindings)
+            .is_err(),
+        "forged side_effect=ReadOnly plan must fail process_request_plan_with_pack_bindings"
+    );
+
+    // 2. L-5: Catalog declaring a method absent from binding.methods is rejected by validate_admitted_pack_profile.
+    let mut narrow_binding = fixture.pack_bindings[0].clone();
+    narrow_binding.methods.clear();
+    assert!(
+        operation::catalog::validate_with_pack_bindings(
+            operation::Catalog {
+                schema: operation::model::CATALOG_SCHEMA.to_string(),
+                types: vec![catalog.types["acme.inspect"].definition.clone()],
+            },
+            &[narrow_binding],
+        )
+        .is_err(),
+        "catalog method absent from binding.methods must be rejected"
+    );
+
+    // 3. L-5: Catalog whose method side_effect disagrees with binding.method_side_effects is rejected.
+    let mut wrong_se_binding = fixture.pack_bindings[1].clone();
+    wrong_se_binding
+        .method_side_effects
+        .insert("apply_change".to_string(), operation::model::SideEffectClass::ReadOnly);
+    assert!(
+        operation::catalog::validate_with_pack_bindings(
+            operation::Catalog {
+                schema: operation::model::CATALOG_SCHEMA.to_string(),
+                types: vec![catalog.types["acme.mutate"].definition.clone()],
+            },
+            &[wrong_se_binding],
+        )
+        .is_err(),
+        "binding with mismatched method_side_effects must be rejected"
+    );
+
+    // 4. L-5: Cairn target rejects traversal and trailing slash via is_clean_absolute_path.
+    let fake_cairn = fixture.root.path().join("cairn-bin");
+    write_executable(&fake_cairn, "#!/bin/sh\nexit 0\n");
+    let cairn_exec_id = operation::identity::executor_file(&fake_cairn).expect("cairn id");
+    let mut cairn_type = operation::OperationType {
+        id: operation::readiness::CAIRN_PILOT_TYPE_ID.to_string(),
+        schema_version: operation::model::TYPE_SCHEMA_VERSION,
+        revision: String::new(),
+        description: "Cairn pilot fixture".to_string(),
+        tags: vec!["cairn".to_string()],
+        methods: ["change_list", "validate"]
+            .into_iter()
+            .map(|name| operation::model::Method {
+                name: name.to_string(),
+                description: format!("Cairn {name}"),
+                arguments: operation::model::RecordContract {
+                    fields: Vec::new(),
+                    deny_unknown_fields: true,
+                },
+                output: operation::model::RecordContract {
+                    fields: Vec::new(),
+                    deny_unknown_fields: false,
+                },
+                preflight: vec![
+                    operation::model::PreflightCheck::RuntimeAvailable,
+                    operation::model::PreflightCheck::ExecutableAvailable,
+                    operation::model::PreflightCheck::RepositoryRootAdmitted,
+                    operation::model::PreflightCheck::CredentialReferencesValid,
+                ],
+                capabilities: vec![operation::CapabilityClass::ProcessRead],
+                side_effect: operation::model::SideEffectClass::ReadOnly,
+            })
+            .collect(),
+        runtime: operation::model::RuntimeRequirement {
+            kind: operation::runtime::CAIRN_RUNTIME_KIND.to_string(),
+            key: operation::runtime::CAIRN_RUNTIME_KEY.to_string(),
+            executor_identity: cairn_exec_id,
+        },
+        execution_requirements: operation::backend::ExecutionRequirements::cairn_read_only(),
+        capabilities: vec![operation::CapabilityClass::ProcessRead],
+        credential_bindings: Vec::new(),
+        bounds: operation::model::Bounds {
+            timeout_seconds: 30,
+            input_bytes: 65_536,
+            output_bytes: 65_536,
+            artifact_bytes: 65_536,
+        },
+        required_non_claims: operation::model::REQUIRED_NON_CLAIMS.iter().map(|s| (*s).to_string()).collect(),
+    };
+    cairn_type.revision = operation::identity::type_revision(&cairn_type).expect("cairn rev");
+    let cairn_catalog = operation::catalog::validate(operation::Catalog {
+        schema: operation::model::CATALOG_SCHEMA.to_string(),
+        types: vec![cairn_type.clone()],
+    })
+    .expect("cairn catalog");
+    for bad_root in ["/tmp/repo/../escape", "/tmp/repo/", "/tmp/./repo", "relative/repo"] {
+        let bad_cairn = operation::InstanceFile {
+            schema: operation::model::INSTANCE_SCHEMA.to_string(),
+            instances: vec![operation::OperationInstance {
+                id: "bad-cairn".to_string(),
+                display_alias: "Bad Cairn".to_string(),
+                type_id: cairn_type.id.clone(),
+                type_revision: cairn_type.revision.clone(),
+                target: BTreeMap::from([(
+                    operation::runtime::REPOSITORY_ROOT_TARGET.to_string(),
+                    serde_json::json!(bad_root),
+                )]),
+                tags: BTreeMap::new(),
+                method_defaults: BTreeMap::new(),
+                credentials: BTreeMap::new(),
+            }],
+        };
+        assert!(
+            operation::instance::validate(bad_cairn, &cairn_catalog).is_err(),
+            "Cairn target must reject non-clean path {bad_root:?}"
+        );
+    }
 }

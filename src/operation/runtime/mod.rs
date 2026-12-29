@@ -64,10 +64,12 @@ pub struct AuthorizedProcessRequest {
     pub is_mantle: bool,
 }
 
-/// Returns true when `plan` carries a mutating side-effect class or targets a mutating
-/// `mantle.workspace` method.
+/// Returns true when `plan` carries a mutating side-effect class, targets a mutating
+/// `mantle.workspace` method, or uses the `molten.render` runtime.
 pub fn is_mutating_plan(plan: &super::model::InvocationPlan) -> bool {
-    plan.side_effect == super::model::SideEffectClass::Mutation || mantle::is_mutating_plan(plan)
+    plan.side_effect == super::model::SideEffectClass::Mutation
+        || mantle::is_mutating_plan(plan)
+        || crate::render::operation::uses_runtime(plan)
 }
 
 pub fn prepare_process_request(
@@ -172,8 +174,10 @@ pub fn process_request_plan_with_pack_bindings(
             output_limit_bytes: plan.bounds.output_bytes,
         });
     }
-    if pack::uses_runtime(plan) && pack_bindings.iter().any(|binding| pack::plan_matches_binding(plan, binding)) {
-        return pack::process_request(plan);
+    if pack::uses_runtime(plan)
+        && let Some(binding) = pack_bindings.iter().find(|binding| pack::plan_matches_binding(plan, binding))
+    {
+        return pack::process_request(plan, binding);
     }
     Err(deterministic("operation runtime binding is unsupported"))
 }

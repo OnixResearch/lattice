@@ -99,6 +99,7 @@ pub fn planned_request(plan: &crate::operation::InvocationPlan) -> anyhow::Resul
         plan.type_id == TYPE_ID
             && uses_runtime(plan)
             && METHODS.contains(&plan.method.as_str())
+            && plan.side_effect == crate::operation::model::SideEffectClass::Mutation
             && plan.arguments.is_empty()
             && target_is_supported(&plan.target),
         "render operation binding is not exact"

@@ -112,7 +112,7 @@ pub(crate) fn field_is_valid_mutation_approval_digest(field: &super::model::Fiel
 
 pub(crate) fn key_is_secret_bearing(key: &str) -> bool {
     let normalized = key.to_ascii_lowercase();
-    SECRET_FIELD_FRAGMENTS.iter().any(|fragment| normalized.contains(fragment))
+    SECRET_FIELD_FRAGMENTS.iter().any(|fragment| normalized.contains(fragment)) || is_approval_digest_key(key)
 }
 
 pub fn validate_value(
@@ -176,7 +176,7 @@ fn validate_value_inner(
             None => {}
         }
     }
-    for (key, value) in object.iter().take(super::model::MAXIMUM_SCHEMA_FIELDS) {
+    for key in object.keys().take(super::model::MAXIMUM_SCHEMA_FIELDS) {
         if !fields.contains_key(key.as_str()) {
             if contract.deny_unknown_fields {
                 diagnostics.push(super::diagnostic(
@@ -184,11 +184,11 @@ fn validate_value_inner(
                     format!("{path}.{key}"),
                     "unknown value is not admitted by the contract",
                 ));
-            } else if is_approval_digest_key(key) && !value.as_str().is_some_and(super::identity::validate) {
+            } else if is_approval_digest_key(key) || key_is_secret_bearing(key) {
                 diagnostics.push(super::diagnostic(
                     code,
                     format!("{path}.{key}"),
-                    "approval digest value must be a canonical BLAKE3 identity (b3:<64 lowercase hex>)",
+                    "undeclared approval digest or secret-bearing field is not admitted by the contract",
                 ));
             }
         }

@@ -154,13 +154,21 @@ pub struct AdmittedPackBinding {
     pub type_id: String,
     pub type_revision: String,
     pub launch_label: String,
+    pub pack_root: String,
     pub executable_path: String,
     pub executor_identity: String,
     pub methods: Vec<String>,
+    pub method_side_effects: BTreeMap<String, SideEffectClass>,
     pub capabilities: Vec<CapabilityClass>,
     pub timeout_secs: u64,
     pub input_bytes: usize,
     pub output_bytes: usize,
+}
+
+impl AdmittedPackBinding {
+    pub fn method_side_effect(&self, method: &str) -> Option<SideEffectClass> {
+        self.method_side_effects.get(method).copied()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

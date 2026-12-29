@@ -11,21 +11,27 @@ struct ConsumedApprovalRecord {
 
 fn extract_plan_approval_digest(plan: &crate::operation::InvocationPlan) -> Result<Option<&str>, StoreError> {
     let mut matched = None;
-    for key in crate::operation::shell::APPROVAL_DIGEST_ARGUMENT_KEYS {
-        if let Some(value) = plan.arguments.get(*key) {
-            let Some(digest) = value.as_str() else {
-                return Err(StoreError::Conflict("mutation approval digest must be a string".to_string()));
-            };
-            if !crate::operation::identity::validate(digest) {
-                return Err(StoreError::Conflict("mutation approval digest must be a canonical BLAKE3 identity".to_string()));
-            }
-            if matched.is_some() {
-                return Err(StoreError::Conflict(
-                    "multiple mutation approval digests cannot be bound in one invocation plan".to_string(),
-                ));
-            }
-            matched = Some(digest);
+    for (key, value) in &plan.arguments {
+        if !crate::operation::schema::is_approval_digest_key(key) {
+            continue;
         }
+        if plan.side_effect != crate::operation::model::SideEffectClass::Mutation {
+            return Err(StoreError::Conflict(
+                "read-only operation plan cannot bind or consume a mutation approval digest".to_string(),
+            ));
+        }
+        let Some(digest) = value.as_str() else {
+            return Err(StoreError::Conflict("mutation approval digest must be a string".to_string()));
+        };
+        if !crate::operation::identity::validate(digest) {
+            return Err(StoreError::Conflict("mutation approval digest must be a canonical BLAKE3 identity".to_string()));
+        }
+        if matched.is_some() {
+            return Err(StoreError::Conflict(
+                "multiple mutation approval digests cannot be bound in one invocation plan".to_string(),
+            ));
+        }
+        matched = Some(digest);
     }
     if matched.is_none()
         && plan.side_effect == crate::operation::model::SideEffectClass::Mutation
