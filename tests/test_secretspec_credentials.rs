@@ -634,9 +634,9 @@ fn animus_provenance_and_pure_core_feature_isolation() {
 
     assert!(root_toml.contains("animus-secretspec = [\"dep:animus-std-secretspec\"]"));
     assert!(root_toml.contains("optional = true"));
-    assert!(sync_script.contains("e6f27948b19ea2e1bcb67428ca2e12f7acb6e558"));
-    assert!(source_ncl.contains("e6f27948b19ea2e1bcb67428ca2e12f7acb6e558"));
-    assert!(source_ncl.contains("6a231c9738f9634df311b58a97e27bdc16e77eced28d4f73327671dafec7ef10"));
+    assert!(sync_script.contains("fe01725fbb3466cc42803ab11cd6d99bf73ec9d3"));
+    assert!(source_ncl.contains("fe01725fbb3466cc42803ab11cd6d99bf73ec9d3"));
+    assert!(source_ncl.contains("4bebc3cc42dc8969b58abbd76f0a002465e35f5339c19f2e9cda84a3090a3a35"));
     assert!(source_ncl.contains("a8794e46ec9664a0e1a3869cc3105d0853937e48"));
     assert!(source_ncl.contains("29dac88ecded94457572db3fdfaaaab95fa91525"));
 
@@ -1178,8 +1178,8 @@ fn documentation_and_readme_preserve_provenance_and_non_claim_boundaries() {
     let doc = std::fs::read_to_string(root.join("docs/secretspec-credentials.md")).expect("doc reads");
     let readme = std::fs::read_to_string(root.join("README.md")).expect("README reads");
 
-    assert!(doc.contains("e6f27948b19ea2e1bcb67428ca2e12f7acb6e558"));
-    assert!(doc.contains("6a231c9738f9634df311b58a97e27bdc16e77eced28d4f73327671dafec7ef10"));
+    assert!(doc.contains("fe01725fbb3466cc42803ab11cd6d99bf73ec9d3"));
+    assert!(doc.contains("4bebc3cc42dc8969b58abbd76f0a002465e35f5339c19f2e9cda84a3090a3a35"));
     assert!(doc.contains("configured; reachability not probed"));
     assert!(doc.contains("Host-memory confidentiality and hostile-host resistance\nare not claimed."));
     assert!(readme.contains("docs/secretspec-credentials.md"));

@@ -12,10 +12,10 @@ const DESTINATION_ARGUMENT_INDEX: usize = 2;
 // r[impl lattice.agent_revisions.attachments.vendor]
 // r[impl lattice.credentials.animus_secret_providers.dependency]
 // r[impl lattice.credentials.animus_secret_providers.dependency.scenario.accepted]
-const EXPECTED_REVISION: &str = "e6f27948b19ea2e1bcb67428ca2e12f7acb6e558";
+const EXPECTED_REVISION: &str = "fe01725fbb3466cc42803ab11cd6d99bf73ec9d3";
 // BLAKE3 of `git -c tar.umask=0000 archive --format=tar` at the exact revision.
-const SOURCE_ARCHIVE_BLAKE3: &str = "6a231c9738f9634df311b58a97e27bdc16e77eced28d4f73327671dafec7ef10";
-const HOST_CONTROL_REVISION: &str = "7735faf3d8895b0bfa89f563184c4321b3b144a1";
+const SOURCE_ARCHIVE_BLAKE3: &str = "4bebc3cc42dc8969b58abbd76f0a002465e35f5339c19f2e9cda84a3090a3a35";
+const HOST_CONTROL_REVISION: &str = "64a40743d8a7f821d381dbfa0418d26844b15c06";
 const GIT_PROGRAM: &str = "git";
 const FAILURE_EXIT_CODE: u8 = 1;
 const README_FILE_NAME: &str = "README.md";

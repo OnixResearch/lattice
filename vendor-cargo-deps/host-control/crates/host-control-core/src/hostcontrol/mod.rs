@@ -16,10 +16,10 @@ include!("event/mod.rs");
 include!("transport.rs");
 
 #[cfg(test)]
+// r[verify host_control.core.conformance]
 mod tests {
-    use alloc::vec;
-
     use super::*;
+    use alloc::vec;
 
     const HOST_ID: &str = "host-main";
     const OTHER_HOST_ID: &str = "host-other";
@@ -31,7 +31,7 @@ mod tests {
     const OUTPUT_BODY: &str = "line one\nline two\nline three";
     const SECRET_OUTPUT: &str = "API_KEY=secret";
     const SAFE_REFERENCE: &str = "logs/pane-1";
-    const UNSAFE_REFERENCE: &str = "/home/user/logs";
+    const UNSAFE_REFERENCE: &str = "/var/log/host-control/pane-1";
     const LIVE_REVISION: u64 = 7;
     const STALE_REVISION: u64 = 6;
     const OUTPUT_LINE_BUDGET: u32 = 2;

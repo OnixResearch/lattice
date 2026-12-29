@@ -19,8 +19,8 @@ const FAMILY: &str = "rust-implementation";
 const OBSERVED_AT_MS: u64 = 1_700_000_000_000;
 const VALID_UNTIL_MS: u64 = 4_000_000_000_000;
 const PLANNED: u64 = 3;
-const ANIMUS_REVISION: &str = "e6f27948b19ea2e1bcb67428ca2e12f7acb6e558";
-const ANIMUS_ARCHIVE_BLAKE3: &str = "6a231c9738f9634df311b58a97e27bdc16e77eced28d4f73327671dafec7ef10";
+const ANIMUS_REVISION: &str = "fe01725fbb3466cc42803ab11cd6d99bf73ec9d3";
+const ANIMUS_ARCHIVE_BLAKE3: &str = "4bebc3cc42dc8969b58abbd76f0a002465e35f5339c19f2e9cda84a3090a3a35";
 
 fn request(prompt: &str) -> Request {
     let envelope = lattice::implementation_attempt::ImplementationAttemptEnvelope {

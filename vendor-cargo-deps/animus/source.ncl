@@ -22,11 +22,11 @@ let Source = {
 } in
 {
   repository = "ssh://git@github.com/OnixResearch/animus.git",
-  revision = "e6f27948b19ea2e1bcb67428ca2e12f7acb6e558",
-  source_archive_blake3 = "6a231c9738f9634df311b58a97e27bdc16e77eced28d4f73327671dafec7ef10",
+  revision = "fe01725fbb3466cc42803ab11cd6d99bf73ec9d3",
+  source_archive_blake3 = "4bebc3cc42dc8969b58abbd76f0a002465e35f5339c19f2e9cda84a3090a3a35",
   source_archive_format = "git-tar",
   source_archive_tar_umask = "0000",
-  host_control_revision = "7735faf3d8895b0bfa89f563184c4321b3b144a1",
+  host_control_revision = "64a40743d8a7f821d381dbfa0418d26844b15c06",
   crates = [
     "animus-adapter-atif",
     "animus-adapter-change-request",

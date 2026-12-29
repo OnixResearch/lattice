@@ -17,7 +17,6 @@ paths:
 - .github
 - .gitignore
 - .gitleaksignore
-- .pi
 - AGENTS.md
 - Cargo.lock
 - Cargo.toml

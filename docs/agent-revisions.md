@@ -236,7 +236,7 @@ qualification port answers only the exact subject it was scripted for.
 [Animus #18 attachments](https://github.com/OnixResearch/animus/issues/18)
 (`animus.qualification-attachment.v1`). The validator is
 `animus_runtime::qualification::qualify` from the vendored Animus snapshot
-(revision `e6f27948b19ea2e1bcb67428ca2e12f7acb6e558`, recorded in
+(revision `fe01725fbb3466cc42803ab11cd6d99bf73ec9d3`, recorded in
 `vendor-cargo-deps/animus/source.ncl`). Lattice does not parse attachments
 itself.
 

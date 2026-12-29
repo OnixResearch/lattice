@@ -1,4 +1,7 @@
 //! Explicit Animus and Tile mapping and snapshot-first stream profiles.
+//!
+// r[impl host_control.core.features]
+// r[impl host_control.core.mappings]
 
 /// Canonical semantic status.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -103,14 +106,17 @@ pub enum StreamItem {
 ///
 /// # Errors
 /// Returns unsupported or ordering failures before state mutation.
-pub fn advance_stream(negotiated: bool, state: StreamState, item: StreamItem) -> Result<StreamState, MappingError> {
+pub fn advance_stream(
+    negotiated: bool,
+    state: StreamState,
+    item: StreamItem,
+) -> Result<StreamState, MappingError> {
     if !negotiated {
         return Err(MappingError::UnsupportedFeature);
     }
     match (state, item) {
-        (StreamState::AwaitingSnapshot, StreamItem::Snapshot) | (StreamState::Active, StreamItem::Incremental) => {
-            Ok(StreamState::Active)
-        }
+        (StreamState::AwaitingSnapshot, StreamItem::Snapshot)
+        | (StreamState::Active, StreamItem::Incremental) => Ok(StreamState::Active),
         _ => Err(MappingError::StreamOrder),
     }
 }
@@ -122,12 +128,18 @@ mod tests {
     fn mappings_and_streams_preserve_declared_semantics() {
         assert_eq!(map_animus_status("waiting"), Ok(SemanticStatus::Waiting));
         assert_eq!(map_tile_status("working"), Ok(SemanticStatus::Running));
-        assert_eq!(advance_stream(true, StreamState::AwaitingSnapshot, StreamItem::Snapshot), Ok(StreamState::Active));
+        assert_eq!(
+            advance_stream(true, StreamState::AwaitingSnapshot, StreamItem::Snapshot),
+            Ok(StreamState::Active)
+        );
     }
     #[test]
     fn loss_stale_scope_and_incremental_first_fail_closed() {
         assert_eq!(map_tile_status("failed"), Err(MappingError::LossyStatus));
-        assert_eq!(validate_scoped_index("tab:1", "tab:2", 1, 1), Err(MappingError::StaleSelector));
+        assert_eq!(
+            validate_scoped_index("tab:1", "tab:2", 1, 1),
+            Err(MappingError::StaleSelector)
+        );
         assert_eq!(
             advance_stream(true, StreamState::AwaitingSnapshot, StreamItem::Incremental),
             Err(MappingError::StreamOrder)

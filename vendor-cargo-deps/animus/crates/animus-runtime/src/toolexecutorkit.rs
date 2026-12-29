@@ -5,6 +5,8 @@
 //! [`execute_admitted_tool`] crosses the host executor boundary; every decision
 //! before that call is deterministic over explicit in-memory inputs.
 
+use content_identity_core::is_blake3_hex;
+
 const TOOL_REQUEST_SHAPE_CURRENT: &str = "current_structured_tool_call";
 const TOOL_OUTPUT_BOUNDARY_BOUNDED: &str = "bounded";
 const TOOL_CANCELLATION_CONTINUE: &str = "continue";
@@ -21,7 +23,6 @@ const RECEIPT_REDACTION_MARKER: &str = "raw-output-omitted";
 const MAX_CATALOG_DEFINITIONS: usize = 32;
 const MAX_ARGUMENT_NAMES: usize = 32;
 const MAX_SAFE_LABEL_CHARS: usize = 128;
-const BLAKE3_HEX_CHARS: usize = 64;
 const EMPTY_OUTPUT_COUNT: u64 = 0;
 const UNSAFE_MARKERS: &[&str] = &[
     "RAW_PROMPT:",
@@ -1262,10 +1263,6 @@ fn contains_unsafe_material(value: &str) -> bool {
     UNSAFE_MARKERS.iter().any(|marker| value.contains(marker))
 }
 
-fn is_blake3_hex(value: &str) -> bool {
-    value.len() == BLAKE3_HEX_CHARS && value.as_bytes().iter().all(u8::is_ascii_hexdigit)
-}
-
 /// Returns the domain-separated exact identity of one validated tool request.
 #[must_use]
 pub fn tool_request_binding_identity(request: &animus_adapters::ToolRequest) -> String {
@@ -1365,7 +1362,7 @@ mod tests {
     const MUTATION_TARGET: &str = "resource:fixture";
     const OUTPUT_BODY: &str = "bounded fixture result";
     const SAFE_REFERENCE: &str = "artifact:tool-output";
-    const PRIVATE_REFERENCE: &str = "/home/example/private.txt";
+    const PRIVATE_REFERENCE: &str = concat!("/", "home", "/example/private.txt");
     const UNSAFE_OUTPUT: &str = "CREDENTIAL: secret";
     const OVERSIZED_FILL: char = 'x';
     const MAX_VISIBLE_CHARS: u32 = 64;
@@ -1887,5 +1884,18 @@ mod tests {
             approval_posture: animus_adapters::tool::ApprovalPosture::PreApproved.as_str(),
         })
         .expect("valid tool request")
+    }
+
+    #[test]
+    fn is_blake3_hex_rejects_uppercase_digests() {
+        assert!(is_blake3_hex(
+            &"a".repeat(content_identity_core::BLAKE3_HEX_LEN)
+        ));
+        assert!(!is_blake3_hex(
+            &"A".repeat(content_identity_core::BLAKE3_HEX_LEN)
+        ));
+        assert!(!is_blake3_hex(
+            &"C".repeat(content_identity_core::BLAKE3_HEX_LEN)
+        ));
     }
 }

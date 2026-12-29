@@ -7,8 +7,8 @@ file with the repository and exact revision, while Rats and Animus record their
 revisions below.
 
 - `rats/source/` comes from Rats revision `ef26e13b2e9cbcb4a0c902f9caff641b6d013867`.
-- `animus/` comes from Animus revision `e6f27948b19ea2e1bcb67428ca2e12f7acb6e558`, as recorded in `animus/source.ncl`.
-- `host-control/` comes from Host Control revision `7735faf3d8895b0bfa89f563184c4321b3b144a1`.
+- `animus/` comes from Animus revision `fe01725fbb3466cc42803ab11cd6d99bf73ec9d3`, as recorded in `animus/source.ncl`.
+- `host-control/` comes from Host Control revision `64a40743d8a7f821d381dbfa0418d26844b15c06`.
 - `basalt/` comes from Basalt `main` revision `187c1626e04d537e93447d7c4f3ac4b394af7d7e`, which is published on GitHub and Radicle. It builds on `8f3b63139c74e46cbddaf8dea23fdb296f5c2478` (and `fac0d7f1fd7ac936ca4d3f251f3287666e93d4bb` / `5e0f1f4cad925a50f7dd5cdbcae05a04e7b92463`), adopting `content-identity-core` for BLAKE3 hex validation/decoding, Wave 12 generation seal & bound-action execution brakes, and dropping default `blake3/pure` to unblock SIMD.
 - `hardened-wasmtime-runtime/` comes from shared runtime revision `57c834dfd0da2f092e2cbbd0e48bb60b61e2d06e` (Wasmtime 49.0.5 cohort).
 - `mantle/` comes from Mantle revision `f272cd976ff4816a4faaebdc0dcfc02ae6408644`.
@@ -47,7 +47,7 @@ Refresh Host Control before Animus:
 scripts/sync-vendored-sibling.rs \
   --source ../host-control \
   --source-url ssh://git@github.com/OnixResearch/host-control.git \
-  --revision 7735faf3d8895b0bfa89f563184c4321b3b144a1 \
+  --revision 64a40743d8a7f821d381dbfa0418d26844b15c06 \
   --destination vendor-cargo-deps/host-control \
   --name host-control \
   --path Cargo.toml \

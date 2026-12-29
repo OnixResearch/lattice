@@ -1,5 +1,5 @@
 /// Borrowed topology-resource summary before validation.
-// r[impl agent_harness_runtime.host_control.topology_dtos]
+// r[impl host_control.core.selectors]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct HostTopologyResourceDraft<'a> {
     /// Resource selector.
@@ -152,8 +152,12 @@ impl HostTopologySnapshot {
         self.labels.iter().any(|existing| existing == label)
     }
 
-    fn contains_selector(&self, selector: &HostSelector) -> bool {
-        self.selectors.iter().any(|known| {
+    /// Returns the host-declared selector for the same host, resource, and kind.
+    ///
+    /// Lifetime is deliberately not part of the lookup key: the host's
+    /// declaration is authoritative, and callers compare against it.
+    fn known_selector(&self, selector: &HostSelector) -> Option<&HostSelector> {
+        self.selectors.iter().find(|known| {
             known.host_id == selector.host_id
                 && known.resource_id == selector.resource_id
                 && known.kind == selector.kind

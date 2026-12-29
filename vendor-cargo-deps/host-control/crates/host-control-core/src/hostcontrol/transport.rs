@@ -1,5 +1,5 @@
 /// Transport-neutral typed host error.
-// r[impl agent_harness_runtime.host_control.transport_neutral]
+// r[impl host_control.core.purity]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct HostTypedError {
     code: String,
@@ -136,17 +136,26 @@ fn validate_selector(
     operation: HostOperation,
     selector: Option<&HostSelector>,
 ) -> Result<Option<HostSelector>, HostControlError> {
-    if matches!(operation, HostOperation::ApplyLayout) {
-        return Ok(selector.cloned());
-    }
-    let selector = selector.ok_or(HostControlError::MissingSelector)?;
+    // Apply-layout may target the whole host, so the selector is optional
+    // there. A supplied selector still receives every check below.
+    let selector = match (operation, selector) {
+        (HostOperation::ApplyLayout, None) => return Ok(None),
+        (_, Some(selector)) => selector,
+        (_, None) => return Err(HostControlError::MissingSelector),
+    };
     if selector.host_id != snapshot.host_id {
         return Err(HostControlError::CrossHostSelector);
     }
-    if !snapshot.contains_selector(selector) {
+    let known = snapshot
+        .known_selector(selector)
+        .ok_or(HostControlError::UnknownSelector)?;
+    // The host declares lifetime. A caller-supplied lifetime that disagrees
+    // must not relax the revision fence (for example, "durable" on a live
+    // positional selector).
+    if known.lifetime != selector.lifetime {
         return Err(HostControlError::UnknownSelector);
     }
-    if selector.lifetime == SelectorLifetime::Live && selector.revision != snapshot.revision {
+    if known.lifetime == SelectorLifetime::Live && selector.revision != snapshot.revision {
         return Err(HostControlError::StaleSelector);
     }
     Ok(Some(selector.clone()))

@@ -1,6 +1,6 @@
     #[test]
     fn topology_command_validates_supported_selector() {
-        // r[verify agent_harness_runtime.host_control.topology_dtos.validation]
+        // r[verify host_control.core.conformance]
         let selector = pane_selector(LIVE_REVISION, SelectorLifetime::Live, HOST_ID);
         let snapshot = snapshot(
             core::slice::from_ref(&selector),
@@ -30,7 +30,7 @@
 
     #[test]
     fn topology_resource_summarizes_context_focus_and_status() {
-        // r[verify agent_harness_runtime.host_control.topology_dtos]
+        // r[verify host_control.core.selectors]
         let selector = pane_selector(LIVE_REVISION, SelectorLifetime::Live, HOST_ID);
         let resource = HostTopologyResource::validate(HostTopologyResourceDraft {
             selector: &selector,
@@ -67,7 +67,7 @@
 
     #[test]
     fn topology_command_rejects_invalid_selectors_and_labels() {
-        // r[verify agent_harness_runtime.host_control.topology_dtos.validation]
+        // r[verify host_control.core.conformance]
         let selector = pane_selector(LIVE_REVISION, SelectorLifetime::Live, HOST_ID);
         let stale = pane_selector(STALE_REVISION, SelectorLifetime::Live, HOST_ID);
         let cross_host = pane_selector(LIVE_REVISION, SelectorLifetime::Live, OTHER_HOST_ID);
@@ -132,7 +132,7 @@
 
     #[test]
     fn durable_selector_survives_revision_change() {
-        // r[verify agent_harness_runtime.host_control.selector_lifetime.not_durable]
+        // r[verify host_control.core.conformance]
         let durable = pane_selector(STALE_REVISION, SelectorLifetime::Durable, HOST_ID);
         let snapshot = snapshot(core::slice::from_ref(&durable), &[OP_FOCUS], &[]);
 
@@ -150,4 +150,76 @@
             command.selector().expect("selector expected").lifetime(),
             SelectorLifetime::Durable
         );
+    }
+
+    #[test]
+    fn caller_cannot_promote_live_selector_to_durable() {
+        // r[verify host_control.core.selectors]
+        let host_declared = pane_selector(LIVE_REVISION, SelectorLifetime::Live, HOST_ID);
+        let promoted = pane_selector(STALE_REVISION, SelectorLifetime::Durable, HOST_ID);
+        let snapshot = snapshot(core::slice::from_ref(&host_declared), &[OP_CLOSE], &[]);
+
+        let error = TopologyCommand::validate(
+            &snapshot,
+            TopologyCommandDraft {
+                operation: OP_CLOSE,
+                selector: Some(&promoted),
+                label: None,
+            },
+        )
+        .expect_err("caller-chosen durable lifetime must not bypass the revision fence");
+
+        assert_eq!(error, HostControlError::UnknownSelector);
+    }
+
+    #[test]
+    fn caller_cannot_demote_durable_selector_to_live() {
+        // r[verify host_control.core.selectors]
+        let host_declared = pane_selector(STALE_REVISION, SelectorLifetime::Durable, HOST_ID);
+        let demoted = pane_selector(LIVE_REVISION, SelectorLifetime::Live, HOST_ID);
+        let snapshot = snapshot(core::slice::from_ref(&host_declared), &[OP_FOCUS], &[]);
+
+        let error = TopologyCommand::validate(
+            &snapshot,
+            TopologyCommandDraft {
+                operation: OP_FOCUS,
+                selector: Some(&demoted),
+                label: None,
+            },
+        )
+        .expect_err("selector lifetime must match the host declaration");
+
+        assert_eq!(error, HostControlError::UnknownSelector);
+    }
+
+    #[test]
+    fn apply_layout_validates_supplied_selector() {
+        // r[verify host_control.core.conformance]
+        let selector = pane_selector(LIVE_REVISION, SelectorLifetime::Live, HOST_ID);
+        let stale = pane_selector(STALE_REVISION, SelectorLifetime::Live, HOST_ID);
+        let cross_host = pane_selector(LIVE_REVISION, SelectorLifetime::Live, OTHER_HOST_ID);
+        let snapshot = snapshot(core::slice::from_ref(&selector), &[OP_APPLY_LAYOUT], &[]);
+        let unknown = agent_selector();
+        let apply = |selector: Option<&HostSelector>| {
+            TopologyCommand::validate(
+                &snapshot,
+                TopologyCommandDraft {
+                    operation: OP_APPLY_LAYOUT,
+                    selector,
+                    label: None,
+                },
+            )
+        };
+
+        let whole_host = apply(None).expect("apply-layout without a selector targets the host");
+        let targeted = apply(Some(&selector)).expect("known live selector should apply");
+
+        assert_eq!(whole_host.selector(), None);
+        assert_eq!(targeted.selector(), Some(&selector));
+        assert_eq!(apply(Some(&stale)), Err(HostControlError::StaleSelector));
+        assert_eq!(
+            apply(Some(&cross_host)),
+            Err(HostControlError::CrossHostSelector)
+        );
+        assert_eq!(apply(Some(&unknown)), Err(HostControlError::UnknownSelector));
     }

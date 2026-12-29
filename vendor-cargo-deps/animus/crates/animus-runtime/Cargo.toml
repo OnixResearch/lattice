@@ -72,6 +72,7 @@ animus-eval-core = { path = "../animus-eval-core", version = "0.1.0", optional =
 animus-session-core = { path = "../animus-session-core", version = "0.1.0" }
 animus-steel = { path = "../animus-steel", version = "0.1.0", optional = true }
 blake3 = { version = "1.8.5", default-features = false }
+content-identity-core = { git = "https://seed.radicle.garden/zA14jhTdwST4PxPBdsryc4zS7Kpq.git", rev = "17a083188d360e09d0eb03b170b72a27a0977d88", default-features = false }
 serde = { version = "1.0.228", features = ["derive"], optional = true }
 serde_json = { version = "1.0.149", optional = true }
 

@@ -118,6 +118,7 @@ dependencies = [
  "animus-core",
  "animus-router",
  "blake3",
+ "content-identity-core",
  "host-control-core",
 ]
 
@@ -154,6 +155,7 @@ dependencies = [
  "animus-session-core",
  "animus-steel",
  "blake3",
+ "content-identity-core",
 ]
 
 [[package]]

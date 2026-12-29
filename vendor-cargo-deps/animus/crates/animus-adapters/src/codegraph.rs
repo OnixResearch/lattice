@@ -1,12 +1,12 @@
 //! Pure transport-neutral codebase-graph contracts and deterministic reducers.
 
 use alloc::string::ToString;
+use content_identity_core::{BLAKE3_HEX_LEN, is_blake3_hex};
 
 const PROFILE_DOMAIN: &str = "animus.codebase-graph.profile.v1";
 const GRAPH_DOMAIN: &str = "animus.codebase-graph.index.v1";
 const CACHE_DOMAIN: &str = "animus.codebase-graph.cache.v1";
 const RECEIPT_DOMAIN: &str = "animus.codebase-graph.receipt.v1";
-const BLAKE3_HEX_LENGTH: usize = 64;
 const MAX_SAFE_LABEL_BYTES: usize = 128;
 
 /// Supported syntactic symbol class.
@@ -300,7 +300,7 @@ pub fn validate_code_graph_profile(
         draft.max_results
     );
     let profile_identity = blake3_hex(payload.as_bytes());
-    debug_assert!(valid_identity(&profile_identity));
+    debug_assert!(is_blake3_hex(&profile_identity));
     Ok(CodeGraphProfile {
         profile_id: draft.profile_id.to_string(),
         language: draft.language.to_string(),
@@ -345,7 +345,7 @@ pub fn normalize_code_graph_contribution(
     mut contribution: CodeGraphContribution,
 ) -> Result<CodeGraphContribution, CodeGraphError> {
     if !safe_relative_path(&contribution.relative_path)
-        || !valid_identity(&contribution.source_identity)
+        || !is_blake3_hex(&contribution.source_identity)
     {
         return Err(CodeGraphError::UnsafePath);
     }
@@ -394,7 +394,7 @@ pub fn build_code_graph_index(
     );
 
     let identity = graph_identity(profile, &normalized);
-    debug_assert!(valid_identity(&identity));
+    debug_assert!(is_blake3_hex(&identity));
     Ok(CodeGraphIndex {
         freshness: CodeGraphFreshness::Fresh,
         contributions: normalized,
@@ -509,12 +509,12 @@ pub fn code_graph_cache_identity(
         draft.query_identity,
         draft.graph_identity,
     ];
-    if identities.iter().any(|identity| !valid_identity(identity))
+    if identities.iter().any(|identity| !is_blake3_hex(identity))
         || !safe_label(draft.schema_identity)
     {
         return Err(CodeGraphError::InvalidIdentity);
     }
-    debug_assert!(identities.iter().all(|identity| valid_identity(identity)));
+    debug_assert!(identities.iter().all(|identity| is_blake3_hex(identity)));
     debug_assert!(safe_label(draft.schema_identity));
 
     let payload = alloc::format!(
@@ -528,7 +528,7 @@ pub fn code_graph_cache_identity(
         draft.graph_identity
     );
     let cache_identity = blake3_hex(payload.as_bytes());
-    debug_assert!(valid_identity(&cache_identity));
+    debug_assert!(is_blake3_hex(&cache_identity));
     Ok(cache_identity)
 }
 
@@ -544,7 +544,7 @@ pub fn evaluate_code_graph_cache(
     }
     match observed_identity {
         None => CodeGraphCacheDecision::RebuildAndSave,
-        Some(observed) if valid_identity(observed) && observed == expected_identity => {
+        Some(observed) if is_blake3_hex(observed) && observed == expected_identity => {
             CodeGraphCacheDecision::Reuse
         }
         Some(_) => CodeGraphCacheDecision::QuarantineAndRebuild,
@@ -601,7 +601,7 @@ pub fn project_code_graph_receipt(
         symbol_count
     );
     let receipt_identity = blake3_hex(payload.as_bytes());
-    debug_assert_eq!(receipt_identity.len(), BLAKE3_HEX_LENGTH);
+    debug_assert_eq!(receipt_identity.len(), BLAKE3_HEX_LEN);
     debug_assert!(
         receipt_identity
             .bytes()
@@ -653,10 +653,6 @@ fn safe_relative_path(value: &str) -> bool {
         && value
             .split('/')
             .all(|part| !part.is_empty() && part != "." && part != "..")
-}
-
-fn valid_identity(value: &str) -> bool {
-    value.len() == BLAKE3_HEX_LENGTH && value.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
 fn blake3_hex(bytes: &[u8]) -> alloc::string::String {
@@ -839,5 +835,12 @@ mod tests {
             ),
             Err(CodeGraphError::AmbiguousRename)
         );
+    }
+
+    #[test]
+    fn valid_identity_rejects_uppercase_blake3_hex() {
+        assert!(is_blake3_hex(&"a".repeat(BLAKE3_HEX_LEN)));
+        assert!(!is_blake3_hex(&"A".repeat(BLAKE3_HEX_LEN)));
+        assert!(!is_blake3_hex(&"C".repeat(BLAKE3_HEX_LEN)));
     }
 }
