@@ -100,8 +100,12 @@ pub fn lint_workflow_with_options(workflow: &Workflow, options: LintOptions) -> 
     let validation_diagnostics = crate::workflow_validation::validate_workflow(workflow);
 
     let mut diagnostics = Vec::new();
+    let covered_expression_fields = check_broken_template_refs(workflow, &topology, &mut diagnostics);
+
     for diagnostic in &validation_diagnostics {
-        if is_expression_validation_code(diagnostic.code) {
+        if is_expression_validation_code(diagnostic.code)
+            && expression_validation_covered_by_lint(diagnostic, &covered_expression_fields)
+        {
             continue;
         }
         diagnostics.push(ShiftLeftDiagnostic {
@@ -117,7 +121,6 @@ pub fn lint_workflow_with_options(workflow: &Workflow, options: LintOptions) -> 
     }
 
     let deadlocked_merges = check_condition_merge_all_deadlocks(workflow, &topology, &mut diagnostics);
-    check_broken_template_refs(workflow, &topology, &mut diagnostics);
     check_shell_injection_hazards(workflow, &topology, options.strict, &mut diagnostics);
     check_unbounded_execution(workflow, &topology, &mut diagnostics);
     check_dead_branches_and_orphans(workflow, &topology, &deadlocked_merges, &mut diagnostics);
@@ -145,6 +148,10 @@ pub fn lint_workflow_with_options(workflow: &Workflow, options: LintOptions) -> 
     let fatal_count = diagnostics.iter().filter(|diagnostic| diagnostic.severity == ShiftLeftSeverity::Fatal).count();
     let warning_count =
         diagnostics.iter().filter(|diagnostic| diagnostic.severity == ShiftLeftSeverity::Warning).count();
+    debug_assert!(
+        !crate::workflow_validation::has_fatal_diagnostics(&validation_diagnostics) || fatal_count > 0,
+        "lint_workflow must never pass when validate_workflow reports fatal diagnostics"
+    );
 
     WorkflowLintReport {
         schema: LINT_REPORT_SCHEMA.to_string(),
@@ -300,6 +307,19 @@ fn is_expression_validation_code(code: WorkflowDiagnosticCode) -> bool {
             | WorkflowDiagnosticCode::ExpressionOutputPortMissing
             | WorkflowDiagnosticCode::ExpressionSelfReference
     )
+}
+
+fn expression_validation_covered_by_lint(
+    diagnostic: &WorkflowDiagnostic,
+    covered_fields: &BTreeSet<(NodeId, String)>,
+) -> bool {
+    let Some(node_id) = diagnostic.node_id else {
+        return false;
+    };
+    covered_fields.iter().any(|(covered_node, covered_path)| {
+        *covered_node == node_id
+            && diagnostic.message.strip_prefix(covered_path.as_str()).is_some_and(|rest| rest.starts_with(": "))
+    })
 }
 
 fn check_condition_merge_all_deadlocks(
@@ -480,8 +500,9 @@ fn check_broken_template_refs(
     workflow: &Workflow,
     topology: &WorkflowTopology,
     diagnostics: &mut Vec<ShiftLeftDiagnostic>,
-) {
+) -> BTreeSet<(NodeId, String)> {
     let ancestors = topology.strict_ancestors();
+    let mut covered_fields = BTreeSet::new();
 
     let mut label_to_nodes: BTreeMap<&str, Vec<NodeId>> = BTreeMap::new();
     let mut output_port_owner: BTreeMap<PortId, NodeId> = BTreeMap::new();
@@ -500,8 +521,9 @@ fn check_broken_template_refs(
         let node_ancestors = ancestors.get(&node_id);
         let fields = collect_template_fields(config);
 
-        for (field_path, text) in fields {
-            for span in extract_template_spans(&text) {
+        for field in fields {
+            let diag_count_before = diagnostics.len();
+            for span in extract_template_spans(&field.text) {
                 match span {
                     TemplateSpan::Malformed(reason) => {
                         diagnostics.push(ShiftLeftDiagnostic {
@@ -512,10 +534,11 @@ fn check_broken_template_refs(
                             edge_source: None,
                             edge_target: None,
                             message: format!(
-                                "node '{node_name}' field '{field_path}' has malformed template expression: {reason}"
+                                "node '{node_name}' field '{}' has malformed template expression: {reason}",
+                                field.display_path
                             ),
                             remediation: Some(
-                                "use valid '{{node:<id>:port:<port_id>}}' or '{{steps.<ancestor_label>.stdout}}' syntax"
+                                "use valid '{{node:<id>:port:<port_id>}}' syntax, or escape literal braces as '\\{{' / '\\}}' (avoid unescaped adjacent '}}' such as nested shell '${A:-${B:-}}')"
                                     .to_string(),
                             ),
                         });
@@ -527,7 +550,7 @@ fn check_broken_template_refs(
                                 topology,
                                 consumer_id: node_id,
                                 consumer_name: &node_name,
-                                field_path: &field_path,
+                                field_path: &field.display_path,
                                 body: &body,
                                 node_ancestors,
                                 label_to_nodes: &label_to_nodes,
@@ -538,8 +561,13 @@ fn check_broken_template_refs(
                     }
                 }
             }
+            if diagnostics.len() > diag_count_before {
+                covered_fields.insert((node_id, field.validation_path));
+            }
         }
     }
+
+    covered_fields
 }
 
 struct TemplateValidationCtx<'a> {
@@ -682,7 +710,19 @@ fn validate_template_body(ctx: TemplateValidationCtx<'_>, diagnostics: &mut Vec<
                 ctx.consumer_name
             ),
         ));
+        return;
     }
+
+    let producer_name = ctx.topology.display_name(producer_id);
+    diagnostics.push(broken_ref(
+        ctx.consumer_id,
+        ctx.consumer_name,
+        ctx.field_path,
+        format!(
+            "template '{{{{{trimmed}}}}}' uses unsupported syntax for ancestor '{producer_name}'; Lattice expressions must start with 'node:' (e.g. '{{{{node:{}:port:<port_id>}}}}')",
+            producer_id.0
+        ),
+    ));
 }
 
 fn broken_ref(node_id: NodeId, node_name: &str, field_path: &str, detail: String) -> ShiftLeftDiagnostic {
@@ -722,6 +762,9 @@ fn extract_template_spans(input: &str) -> Vec<TemplateSpan> {
                 spans.push(TemplateSpan::Malformed("missing closing '}}' delimiter"));
                 break;
             }
+        } else if let Some(after_close) = rest.strip_prefix("}}") {
+            spans.push(TemplateSpan::Malformed("unexpected closing '}}' delimiter"));
+            rest = after_close;
         } else if let Some(ch) = rest.chars().next() {
             rest = &rest[ch.len_utf8()..];
         } else {
@@ -731,18 +774,47 @@ fn extract_template_spans(input: &str) -> Vec<TemplateSpan> {
     spans
 }
 
-fn collect_template_fields(config: &NodeConfig) -> Vec<(String, String)> {
+struct TemplateField {
+    display_path: String,
+    validation_path: String,
+    text: String,
+}
+
+impl TemplateField {
+    fn same(path: impl Into<String>, text: String) -> Self {
+        let path = path.into();
+        Self {
+            validation_path: path.clone(),
+            display_path: path,
+            text,
+        }
+    }
+
+    fn mapped(display_path: String, validation_path: String, text: String) -> Self {
+        Self {
+            display_path,
+            validation_path,
+            text,
+        }
+    }
+}
+
+fn collect_template_fields(config: &NodeConfig) -> Vec<TemplateField> {
     let mut fields = Vec::new();
     match config {
         NodeConfig::Shell { command, cwd, env, .. } => {
-            fields.push(("shell.command".to_string(), command.clone()));
+            fields.push(TemplateField::same("shell.command", command.clone()));
             if let Some(cwd) = cwd {
-                fields.push(("shell.cwd".to_string(), cwd.clone()));
+                fields.push(TemplateField::same("shell.cwd", cwd.clone()));
             }
             let mut sorted_env: Vec<(&String, &String)> = env.iter().collect();
             sorted_env.sort_by(|left, right| left.0.cmp(right.0));
             for (key, value) in sorted_env {
-                fields.push((format!("shell.env[{key}]"), value.clone()));
+                fields.push(TemplateField::mapped(
+                    format!("shell.env[{key}]"),
+                    format!("shell.env[{key:?}]"),
+                    value.clone(),
+                ));
             }
         }
         NodeConfig::Http {
@@ -752,15 +824,19 @@ fn collect_template_fields(config: &NodeConfig) -> Vec<(String, String)> {
             body,
             ..
         } => {
-            fields.push(("http.method".to_string(), method.clone()));
-            fields.push(("http.url".to_string(), url.clone()));
+            fields.push(TemplateField::same("http.method", method.clone()));
+            fields.push(TemplateField::same("http.url", url.clone()));
             let mut sorted_headers: Vec<(&String, &String)> = headers.iter().collect();
             sorted_headers.sort_by(|left, right| left.0.cmp(right.0));
             for (key, value) in sorted_headers {
-                fields.push((format!("http.headers[{key}]"), value.clone()));
+                fields.push(TemplateField::mapped(
+                    format!("http.headers[{key}]"),
+                    format!("http.headers[{key:?}]"),
+                    value.clone(),
+                ));
             }
             if let Some(body) = body {
-                fields.push(("http.body".to_string(), body.clone()));
+                fields.push(TemplateField::same("http.body", body.clone()));
             }
         }
         NodeConfig::File {
@@ -769,36 +845,36 @@ fn collect_template_fields(config: &NodeConfig) -> Vec<(String, String)> {
             allowed_roots,
             ..
         } => {
-            fields.push(("file.path".to_string(), path.clone()));
+            fields.push(TemplateField::same("file.path", path.clone()));
             if let Some(content) = content {
-                fields.push(("file.content".to_string(), content.clone()));
+                fields.push(TemplateField::same("file.content", content.clone()));
             }
             for (idx, root) in allowed_roots.iter().enumerate() {
-                fields.push((format!("file.allowed_roots[{idx}]"), root.clone()));
+                fields.push(TemplateField::same(format!("file.allowed_roots[{idx}]"), root.clone()));
             }
         }
         NodeConfig::ImageInput {
             path, allowed_roots, ..
         } => {
-            fields.push(("image_input.path".to_string(), path.clone()));
+            fields.push(TemplateField::same("image_input.path", path.clone()));
             for (idx, root) in allowed_roots.iter().enumerate() {
-                fields.push((format!("image_input.allowed_roots[{idx}]"), root.clone()));
+                fields.push(TemplateField::same(format!("image_input.allowed_roots[{idx}]"), root.clone()));
             }
         }
         NodeConfig::Agent(settings) => {
-            fields.push(("agent.prompt".to_string(), settings.prompt.clone()));
+            fields.push(TemplateField::same("agent.prompt", settings.prompt.clone()));
             if let Some(model_hint) = &settings.model_hint {
-                fields.push(("agent.model_hint".to_string(), model_hint.clone()));
+                fields.push(TemplateField::same("agent.model_hint", model_hint.clone()));
             }
-            fields.push(("agent.tool_policy".to_string(), settings.tool_policy.clone()));
+            fields.push(TemplateField::same("agent.tool_policy", settings.tool_policy.clone()));
             for (idx, reference) in settings.context_refs.iter().enumerate() {
-                fields.push((format!("agent.context_refs[{idx}]"), reference.clone()));
+                fields.push(TemplateField::same(format!("agent.context_refs[{idx}]"), reference.clone()));
             }
             if let Some(cwd) = &settings.cwd {
-                fields.push(("agent.cwd".to_string(), cwd.clone()));
+                fields.push(TemplateField::same("agent.cwd", cwd.clone()));
             }
             if let Some(session) = &settings.session {
-                fields.push(("agent.session".to_string(), session.clone()));
+                fields.push(TemplateField::same("agent.session", session.clone()));
             }
         }
         NodeConfig::Operation(_)
@@ -1251,6 +1327,54 @@ mod tests {
         let report = lint_workflow_with_options(&workflow, LintOptions { strict: true });
         assert!(report.passed, "escaped braces must not fail lint: {:?}", report.diagnostics);
         assert_eq!(report.warning_count, 0);
+    }
+
+    #[test]
+    fn nested_posix_shell_fallback_braces_fail_both_lint_and_validate_workflow() {
+        let mut workflow = Workflow::new("nested-posix-fallback", WorkflowTimestamp::epoch());
+        workflow.add_shell_node("posix_step", r#"printf '%s\n' "${A:-${B:-}}""#);
+
+        let validation = crate::workflow_validation::validate_workflow(&workflow);
+        assert!(
+            validation.iter().any(|diag| diag.code == WorkflowDiagnosticCode::InvalidExpressionSyntax),
+            "validate_workflow must reject unescaped '}}' in nested POSIX fallback: {validation:?}"
+        );
+
+        for strict in [false, true] {
+            let report = lint_workflow_with_options(&workflow, LintOptions { strict });
+            assert!(
+                !report.passed,
+                "lint (strict={strict}) must reject nested POSIX fallback '${{A:-${{B:-}}}}' to match validate_workflow: {:?}",
+                report.diagnostics
+            );
+            assert_eq!(
+                report.fatal_count, 1,
+                "expected single deduplicated fatal diagnostic: {:?}",
+                report.diagnostics
+            );
+            assert_eq!(report.diagnostics[0].code, ShiftLeftDiagnosticCode::BrokenTemplateRef);
+            assert!(
+                report.diagnostics[0].message.contains("unexpected closing '}}' delimiter"),
+                "unexpected message: {}",
+                report.diagnostics[0].message
+            );
+        }
+    }
+
+    #[test]
+    fn escaped_nested_closing_braces_pass_both_lint_and_validate_workflow() {
+        let mut workflow = Workflow::new("escaped-nested-braces", WorkflowTimestamp::epoch());
+        workflow.add_shell_node("posix_step", r#"printf '%s\n' "${A:-${B:-\}}""#);
+
+        let validation = crate::workflow_validation::validate_workflow(&workflow);
+        assert!(
+            !crate::workflow_validation::has_fatal_diagnostics(&validation),
+            "validate_workflow must accept escaped '\\}}': {validation:?}"
+        );
+
+        let report = lint_workflow_with_options(&workflow, LintOptions { strict: true });
+        assert!(report.passed, "lint must accept escaped '\\}}': {:?}", report.diagnostics);
+        assert_eq!(report.fatal_count, 0);
     }
 
     #[test]

@@ -872,3 +872,158 @@ fn live_kiln_markdown_agent_workflows_load_lint_plan_and_sim() {
         assert!(sim.completed_scenarios >= 1, "{candidate} should complete at least one scenario");
     }
 }
+
+#[test]
+fn lint_and_validate_workflow_agree_on_invalid_expression_syntax() {
+    use lattice::workflow_validation::WorkflowDiagnosticCode;
+    use lattice::workflow_validation::has_fatal_diagnostics;
+    use lattice::workflow_validation::validate_workflow;
+
+    // 1. Nested POSIX fallback `${A:-${B:-}}` produces unescaped `}}` in shell commands:
+    // both `validate_workflow` (used by `lattice import`) and `lint_workflow` must reject it.
+    let nested_posix_ncl = r#"
+{
+  meta = {
+    name = "nested-posix-fallback",
+    description = "Shell command with nested POSIX fallback braces",
+    created = "2026-12-29T00:00:00Z",
+    modified = "2026-12-29T00:00:00Z",
+  },
+  nodes = [
+    {
+      id = 1,
+      label = "run_shell",
+      x = 0,
+      y = 0,
+      input_ports = [{ id = 10, label = "stdin", type_tag = "string" }],
+      output_ports = [
+        { id = 11, label = "stdout", type_tag = "string" },
+        { id = 12, label = "stderr", type_tag = "string" },
+        { id = 13, label = "exit", type_tag = "exitcode" },
+      ],
+    },
+  ],
+  edges = [],
+  configs = [
+    {
+      node_id = 1,
+      kind = "shell",
+      command = "val=\"${A:-${B:-}}\"; printf '%s\\n' \"$val\"",
+      timeout_secs = 30,
+      pipe_stdin = false,
+    },
+  ],
+  triggers = [],
+}
+"#;
+
+    let wf = load_workflow_from_nickel_source(nested_posix_ncl).expect("load nested POSIX workflow");
+    let validation = validate_workflow(&wf);
+    assert!(
+        validation.iter().any(|diag| diag.code == WorkflowDiagnosticCode::InvalidExpressionSyntax),
+        "validate_workflow / import must reject nested POSIX fallback '${{A:-${{B:-}}}}': {validation:?}"
+    );
+    let lint_strict = lint_workflow_with_options(&wf, LintOptions { strict: true });
+    assert!(
+        !lint_strict.passed,
+        "lattice lint --strict must also reject nested POSIX fallback '${{A:-${{B:-}}}}': {:?}",
+        lint_strict.diagnostics
+    );
+    assert!(
+        lint_strict.diagnostics.iter().any(|diag| {
+            diag.code == ShiftLeftDiagnosticCode::BrokenTemplateRef
+                && diag.severity == ShiftLeftSeverity::Fatal
+                && diag.message.contains("unexpected closing '}}' delimiter")
+        }),
+        "expected fatal BrokenTemplateRef for unexpected closing '}}', got: {:?}",
+        lint_strict.diagnostics
+    );
+
+    // 2. Valid expression followed by stray `}}` in the same field must fail both.
+    let mut mixed_wf = Workflow::new("valid-expr-plus-stray-close", WorkflowTimestamp::epoch());
+    let root = mixed_wf.add_shell_node("root", "echo seed");
+    let root_stdout = mixed_wf.graph.node(root).expect("root").output_ports[0].id;
+    let consumer = mixed_wf.add_shell_node("consumer", "echo \"$VAL\"");
+    let mut env = HashMap::new();
+    env.insert("VAL".to_string(), format!("{{{{node:{}:port:{}}}}}:${{A:-${{B:-}}}}", root.0, root_stdout.0));
+    mixed_wf.set_node_config(consumer, NodeConfig::Shell {
+        command: "echo \"$VAL\"".to_string(),
+        cwd: None,
+        env,
+        timeout_secs: 30,
+        pipe_stdin: true,
+    });
+    connect(&mut mixed_wf, root, "stdout", consumer, "stdin");
+
+    assert!(
+        validate_workflow(&mixed_wf)
+            .iter()
+            .any(|diag| diag.code == WorkflowDiagnosticCode::InvalidExpressionSyntax)
+    );
+    let mixed_lint = lint_workflow_with_options(&mixed_wf, LintOptions { strict: true });
+    assert!(!mixed_lint.passed, "stray '}}' after valid ref must fail lint: {:?}", mixed_lint.diagnostics);
+
+    // 3. Unsupported `{{steps.<ancestor>.stdout}}` referencing a real ancestor fails
+    // `validate_workflow` with `InvalidExpressionSyntax` and must also fail `lint_workflow`.
+    let mut steps_wf = Workflow::new("unsupported-steps-syntax", WorkflowTimestamp::epoch());
+    let producer = steps_wf.add_shell_node("producer", "echo ok");
+    let reader = steps_wf.add_shell_node("reader", "echo \"$OUT\"");
+    let mut reader_env = HashMap::new();
+    reader_env.insert("OUT".to_string(), "{{steps.producer.stdout}}".to_string());
+    steps_wf.set_node_config(reader, NodeConfig::Shell {
+        command: "echo \"$OUT\"".to_string(),
+        cwd: None,
+        env: reader_env,
+        timeout_secs: 30,
+        pipe_stdin: true,
+    });
+    connect(&mut steps_wf, producer, "stdout", reader, "stdin");
+
+    assert!(
+        validate_workflow(&steps_wf)
+            .iter()
+            .any(|diag| diag.code == WorkflowDiagnosticCode::InvalidExpressionSyntax)
+    );
+    let steps_lint = lint_workflow_with_options(&steps_wf, LintOptions { strict: true });
+    assert!(
+        !steps_lint.passed,
+        "unsupported '{{steps.<ancestor>.stdout}}' must fail lint: {:?}",
+        steps_lint.diagnostics
+    );
+
+    // 4. OperationPack invalid binding syntax is not scanned by `collect_template_fields`,
+    // so `lint_workflow` must still forward `validate_workflow`'s fatal `InvalidExpressionSyntax`.
+    let mut pack_wf = Workflow::new("broken-pack-binding", WorkflowTimestamp::epoch());
+    let pack_node = pack_wf.add_operation_pack_node("bad_pack", lattice::operation_pack::OperationPackNodeConfig {
+        pack_path: "pack".to_string(),
+        lock_path: "pack.lock".to_string(),
+        instances_path: "instances.ncl".to_string(),
+        instance_id: "acme-1".to_string(),
+        method: "inspect".to_string(),
+        arguments: serde_json::json!({
+            "query": "$ref:node_output:not_a_node_id"
+        }),
+        input_bindings: std::collections::BTreeMap::new(),
+        allow_licenses: Vec::new(),
+        confirm_trust_local: true,
+        confirm_read_only: true,
+        mutation_approval_digest: None,
+        mutation_approval_binding: None,
+        side_effect: lattice::operation::model::SideEffectClass::ReadOnly,
+        timeout_secs: Some(30),
+        sequence: 1,
+    });
+    let _ = pack_node;
+
+    let pack_validation = validate_workflow(&pack_wf);
+    assert!(
+        pack_validation.iter().any(|diag| diag.code == WorkflowDiagnosticCode::InvalidExpressionSyntax),
+        "broken OperationPack binding must fail validate_workflow with InvalidExpressionSyntax: {pack_validation:?}"
+    );
+    let pack_lint = lint_workflow_with_options(&pack_wf, LintOptions { strict: true });
+    assert!(
+        !pack_lint.passed && has_fatal_diagnostics(&pack_validation),
+        "broken OperationPack binding must also fail lint_workflow: {:?}",
+        pack_lint.diagnostics
+    );
+}
