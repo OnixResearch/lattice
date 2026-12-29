@@ -131,6 +131,7 @@ const HASH_TAG_OPERATION_PACK_APPROVAL_DIGEST: &[u8] = b"operation-pack-approval
 const HASH_TAG_OPERATION_PACK_APPROVAL_BINDING: &[u8] = b"operation-pack-approval-binding";
 const HASH_TAG_OPERATION_PACK_TIMEOUT: &[u8] = b"operation-pack-timeout";
 const HASH_TAG_OPERATION_PACK_SEQUENCE: &[u8] = b"operation-pack-sequence";
+const HASH_TAG_OPERATION_PACK_CA_STORE_PATH: &[u8] = b"operation-pack-ca-store-path";
 const HASH_TAG_CONDITION_CONFIG: &[u8] = b"condition-config";
 const HASH_TAG_MERGE_CONFIG: &[u8] = b"merge-config";
 const HASH_TAG_SUBWORKFLOW_CONFIG: &[u8] = b"subworkflow-config";
@@ -538,6 +539,11 @@ fn update_node_config_hash(hasher: &mut blake3::Hasher, config: &NodeConfig) {
                 }
             }
             update_u64(hasher, HASH_TAG_OPERATION_PACK_SEQUENCE, pack_config.sequence);
+            update_optional_str(
+                hasher,
+                HASH_TAG_OPERATION_PACK_CA_STORE_PATH,
+                pack_config.ca_store_path.as_deref(),
+            );
         }
         NodeConfig::Condition(config) => {
             hasher.update(HASH_TAG_CONDITION_CONFIG);

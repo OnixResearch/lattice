@@ -13,6 +13,7 @@
 
 pub mod admission;
 pub mod analyzer;
+pub mod ca_plane;
 pub mod catalog;
 pub mod cli;
 pub mod doctor;

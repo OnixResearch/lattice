@@ -77,6 +77,8 @@ pub struct OperationPackNodeConfig {
     pub timeout_secs: Option<u64>,
     #[serde(default = "default_sequence")]
     pub sequence: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ca_store_path: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -202,6 +204,10 @@ pub fn resolve_config_paths_against_root(
         resolve_relative_path_against_root(workflow_root, &config.lock_path, PathTargetKind::RegularFile)?;
     config.instances_path =
         resolve_relative_path_against_root(workflow_root, &config.instances_path, PathTargetKind::RegularFile)?;
+    if let Some(ca_store_path) = config.ca_store_path.as_deref() {
+        config.ca_store_path =
+            Some(resolve_relative_path_against_root(workflow_root, ca_store_path, PathTargetKind::Directory)?);
+    }
     Ok(())
 }
 
@@ -391,6 +397,13 @@ pub fn validate_node_config(config: &OperationPackNodeConfig) -> Vec<String> {
     if !is_clean_workflow_path(&config.instances_path) {
         issues.push(
             "operation pack instances_path must be a clean relative or absolute path without traversal".to_string(),
+        );
+    }
+    if let Some(ca_store_path) = config.ca_store_path.as_deref()
+        && !is_clean_workflow_path(ca_store_path)
+    {
+        issues.push(
+            "operation pack ca_store_path must be a clean relative or absolute path without traversal".to_string(),
         );
     }
     if !crate::operation::identity::valid_identifier(&config.instance_id) {
@@ -859,6 +872,7 @@ mod tests {
             side_effect: SideEffectClass::ReadOnly,
             timeout_secs: Some(15),
             sequence: 1,
+            ca_store_path: None,
         }
     }
 

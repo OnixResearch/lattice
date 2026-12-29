@@ -171,6 +171,7 @@ pub(super) fn for_kind(kind: NodeKind) -> &'static [&'static str] {
             "config.operation_pack.side_effect",
             "config.operation_pack.timeout_secs",
             "config.operation_pack.sequence",
+            "config.operation_pack.ca_store_path",
         ],
     }
 }

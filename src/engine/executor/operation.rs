@@ -260,6 +260,16 @@ fn operation_pack_payload_identity(
             hasher.update(&[0u8]);
         }
     }
+    match pack_config.ca_store_path.as_deref() {
+        Some(ca_store_path) => {
+            hasher.update(&[1u8]);
+            hasher.update(&(ca_store_path.len() as u64).to_le_bytes());
+            hasher.update(ca_store_path.as_bytes());
+        }
+        None => {
+            hasher.update(&[0u8]);
+        }
+    }
     format!("blake3:{}", hasher.finalize().to_hex())
 }
 
@@ -272,6 +282,9 @@ fn admit_and_verify_pack_node(
     crate::operation_pack::node::validate_observed_file_no_symlinks(&pack_config.lock_path).map_err(str::to_string)?;
     crate::operation_pack::node::validate_observed_file_no_symlinks(&pack_config.instances_path)
         .map_err(str::to_string)?;
+    if let Some(ca_store_path) = pack_config.ca_store_path.as_deref() {
+        crate::operation::runtime::validate_observed_directory_no_symlinks(ca_store_path).map_err(str::to_string)?;
+    }
     if !pack_config.confirm_trust_local {
         return Err("operation pack node requires explicit confirm_trust_local = true".to_string());
     }
@@ -318,6 +331,78 @@ fn admit_and_verify_pack_node(
     Ok(admitted)
 }
 
+fn verify_ca_plane_inputs(
+    pack_config: &crate::operation_pack::OperationPackNodeConfig,
+    arguments_json: &str,
+) -> Result<Option<crate::operation_pack::ca_plane::LatticeCaBaoStore>, String> {
+    let Some(store_path) = pack_config.ca_store_path.as_deref() else {
+        return Ok(None);
+    };
+    let ca_store = crate::operation_pack::ca_plane::LatticeCaBaoStore::open_existing(store_path)
+        .map_err(|error| format!("operation pack ca_store_path failed verification: {error}"))?;
+    let args_value: serde_json::Value = serde_json::from_str(arguments_json)
+        .map_err(|error| format!("operation pack resolved arguments are not valid JSON: {error}"))?;
+    let _ = crate::operation_pack::ca_plane::verify_json_ca_refs(&ca_store, &args_value)
+        .map_err(|error| format!("operation pack input CA verification failed before dispatch: {error}"))?;
+    Ok(Some(ca_store))
+}
+
+fn verify_ca_plane_output(
+    ca_store: Option<&crate::operation_pack::ca_plane::LatticeCaBaoStore>,
+    output: &serde_json::Value,
+) -> Result<(), String> {
+    let Some(store) = ca_store else {
+        return Ok(());
+    };
+    let _ = crate::operation_pack::ca_plane::verify_json_ca_refs(store, output)
+        .map_err(|error| format!("operation pack output CA verification failed: {error}"))?;
+    Ok(())
+}
+
+fn classify_operation_pack_outcome(
+    pack_config: &crate::operation_pack::OperationPackNodeConfig,
+    ca_store: Option<&crate::operation_pack::ca_plane::LatticeCaBaoStore>,
+    outcome: crate::operation_pack::shell::execution::ExecutionOutcome,
+) -> OperationPackExecutionOutcome {
+    let detail = outcome.diagnostic.as_deref().unwrap_or("no diagnostic");
+    let formatted_error = format!(
+        "operation pack '{}' method '{}' did not complete (status={:?}, state={:?}, diagnostic={detail})",
+        pack_config.instance_id, pack_config.method, outcome.report.status, outcome.report.operation_state
+    );
+    match outcome.report.status {
+        crate::operation_pack::shell::execution::Status::Completed => match outcome.output {
+            Some(value) => match verify_ca_plane_output(ca_store, &value) {
+                Ok(()) => OperationPackExecutionOutcome::Completed(value),
+                Err(error) if pack_config.side_effect == crate::operation::model::SideEffectClass::Mutation => {
+                    OperationPackExecutionOutcome::UnknownOutcome(error)
+                }
+                Err(error) => OperationPackExecutionOutcome::DeterministicFailure(error),
+            },
+            None => OperationPackExecutionOutcome::UnknownOutcome(
+                "operation pack completed without producing structured JSON output".to_string(),
+            ),
+        },
+        crate::operation_pack::shell::execution::Status::Unknown => {
+            if outcome.cancelled {
+                OperationPackExecutionOutcome::Cancelled(formatted_error)
+            } else {
+                OperationPackExecutionOutcome::UnknownOutcome(formatted_error)
+            }
+        }
+        crate::operation_pack::shell::execution::Status::Failed => {
+            if outcome.cancelled {
+                OperationPackExecutionOutcome::Cancelled(formatted_error)
+            } else if outcome.report.operation_state == crate::operation::RunState::Completed {
+                // Primary operation already completed before a post-dispatch analyzer or publication
+                // gate failed/timed out; record UnknownAfterDispatch instead of ObservedFailure.
+                OperationPackExecutionOutcome::UnknownOutcome(formatted_error)
+            } else {
+                OperationPackExecutionOutcome::DeterministicFailure(formatted_error)
+            }
+        }
+    }
+}
+
 fn execute_admitted_operation_pack(
     app_config: &crate::config::AppConfig,
     store: Option<&crate::store::Store>,
@@ -327,6 +412,10 @@ fn execute_admitted_operation_pack(
     cancellation: &std::sync::atomic::AtomicBool,
     execution_attempt_key: Option<&str>,
 ) -> OperationPackExecutionOutcome {
+    let ca_store = match verify_ca_plane_inputs(pack_config, &resolved.arguments_json) {
+        Ok(ca_store) => ca_store,
+        Err(error) => return OperationPackExecutionOutcome::DeterministicFailure(error),
+    };
     let pack_root = std::path::Path::new(&pack_config.pack_path);
     let instances_path = std::path::Path::new(&pack_config.instances_path);
     let outcome = match crate::operation_pack::shell::execution::execute_with_store(
@@ -353,37 +442,7 @@ fn execute_admitted_operation_pack(
         }
         Err(error) => return OperationPackExecutionOutcome::DeterministicFailure(error.to_string()),
     };
-    let detail = outcome.diagnostic.as_deref().unwrap_or("no diagnostic");
-    let formatted_error = format!(
-        "operation pack '{}' method '{}' did not complete (status={:?}, state={:?}, diagnostic={detail})",
-        pack_config.instance_id, pack_config.method, outcome.report.status, outcome.report.operation_state
-    );
-    match outcome.report.status {
-        crate::operation_pack::shell::execution::Status::Completed => match outcome.output {
-            Some(value) => OperationPackExecutionOutcome::Completed(value),
-            None => OperationPackExecutionOutcome::UnknownOutcome(
-                "operation pack completed without producing structured JSON output".to_string(),
-            ),
-        },
-        crate::operation_pack::shell::execution::Status::Unknown => {
-            if outcome.cancelled {
-                OperationPackExecutionOutcome::Cancelled(formatted_error)
-            } else {
-                OperationPackExecutionOutcome::UnknownOutcome(formatted_error)
-            }
-        }
-        crate::operation_pack::shell::execution::Status::Failed => {
-            if outcome.cancelled {
-                OperationPackExecutionOutcome::Cancelled(formatted_error)
-            } else if outcome.report.operation_state == crate::operation::RunState::Completed {
-                // Primary operation already completed before a post-dispatch analyzer or publication
-                // gate failed/timed out; record UnknownAfterDispatch instead of ObservedFailure.
-                OperationPackExecutionOutcome::UnknownOutcome(formatted_error)
-            } else {
-                OperationPackExecutionOutcome::DeterministicFailure(formatted_error)
-            }
-        }
-    }
+    classify_operation_pack_outcome(pack_config, ca_store.as_ref(), outcome)
 }
 
 #[cfg(test)]
@@ -407,6 +466,7 @@ mod tests {
             side_effect: crate::operation::model::SideEffectClass::Mutation,
             timeout_secs: Some(30),
             sequence: 1,
+            ca_store_path: None,
         }
     }
 

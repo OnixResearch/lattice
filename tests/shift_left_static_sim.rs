@@ -1012,6 +1012,7 @@ fn lint_and_validate_workflow_agree_on_invalid_expression_syntax() {
         side_effect: lattice::operation::model::SideEffectClass::ReadOnly,
         timeout_secs: Some(30),
         sequence: 1,
+        ca_store_path: None,
     });
     let _ = pack_node;
 

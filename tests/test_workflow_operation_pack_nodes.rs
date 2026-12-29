@@ -1516,6 +1516,7 @@ fn operation_pack_node_config_hash_covers_all_fields() {
         side_effect: operation::model::SideEffectClass::ReadOnly,
         timeout_secs: Some(30),
         sequence: 1,
+        ca_store_path: None,
     };
     let inputs = HashMap::new();
     let hash_of = |cfg: &pack::OperationPackNodeConfig| {
@@ -2162,6 +2163,7 @@ fn l1_relative_paths_rejected_without_root_and_l4_duplicate_ports_and_edge_contr
             side_effect: operation::model::SideEffectClass::ReadOnly,
             timeout_secs: None,
             sequence: 1,
+            ca_store_path: None,
         }),
     );
     let portable = workflow_to_portable(&rel_wf);
@@ -2205,6 +2207,7 @@ fn l1_relative_paths_rejected_without_root_and_l4_duplicate_ports_and_edge_contr
             side_effect: operation::model::SideEffectClass::ReadOnly,
             timeout_secs: None,
             sequence: 1,
+            ca_store_path: None,
         }),
     );
     let mut dup_portable = workflow_to_portable(&dup_wf);
@@ -2315,6 +2318,7 @@ async fn approval_gate_resume_with_downstream_operation_pack_node_succeeds() {
             side_effect: operation::model::SideEffectClass::Mutation,
             timeout_secs: Some(15),
             sequence: 1,
+            ca_store_path: None,
         }),
     );
     let gate_out = workflow.graph.node(gate_node).expect("gate").output_ports[0].id;
@@ -2843,6 +2847,7 @@ fn pass2_topology_self_cycle_edge_dedup_condition_sim_parity_and_lossy_bindings(
             side_effect: operation::model::SideEffectClass::ReadOnly,
             timeout_secs: None,
             sequence: 1,
+            ca_store_path: None,
         })
     };
 
