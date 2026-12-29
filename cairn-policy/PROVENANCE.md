@@ -1,6 +1,6 @@
 # Cairn policy provenance
 
-`contracts.ncl` and `upstream-default.ncl` are exact snapshots from Cairn `main` revision `63e503aefc05a225650a8e842ca5bebfdc0260f1`, the same revision as the flake input. That revision builds on `317d3ff648f01a5ea1572e6126f4dd71bc7afa99` (which reads consumer-selected release gates, refuses a malformed list, and rejects earlier `5e1fe08d62149b286ff583eb056e655fe92e3cf1` snapshots) and adds `immediate_action_commands` on generated workflow descriptors, `policy_selection` keys on `sync`/`archive` receipts, and fail-closed `unloadable-consumer-policy` handling with dynamic `repository_gate_policy_listed.source` in `release-readiness`. The snapshots' imports, `lifecycle-store-contracts.ncl` and `nominal-evidence-identities.ncl`, are unchanged at that revision.
+`contracts.ncl` and `upstream-default.ncl` are exact snapshots from Cairn `main` revision `c1a741fcb3dcf8281479c54c96452ebe2ebee979`, the same revision as the flake input. That revision builds on `63e503aefc05a225650a8e842ca5bebfdc0260f1` (and `317d3ff648f01a5ea1572e6126f4dd71bc7afa99`), tightening relative path validation against traversal/double-slash segments and expanding generated workflow command-catalog classes and commands. The snapshots' imports, `lifecycle-store-contracts.ncl` and `nominal-evidence-identities.ncl`, are unchanged at that revision.
 
 `default.ncl` overlays Lattice traceability roots, declares Lattice's maintained
 release gate list in `release_readiness_policy`, and keeps the upstream

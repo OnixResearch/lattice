@@ -1485,7 +1485,7 @@
     ],
     "bounds": {
       "max_adapters": 3,
-      "max_command_classes": 16,
+      "max_command_classes": 32,
       "max_descriptors": 6,
       "max_file_bytes": 65536,
       "max_files_per_adapter": 16,
@@ -1496,6 +1496,26 @@
     },
     "command_catalog": [
       {
+        "command_class": "guidance-pointer",
+        "id": "agent-workflow-pointer",
+        "invocation": "cairn agent workflow pointer --root PATH"
+      },
+      {
+        "command_class": "workflow-inspect",
+        "id": "agent-workflow-show",
+        "invocation": "cairn agent workflow show <id>"
+      },
+      {
+        "command_class": "guidance",
+        "id": "agents",
+        "invocation": "cairn agents <topic>"
+      },
+      {
+        "command_class": "archive-execute",
+        "id": "archive",
+        "invocation": "cairn archive <change> --root PATH"
+      },
+      {
         "command_class": "change-create",
         "id": "change-create",
         "invocation": "cairn change create <name> --profile <profile> --root PATH"
@@ -1504,6 +1524,11 @@
         "command_class": "status",
         "id": "change-list",
         "invocation": "cairn change list --root PATH"
+      },
+      {
+        "command_class": "artifact-edit",
+        "id": "collab",
+        "invocation": "cairn collab <subcommand>"
       },
       {
         "command_class": "context",
@@ -1522,8 +1547,28 @@
       },
       {
         "command_class": "gate",
+        "id": "gate-stage",
+        "invocation": "cairn gate <stage> <change> --root PATH"
+      },
+      {
+        "command_class": "gate",
         "id": "gate-tasks",
         "invocation": "cairn gate tasks <change> --root PATH"
+      },
+      {
+        "command_class": "change-create",
+        "id": "init",
+        "invocation": "cairn init --root PATH"
+      },
+      {
+        "command_class": "change-create",
+        "id": "new",
+        "invocation": "cairn new <name> [--request TEXT] --root PATH"
+      },
+      {
+        "command_class": "context",
+        "id": "observe",
+        "invocation": "cairn observe <view> --root PATH"
       },
       {
         "command_class": "readiness",
@@ -1534,6 +1579,16 @@
         "command_class": "status",
         "id": "status",
         "invocation": "cairn status --root PATH"
+      },
+      {
+        "command_class": "sync-execute",
+        "id": "sync",
+        "invocation": "cairn sync <change> --root PATH"
+      },
+      {
+        "command_class": "traceability",
+        "id": "traceability-coverage",
+        "invocation": "cairn traceability coverage --root PATH"
       },
       {
         "command_class": "status",
@@ -1571,6 +1626,14 @@
       {
         "id": "gate",
         "permission": "read"
+      },
+      {
+        "id": "guidance",
+        "permission": "read"
+      },
+      {
+        "id": "guidance-pointer",
+        "permission": "mutation"
       },
       {
         "id": "readiness",

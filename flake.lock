@@ -243,16 +243,16 @@
         "octet": "octet"
       },
       "locked": {
-        "lastModified": 1795459592,
-        "narHash": "sha256-KkUueGFO+cIrI1flcqhZnQACimc4Zt5IoC1NunITk24=",
+        "lastModified": 1798323192,
+        "narHash": "sha256-I4QZ6/caUPRHN1jfw0dTaOzt9jWCexkVZIwfDyX8JxY=",
         "ref": "refs/heads/main",
-        "rev": "63e503aefc05a225650a8e842ca5bebfdc0260f1",
-        "revCount": 928,
+        "rev": "c1a741fcb3dcf8281479c54c96452ebe2ebee979",
+        "revCount": 992,
         "type": "git",
         "url": "https://github.com/OnixResearch/cairn.git"
       },
       "original": {
-        "rev": "63e503aefc05a225650a8e842ca5bebfdc0260f1",
+        "rev": "c1a741fcb3dcf8281479c54c96452ebe2ebee979",
         "type": "git",
         "url": "https://github.com/OnixResearch/cairn.git"
       }
@@ -749,16 +749,16 @@
     "content-identity-core": {
       "flake": false,
       "locked": {
-        "lastModified": 1786137078,
-        "narHash": "sha256-dwcdRV9LBJEczU9fLN6AYT7cpLcke3auJa7ffPHmoyc=",
+        "lastModified": 1796922717,
+        "narHash": "sha256-A2oo93c3rYv/J3VXviVAR972/iAT3Pdw5ydMlxb0DB4=",
         "ref": "refs/heads/main",
-        "rev": "7f55597b5dc879b7601856e8d7fd0dbacaa2a498",
-        "revCount": 7,
+        "rev": "17a083188d360e09d0eb03b170b72a27a0977d88",
+        "revCount": 11,
         "type": "git",
         "url": "https://seed.radicle.garden/zA14jhTdwST4PxPBdsryc4zS7Kpq.git"
       },
       "original": {
-        "rev": "7f55597b5dc879b7601856e8d7fd0dbacaa2a498",
+        "rev": "17a083188d360e09d0eb03b170b72a27a0977d88",
         "type": "git",
         "url": "https://seed.radicle.garden/zA14jhTdwST4PxPBdsryc4zS7Kpq.git"
       }

@@ -73,12 +73,11 @@ nix develop
 cargo run --locked -- --help
 ```
 
-The flake locks exact Cairn `63e503aefc05a225650a8e842ca5bebfdc0260f1`
+The flake locks exact Cairn `c1a741fcb3dcf8281479c54c96452ebe2ebee979`
 and Artifact `e41340bec587b6d049b5cc518ec7db925dde84be` revisions from anonymous
 HTTPS sources. `Cargo.lock` pins Terrane (`verified-logic`, formerly Trellis)
-at `65058ec60d69e405ffd324c44cf9fcba5177d453`; the root manifest patches the
-transitive SSH-only Artifact reference to its exact public revision and maps
-the transitive Trellis dependency to the public Terrane revision. Other
+at `65058ec60d69e405ffd324c44cf9fcba5177d453`; the root manifest maps the
+transitive Trellis dependency to the public Terrane revision. Other
 dependencies still require their locked network sources or existing caches.
 Exact sources live in [Cargo.toml](Cargo.toml), [flake.nix](flake.nix), and
 their lockfiles; do not substitute sibling checkouts or floating revisions.

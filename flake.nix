@@ -22,7 +22,7 @@
       # r[impl lattice.repository_validation.cairn_producer_alignment]
       # `cairn-policy/contracts.ncl` and `upstream-default.ncl` are snapshots
       # of this same revision.
-      url = "git+https://github.com/OnixResearch/cairn.git?rev=63e503aefc05a225650a8e842ca5bebfdc0260f1";
+      url = "git+https://github.com/OnixResearch/cairn.git?rev=c1a741fcb3dcf8281479c54c96452ebe2ebee979";
       # Keep Cairn's Artifact input at the revision Cairn locks, over anonymous
       # HTTPS, so the Lattice flake closure stays publicly acquirable.
       inputs.artifact.url = "git+https://github.com/OnixResearch/onix-artifact.git?rev=e41340bec587b6d049b5cc518ec7db925dde84be";
@@ -59,7 +59,7 @@
       flake = false;
     };
     content-identity-core = {
-      url = "git+https://seed.radicle.garden/zA14jhTdwST4PxPBdsryc4zS7Kpq.git?rev=7f55597b5dc879b7601856e8d7fd0dbacaa2a498";
+      url = "git+https://seed.radicle.garden/zA14jhTdwST4PxPBdsryc4zS7Kpq.git?rev=17a083188d360e09d0eb03b170b72a27a0977d88";
       flake = false;
     };
     transactional-reconciliation-core = {
@@ -355,7 +355,7 @@
 
         choregraphCargoSource = "git+https://seed.radicle.garden/zL2ncTUeASVYwcoGkEXv9JKgGbAF.git?rev=fcbae0aa17bc0eab1345529adb9ff104a46540ef#fcbae0aa17bc0eab1345529adb9ff104a46540ef";
         nickelEvalCargoSource = "git+https://seed.radicle.garden/z21miuQLqLwe1HkaMu2mEZy5fdG9F.git?rev=f0ea0d2a31d3482ddf4e575482f6ddf7a7e7d4e9#f0ea0d2a31d3482ddf4e575482f6ddf7a7e7d4e9";
-        contentIdentityCoreCargoSource = "git+https://seed.radicle.garden/zA14jhTdwST4PxPBdsryc4zS7Kpq.git?rev=7f55597b5dc879b7601856e8d7fd0dbacaa2a498#7f55597b5dc879b7601856e8d7fd0dbacaa2a498";
+        contentIdentityCoreCargoSource = "git+https://seed.radicle.garden/zA14jhTdwST4PxPBdsryc4zS7Kpq.git?rev=17a083188d360e09d0eb03b170b72a27a0977d88#17a083188d360e09d0eb03b170b72a27a0977d88";
         transactionalReconciliationCoreCargoSource = "git+https://seed.radicle.garden/z4Tky6zvC8w4Y6c4YBzNxVbq5n752.git?rev=eb2bd3441753af97bfcb247cef7cc22d72675b62#eb2bd3441753af97bfcb247cef7cc22d72675b62";
         baseCargoVendorDir = craneLib.vendorCargoDeps {
           inherit src;
@@ -890,7 +890,7 @@
               nativeBuildInputs = [ pkgs.jq ];
             }
             ''
-              revision=7f55597b5dc879b7601856e8d7fd0dbacaa2a498
+              revision=17a083188d360e09d0eb03b170b72a27a0977d88
               source_url=https://seed.radicle.garden/zA14jhTdwST4PxPBdsryc4zS7Kpq.git
               test -f ${content-identity-core}/Cargo.toml
               test -f ${content-identity-core}/LICENSE

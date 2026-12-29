@@ -42,7 +42,7 @@ let WorkflowMaxDirectoryDepth = 8 in
 let WorkflowMaxDirectoryEntries = 128 in
 let GeneratedWorkflowMaxDescriptors = 6 in
 let GeneratedWorkflowMaxAdapters = 3 in
-let GeneratedWorkflowMaxCommandClasses = 16 in
+let GeneratedWorkflowMaxCommandClasses = 32 in
 let GeneratedWorkflowMaxTextBytes = 4096 in
 let GeneratedWorkflowMaxListItems = 32 in
 let GeneratedWorkflowMaxFilesPerAdapter = 16 in
@@ -649,6 +649,8 @@ let WorkflowRequiredNonClaims = [
       { id = "change-create", permission = "mutation" },
       { id = "context", permission = "read" },
       { id = "gate", permission = "read" },
+      { id = "guidance", permission = "read" },
+      { id = "guidance-pointer", permission = "mutation" },
       { id = "readiness", permission = "read" },
       { id = "receipt-inspect", permission = "read" },
       { id = "spec-read", permission = "read" },
@@ -658,14 +660,25 @@ let WorkflowRequiredNonClaims = [
       { id = "workflow-inspect", permission = "read" },
     ],
     command_catalog = [
+      { id = "agent-workflow-pointer", command_class = "guidance-pointer", invocation = "cairn agent workflow pointer --root PATH" },
+      { id = "agent-workflow-show", command_class = "workflow-inspect", invocation = "cairn agent workflow show <id>" },
+      { id = "agents", command_class = "guidance", invocation = "cairn agents <topic>" },
+      { id = "archive", command_class = "archive-execute", invocation = "cairn archive <change> --root PATH" },
       { id = "change-create", command_class = "change-create", invocation = "cairn change create <name> --profile <profile> --root PATH" },
       { id = "change-list", command_class = "status", invocation = "cairn change list --root PATH" },
+      { id = "collab", command_class = "artifact-edit", invocation = "cairn collab <subcommand>" },
       { id = "context", command_class = "context", invocation = "cairn context --root PATH [--profile ID] [--artifact ID] [--operation ID]" },
       { id = "doctor", command_class = "status", invocation = "cairn doctor --root PATH" },
       { id = "drain-plan-readiness", command_class = "readiness", invocation = "cairn drain-plan --view readiness --root PATH" },
+      { id = "gate-stage", command_class = "gate", invocation = "cairn gate <stage> <change> --root PATH" },
       { id = "gate-tasks", command_class = "gate", invocation = "cairn gate tasks <change> --root PATH" },
+      { id = "init", command_class = "change-create", invocation = "cairn init --root PATH" },
+      { id = "new", command_class = "change-create", invocation = "cairn new <name> [--request TEXT] --root PATH" },
+      { id = "observe", command_class = "context", invocation = "cairn observe <view> --root PATH" },
       { id = "readiness", command_class = "readiness", invocation = "cairn readiness <change> --root PATH" },
       { id = "status", command_class = "status", invocation = "cairn status --root PATH" },
+      { id = "sync", command_class = "sync-execute", invocation = "cairn sync <change> --root PATH" },
+      { id = "traceability-coverage", command_class = "traceability", invocation = "cairn traceability coverage --root PATH" },
       { id = "validate", command_class = "status", invocation = "cairn validate --root PATH" },
       { id = "workflow-instructions", command_class = "workflow-inspect", invocation = "cairn workflow instructions <artifact> --change <change> --root PATH" },
       { id = "workflow-status", command_class = "workflow-inspect", invocation = "cairn workflow status <change> --root PATH" },

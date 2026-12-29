@@ -104,6 +104,8 @@ let SafeRelativePath = std.contract.from_predicate (fun value =>
     std.string.is_match "^[A-Za-z0-9][A-Za-z0-9._/-]*$" value
     || std.string.is_match "^\\.cairn(/[A-Za-z0-9][A-Za-z0-9._/-]*)?$" value
   )
+  && !(std.string.is_match "(^|/)\\.\\.?(/|$)" value)
+  && !(std.string.is_match "//" value)
 ) in
 
 let WorkflowState = std.contract.from_predicate (fun value =>

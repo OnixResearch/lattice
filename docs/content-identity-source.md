@@ -6,8 +6,8 @@ Lattice uses `content-identity-core` for one admitted family: durable schedule-o
 
 - Radicle RID: `rad:zA14jhTdwST4PxPBdsryc4zS7Kpq`
 - Read-only adapter: `https://seed.radicle.garden/zA14jhTdwST4PxPBdsryc4zS7Kpq.git`
-- Reviewed object: `7f55597b5dc879b7601856e8d7fd0dbacaa2a498`
-- Source archive BLAKE3: `af024d70e39195a018e54cf31fdbba0dc64928af30e108f99d5988a3b10d0b7c`
+- Reviewed object: `17a083188d360e09d0eb03b170b72a27a0977d88`
+- Source archive BLAKE3: `62e031c77c03d1fe229e2840622beab90beb52877cdb539bc1450a9bd6b8f769`
 - License: MIT
 
 r[impl lattice.content_identity_adoption.source]
