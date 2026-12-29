@@ -3,6 +3,14 @@ repository: ssh://git@github.com/OnixResearch/mantle.git
 revision: 78ec18f8fb7e7e632d20d23a52c06046fa147f07
 paths:
 - .autoresearch
+- .cairn/archive/2026-07-14-prove-hardware-simulation-build-flow
+- .cairn/archive/2026-10-04-add-store-backend-selection
+- .cairn/changes/run-cargo-build-scripts-as-plan-units/evidence/t41-signed-app-2026-10-14.md
+- .cairn/changes/run-cargo-build-scripts-as-plan-units/evidence/t42-selective-provider-2026-10-15.md
+- .cairn/changes/separate-remote-build-hexagon
+- .cairn/claim-units.ncl
+- .cairn/quality-ratchet.json
+- .cairn/specs
 - .cargo
 - .config
 - .gitattributes
@@ -35,6 +43,8 @@ paths:
 - mantlepkgs
 - nix
 - openspec
+- packages
+- patches
 - rust-cache
 - rust-toolchain.toml
 - rustfmt.toml
