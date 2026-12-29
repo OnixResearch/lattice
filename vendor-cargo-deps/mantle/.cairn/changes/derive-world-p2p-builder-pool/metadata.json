@@ -1,8 +1,0 @@
-{
-  "schema": "cairn.change-metadata.v1",
-  "id": "derive-world-p2p-builder-pool",
-  "profile": "spec-driven",
-  "depends_on": [
-    "derive-world-mantle-hyperstore"
-  ]
-}

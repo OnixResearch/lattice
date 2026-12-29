@@ -1,8 +1,0 @@
-{
-  "groups": [
-    "current"
-  ],
-  "status": "blocked",
-  "spec_effect": "delta",
-  "spec_effect_rationale": "Adds the current cross-lineage integration contract and bounded evidence requirements; authored manually using the repository-default spec-driven v1 profile, not by Cairn change create."
-}

@@ -3,7 +3,6 @@ repository: ssh://git@github.com/OnixResearch/mantle.git
 revision: 78ec18f8fb7e7e632d20d23a52c06046fa147f07
 paths:
 - .autoresearch
-- .cairn
 - .cargo
 - .config
 - .gitattributes
@@ -36,8 +35,6 @@ paths:
 - mantlepkgs
 - nix
 - openspec
-- packages
-- patches
 - rust-cache
 - rust-toolchain.toml
 - rustfmt.toml
