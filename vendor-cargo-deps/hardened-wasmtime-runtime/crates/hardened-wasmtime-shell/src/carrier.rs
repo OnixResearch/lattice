@@ -25,11 +25,12 @@ impl crate::ComponentInvocation {
             .component
             .component_type()
             .get_export(engine, interface)
+            .map(|item| item.ty)
         else {
             return Err(crate::PrepareError::ArtifactMismatch);
         };
         let Some(wasmtime::component::types::ComponentItem::ComponentFunc(signature)) =
-            instance.get_export(engine, function)
+            instance.get_export(engine, function).map(|item| item.ty)
         else {
             return Err(crate::PrepareError::ArtifactMismatch);
         };

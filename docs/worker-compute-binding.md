@@ -14,7 +14,7 @@ compute provenance of [Lattice #13](https://github.com/OnixResearch/lattice/issu
 
 ## Producer specification
 
-The producer is Aspen at `b36c83e3fb32d94bb2494bf6db6e50f9519a17e5`
+The producer is Aspen at `19bf537232fc89cff4de3a23c7a74004fe046985`
 ([Aspen/Molten #42](https://github.com/brittonr/aspen/issues/42)). Lattice reads
 these sources as a specification only:
 

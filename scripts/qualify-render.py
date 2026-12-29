@@ -20,8 +20,8 @@ import tarfile
 import time
 import urllib.request
 
-REV = "b36c83e3fb32d94bb2494bf6db6e50f9519a17e5"
-ARCHIVE_ID = "07bb01a391c6d93fe6b21244a66f9ef516670455c7882c5f8355f1d09084ef71"
+REV = "19bf537232fc89cff4de3a23c7a74004fe046985"
+ARCHIVE_ID = "ec6a80687905afcbc9b32b3cbf9658cb82b5602abe4db36bc81fa803fddd1d1c"
 URL = f"https://codeload.github.com/brittonr/aspen/tar.gz/{REV}"
 
 

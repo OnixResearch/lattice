@@ -4,7 +4,7 @@ Lattice consumes Aspen's canonical `molten-render-pilot` manifest, `prepare`,
 `content_id`, `assemble` validation and **`verify_final`**, plus the actual
 `molten-batch-core` observation/fence types. It does not define a second render
 protocol, tile scheduler or renderer. The exact producer cohort is
-`b36c83e3fb32d94bb2494bf6db6e50f9519a17e5` from anonymous public HTTPS.
+`19bf537232fc89cff4de3a23c7a74004fe046985` from anonymous public HTTPS.
 
 ## Acquisition and build boundary
 

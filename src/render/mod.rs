@@ -19,5 +19,5 @@ pub use model::Budget;
 pub use model::Outcome;
 pub use model::Request;
 
-pub const PRODUCER_REVISION: &str = "b36c83e3fb32d94bb2494bf6db6e50f9519a17e5";
+pub const PRODUCER_REVISION: &str = "19bf537232fc89cff4de3a23c7a74004fe046985";
 pub const SCHEMA: &str = "lattice.render-binding.v1";

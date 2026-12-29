@@ -26,4 +26,4 @@ pub use store::{HostDenied, InvocationOutcome, State};
 /// Exact shell contract; v4 separates instantiation and independent memory ceilings.
 pub const SHELL_SCHEMA_ID: &str = "hwr.shell.v4";
 /// Wasmtime cohort used by this shell.
-pub const WASMTIME_VERSION: &str = "45.0.0";
+pub const WASMTIME_VERSION: &str = "49.0.5";

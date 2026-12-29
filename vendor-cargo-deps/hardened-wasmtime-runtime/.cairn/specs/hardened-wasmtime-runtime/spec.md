@@ -389,3 +389,19 @@ r[onix.wasmtime_runtime.independent_memory_limits] Runtime admission MUST requir
 - GIVEN either supplied memory page bound is zero
 - WHEN complete runtime bounds are admitted
 - THEN admission refuses the request before engine construction
+
+### Requirement: Patched engine cohort is admitted exactly
+
+r[onix.wasmtime_runtime.patched_engine] The runtime MUST pin one exact Wasmtime release whose version lies inside every patched range of the RUSTSEC advisories that affected the previous cohort, and MUST reject any other engine version at profile admission. The shell MUST keep its explicit feature list, resource bounds, normalized outcomes and non-claims unchanged, and MUST NOT accept annotations introduced by the new component-type API as authority.
+
+#### Scenario: Admitted profile names the patched cohort
+
+- GIVEN a profile document that names Wasmtime 49.0.5 and Wasmtime-WASI 49.0.5
+- WHEN profile admission runs
+- THEN it admits the document and the engine is built with the unchanged feature list and bounds.
+
+#### Scenario: Any other cohort is refused
+
+- GIVEN a profile document naming any other Wasmtime or Wasmtime-WASI version
+- WHEN profile admission runs
+- THEN admission refuses with the version-drift diagnostic and no engine is constructed.

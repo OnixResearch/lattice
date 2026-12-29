@@ -114,10 +114,11 @@ pub fn check_ambient_imports(parsed: &super::types::Document) -> Result<(), Erro
 }
 
 /// Pin the toolchain revisions the extraction was reviewed against.
+// r[impl onix.wasmtime_runtime.patched_engine]
 pub fn check_toolchain_pins(toolchain: &super::types::ToolchainFacts) -> Result<(), Error> {
     let pins = [
-        ("wasmtime", toolchain.wasmtime.as_str(), "45.0.0"),
-        ("wasmtime_wasi", toolchain.wasmtime_wasi.as_str(), "45.0.0"),
+        ("wasmtime", toolchain.wasmtime.as_str(), "49.0.5"),
+        ("wasmtime_wasi", toolchain.wasmtime_wasi.as_str(), "49.0.5"),
         ("wasmparser", toolchain.wasmparser.as_str(), "0.240.0"),
         ("wasm_tools", toolchain.wasm_tools.as_str(), "1.240.0"),
         ("wit_bindgen", toolchain.wit_bindgen.as_str(), "0.46.0"),

@@ -1,8 +1,8 @@
 name: hardened-wasmtime-runtime
 repository: rad://z3hRCegTsS8jpJVgxYfb9psEzxHpG
-revision: 1d642fa5cba7ce8a6d8f127f28ec6d8505842378
+revision: 57c834dfd0da2f092e2cbbd0e48bb60b61e2d06e
 paths:
-- .cairn
+- .cairn/specs
 - .gitignore
 - AGENTS.md
 - Cargo.lock

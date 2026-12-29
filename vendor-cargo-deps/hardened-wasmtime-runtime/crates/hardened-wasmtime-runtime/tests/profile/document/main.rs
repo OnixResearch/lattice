@@ -43,11 +43,11 @@ fn ambient_imports_are_denied() {
 
 #[test]
 fn toolchain_pin_drift_fails_admission() {
-    let drifted = MOLTEN_PROFILE.replace("\"wasmtime\": \"45.0.0\"", "\"wasmtime\": \"44.0.0\"");
+    let drifted = MOLTEN_PROFILE.replace("\"wasmtime\": \"49.0.5\"", "\"wasmtime\": \"44.0.0\"");
     assert_eq!(
         admit(&drifted),
         Err(Error::UnknownToolchainPin(String::from(
-            "wasmtime=44.0.0, expected 45.0.0"
+            "wasmtime=44.0.0, expected 49.0.5"
         )))
     );
 }

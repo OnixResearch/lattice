@@ -1,6 +1,6 @@
 name: mantle
 repository: ssh://git@github.com/OnixResearch/mantle.git
-revision: 78ec18f8fb7e7e632d20d23a52c06046fa147f07
+revision: f272cd976ff4816a4faaebdc0dcfc02ae6408644
 paths:
 - .autoresearch
 - .cairn/archive/2026-07-14-prove-hardware-simulation-build-flow

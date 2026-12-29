@@ -1,4 +1,4 @@
-//! Transfer-limit compatibility for the exact Wasmtime 45.0.0 cohort.
+//! Transfer-limit compatibility for the exact Wasmtime 49.0.5 cohort.
 //! Wasmtime keeps HostcallFuelExhausted private. Match only its root diagnostic;
 //! unknown errors fail closed as RuntimeFailed. Behavioral transfer-bound tests,
 //! not wording tests, must pass when changing the pinned Wasmtime source.

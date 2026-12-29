@@ -25,12 +25,14 @@ impl ComponentInvocation {
         let ty = component.component_type();
         let incoming = names(
             &runtime.engine,
-            ty.imports(&runtime.engine),
+            ty.imports(&runtime.engine)
+                .map(|(name, item)| (name, item.ty)),
             runtime.bounds.max_imports,
         )?;
         let outgoing = names(
             &runtime.engine,
-            ty.exports(&runtime.engine),
+            ty.exports(&runtime.engine)
+                .map(|(name, item)| (name, item.ty)),
             runtime.bounds.max_exports,
         )?;
         crate::preparation::names_match(
@@ -142,12 +144,25 @@ fn collect_names(
         remaining = take_slot(remaining)?;
         if is_function(&item) {
             output.push(path);
+            assert!(
+                output.len() <= limit,
+                "collected names stay within the admitted bound"
+            );
             continue;
         }
         let wasmtime::component::types::ComponentItem::ComponentInstance(instance) = item else {
             return Err(crate::PrepareError::ArtifactMismatch);
         };
-        pending = queue_names(pending, &path, instance.exports(engine), limit)?;
+        pending = queue_names(
+            pending,
+            &path,
+            instance.exports(engine).map(|(name, item)| (name, item.ty)),
+            limit,
+        )?;
+        assert!(
+            pending.len() <= limit,
+            "pending names stay within the admitted bound"
+        );
     }
     Ok(output)
 }

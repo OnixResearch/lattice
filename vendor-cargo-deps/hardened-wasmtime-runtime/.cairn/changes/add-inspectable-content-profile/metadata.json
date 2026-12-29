@@ -1,5 +1,0 @@
-{
-  "depends_on": [
-    "extract-hardened-wasmtime-runtime"
-  ]
-}
