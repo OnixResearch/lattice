@@ -123,11 +123,16 @@ async fn execute_remaining(
         .map_err(|_| Error::AuthorityUnavailable)
         .inspect_err(|_| mark_uncertain(store, &prepared.signalled, &command.owner))?;
     let workflow_catalog = std::sync::Arc::new(crate::engine::WorkflowCatalogRepository::from_repository(store)?);
-    let subworkflow_shell = crate::engine::RepositorySubworkflowRunnerShell::product(workflow_catalog)
-        .with_root_bindings(authority.root_bindings());
+    let mut subworkflow_shell = crate::engine::RepositorySubworkflowRunnerShell::product(workflow_catalog)
+        .with_root_bindings(authority.root_bindings())
+        .with_operation_pack_store(store.clone());
+    if let Some(app_config) = &runtime.app_config {
+        subworkflow_shell = subworkflow_shell.with_operation_pack_app_config(app_config.clone());
+    }
     let mut executor = runtime
         .executor(&prepared.workflow, Box::new(subworkflow_shell))
-        .inspect_err(|_| mark_uncertain(store, &prepared.signalled, &command.owner))?;
+        .inspect_err(|_| mark_uncertain(store, &prepared.signalled, &command.owner))?
+        .with_operation_pack_store(store.clone());
     let cache = std::collections::HashMap::new();
     let execution = executor
         .resume_authorized_after_approval(crate::engine::executor::ApprovalResumeInput {

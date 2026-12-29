@@ -2668,9 +2668,20 @@ async fn execute_pre_commit_workflow(
         crate::engine::WorkflowCatalogRepository::from_repository(&store)
             .map_err(|error| format!("failed to load workflow catalog: {error}"))?,
     );
+    let abs_cache_dir = if cache_dir.is_absolute() {
+        cache_dir.clone()
+    } else {
+        fs::canonicalize(&cache_dir).unwrap_or_else(|_| cache_dir.clone())
+    };
+    let op_pack_app_config = crate::config::AppConfig {
+        data_dir: abs_cache_dir,
+        ..crate::config::AppConfig::default()
+    };
     let subworkflow_shell = crate::engine::RepositorySubworkflowRunnerShell::product(workflow_catalog)
         .with_local_effect_authority(store.clone(), local_roots)
-        .with_required_shell_success();
+        .with_required_shell_success()
+        .with_operation_pack_app_config(op_pack_app_config.clone())
+        .with_operation_pack_store(store.clone());
 
     let slots = args.jobs.max(1);
     let frontier_policy = lattice_core::scheduling::CapacityPolicy {
@@ -2682,6 +2693,8 @@ async fn execute_pre_commit_workflow(
         .map_err(|error| format!("invalid pre-commit frontier policy: {error:?}"))?
         .with_required_shell_success()
         .with_subworkflow_runner_shell(Box::new(subworkflow_shell))
+        .with_operation_pack_app_config(op_pack_app_config)
+        .with_operation_pack_store(store.clone())
         .with_in_process_shell_hook(Arc::new(|cmd, cwd, env| {
             execute_builtin_pre_commit_in_process(cmd, cwd, env)
         }));

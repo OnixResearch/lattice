@@ -83,6 +83,8 @@ pub struct RepositorySubworkflowRunnerShell<R> {
     root_bindings: OrderedMap<String, std::path::PathBuf>,
     env_overrides: Vec<(String, String)>,
     require_shell_success: bool,
+    operation_pack_app_config: Option<crate::config::AppConfig>,
+    operation_pack_store: Option<crate::store::Store>,
 }
 
 impl<R> Clone for RepositorySubworkflowRunnerShell<R> {
@@ -94,6 +96,8 @@ impl<R> Clone for RepositorySubworkflowRunnerShell<R> {
             root_bindings: self.root_bindings.clone(),
             env_overrides: self.env_overrides.clone(),
             require_shell_success: self.require_shell_success,
+            operation_pack_app_config: self.operation_pack_app_config.clone(),
+            operation_pack_store: self.operation_pack_store.clone(),
         }
     }
 }
@@ -107,6 +111,8 @@ impl<R> RepositorySubworkflowRunnerShell<R> {
             root_bindings: OrderedMap::new(),
             env_overrides: Vec::new(),
             require_shell_success: false,
+            operation_pack_app_config: None,
+            operation_pack_store: None,
         }
     }
 
@@ -118,6 +124,8 @@ impl<R> RepositorySubworkflowRunnerShell<R> {
             root_bindings: OrderedMap::new(),
             env_overrides: Vec::new(),
             require_shell_success: false,
+            operation_pack_app_config: None,
+            operation_pack_store: None,
         }
     }
 
@@ -153,6 +161,20 @@ impl<R> RepositorySubworkflowRunnerShell<R> {
     /// headless product execution).
     pub fn with_required_shell_success(mut self) -> Self {
         self.require_shell_success = true;
+        self
+    }
+
+    /// Thread the application configuration into child subworkflow executors so
+    /// `NodeConfig::OperationPack` nodes execute cleanly inside subworkflows.
+    pub fn with_operation_pack_app_config(mut self, app_config: crate::config::AppConfig) -> Self {
+        self.operation_pack_app_config = Some(app_config);
+        self
+    }
+
+    /// Thread the shared durable store into child subworkflow executors so
+    /// `NodeConfig::OperationPack` nodes share the open `redb` handle.
+    pub fn with_operation_pack_store(mut self, store: crate::store::Store) -> Self {
+        self.operation_pack_store = Some(store);
         self
     }
 }
@@ -330,6 +352,14 @@ where R: WorkflowRepository + Send + Sync + 'static
         let mut executor = Executor::new().with_subworkflow_runner_shell(Box::new(self.clone()));
         if self.require_shell_success {
             executor = executor.with_required_shell_success();
+        }
+        if let Some(app_config) = &self.operation_pack_app_config {
+            executor = executor.with_operation_pack_app_config(app_config.clone());
+        }
+        if let Some(store) = &self.operation_pack_store {
+            executor = executor.with_operation_pack_store(store.clone());
+        } else if let Some(local_authority) = &self.local_effect_authority {
+            executor = executor.with_operation_pack_store(local_authority.store.clone());
         }
         let (child_run_id, steps) = if self.product_authority_required {
             let (allocated_run_id, context) = if let Some(local_authority) = &self.local_effect_authority {

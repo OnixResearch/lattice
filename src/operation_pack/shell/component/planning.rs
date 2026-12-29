@@ -8,7 +8,7 @@ pub(super) fn admit(
     operation: &model::OperationBinding,
     runtime: &model::RuntimeArtifact,
 ) -> Result<crate::operation::cli::AdmittedPlan, crate::operation_pack::Error> {
-    super::super::execution::validate_external_instances(request.instances_path)?;
+    let instances_source = super::super::execution::read_external_instances_source(request.instances_path)?;
     let descriptor = runtime.wasm.as_ref().ok_or(crate::operation_pack::Error::Invalid("component descriptor"))?;
     let root = crate::capability::open_root_path(request.pack_root)
         .map_err(|_| crate::operation_pack::Error::Io("component catalog capability root"))?;
@@ -21,7 +21,7 @@ pub(super) fn admit(
     let decoded = serde_json::from_value(value)
         .map_err(|_| crate::operation_pack::Error::Invalid("component operation catalog schema"))?;
     let catalog = crate::operation::catalog::validate(decoded)?;
-    let mut instances = crate::operation::format::load_instances(request.instances_path, &catalog)?;
+    let mut instances = crate::operation::format::load_instances_from_source(&instances_source, &catalog)?;
     let instance = instances
         .remove(request.instance_id)
         .ok_or(crate::operation_pack::Error::Invalid("component operation instance"))?;

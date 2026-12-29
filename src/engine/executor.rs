@@ -112,6 +112,25 @@ const HASH_TAG_IMAGE_INPUT_CONFIG: &[u8] = b"image-input-config";
 const HASH_TAG_AGENT_CONFIG: &[u8] = b"agent-config";
 const HASH_TAG_OPERATION_CONFIG: &[u8] = b"operation-config";
 const HASH_TAG_OPERATION_PACK_CONFIG: &[u8] = b"operation-pack-config";
+const HASH_TAG_OPERATION_PACK_PATH: &[u8] = b"operation-pack-path";
+const HASH_TAG_OPERATION_PACK_LOCK_PATH: &[u8] = b"operation-pack-lock-path";
+const HASH_TAG_OPERATION_PACK_INSTANCES_PATH: &[u8] = b"operation-pack-instances-path";
+const HASH_TAG_OPERATION_PACK_INSTANCE_ID: &[u8] = b"operation-pack-instance-id";
+const HASH_TAG_OPERATION_PACK_METHOD: &[u8] = b"operation-pack-method";
+const HASH_TAG_OPERATION_PACK_ARGUMENTS: &[u8] = b"operation-pack-arguments";
+const HASH_TAG_OPERATION_PACK_INPUT_BINDINGS: &[u8] = b"operation-pack-input-bindings";
+const HASH_TAG_OPERATION_PACK_BINDING_ARG: &[u8] = b"operation-pack-binding-arg";
+const HASH_TAG_OPERATION_PACK_BINDING_NODE: &[u8] = b"operation-pack-binding-node";
+const HASH_TAG_OPERATION_PACK_BINDING_PORT: &[u8] = b"operation-pack-binding-port";
+const HASH_TAG_OPERATION_PACK_BINDING_POINTER: &[u8] = b"operation-pack-binding-pointer";
+const HASH_TAG_OPERATION_PACK_ALLOW_LICENSES: &[u8] = b"operation-pack-allow-licenses";
+const HASH_TAG_OPERATION_PACK_TRUST_LOCAL: &[u8] = b"operation-pack-trust-local";
+const HASH_TAG_OPERATION_PACK_READ_ONLY: &[u8] = b"operation-pack-read-only";
+const HASH_TAG_OPERATION_PACK_SIDE_EFFECT: &[u8] = b"operation-pack-side-effect";
+const HASH_TAG_OPERATION_PACK_APPROVAL_DIGEST: &[u8] = b"operation-pack-approval-digest";
+const HASH_TAG_OPERATION_PACK_APPROVAL_BINDING: &[u8] = b"operation-pack-approval-binding";
+const HASH_TAG_OPERATION_PACK_TIMEOUT: &[u8] = b"operation-pack-timeout";
+const HASH_TAG_OPERATION_PACK_SEQUENCE: &[u8] = b"operation-pack-sequence";
 const HASH_TAG_CONDITION_CONFIG: &[u8] = b"condition-config";
 const HASH_TAG_MERGE_CONFIG: &[u8] = b"merge-config";
 const HASH_TAG_SUBWORKFLOW_CONFIG: &[u8] = b"subworkflow-config";
@@ -464,19 +483,65 @@ fn update_node_config_hash(hasher: &mut blake3::Hasher, config: &NodeConfig) {
         }
         NodeConfig::OperationPack(pack_config) => {
             hasher.update(HASH_TAG_OPERATION_PACK_CONFIG);
-            update_str(hasher, HASH_TAG_OPERATION_PACK_CONFIG, &pack_config.pack_path);
-            update_str(hasher, HASH_TAG_OPERATION_PACK_CONFIG, &pack_config.lock_path);
-            update_str(hasher, HASH_TAG_OPERATION_PACK_CONFIG, &pack_config.instances_path);
-            update_str(hasher, HASH_TAG_OPERATION_PACK_CONFIG, &pack_config.instance_id);
-            update_str(hasher, HASH_TAG_OPERATION_PACK_CONFIG, &pack_config.method);
+            update_str(hasher, HASH_TAG_OPERATION_PACK_PATH, &pack_config.pack_path);
+            update_str(hasher, HASH_TAG_OPERATION_PACK_LOCK_PATH, &pack_config.lock_path);
+            update_str(hasher, HASH_TAG_OPERATION_PACK_INSTANCES_PATH, &pack_config.instances_path);
+            update_str(hasher, HASH_TAG_OPERATION_PACK_INSTANCE_ID, &pack_config.instance_id);
+            update_str(hasher, HASH_TAG_OPERATION_PACK_METHOD, &pack_config.method);
             let args_text = serde_json::to_string(&pack_config.arguments).unwrap_or_default();
-            update_str(hasher, HASH_TAG_OPERATION_PACK_CONFIG, &args_text);
+            update_str(hasher, HASH_TAG_OPERATION_PACK_ARGUMENTS, &args_text);
+            hasher.update(HASH_TAG_OPERATION_PACK_INPUT_BINDINGS);
+            update_len(hasher, pack_config.input_bindings.len());
+            for (arg_name, binding) in &pack_config.input_bindings {
+                update_str(hasher, HASH_TAG_OPERATION_PACK_BINDING_ARG, arg_name);
+                update_u64(hasher, HASH_TAG_OPERATION_PACK_BINDING_NODE, binding.source_node_id);
+                update_str(hasher, HASH_TAG_OPERATION_PACK_BINDING_PORT, &binding.source_port);
+                update_optional_str(
+                    hasher,
+                    HASH_TAG_OPERATION_PACK_BINDING_POINTER,
+                    binding.json_pointer.as_deref(),
+                );
+            }
+            update_string_list_hash(hasher, HASH_TAG_OPERATION_PACK_ALLOW_LICENSES, &pack_config.allow_licenses);
+            update_bool(hasher, HASH_TAG_OPERATION_PACK_TRUST_LOCAL, pack_config.confirm_trust_local);
+            update_bool(hasher, HASH_TAG_OPERATION_PACK_READ_ONLY, pack_config.confirm_read_only);
             update_bool(
                 hasher,
-                HASH_TAG_OPERATION_PACK_CONFIG,
+                HASH_TAG_OPERATION_PACK_SIDE_EFFECT,
                 pack_config.side_effect == crate::operation::model::SideEffectClass::Mutation,
             );
-            update_u64(hasher, HASH_TAG_OPERATION_PACK_CONFIG, pack_config.sequence);
+            update_optional_str(
+                hasher,
+                HASH_TAG_OPERATION_PACK_APPROVAL_DIGEST,
+                pack_config.mutation_approval_digest.as_deref(),
+            );
+            hasher.update(HASH_TAG_OPERATION_PACK_APPROVAL_BINDING);
+            match &pack_config.mutation_approval_binding {
+                Some(binding) => {
+                    hasher.update(HASH_TAG_SOME);
+                    update_u64(hasher, HASH_TAG_OPERATION_PACK_BINDING_NODE, binding.source_node_id);
+                    update_str(hasher, HASH_TAG_OPERATION_PACK_BINDING_PORT, &binding.source_port);
+                    update_optional_str(
+                        hasher,
+                        HASH_TAG_OPERATION_PACK_BINDING_POINTER,
+                        binding.json_pointer.as_deref(),
+                    );
+                }
+                None => {
+                    hasher.update(HASH_TAG_NONE);
+                }
+            }
+            hasher.update(HASH_TAG_OPERATION_PACK_TIMEOUT);
+            match pack_config.timeout_secs {
+                Some(timeout_secs) => {
+                    hasher.update(HASH_TAG_SOME);
+                    update_u64(hasher, HASH_TAG_TIMEOUT, timeout_secs);
+                }
+                None => {
+                    hasher.update(HASH_TAG_NONE);
+                }
+            }
+            update_u64(hasher, HASH_TAG_OPERATION_PACK_SEQUENCE, pack_config.sequence);
         }
         NodeConfig::Condition(config) => {
             hasher.update(HASH_TAG_CONDITION_CONFIG);
@@ -1776,6 +1841,11 @@ impl Executor {
     pub fn with_operation_pack_app_config(mut self, app_config: crate::config::AppConfig) -> Self {
         self.operation_pack_app_config = Some(app_config);
         self
+    }
+
+    #[must_use]
+    pub fn operation_pack_app_config(&self) -> Option<&crate::config::AppConfig> {
+        self.operation_pack_app_config.as_ref()
     }
 
     pub fn with_operation_pack_store(mut self, store: crate::store::Store) -> Self {

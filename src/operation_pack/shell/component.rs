@@ -58,9 +58,18 @@ pub(super) fn run_with_store(
         .and_then(|size| u64::try_from(size).ok())
         .ok_or(crate::operation_pack::Error::Invalid("component input bound"))?;
     let prepared = verification::prepare(request, runtime, operation, &admitted_plan.plan, input_bytes)?;
+    let effective_deadline_millis = match request.timeout_secs_override {
+        Some(0) => return Err(crate::operation_pack::Error::Invalid("component timeout_secs must be greater than zero")),
+        Some(override_secs) => descriptor
+            .resources
+            .deadline_millis
+            .min(override_secs.min(runtime.timeout_seconds).saturating_mul(1_000)),
+        None => descriptor.resources.deadline_millis,
+    };
     let deadline = Instant::now()
-        .checked_add(Duration::from_millis(descriptor.resources.deadline_millis))
+        .checked_add(Duration::from_millis(effective_deadline_millis))
         .ok_or(crate::operation_pack::Error::Invalid("component deadline"))?;
+    let storage_key = super::execution::operation_run_storage_key(&admitted_plan.plan, request.execution_attempt_key)?;
     let data_root = super::execution::absolute_data_root(&request.app_config.data_dir)?;
     std::fs::create_dir_all(&data_root)
         .map_err(|_| crate::operation_pack::Error::Io("component operation data directory"))?;
@@ -73,7 +82,7 @@ pub(super) fn run_with_store(
         }
     };
     if let Some(previous) = store
-        .load_operation_run(&admitted_plan.plan.identity)
+        .load_operation_run(&storage_key)
         .map_err(|error| crate::operation_pack::Error::Diagnostic(error.to_string()))?
     {
         if previous.state == crate::operation::RunState::Started
@@ -99,14 +108,46 @@ pub(super) fn run_with_store(
                 },
                 output: None,
                 diagnostic: Some("component invocation outcome is unknown".to_string()),
+                cancelled: false,
             });
         }
         return Err(crate::operation_pack::Error::Invalid(
             "component invocation already has durable terminal evidence",
         ));
     }
+    if storage_key != admitted_plan.plan.identity
+        && let Some(previous) = store
+            .load_operation_run(&admitted_plan.plan.identity)
+            .map_err(|error| crate::operation_pack::Error::Diagnostic(error.to_string()))?
+        && matches!(previous.state, crate::operation::RunState::Started | crate::operation::RunState::Unknown)
+    {
+        return Ok(super::execution::ExecutionOutcome {
+            report: super::execution::Report {
+                pack_identity: request.admitted.candidate.pack_identity.clone(),
+                lock_identity: request.admitted.lock.identity.clone(),
+                invocation_identity: admitted_plan.plan.identity,
+                run_id: previous.run_id.0,
+                operation_state: crate::operation::RunState::Unknown,
+                status: super::execution::Status::Unknown,
+                operation_data_version: None,
+                analyzer_outcomes: Vec::new(),
+                component: None,
+                effect_run_ids: Vec::new(),
+                output_content_omitted: true,
+                credentials_omitted: true,
+                private_paths_omitted: true,
+            },
+            output: None,
+            diagnostic: Some("component invocation outcome is unknown".to_string()),
+            cancelled: false,
+        });
+    }
     let started = store
-        .begin_operation_run(&admitted_plan.plan, crate::operation::shell::SystemClock.observe_epoch_millis())
+        .begin_operation_run_for_key(
+            &admitted_plan.plan,
+            &storage_key,
+            crate::operation::shell::SystemClock.observe_epoch_millis(),
+        )
         .map_err(|error| crate::operation_pack::Error::Diagnostic(error.to_string()))?;
     // No component instantiation, initialization, invocation or post-return
     // is reachable until begin_operation_run has durably returned Started.
@@ -124,7 +165,7 @@ pub(super) fn run_with_store(
         };
     let terminal = started.finished(&observation, crate::operation::shell::SystemClock.observe_epoch_millis());
     store
-        .finish_operation_run(&terminal)
+        .finish_operation_run_for_key(&storage_key, &terminal)
         .map_err(|error| crate::operation_pack::Error::Diagnostic(error.to_string()))?;
     let run_id = terminal.run_id.0;
     let operation_state = terminal.state;
@@ -171,6 +212,7 @@ pub(super) fn run_with_store(
         super::execution::Status::Failed
     };
     let output = (status == super::execution::Status::Completed).then_some(published_output).flatten();
+    let cancelled = receipt.as_ref().is_some_and(|item| item.outcome == Class::Cancelled);
     Ok(super::execution::ExecutionOutcome {
         report: super::execution::Report {
             pack_identity: request.admitted.candidate.pack_identity.clone(),
@@ -189,6 +231,7 @@ pub(super) fn run_with_store(
         },
         output,
         diagnostic: (!terminal.diagnostic.is_empty()).then(|| terminal.diagnostic.clone()),
+        cancelled,
     })
 }
 

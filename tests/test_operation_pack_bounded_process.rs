@@ -599,6 +599,8 @@ fn generic_bounded_process_read_only_executes_publishes_and_runs_analyzer() {
             prohibited_fragments: &[],
             cancellation: None,
             mutation_approval_digest: None,
+            timeout_secs_override: None,
+            execution_attempt_key: None,
         })
         .expect("generic bounded_process read-only execution");
 
@@ -664,6 +666,8 @@ printf '%s\n' '{"args_seen":"acme-inspect-v1 inspect_state","count":1,"env_clean
         prohibited_fragments: &[],
         cancellation: None,
         mutation_approval_digest: None,
+        timeout_secs_override: None,
+        execution_attempt_key: None,
     })
     .expect("deterministic rejection returns durable report");
     assert_eq!(report.status, pack::shell::execution::Status::Failed);
@@ -697,6 +701,8 @@ printf '%s\n' '{"args_seen":"acme-inspect-v1 inspect_state","env_clean":true,"re
         prohibited_fragments: &[],
         cancellation: None,
         mutation_approval_digest: None,
+        timeout_secs_override: None,
+        execution_attempt_key: None,
     })
     .expect("deterministic rejection returns durable report");
     assert_eq!(report.status, pack::shell::execution::Status::Failed);
@@ -732,6 +738,8 @@ fn prohibited_claim_fields_are_rejected_even_when_unknown_fields_are_permitted()
             prohibited_fragments: &[],
             cancellation: None,
             mutation_approval_digest: None,
+            timeout_secs_override: None,
+            execution_attempt_key: None,
         })
         .expect("prohibited claim rejection returns durable report");
         assert_eq!(report.status, pack::shell::execution::Status::Failed, "claim={claim_field}");
@@ -784,6 +792,8 @@ fn mutating_operation_fails_closed_without_approval_and_succeeds_when_explicitly
         prohibited_fragments: &[],
         cancellation: None,
         mutation_approval_digest: None,
+        timeout_secs_override: None,
+        execution_attempt_key: None,
     });
     assert!(denied_missing.is_err(), "mutating op must fail closed without approval digest");
     assert!(!side_effect_marker.exists(), "process must not spawn when approval is missing");
@@ -802,6 +812,8 @@ fn mutating_operation_fails_closed_without_approval_and_succeeds_when_explicitly
         prohibited_fragments: &[],
         cancellation: None,
         mutation_approval_digest: Some(&mismatched_digest),
+        timeout_secs_override: None,
+        execution_attempt_key: None,
     });
     assert!(denied_mismatch.is_err(), "mutating op must fail closed on mismatched approval digest");
     assert!(!side_effect_marker.exists(), "process must not spawn when approval digest mismatches");
@@ -821,6 +833,8 @@ fn mutating_operation_fails_closed_without_approval_and_succeeds_when_explicitly
             prohibited_fragments: &[],
             cancellation: None,
             mutation_approval_digest: Some(bad),
+            timeout_secs_override: None,
+            execution_attempt_key: None,
         });
         assert!(denied_bad.is_err(), "bad digest {bad:?} must fail closed");
     }
@@ -839,6 +853,8 @@ fn mutating_operation_fails_closed_without_approval_and_succeeds_when_explicitly
         prohibited_fragments: &[],
         cancellation: None,
         mutation_approval_digest: Some(&approval_digest),
+        timeout_secs_override: None,
+        execution_attempt_key: None,
     });
     assert!(denied_ro_with_mutation.is_err(), "read-only op must refuse mutation approval digest");
 
@@ -865,6 +881,8 @@ fn mutating_operation_fails_closed_without_approval_and_succeeds_when_explicitly
         prohibited_fragments: &[],
         cancellation: None,
         mutation_approval_digest: Some(&approval_digest),
+        timeout_secs_override: None,
+        execution_attempt_key: None,
     });
     assert!(denied_unbound.is_err(), "mutating op without approval binding in arguments must fail closed");
 
@@ -930,6 +948,8 @@ fn mutating_operation_fails_closed_without_approval_and_succeeds_when_explicitly
         prohibited_fragments: &[],
         cancellation: None,
         mutation_approval_digest: Some(&approval_digest),
+        timeout_secs_override: None,
+        execution_attempt_key: None,
     })
     .expect("authorized mutating execution");
     assert_eq!(report.status, pack::shell::execution::Status::Completed);
@@ -1036,6 +1056,8 @@ fn stdin_exceeding_input_bytes_fails_closed_deterministically() {
         prohibited_fragments: &[],
         cancellation: None,
         mutation_approval_digest: None,
+        timeout_secs_override: None,
+        execution_attempt_key: None,
     });
     assert!(exec_err.is_err());
     assert!(!marker.exists(), "executable must not spawn when stdin exceeds input_bytes");
@@ -1749,6 +1771,8 @@ fn cwd_and_repository_root_reject_traversal_trailing_slash_nul_symlinks_and_pack
             prohibited_fragments: &[],
             cancellation: None,
             mutation_approval_digest: None,
+            timeout_secs_override: None,
+            execution_attempt_key: None,
         })
         .is_err(),
         "ancestor symlink in repository_root must fail closed"
@@ -1781,6 +1805,8 @@ fn cwd_and_repository_root_reject_traversal_trailing_slash_nul_symlinks_and_pack
             prohibited_fragments: &[],
             cancellation: None,
             mutation_approval_digest: Some(&approval_digest),
+            timeout_secs_override: None,
+            execution_attempt_key: None,
         })
         .is_err(),
         "mutating pack op without explicit repository_root must refuse pack-dir fallback"
@@ -1817,6 +1843,8 @@ fn cwd_and_repository_root_reject_traversal_trailing_slash_nul_symlinks_and_pack
                 prohibited_fragments: &[],
                 cancellation: None,
                 mutation_approval_digest: Some(&approval_digest),
+                timeout_secs_override: None,
+                execution_attempt_key: None,
             })
             .is_err(),
             "mutating pack op with cwd={forbidden_dir:?} must be rejected"
@@ -1957,6 +1985,8 @@ fn approval_binding_rejects_method_defaults_multi_key_null_and_durable_replay() 
             prohibited_fragments: &[],
             cancellation: None,
             mutation_approval_digest: Some(&digest),
+            timeout_secs_override: None,
+            execution_attempt_key: None,
         })
         .is_err(),
         "null approval_token_digest must be rejected"
@@ -2016,6 +2046,8 @@ fn approval_binding_rejects_method_defaults_multi_key_null_and_durable_replay() 
         prohibited_fragments: &[],
         cancellation: None,
         mutation_approval_digest: Some(&digest),
+        timeout_secs_override: None,
+        execution_attempt_key: None,
     })
     .expect("first authorized mutation");
     assert_eq!(first.status, pack::shell::execution::Status::Completed);
@@ -2035,6 +2067,8 @@ fn approval_binding_rejects_method_defaults_multi_key_null_and_durable_replay() 
             prohibited_fragments: &[],
             cancellation: None,
             mutation_approval_digest: Some(&digest),
+            timeout_secs_override: None,
+            execution_attempt_key: None,
         })
         .is_err(),
         "exact replay of consumed approval digest must fail closed"
@@ -2055,6 +2089,8 @@ fn approval_binding_rejects_method_defaults_multi_key_null_and_durable_replay() 
             prohibited_fragments: &[],
             cancellation: None,
             mutation_approval_digest: Some(&digest),
+            timeout_secs_override: None,
+            execution_attempt_key: None,
         })
         .is_err(),
         "reusing consumed approval digest across a different plan must fail closed"
@@ -2080,6 +2116,8 @@ fn approval_binding_rejects_method_defaults_multi_key_null_and_durable_replay() 
         prohibited_fragments: &[],
         cancellation: None,
         mutation_approval_digest: Some(&fresh_digest),
+        timeout_secs_override: None,
+        execution_attempt_key: None,
     })
     .expect("second mutation with fresh digest");
     assert_eq!(second.status, pack::shell::execution::Status::Completed);
@@ -2280,6 +2318,8 @@ fn mutation_approval_rejected_for_wasm_component_and_builtin_runtimes() {
             prohibited_fragments: &[],
             cancellation: None,
             mutation_approval_digest: Some(&digest),
+            timeout_secs_override: None,
+            execution_attempt_key: None,
         })
         .is_err(),
         "wasm-component runtime must reject mutation_approval_digest"
@@ -2956,6 +2996,8 @@ fn mutating_pack_with_nested_bin_executable_rejects_sibling_pack_subdirectory_as
             prohibited_fragments: &[],
             cancellation: None,
             mutation_approval_digest: Some(&digest),
+            timeout_secs_override: None,
+            execution_attempt_key: None,
         })
         .is_err(),
         "mutating pack must reject sibling subdirectory <pack_root>/catalog as repository_root"
@@ -2977,6 +3019,8 @@ fn mutating_pack_with_nested_bin_executable_rejects_sibling_pack_subdirectory_as
                 prohibited_fragments: &[],
                 cancellation: None,
                 mutation_approval_digest: Some(&digest),
+                timeout_secs_override: None,
+                execution_attempt_key: None,
             })
             .is_err(),
             "mutating pack must reject {bad_dir:?} as repository_root"
@@ -2997,6 +3041,8 @@ fn mutating_pack_with_nested_bin_executable_rejects_sibling_pack_subdirectory_as
         prohibited_fragments: &[],
         cancellation: None,
         mutation_approval_digest: Some(&digest),
+        timeout_secs_override: None,
+        execution_attempt_key: None,
     })
     .expect("mutating pack with external repository_root must succeed");
     assert_eq!(report.status, pack::shell::execution::Status::Completed);

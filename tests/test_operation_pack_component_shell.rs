@@ -342,6 +342,8 @@ impl Fixture {
             prohibited_fragments: &[],
             cancellation,
             mutation_approval_digest: None,
+            timeout_secs_override: None,
+            execution_attempt_key: None,
         })
     }
 }
@@ -443,6 +445,8 @@ fn component_runtime_rejects_mutation_approval_digest() {
         prohibited_fragments: &[],
         cancellation: None,
         mutation_approval_digest: Some(&digest),
+        timeout_secs_override: None,
+        execution_attempt_key: None,
     })
     .expect_err("wasm-component runtime must reject mutation_approval_digest");
     assert!(

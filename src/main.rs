@@ -2149,7 +2149,9 @@ async fn run_headless_snapshot_with_app_config(
     let workflow_catalog = std::sync::Arc::new(lattice::engine::WorkflowCatalogRepository::from_repository(store)?);
     let mut subworkflow_shell = lattice::engine::RepositorySubworkflowRunnerShell::product(workflow_catalog)
         .with_env_overrides(env_overrides.to_vec())
-        .with_required_shell_success();
+        .with_required_shell_success()
+        .with_operation_pack_app_config(app_config.clone())
+        .with_operation_pack_store(store.clone());
     if let Some(roots) = local_effect_roots {
         subworkflow_shell = subworkflow_shell.with_local_effect_authority(store.clone(), roots.clone());
     } else if let Some(profile_path) = app_config.effect_authority.as_deref()
@@ -2330,6 +2332,7 @@ fn workflow_requires_effect_authority(store: &Store, workflow: &lattice::engine:
                 | lattice::engine::workflow::NodeConfig::Http { .. }
                 | lattice::engine::workflow::NodeConfig::File { .. }
                 | lattice::engine::workflow::NodeConfig::Operation(_)
+                | lattice::engine::workflow::NodeConfig::OperationPack(_)
                 | lattice::engine::workflow::NodeConfig::Agent(_),
             ) => true,
             Some(lattice::engine::workflow::NodeConfig::Subworkflow(config)) => store

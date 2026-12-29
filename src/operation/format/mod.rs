@@ -54,6 +54,15 @@ pub fn decode_backend_compatibility_fixture(path: &std::path::Path) -> Result<se
 
 pub fn decode_catalog(path: &std::path::Path) -> Result<super::model::Catalog, super::Error> {
     let value = crate::config::load_nickel_as_json(path).map_err(super::Error::Nickel)?;
+    decode_catalog_value(value)
+}
+
+pub fn decode_catalog_from_source(source: &str) -> Result<super::model::Catalog, super::Error> {
+    let value = crate::nickel::evaluate_source(source).map_err(|error| super::Error::Nickel(error.to_string()))?;
+    decode_catalog_value(value)
+}
+
+fn decode_catalog_value(value: serde_json::Value) -> Result<super::model::Catalog, super::Error> {
     serde_json::from_value::<super::model::Catalog>(value).map_err(|_| {
         super::Error::Diagnostics(vec![super::diagnostic(
             super::model::DiagnosticCode::Schema,
@@ -74,11 +83,33 @@ pub fn load_catalog_for_pack(
     super::catalog::validate_with_pack_bindings(decode_catalog(path)?, pack_bindings)
 }
 
+pub fn load_catalog_for_pack_from_source(
+    source: &str,
+    pack_bindings: &[super::model::AdmittedPackBinding],
+) -> Result<super::model::ValidatedCatalog, super::Error> {
+    super::catalog::validate_with_pack_bindings(decode_catalog_from_source(source)?, pack_bindings)
+}
+
 pub fn load_instances(
     path: &std::path::Path,
     catalog: &super::model::ValidatedCatalog,
 ) -> Result<BTreeMap<String, super::model::ValidatedInstance>, super::Error> {
     let value = crate::config::load_nickel_as_json(path).map_err(super::Error::Nickel)?;
+    decode_instances_value(value, catalog)
+}
+
+pub fn load_instances_from_source(
+    source: &str,
+    catalog: &super::model::ValidatedCatalog,
+) -> Result<BTreeMap<String, super::model::ValidatedInstance>, super::Error> {
+    let value = crate::nickel::evaluate_source(source).map_err(|error| super::Error::Nickel(error.to_string()))?;
+    decode_instances_value(value, catalog)
+}
+
+fn decode_instances_value(
+    value: serde_json::Value,
+    catalog: &super::model::ValidatedCatalog,
+) -> Result<BTreeMap<String, super::model::ValidatedInstance>, super::Error> {
     let instances = serde_json::from_value::<super::model::InstanceFile>(value).map_err(|_| {
         super::Error::Diagnostics(vec![super::diagnostic(
             super::model::DiagnosticCode::Schema,

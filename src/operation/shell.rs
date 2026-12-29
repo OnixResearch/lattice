@@ -74,7 +74,7 @@ impl LocalReadOnlyAuthorityProvider {
         plan: &super::model::InvocationPlan,
         admitted_roots: std::collections::BTreeMap<String, std::path::PathBuf>,
     ) -> Result<Self, super::Error> {
-        admit_local_provider(catalog, instance, plan, false, &[], admitted_roots)
+        admit_local_provider(catalog, instance, plan, false, &[], admitted_roots, None)
     }
 
     pub fn new_for_pack(
@@ -83,7 +83,25 @@ impl LocalReadOnlyAuthorityProvider {
         plan: &super::model::InvocationPlan,
         pack_bindings: &[super::model::AdmittedPackBinding],
     ) -> Result<Self, super::Error> {
-        admit_local_provider(catalog, instance, plan, false, pack_bindings, std::collections::BTreeMap::new())
+        Self::new_for_pack_with_timeout(catalog, instance, plan, pack_bindings, None)
+    }
+
+    pub fn new_for_pack_with_timeout(
+        catalog: &super::model::ValidatedCatalog,
+        instance: &super::model::ValidatedInstance,
+        plan: &super::model::InvocationPlan,
+        pack_bindings: &[super::model::AdmittedPackBinding],
+        timeout_secs_override: Option<u64>,
+    ) -> Result<Self, super::Error> {
+        admit_local_provider(
+            catalog,
+            instance,
+            plan,
+            false,
+            pack_bindings,
+            std::collections::BTreeMap::new(),
+            timeout_secs_override,
+        )
     }
 }
 
@@ -110,9 +128,22 @@ impl LocalMutationAuthorityProvider {
         admitted_roots: std::collections::BTreeMap<String, std::path::PathBuf>,
     ) -> Result<Self, super::Error> {
         Ok(Self {
-            inner: admit_local_provider(catalog, instance, plan, true, &[], admitted_roots)?,
+            inner: admit_local_provider(catalog, instance, plan, true, &[], admitted_roots, None)?,
         })
     }
+}
+
+fn apply_timeout_secs_override(
+    process: &mut crate::agent_node::ProcessRequest,
+    timeout_secs_override: Option<u64>,
+) -> Result<(), &'static str> {
+    if let Some(secs) = timeout_secs_override {
+        if secs == 0 {
+            return Err("operation timeout_secs override must be greater than zero");
+        }
+        process.timeout_secs = process.timeout_secs.min(secs);
+    }
+    Ok(())
 }
 
 fn admit_local_provider(
@@ -122,6 +153,7 @@ fn admit_local_provider(
     allow_mutation: bool,
     pack_bindings: &[super::model::AdmittedPackBinding],
     admitted_roots: std::collections::BTreeMap<String, std::path::PathBuf>,
+    timeout_secs_override: Option<u64>,
 ) -> Result<LocalReadOnlyAuthorityProvider, super::Error> {
     super::planning::validate_plan_admission_with_pack_bindings(plan, catalog, instance, pack_bindings)?;
     if crate::render::operation::uses_runtime(plan) {
@@ -136,8 +168,10 @@ fn admit_local_provider(
             "mutating operations require explicit local mutation authority, not the local read-only grant".to_string(),
         ));
     }
-    let process = super::runtime::process_request_plan_with_pack_bindings(plan, &admitted_roots, pack_bindings)
+    let mut process = super::runtime::process_request_plan_with_pack_bindings(plan, &admitted_roots, pack_bindings)
         .map_err(|observation| super::Error::Invalid(observation.diagnostic))?;
+    apply_timeout_secs_override(&mut process, timeout_secs_override)
+        .map_err(|message| super::Error::Invalid(message.to_string()))?;
     let expected_ability = if is_mutating {
         PROCESS_MUTATE_ABILITY
     } else {
@@ -198,6 +232,17 @@ impl ApprovalBoundMutationAuthorityProvider {
         pack_bindings: &[super::model::AdmittedPackBinding],
         approval_digest: &str,
     ) -> Result<Self, super::Error> {
+        Self::new_with_timeout(catalog, instance, plan, pack_bindings, approval_digest, None)
+    }
+
+    pub fn new_with_timeout(
+        catalog: &super::model::ValidatedCatalog,
+        instance: &super::model::ValidatedInstance,
+        plan: &super::model::InvocationPlan,
+        pack_bindings: &[super::model::AdmittedPackBinding],
+        approval_digest: &str,
+        timeout_secs_override: Option<u64>,
+    ) -> Result<Self, super::Error> {
         if !super::identity::validate(approval_digest) {
             return Err(super::Error::Invalid(
                 "mutation approval digest must be a canonical BLAKE3 identity (b3:<64 lowercase hex>)".to_string(),
@@ -229,12 +274,14 @@ impl ApprovalBoundMutationAuthorityProvider {
             ));
         }
         verify_mutation_approval_binding(plan, &method.arguments, approval_digest)?;
-        let process = super::runtime::process_request_plan_with_pack_bindings(
+        let mut process = super::runtime::process_request_plan_with_pack_bindings(
             plan,
             &std::collections::BTreeMap::new(),
             pack_bindings,
         )
         .map_err(|observation| super::Error::Invalid(observation.diagnostic))?;
+        apply_timeout_secs_override(&mut process, timeout_secs_override)
+            .map_err(|message| super::Error::Invalid(message.to_string()))?;
         let expected_ability = if super::runtime::is_mutating_plan(plan) {
             PROCESS_MUTATE_ABILITY
         } else {
@@ -488,21 +535,40 @@ pub struct DirectRunRequest<'a> {
     pub pack_bindings: &'a [super::model::AdmittedPackBinding],
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+pub struct DirectRunOptions<'a> {
+    pub storage_key: Option<&'a str>,
+    pub timeout_secs_override: Option<u64>,
+}
+
 pub fn run_direct(request: DirectRunRequest<'_>) -> Result<super::run_model::DirectRunResult, super::Error> {
+    run_direct_with_options(request, DirectRunOptions::default())
+}
+
+pub fn run_direct_with_options(
+    request: DirectRunRequest<'_>,
+    options: DirectRunOptions<'_>,
+) -> Result<super::run_model::DirectRunResult, super::Error> {
     super::planning::validate_plan_identity(request.plan)?;
+    if options.timeout_secs_override == Some(0) {
+        return Err(super::Error::Invalid(
+            "operation timeout_secs override must be greater than zero".to_string(),
+        ));
+    }
+    let storage_key = options.storage_key.unwrap_or(request.plan.identity.as_str());
     let started = request
         .store
-        .begin_operation_run(request.plan, request.clock.observe_epoch_millis())
+        .begin_operation_run_for_key(request.plan, storage_key, request.clock.observe_epoch_millis())
         .map_err(|error| super::Error::Store(error.to_string()))?;
     debug_assert_eq!(started.state, super::run_model::RunState::Started);
     let observation = match super::backend::admit_dispatch(request.plan, &started.backend_attempt) {
-        Ok(()) => execute_authorized(&request, started.run_id),
+        Ok(()) => execute_authorized(&request, started.run_id, options.timeout_secs_override),
         Err(_) => super::runtime::backend_denied("operation backend route changed after durable admission"),
     };
     let terminal = started.finished(&observation, request.clock.observe_epoch_millis());
     request
         .store
-        .finish_operation_run(&terminal)
+        .finish_operation_run_for_key(storage_key, &terminal)
         .map_err(|error| super::Error::Store(error.to_string()))?;
     Ok(super::run_model::DirectRunResult {
         record: terminal,
@@ -513,6 +579,7 @@ pub fn run_direct(request: DirectRunRequest<'_>) -> Result<super::run_model::Dir
 fn execute_authorized(
     request: &DirectRunRequest<'_>,
     run_id: crate::engine::executor::RunId,
+    timeout_secs_override: Option<u64>,
 ) -> super::runtime::Observation {
     let Ok((workflow, node_id)) = super::promotion::workflow_for_plan(request.plan, "direct-operation") else {
         return super::runtime::unknown("operation workflow admission failed");
@@ -527,12 +594,15 @@ fn execute_authorized(
         return super::runtime::unknown("operation authority readiness transition failed");
     }
     let admitted_roots = session.dispatch().root_bindings();
-    let process_request = match super::runtime::prepare_process_request_with_pack_bindings(
+    let mut process_request = match super::runtime::prepare_process_request_with_pack_bindings(
         request.plan, request.credentials, None, &admitted_roots, request.pack_bindings,
     ) {
         Ok(process_request) => process_request,
         Err(observation) => return observation,
     };
+    if let Err(message) = apply_timeout_secs_override(&mut process_request.process, timeout_secs_override) {
+        return super::runtime::backend_denied(message);
+    }
     let payload = crate::engine::effect::runtime::process_plan_identity(&process_request.process);
     let binding = match session.bind_effect(node_id, &payload) {
         Ok(binding) => binding,
@@ -561,7 +631,15 @@ fn execute_authorized(
             super::runtime::unknown(&format!("operation authorized process outcome is unavailable: {error:?}"))
         }
     };
-    let status = match observation.class {
+    let status = observation_node_status(&observation);
+    if session.finish(node_id, &status).is_err() {
+        return super::runtime::unknown("operation authority terminal transition failed");
+    }
+    observation
+}
+
+fn observation_node_status(observation: &super::runtime::Observation) -> crate::engine::executor::NodeStatus {
+    match observation.class {
         super::runtime::ObservationClass::Completed => crate::engine::executor::NodeStatus::Completed {
             outputs: std::collections::HashMap::new(),
             cached: false,
@@ -571,11 +649,7 @@ fn execute_authorized(
                 error: observation.diagnostic.clone(),
             }
         }
-    };
-    if session.finish(node_id, &status).is_err() {
-        return super::runtime::unknown("operation authority terminal transition failed");
     }
-    observation
 }
 
 pub fn environment_provider_for_plan(

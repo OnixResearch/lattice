@@ -197,6 +197,40 @@ pub(crate) fn admit_for_pack_with_runtime(
     })
 }
 
+pub(crate) struct VerifiedPlanSources<'a> {
+    pub(crate) catalog_source: &'a str,
+    pub(crate) instances_source: &'a str,
+    pub(crate) instance_id: &'a str,
+    pub(crate) method: &'a str,
+    pub(crate) arguments_json: &'a str,
+    pub(crate) executable_path: &'a std::path::Path,
+}
+
+pub(crate) fn admit_for_pack_sources_with_options(
+    input: VerifiedPlanSources<'_>,
+    options: &PackAdmissionOptions<'_>,
+) -> Result<AdmittedPlan, super::Error> {
+    let catalog = super::format::load_catalog_for_pack_from_source(input.catalog_source, options.pack_bindings)?;
+    let mut instances = super::format::load_instances_from_source(input.instances_source, &catalog)?;
+    let instance = instances.remove(input.instance_id).ok_or_else(|| {
+        super::Error::Diagnostics(vec![super::diagnostic(
+            super::model::DiagnosticCode::InvalidValue,
+            "instance_id",
+            "operation instance is not present",
+        )])
+    })?;
+    admit_validated_with_options(
+        ValidatedPlanInput {
+            catalog,
+            instance,
+            method: input.method,
+            arguments_json: input.arguments_json,
+            executable_path: input.executable_path,
+        },
+        options,
+    )
+}
+
 pub(crate) fn admit_for_pack_with_options(
     input: PlanInput<'_>,
     options: &PackAdmissionOptions<'_>,

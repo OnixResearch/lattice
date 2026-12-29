@@ -183,7 +183,11 @@ pub fn process_request_plan_with_pack_bindings(
 }
 
 pub(crate) fn is_clean_absolute_path(raw: &str) -> bool {
-    if raw.is_empty() || raw.bytes().any(|byte| byte == 0) || !raw.starts_with('/') || raw.ends_with('/') {
+    if raw.is_empty()
+        || raw.bytes().any(|byte| byte == 0 || byte.is_ascii_control())
+        || !raw.starts_with('/')
+        || raw.ends_with('/')
+    {
         return false;
     }
     let mut saw_segment = false;

@@ -61,6 +61,7 @@ pub struct ExecutionOutcome {
     pub report: Report,
     pub output: Option<serde_json::Value>,
     pub diagnostic: Option<String>,
+    pub cancelled: bool,
 }
 
 pub struct Request<'a> {
@@ -75,6 +76,31 @@ pub struct Request<'a> {
     pub prohibited_fragments: &'a [String],
     pub cancellation: Option<&'a std::sync::atomic::AtomicBool>,
     pub mutation_approval_digest: Option<&'a str>,
+    pub timeout_secs_override: Option<u64>,
+    pub execution_attempt_key: Option<&'a str>,
+}
+
+pub(super) fn operation_run_storage_key(
+    plan: &crate::operation::InvocationPlan,
+    execution_attempt_key: Option<&str>,
+) -> Result<String, super::super::Error> {
+    match execution_attempt_key {
+        None => Ok(plan.identity.clone()),
+        Some(attempt_key) => {
+            if attempt_key.trim().is_empty() {
+                return Err(super::super::Error::Invalid("operation execution attempt key"));
+            }
+            if plan.side_effect != crate::operation::model::SideEffectClass::ReadOnly {
+                return Ok(plan.identity.clone());
+            }
+            let mut input = Vec::with_capacity(plan.identity.len().saturating_add(attempt_key.len()).saturating_add(16));
+            input.extend_from_slice(&(plan.identity.len() as u64).to_le_bytes());
+            input.extend_from_slice(plan.identity.as_bytes());
+            input.extend_from_slice(&(attempt_key.len() as u64).to_le_bytes());
+            input.extend_from_slice(attempt_key.as_bytes());
+            Ok(crate::operation::identity::hash_bytes("lattice.operation-run-attempt.v1", &input))
+        }
+    }
 }
 
 // r[impl lattice.operation_packs.runtime.executable]
@@ -92,6 +118,9 @@ pub fn execute_with_store(
     existing_store: Option<&crate::store::Store>,
 ) -> Result<ExecutionOutcome, super::super::Error> {
     super::super::admission::validate_lock(&request.admitted.candidate, &request.admitted.lock)?;
+    if request.timeout_secs_override == Some(0) {
+        return Err(super::super::Error::Invalid("operation pack timeout_secs must be greater than zero"));
+    }
     let operation = select_operation(&request)?;
     let runtime = select_runtime(&request, operation)?;
     if runtime.kind == super::super::wasm::RUNTIME_KIND {
@@ -105,17 +134,19 @@ pub fn execute_with_store(
     {
         return Err(super::super::Error::Invalid("mutation approval digest"));
     }
-    let catalog_path =
-        super::content_path(request.pack_root, &request.admitted.candidate, &operation.catalog_content_id)?;
+    let effective_timeout_override = request.timeout_secs_override.map(|secs| secs.min(runtime.timeout_seconds));
+    let catalog_bytes = super::read_content(request.pack_root, &request.admitted.candidate, &operation.catalog_content_id)?;
+    let catalog_source =
+        std::str::from_utf8(&catalog_bytes).map_err(|_| super::super::Error::Invalid("operation catalog UTF-8"))?;
     let executable_path = super::content_path(request.pack_root, &request.admitted.candidate, &runtime.content_id)?;
-    validate_external_instances(request.instances_path)?;
+    let instances_source = read_external_instances_source(request.instances_path)?;
     let pack_bindings =
-        admitted_pack_bindings(request.pack_root, request.admitted, &operation.catalog_content_id)?;
+        admitted_pack_bindings_from_source(request.pack_root, request.admitted, &operation.catalog_content_id, catalog_source)?;
     let process = request.app_config.effective_agent_runtime().local_process;
-    let admitted_plan = crate::operation::cli::admit_for_pack_with_options(
-        crate::operation::cli::PlanInput {
-            catalog_path: &catalog_path,
-            instances_path: request.instances_path,
+    let admitted_plan = crate::operation::cli::admit_for_pack_sources_with_options(
+        crate::operation::cli::VerifiedPlanSources {
+            catalog_source,
+            instances_source: &instances_source,
             instance_id: request.instance_id,
             method: request.method,
             arguments_json: request.arguments_json,
@@ -128,7 +159,13 @@ pub fn execute_with_store(
         },
     )?;
     validate_plan_binding(&admitted_plan.plan, operation, runtime, &executable_path, request.method)?;
-    let authority = build_authority_provider(&admitted_plan, &pack_bindings, request.mutation_approval_digest)?;
+    let authority = build_authority_provider(
+        &admitted_plan,
+        &pack_bindings,
+        request.mutation_approval_digest,
+        effective_timeout_override,
+    )?;
+    let storage_key = operation_run_storage_key(&admitted_plan.plan, request.execution_attempt_key)?;
     let data_root = absolute_data_root(&request.app_config.data_dir)?;
     std::fs::create_dir_all(&data_root).map_err(|_| super::super::Error::Io("operation pack data directory create"))?;
     let store = match existing_store {
@@ -140,19 +177,27 @@ pub fn execute_with_store(
         }
     };
     let credentials = crate::operation::shell::environment_provider_for_plan(&admitted_plan.plan);
-    let direct = crate::operation::shell::run_direct(crate::operation::shell::DirectRunRequest {
-        store: &store,
-        plan: &admitted_plan.plan,
-        authority_provider: authority.as_ref(),
-        process: &process,
-        credentials: &credentials,
-        clock: &crate::operation::shell::SystemClock,
-        cancellation: request.cancellation,
-        pack_bindings: &pack_bindings,
-    })?;
+    let direct = crate::operation::shell::run_direct_with_options(
+        crate::operation::shell::DirectRunRequest {
+            store: &store,
+            plan: &admitted_plan.plan,
+            authority_provider: authority.as_ref(),
+            process: &process,
+            credentials: &credentials,
+            clock: &crate::operation::shell::SystemClock,
+            cancellation: request.cancellation,
+            pack_bindings: &pack_bindings,
+        },
+        crate::operation::shell::DirectRunOptions {
+            storage_key: Some(&storage_key),
+            timeout_secs_override: effective_timeout_override,
+        },
+    )?;
     let run_id = direct.record.run_id.0;
     let operation_state = direct.record.state;
     let diagnostic = direct.record.diagnostic.clone();
+    let cancelled = operation_state == crate::operation::RunState::Unknown
+        && diagnostic == "operation process was cancelled";
     let mut operation_data_version = None;
     let mut references = Vec::new();
     let mut published_output = None;
@@ -213,6 +258,7 @@ pub fn execute_with_store(
         },
         output,
         diagnostic: (!diagnostic.is_empty()).then_some(diagnostic),
+        cancelled,
     })
 }
 
@@ -234,9 +280,12 @@ pub(crate) fn preview_method_side_effect(
         [] => return Err(super::super::Error::Invalid("pack operation method")),
         [_, ..] => return Err(super::super::Error::Invalid("pack operation method ambiguity")),
     };
-    let catalog_path = super::content_path(pack_root, &admitted.candidate, &operation.catalog_content_id)?;
-    let pack_bindings = admitted_pack_bindings(pack_root, admitted, &operation.catalog_content_id)?;
-    let catalog = crate::operation::format::load_catalog_for_pack(&catalog_path, &pack_bindings)?;
+    let catalog_bytes = super::read_content(pack_root, &admitted.candidate, &operation.catalog_content_id)?;
+    let catalog_source =
+        std::str::from_utf8(&catalog_bytes).map_err(|_| super::super::Error::Invalid("operation catalog UTF-8"))?;
+    let pack_bindings =
+        admitted_pack_bindings_from_source(pack_root, admitted, &operation.catalog_content_id, catalog_source)?;
+    let catalog = crate::operation::format::load_catalog_for_pack_from_source(catalog_source, &pack_bindings)?;
     let operation_type = catalog.types.get(&operation.type_id).ok_or(super::super::Error::Invalid("pack operation type"))?;
     let method = operation_type
         .definition
@@ -247,17 +296,18 @@ pub(crate) fn preview_method_side_effect(
     Ok(method.side_effect)
 }
 
-fn admitted_pack_bindings(
+fn admitted_pack_bindings_from_source(
     pack_root: &std::path::Path,
     admitted: &super::super::model::AdmittedPack,
     catalog_content_id: &str,
+    catalog_source: &str,
 ) -> Result<Vec<crate::operation::AdmittedPackBinding>, super::super::Error> {
+    super::validate_path_no_symlinks(pack_root, true)?;
     let canonical_pack_root =
         std::fs::canonicalize(pack_root).map_err(|_| super::super::Error::Io("pack root canonicalization"))?;
     let pack_root_text =
         canonical_pack_root.to_str().ok_or(super::super::Error::Invalid("pack root path"))?.to_string();
-    let catalog_path = super::content_path(pack_root, &admitted.candidate, catalog_content_id)?;
-    let decoded_catalog = crate::operation::format::decode_catalog(&catalog_path)?;
+    let decoded_catalog = crate::operation::format::decode_catalog_from_source(catalog_source)?;
     let manifest = &admitted.candidate.manifest;
     let mut bindings = Vec::new();
     for binding in &manifest.operations {
@@ -314,6 +364,7 @@ fn build_authority_provider(
     admitted_plan: &crate::operation::cli::AdmittedPlan,
     pack_bindings: &[crate::operation::AdmittedPackBinding],
     mutation_approval_digest: Option<&str>,
+    timeout_secs_override: Option<u64>,
 ) -> Result<Box<dyn crate::engine::effect::execution::RunContextProvider>, super::super::Error> {
     let operation_type = admitted_plan
         .catalog
@@ -328,20 +379,22 @@ fn build_authority_provider(
         .ok_or(super::super::Error::Invalid("pack operation method"))?;
     match (method.side_effect, mutation_approval_digest) {
         (crate::operation::model::SideEffectClass::ReadOnly, None) => {
-            Ok(Box::new(crate::operation::shell::LocalReadOnlyAuthorityProvider::new_for_pack(
+            Ok(Box::new(crate::operation::shell::LocalReadOnlyAuthorityProvider::new_for_pack_with_timeout(
                 &admitted_plan.catalog,
                 &admitted_plan.instance,
                 &admitted_plan.plan,
                 pack_bindings,
+                timeout_secs_override,
             )?))
         }
         (crate::operation::model::SideEffectClass::Mutation, Some(approval_digest)) => {
-            Ok(Box::new(crate::operation::shell::ApprovalBoundMutationAuthorityProvider::new(
+            Ok(Box::new(crate::operation::shell::ApprovalBoundMutationAuthorityProvider::new_with_timeout(
                 &admitted_plan.catalog,
                 &admitted_plan.instance,
                 &admitted_plan.plan,
                 pack_bindings,
                 approval_digest,
+                timeout_secs_override,
             )?))
         }
         (crate::operation::model::SideEffectClass::Mutation, None) => {
@@ -426,18 +479,10 @@ pub(super) fn absolute_data_root(path: &std::path::Path) -> Result<std::path::Pa
     Ok(path.to_path_buf())
 }
 
-pub(super) fn validate_external_instances(path: &std::path::Path) -> Result<(), super::super::Error> {
-    if !path.is_absolute() {
-        return Err(super::super::Error::Invalid("operation instances path"));
-    }
-    let metadata = std::fs::symlink_metadata(path).map_err(|_| super::super::Error::Io("instances observation"))?;
-    if metadata.file_type().is_symlink()
-        || !metadata.is_file()
-        || metadata.len() > super::super::model::MAXIMUM_MANIFEST_BYTES
-    {
-        return Err(super::super::Error::Invalid("operation instances file"));
-    }
-    Ok(())
+pub(super) fn read_external_instances_source(path: &std::path::Path) -> Result<String, super::super::Error> {
+    super::validate_path_no_symlinks(path, false)?;
+    let bytes = super::read_bounded_regular(path, super::super::model::MAXIMUM_MANIFEST_BYTES)?;
+    String::from_utf8(bytes).map_err(|_| super::super::Error::Invalid("operation instances UTF-8"))
 }
 
 pub(super) fn operation_record_draft(

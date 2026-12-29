@@ -50,8 +50,27 @@ impl Store {
         plan: &crate::operation::InvocationPlan,
         observed_epoch_millis: i64,
     ) -> Result<crate::operation::RunRecord, StoreError> {
+        self.begin_operation_run_for_key(plan, &plan.identity, observed_epoch_millis)
+    }
+
+    pub fn begin_operation_run_for_key(
+        &self,
+        plan: &crate::operation::InvocationPlan,
+        storage_key: &str,
+        observed_epoch_millis: i64,
+    ) -> Result<crate::operation::RunRecord, StoreError> {
         crate::operation::planning::validate_plan_identity(plan)
             .map_err(|error| StoreError::Conflict(error.to_string()))?;
+        if !crate::operation::identity::validate(storage_key) {
+            return Err(StoreError::Conflict("operation run storage key must be a canonical BLAKE3 identity".to_string()));
+        }
+        if storage_key != plan.identity.as_str()
+            && plan.side_effect != crate::operation::model::SideEffectClass::ReadOnly
+        {
+            return Err(StoreError::Conflict(
+                "mutating operation runs cannot override the canonical invocation identity key".to_string(),
+            ));
+        }
         let approval_digest = extract_plan_approval_digest(plan)?;
         let transaction = self.db.begin_write().map_err(|error| StoreError::Db(error.to_string()))?;
         let run_id = reserve_run_id(&transaction)?;
@@ -78,11 +97,26 @@ impl Store {
         {
             let mut table =
                 transaction.open_table(OPERATION_RUNS).map_err(|error| StoreError::Table(error.to_string()))?;
-            if table.get(plan.identity.as_str()).map_err(|error| StoreError::Db(error.to_string()))?.is_some() {
+            if table.get(storage_key).map_err(|error| StoreError::Db(error.to_string()))?.is_some() {
                 return Err(StoreError::Conflict("operation invocation already has durable run evidence".to_string()));
             }
+            if storage_key != plan.identity.as_str()
+                && let Some(existing) = table
+                    .get(plan.identity.as_str())
+                    .map_err(|error| StoreError::Db(error.to_string()))?
+            {
+                let existing_record: crate::operation::RunRecord = deserialize(existing.value())?;
+                if matches!(
+                    existing_record.state,
+                    crate::operation::RunState::Started | crate::operation::RunState::Unknown
+                ) {
+                    return Err(StoreError::Conflict(
+                        "operation invocation has an unsettled run and cannot be redispatched".to_string(),
+                    ));
+                }
+            }
             table
-                .insert(plan.identity.as_str(), bytes.as_slice())
+                .insert(storage_key, bytes.as_slice())
                 .map_err(|error| StoreError::Db(error.to_string()))?;
         }
         transaction.commit().map_err(|error| StoreError::Db(error.to_string()))?;
@@ -130,6 +164,14 @@ impl Store {
     }
 
     pub fn finish_operation_run(&self, record: &crate::operation::RunRecord) -> Result<(), StoreError> {
+        self.finish_operation_run_for_key(&record.invocation_identity, record)
+    }
+
+    pub fn finish_operation_run_for_key(
+        &self,
+        storage_key: &str,
+        record: &crate::operation::RunRecord,
+    ) -> Result<(), StoreError> {
         if record.state == crate::operation::RunState::Started || record.finished_epoch_millis.is_none() {
             return Err(StoreError::Conflict("operation terminal record is not finished".to_string()));
         }
@@ -143,7 +185,7 @@ impl Store {
                 transaction.open_table(OPERATION_RUNS).map_err(|error| StoreError::Table(error.to_string()))?;
             let current: crate::operation::RunRecord = {
                 let current = table
-                    .get(record.invocation_identity.as_str())
+                    .get(storage_key)
                     .map_err(|error| StoreError::Db(error.to_string()))?
                     .ok_or_else(|| StoreError::Conflict("operation durable start is missing".to_string()))?;
                 deserialize(current.value())?
@@ -154,7 +196,7 @@ impl Store {
                 ));
             }
             table
-                .insert(record.invocation_identity.as_str(), bytes.as_slice())
+                .insert(storage_key, bytes.as_slice())
                 .map_err(|error| StoreError::Db(error.to_string()))?;
         }
         insert_standard_operation_run(&transaction, record)?;

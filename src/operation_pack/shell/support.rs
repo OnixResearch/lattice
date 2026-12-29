@@ -70,23 +70,68 @@ fn validate_runtime_files(root: &std::path::Path, manifest: &super::model::Manif
     Ok(())
 }
 
-fn validate_root(root: &std::path::Path) -> Result<(), super::Error> {
-    if !root.is_absolute() {
-        return Err(super::Error::Invalid("pack root must be absolute"));
+pub(super) fn validate_path_no_symlinks(path: &std::path::Path, expect_dir: bool) -> Result<(), super::Error> {
+    if !path.is_absolute() {
+        return Err(super::Error::Invalid("pack path must be absolute"));
     }
-    let metadata = std::fs::symlink_metadata(root).map_err(|_| super::Error::Io("pack root observation"))?;
-    if metadata.file_type().is_symlink() || !metadata.is_dir() {
-        return Err(super::Error::Invalid("pack root file type"));
+    let Some(raw) = path.to_str() else {
+        return Err(super::Error::Invalid("pack path encoding"));
+    };
+    if !crate::operation::runtime::is_clean_absolute_path(raw) {
+        return Err(super::Error::Invalid("pack path must be clean without traversal or control characters"));
+    }
+    let components: Vec<_> = path.components().collect();
+    let mut prefix = std::path::PathBuf::new();
+    for (index, component) in components.iter().enumerate() {
+        prefix.push(component.as_os_str());
+        let metadata = std::fs::symlink_metadata(&prefix).map_err(|_| super::Error::Io("pack path observation"))?;
+        if metadata.file_type().is_symlink() {
+            return Err(super::Error::Invalid("pack path contains symlink"));
+        }
+        let is_last = index + 1 == components.len();
+        if is_last {
+            if expect_dir && !metadata.is_dir() {
+                return Err(super::Error::Invalid("pack path is not a directory"));
+            }
+            if !expect_dir && !metadata.is_file() {
+                return Err(super::Error::Invalid("pack path is not a regular file"));
+            }
+        } else if !metadata.is_dir() {
+            return Err(super::Error::Invalid("pack ancestor path is not a directory"));
+        }
+    }
+    let canonical = std::fs::canonicalize(path).map_err(|_| super::Error::Io("pack path canonicalization"))?;
+    if canonical != path {
+        return Err(super::Error::Invalid("pack path is not canonical"));
     }
     Ok(())
 }
 
-fn read_bounded_regular(path: &std::path::Path, maximum_bytes: u64) -> Result<Vec<u8>, super::Error> {
-    let metadata = std::fs::symlink_metadata(path).map_err(|_| super::Error::Io("pack content observation"))?;
-    if metadata.file_type().is_symlink() || !metadata.is_file() || metadata.len() > maximum_bytes {
+fn validate_root(root: &std::path::Path) -> Result<(), super::Error> {
+    validate_path_no_symlinks(root, true)
+}
+
+pub(super) fn read_bounded_regular(path: &std::path::Path, maximum_bytes: u64) -> Result<Vec<u8>, super::Error> {
+    if path.is_absolute() {
+        validate_path_no_symlinks(path, false)?;
+    } else {
+        let metadata = std::fs::symlink_metadata(path).map_err(|_| super::Error::Io("pack content observation"))?;
+        if metadata.file_type().is_symlink() || !metadata.is_file() {
+            return Err(super::Error::Invalid("pack content file"));
+        }
+    }
+    let mut open_options = std::fs::OpenOptions::new();
+    open_options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        open_options.custom_flags(libc::O_NOFOLLOW);
+    }
+    let file = open_options.open(path).map_err(|_| super::Error::Io("pack content open"))?;
+    let metadata = file.metadata().map_err(|_| super::Error::Io("pack content observation"))?;
+    if !metadata.is_file() || metadata.len() > maximum_bytes {
         return Err(super::Error::Invalid("pack content file"));
     }
-    let file = std::fs::File::open(path).map_err(|_| super::Error::Io("pack content open"))?;
     let initial = usize::try_from(metadata.len()).unwrap_or(READ_BUFFER_BYTES).min(READ_BUFFER_BYTES);
     let mut bytes = Vec::with_capacity(initial);
     file.take(maximum_bytes.saturating_add(1))

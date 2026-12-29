@@ -132,6 +132,8 @@ fn exact_operation_and_required_analyzer_publish_metadata_only_operation_data() 
         prohibited_fragments: &[],
         cancellation: None,
         mutation_approval_digest: None,
+        timeout_secs_override: None,
+        execution_attempt_key: None,
     })
     .expect("packed operation execution");
     // r[verify lattice.operation_packs.runtime.executable]
@@ -185,6 +187,8 @@ fn active_runtime_ceilings_deny_planning_before_store_creation() {
         prohibited_fragments: &[],
         cancellation: None,
         mutation_approval_digest: None,
+        timeout_secs_override: None,
+        execution_attempt_key: None,
     });
     // r[verify lattice.operation_packs.verification.negative]
     assert!(result.is_err());
@@ -391,6 +395,8 @@ fn execute_with_analyzer(
         prohibited_fragments: &[],
         cancellation: None,
         mutation_approval_digest: None,
+        timeout_secs_override: None,
+        execution_attempt_key: None,
     })
     .expect("custom analyzer execution")
 }

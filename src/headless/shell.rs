@@ -124,9 +124,14 @@ pub(super) async fn run_workflow_snapshot_with_executor_factory(
         .load(run_id, Some(store.clone()))
         .map_err(|error| super::HeadlessRunError::Validation(vec![authority_context_diagnostic(error.to_string())]))?;
     let workflow_catalog = std::sync::Arc::new(crate::engine::WorkflowCatalogRepository::from_repository(store)?);
-    let subworkflow_shell = crate::engine::RepositorySubworkflowRunnerShell::product(workflow_catalog)
-        .with_root_bindings(authority.root_bindings());
-    let mut executor = executor_factory()
+    let base_executor = executor_factory();
+    let mut subworkflow_shell = crate::engine::RepositorySubworkflowRunnerShell::product(workflow_catalog)
+        .with_root_bindings(authority.root_bindings())
+        .with_operation_pack_store(store.clone());
+    if let Some(app_config) = base_executor.operation_pack_app_config() {
+        subworkflow_shell = subworkflow_shell.with_operation_pack_app_config(app_config.clone());
+    }
+    let mut executor = base_executor
         .with_subworkflow_runner_shell(Box::new(subworkflow_shell))
         .with_operation_pack_store(store.clone());
     let cache = std::collections::HashMap::new();

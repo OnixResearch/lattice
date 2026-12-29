@@ -101,8 +101,12 @@ async fn run_executor_from_checkpoint(
         crate::headless::HeadlessRunError::Validation(vec![super::authority_context_diagnostic(error.to_string())])
     })?;
     let workflow_catalog = std::sync::Arc::new(crate::engine::WorkflowCatalogRepository::from_repository(store)?);
-    let subworkflow_shell = crate::engine::RepositorySubworkflowRunnerShell::product(workflow_catalog)
-        .with_root_bindings(authority.root_bindings());
+    let mut subworkflow_shell = crate::engine::RepositorySubworkflowRunnerShell::product(workflow_catalog)
+        .with_root_bindings(authority.root_bindings())
+        .with_operation_pack_store(store.clone());
+    if let Some(app_config) = executor.operation_pack_app_config() {
+        subworkflow_shell = subworkflow_shell.with_operation_pack_app_config(app_config.clone());
+    }
     let executor = executor
         .with_subworkflow_runner_shell(Box::new(subworkflow_shell))
         .with_operation_pack_store(store.clone());

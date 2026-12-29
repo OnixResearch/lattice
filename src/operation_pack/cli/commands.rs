@@ -64,6 +64,8 @@ fn run_command(app_config: &crate::config::AppConfig, args: &RunArgs) -> Result<
         prohibited_fragments: &[],
         cancellation: None,
         mutation_approval_digest: args.mutation_approval_digest.as_deref(),
+        timeout_secs_override: None,
+        execution_attempt_key: None,
     })?;
     let is_completed = report.status == super::shell::execution::Status::Completed;
     print_json(&report)?;
