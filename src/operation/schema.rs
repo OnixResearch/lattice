@@ -25,7 +25,19 @@ const SECRET_FIELD_FRAGMENTS: &[&str] = &[
     "token",
 ];
 
+/// Maximum JSON-encoded byte length of a canonical BLAKE3 approval digest string
+/// (`"b3:<64 lowercase hex>"` = 2 quotes + 3 prefix + 64 hex = 69 bytes).
+pub(crate) const APPROVAL_DIGEST_MAX_BYTES: usize = 69;
+
 pub fn validate_contract(contract: &super::model::RecordContract, path: &str) -> Vec<super::model::Diagnostic> {
+    validate_contract_for_side_effect(contract, path, false)
+}
+
+pub(crate) fn validate_contract_for_side_effect(
+    contract: &super::model::RecordContract,
+    path: &str,
+    allow_mutation_approval_digest: bool,
+) -> Vec<super::model::Diagnostic> {
     let mut diagnostics = Vec::new();
     if contract.fields.len() > super::model::MAXIMUM_SCHEMA_FIELDS {
         diagnostics.push(super::diagnostic(
@@ -45,7 +57,15 @@ pub fn validate_contract(contract: &super::model::RecordContract, path: &str) ->
                 "schema field name is not canonical",
             ));
         }
-        if key_is_secret_bearing(&field.name) {
+        if is_approval_digest_key(&field.name) {
+            if !allow_mutation_approval_digest || !field_is_valid_mutation_approval_digest(field) {
+                diagnostics.push(super::diagnostic(
+                    super::model::DiagnosticCode::CredentialRejected,
+                    &field_path,
+                    "mutation approval digest field is only permitted as a string bounded to at most 69 bytes in mutating method arguments",
+                ));
+            }
+        } else if key_is_secret_bearing(&field.name) {
             diagnostics.push(super::diagnostic(
                 super::model::DiagnosticCode::CredentialRejected,
                 &field_path,
@@ -78,13 +98,20 @@ pub fn validate_contract(contract: &super::model::RecordContract, path: &str) ->
     super::ordered(diagnostics)
 }
 
-const NON_SECRET_APPROVAL_DIGEST_KEYS: &[&str] = &["approval_token_digest"];
+pub(crate) fn is_approval_digest_key(key: &str) -> bool {
+    let normalized = key.to_ascii_lowercase();
+    super::shell::APPROVAL_DIGEST_ARGUMENT_KEYS.contains(&normalized.as_str())
+}
+
+pub(crate) fn field_is_valid_mutation_approval_digest(field: &super::model::FieldContract) -> bool {
+    is_approval_digest_key(&field.name)
+        && field.value_type == super::model::ValueType::String
+        && field.max_bytes > 0
+        && field.max_bytes <= APPROVAL_DIGEST_MAX_BYTES
+}
 
 pub(crate) fn key_is_secret_bearing(key: &str) -> bool {
     let normalized = key.to_ascii_lowercase();
-    if NON_SECRET_APPROVAL_DIGEST_KEYS.contains(&normalized.as_str()) {
-        return false;
-    }
     SECRET_FIELD_FRAGMENTS.iter().any(|fragment| normalized.contains(fragment))
 }
 
@@ -129,6 +156,14 @@ fn validate_value_inner(
                     diagnostics.push(super::diagnostic(code, &field_path, "value has the wrong JSON type"));
                     continue;
                 }
+                if is_approval_digest_key(&field.name) && !value.as_str().is_some_and(super::identity::validate) {
+                    diagnostics.push(super::diagnostic(
+                        code,
+                        &field_path,
+                        "approval digest value must be a canonical BLAKE3 identity (b3:<64 lowercase hex>)",
+                    ));
+                    continue;
+                }
                 match serde_json::to_vec(value) {
                     Ok(bytes) if bytes.len() <= field.max_bytes => {}
                     Ok(_) => diagnostics.push(super::diagnostic(code, &field_path, "value exceeds its byte bound")),
@@ -141,13 +176,19 @@ fn validate_value_inner(
             None => {}
         }
     }
-    if contract.deny_unknown_fields {
-        for key in object.keys().take(super::model::MAXIMUM_SCHEMA_FIELDS) {
-            if !fields.contains_key(key.as_str()) {
+    for (key, value) in object.iter().take(super::model::MAXIMUM_SCHEMA_FIELDS) {
+        if !fields.contains_key(key.as_str()) {
+            if contract.deny_unknown_fields {
                 diagnostics.push(super::diagnostic(
                     code,
                     format!("{path}.{key}"),
                     "unknown value is not admitted by the contract",
+                ));
+            } else if is_approval_digest_key(key) && !value.as_str().is_some_and(super::identity::validate) {
+                diagnostics.push(super::diagnostic(
+                    code,
+                    format!("{path}.{key}"),
+                    "approval digest value must be a canonical BLAKE3 identity (b3:<64 lowercase hex>)",
                 ));
             }
         }

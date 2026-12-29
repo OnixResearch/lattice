@@ -219,6 +219,7 @@ pub fn validate_plan_profile(
         && plan.execution_requirements == validated_type.definition.execution_requirements
         && plan.capabilities == canonical_method.capabilities
         && plan.bounds == validated_type.definition.bounds
+        && plan.side_effect == canonical_method.side_effect
         && plan.required_non_claims == validated_type.definition.required_non_claims
         && plan.credentials.is_empty();
     let is_runtime_exact = plan.runtime.available

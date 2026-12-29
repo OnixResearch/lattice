@@ -129,6 +129,18 @@ fn validate_definition(
             "operation instance type revision is stale",
         ));
     }
+    validate_runtime_target(instance, operation_type, path, diagnostics);
+    validate_tags(instance, path, diagnostics);
+    validate_defaults(instance, operation_type, path, diagnostics);
+    validate_credentials(instance, operation_type, path, diagnostics);
+}
+
+fn validate_runtime_target(
+    instance: &super::model::OperationInstance,
+    operation_type: &super::model::ValidatedType,
+    path: &str,
+    diagnostics: &mut Vec<super::model::Diagnostic>,
+) {
     if super::runtime::component::runtime_is_component(&operation_type.definition.runtime) {
         if !instance.target.is_empty() {
             diagnostics.push(super::diagnostic(
@@ -137,33 +149,33 @@ fn validate_definition(
                 "import-free component instances cannot grant host target facts",
             ));
         }
+    } else if crate::render::operation::is_runtime(&operation_type.definition.runtime) {
+        validate_target(instance, path, diagnostics);
+        if !crate::render::operation::target_is_supported(&instance.target) {
+            diagnostics.push(super::diagnostic(
+                super::model::DiagnosticCode::InvalidValue,
+                format!("{path}.target"),
+                "render target requires exact immutable binding identity and absolute admitted paths",
+            ));
+        }
+    } else if super::runtime::mantle::is_runtime(&operation_type.definition.runtime) {
+        validate_target(instance, path, diagnostics);
+        if !super::runtime::mantle::target_is_supported(&instance.target) {
+            diagnostics.push(super::diagnostic(
+                super::model::DiagnosticCode::InvalidValue,
+                format!("{path}.target"),
+                "mantle target requires an absolute repository_root and optional absolute store_dir/state_dir",
+            ));
+        }
+    } else if super::runtime::pack::is_builtin_runtime_key(&operation_type.definition.runtime.key) {
+        validate_target(instance, path, diagnostics);
+        validate_cairn_target(instance, path, diagnostics);
     } else if super::runtime::pack::is_generic_pack_runtime(&operation_type.definition.runtime) {
         validate_generic_pack_target(instance, path, diagnostics);
     } else {
         validate_target(instance, path, diagnostics);
-        if crate::render::operation::is_runtime(&operation_type.definition.runtime) {
-            if !crate::render::operation::target_is_supported(&instance.target) {
-                diagnostics.push(super::diagnostic(
-                    super::model::DiagnosticCode::InvalidValue,
-                    format!("{path}.target"),
-                    "render target requires exact immutable binding identity and absolute admitted paths",
-                ));
-            }
-        } else if super::runtime::mantle::is_runtime(&operation_type.definition.runtime) {
-            if !super::runtime::mantle::target_is_supported(&instance.target) {
-                diagnostics.push(super::diagnostic(
-                    super::model::DiagnosticCode::InvalidValue,
-                    format!("{path}.target"),
-                    "mantle target requires an absolute repository_root and optional absolute store_dir/state_dir",
-                ));
-            }
-        } else {
-            validate_cairn_target(instance, path, diagnostics);
-        }
+        validate_cairn_target(instance, path, diagnostics);
     }
-    validate_tags(instance, path, diagnostics);
-    validate_defaults(instance, operation_type, path, diagnostics);
-    validate_credentials(instance, operation_type, path, diagnostics);
 }
 
 fn validate_target(
@@ -195,12 +207,12 @@ fn validate_generic_pack_target(
     }
     validate_target_entries(instance, path, diagnostics);
     if let Some(root) = instance.target.get(super::runtime::REPOSITORY_ROOT_TARGET)
-        && root.as_str().is_none_or(|value| !std::path::Path::new(value).is_absolute())
+        && root.as_str().is_none_or(|value| !super::runtime::is_clean_absolute_path(value))
     {
         diagnostics.push(super::diagnostic(
             super::model::DiagnosticCode::InvalidValue,
             format!("{path}.target.{}", super::runtime::REPOSITORY_ROOT_TARGET),
-            "operation repository_root target must be an absolute path string",
+            "operation repository_root target must be a clean absolute path string without traversal",
         ));
     }
 }
@@ -305,6 +317,15 @@ fn validate_defaults(
             ));
             continue;
         };
+        for key in defaults.keys().take(super::model::MAXIMUM_SCHEMA_FIELDS) {
+            if super::schema::is_approval_digest_key(key) {
+                diagnostics.push(super::diagnostic(
+                    super::model::DiagnosticCode::InvalidValue,
+                    format!("{path}.method_defaults.{method_name}.{key}"),
+                    "mutation approval digest cannot be pre-baked in instance method defaults",
+                ));
+            }
+        }
         diagnostics.extend(super::schema::validate_partial_value(
             &method.arguments,
             &serde_json::Value::Object(defaults.clone().into_iter().collect()),

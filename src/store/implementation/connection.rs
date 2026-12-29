@@ -77,6 +77,9 @@ impl crate::store::Store {
                 .open_table(crate::store::OPERATION_RUNS)
                 .map_err(|error| crate::store::StoreError::Table(error.to_string()))?;
             let _ = txn
+                .open_table(crate::store::OPERATION_APPROVAL_DIGESTS)
+                .map_err(|error| crate::store::StoreError::Table(error.to_string()))?;
+            let _ = txn
                 .open_table(crate::store::WORKFLOW_EXCHANGE_EXECUTIONS)
                 .map_err(|error| crate::store::StoreError::Table(error.to_string()))?;
             let _ = txn

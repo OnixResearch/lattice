@@ -42,6 +42,7 @@ pub(super) fn execute(
             credentials: &credentials,
             clock: &crate::operation::shell::SystemClock,
             cancellation: request.cancellation,
+            pack_bindings: &[],
         });
         let result = match result {
             Ok(result) => result,

@@ -79,6 +79,7 @@ struct InvocationMaterial<'a> {
     target: &'a std::collections::BTreeMap<String, serde_json::Value>,
     credentials: &'a std::collections::BTreeMap<String, crate::credentials::SecretRef>,
     bounds: super::model::Bounds,
+    side_effect: super::model::SideEffectClass,
     required_non_claims: &'a [String],
 }
 
@@ -189,6 +190,7 @@ pub fn invocation(plan: &super::model::InvocationPlan) -> Result<String, super::
         target: &plan.target,
         credentials: &plan.credentials,
         bounds: plan.bounds,
+        side_effect: plan.side_effect,
         required_non_claims: &plan.required_non_claims,
     })
 }

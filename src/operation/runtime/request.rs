@@ -39,8 +39,8 @@ pub(super) fn repository_root(plan: &crate::operation::model::InvocationPlan) ->
     let Some(root) = plan.target.get(super::REPOSITORY_ROOT_TARGET).and_then(serde_json::Value::as_str) else {
         return Err(super::deterministic("operation repository root target is missing"));
     };
-    if !std::path::Path::new(root).is_absolute() {
-        return Err(super::deterministic("operation repository root must be absolute"));
+    if !super::is_clean_absolute_path(root) {
+        return Err(super::deterministic("operation repository root must be a clean absolute path"));
     }
     Ok(root.to_string())
 }

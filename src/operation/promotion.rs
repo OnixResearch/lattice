@@ -150,7 +150,10 @@ fn ensure_destination_absent(destination: &std::path::Path) -> Result<(), super:
 }
 
 fn validate_no_plaintext_secret_fields(plan: &super::model::InvocationPlan) -> Result<(), super::Error> {
-    if contains_secret_field(&plan.arguments) || contains_secret_field(&plan.target) {
+    let allow_top_level_approval_digest = plan.side_effect == super::model::SideEffectClass::Mutation;
+    if contains_secret_field(&plan.arguments, allow_top_level_approval_digest)
+        || contains_secret_field(&plan.target, false)
+    {
         return Err(super::Error::Invalid(
             "promotion input contains a secret-bearing field outside credential references".to_string(),
         ));
@@ -158,10 +161,20 @@ fn validate_no_plaintext_secret_fields(plan: &super::model::InvocationPlan) -> R
     Ok(())
 }
 
-fn contains_secret_field(values: &std::collections::BTreeMap<String, serde_json::Value>) -> bool {
-    values
-        .iter()
-        .any(|(key, value)| super::schema::key_is_secret_bearing(key) || nested_value_contains_secret_field(value))
+fn contains_secret_field(
+    values: &std::collections::BTreeMap<String, serde_json::Value>,
+    allow_top_level_approval_digest: bool,
+) -> bool {
+    values.iter().any(|(key, value)| {
+        let is_valid_approval_digest = allow_top_level_approval_digest
+            && super::schema::is_approval_digest_key(key)
+            && value.as_str().is_some_and(super::identity::validate);
+        if is_valid_approval_digest {
+            false
+        } else {
+            super::schema::key_is_secret_bearing(key) || nested_value_contains_secret_field(value)
+        }
+    })
 }
 
 fn nested_value_contains_secret_field(value: &serde_json::Value) -> bool {

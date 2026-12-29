@@ -77,6 +77,7 @@ fn run_invocation(app_config: &crate::config::AppConfig, args: &RunArgs) -> Resu
         credentials: &credentials,
         clock: &super::shell::SystemClock,
         cancellation: None,
+        pack_bindings: &[],
     })?;
     let is_completed = result.record.state == super::run_model::RunState::Completed;
     print_json(&result)?;
@@ -108,9 +109,5 @@ fn repository_root_admitted(instance: &super::model::ValidatedInstance) -> bool 
     else {
         return false;
     };
-    let path = std::path::Path::new(root);
-    if !path.is_absolute() {
-        return false;
-    }
-    std::fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_dir() && !metadata.file_type().is_symlink())
+    super::runtime::validate_observed_directory_no_symlinks(root).is_ok()
 }

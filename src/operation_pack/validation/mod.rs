@@ -180,6 +180,7 @@ fn validate_runtimes(manifest: &super::model::Manifest) -> Result<(), super::Err
             return Err(super::Error::Invalid("runtime declaration"));
         }
         if runtime.timeout_seconds < MINIMUM_TIMEOUT_SECONDS
+            || runtime.timeout_seconds > crate::operation::model::MAXIMUM_TIMEOUT_SECONDS
             || runtime.input_bytes < MINIMUM_BOUND
             || runtime.output_bytes < MINIMUM_BOUND
             || runtime.input_bytes > crate::operation::model::MAXIMUM_OPERATION_BYTES
@@ -189,6 +190,12 @@ fn validate_runtimes(manifest: &super::model::Manifest) -> Result<(), super::Err
         }
         for launch_label in &runtime.launch_labels {
             validate_id(launch_label)?;
+            if runtime.kind == RUNTIME_KIND
+                && crate::operation::runtime::pack::is_builtin_runtime_key(launch_label)
+                && launch_label != crate::operation::runtime::CAIRN_RUNTIME_KEY
+            {
+                return Err(super::Error::Invalid("builtin runtime launch label"));
+            }
         }
         for platform in &runtime.platforms {
             validate_platform(platform)?;
@@ -215,6 +222,13 @@ fn validate_operations(manifest: &super::model::Manifest) -> Result<(), super::E
             .ok_or(super::Error::Invalid("operation catalog content"))?;
         let runtime = runtimes.get(operation.runtime_id.as_str()).ok_or(super::Error::Invalid("operation runtime"))?;
         validate_id(&operation.launch_label)?;
+        if runtime.kind == RUNTIME_KIND
+            && crate::operation::runtime::pack::is_builtin_runtime_key(&operation.launch_label)
+            && !(operation.launch_label == crate::operation::runtime::CAIRN_RUNTIME_KEY
+                && operation.type_id == crate::operation::readiness::CAIRN_PILOT_TYPE_ID)
+        {
+            return Err(super::Error::Invalid("builtin runtime launch label"));
+        }
         if catalog.role != super::model::ContentRole::OperationCatalog
             || !runtime.launch_labels.contains(&operation.launch_label)
         {

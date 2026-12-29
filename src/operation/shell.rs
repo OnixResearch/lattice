@@ -129,16 +129,16 @@ fn admit_local_provider(
             "render mutations require the configured graph effect authority, not a local grant".to_string(),
         ));
     }
-    let is_catalog_mutation = method_side_effect(catalog, plan)? == super::model::SideEffectClass::Mutation;
-    let is_mutating = is_catalog_mutation || super::runtime::mantle::is_mutating_plan(plan);
+    let is_catalog_mutation = catalog_method(catalog, plan)?.side_effect == super::model::SideEffectClass::Mutation;
+    let is_mutating = is_catalog_mutation || super::runtime::is_mutating_plan(plan);
     if !allow_mutation && is_mutating {
         return Err(super::Error::Invalid(
             "mutating operations require explicit local mutation authority, not the local read-only grant".to_string(),
         ));
     }
-    let process = super::runtime::process_request_plan_with_roots(plan, &admitted_roots)
+    let process = super::runtime::process_request_plan_with_pack_bindings(plan, &admitted_roots, pack_bindings)
         .map_err(|observation| super::Error::Invalid(observation.diagnostic))?;
-    let expected_ability = if super::runtime::mantle::is_mutating_plan(plan) {
+    let expected_ability = if is_mutating {
         PROCESS_MUTATE_ABILITY
     } else {
         PROCESS_EXECUTE_ABILITY
@@ -203,23 +203,39 @@ impl ApprovalBoundMutationAuthorityProvider {
                 "mutation approval digest must be a canonical BLAKE3 identity (b3:<64 lowercase hex>)".to_string(),
             ));
         }
+        if !super::runtime::pack::uses_runtime(plan)
+            || !pack_bindings.iter().any(|binding| super::runtime::pack::plan_matches_binding(plan, binding))
+        {
+            return Err(super::Error::Invalid(
+                "approval-bound mutation authority is restricted to admitted generic operation packs".to_string(),
+            ));
+        }
         super::planning::validate_plan_admission_with_pack_bindings(plan, catalog, instance, pack_bindings)?;
         if crate::render::operation::uses_runtime(plan) {
             return Err(super::Error::Invalid(
                 "render mutations require the configured graph effect authority, not a pack mutation grant".to_string(),
             ));
         }
-        let side_effect = method_side_effect(catalog, plan)?;
-        if side_effect != super::model::SideEffectClass::Mutation {
+        let method = catalog_method(catalog, plan)?;
+        if method.side_effect != super::model::SideEffectClass::Mutation {
             return Err(super::Error::Invalid(
                 "approval-bound mutation authority may only be granted to methods declaring side_effect = \"mutation\""
                     .to_string(),
             ));
         }
-        verify_mutation_approval_binding(plan, approval_digest)?;
-        let process = super::runtime::process_request_plan(plan)
-            .map_err(|observation| super::Error::Invalid(observation.diagnostic))?;
-        let expected_ability = if super::runtime::mantle::is_mutating_plan(plan) {
+        if !method.arguments.deny_unknown_fields {
+            return Err(super::Error::Invalid(
+                "mutating pack methods must set deny_unknown_fields = true on argument contracts".to_string(),
+            ));
+        }
+        verify_mutation_approval_binding(plan, &method.arguments, approval_digest)?;
+        let process = super::runtime::process_request_plan_with_pack_bindings(
+            plan,
+            &std::collections::BTreeMap::new(),
+            pack_bindings,
+        )
+        .map_err(|observation| super::Error::Invalid(observation.diagnostic))?;
+        let expected_ability = if super::runtime::is_mutating_plan(plan) {
             PROCESS_MUTATE_ABILITY
         } else {
             PROCESS_EXECUTE_ABILITY
@@ -236,6 +252,7 @@ impl ApprovalBoundMutationAuthorityProvider {
 
 pub fn verify_mutation_approval_binding(
     plan: &super::model::InvocationPlan,
+    arguments_contract: &super::model::RecordContract,
     approval_digest: &str,
 ) -> Result<(), super::Error> {
     if !super::identity::validate(approval_digest) {
@@ -243,9 +260,33 @@ pub fn verify_mutation_approval_binding(
             "mutation approval digest must be a canonical BLAKE3 identity".to_string(),
         ));
     }
+    if !arguments_contract.deny_unknown_fields {
+        return Err(super::Error::Invalid(
+            "mutating method argument contract must set deny_unknown_fields = true".to_string(),
+        ));
+    }
+    let declared_approval_fields = arguments_contract
+        .fields
+        .iter()
+        .filter(|field| super::schema::is_approval_digest_key(&field.name))
+        .collect::<Vec<_>>();
+    if declared_approval_fields.len() != 1
+        || !declared_approval_fields[0].required
+        || !super::schema::field_is_valid_mutation_approval_digest(declared_approval_fields[0])
+    {
+        return Err(super::Error::Invalid(
+            "mutating method must declare exactly one required bounded string approval digest field".to_string(),
+        ));
+    }
+    let declared_key = declared_approval_fields[0].name.as_str();
     let mut matched_field_count = 0usize;
     for key in APPROVAL_DIGEST_ARGUMENT_KEYS {
         if let Some(value) = plan.arguments.get(*key) {
+            if *key != declared_key {
+                return Err(super::Error::Invalid(
+                    "mutation approval digest key in plan arguments is not declared in method contract".to_string(),
+                ));
+            }
             let Some(bound) = value.as_str() else {
                 return Err(super::Error::Invalid(
                     "mutation approval digest bound in plan arguments must be a string".to_string(),
@@ -259,29 +300,28 @@ pub fn verify_mutation_approval_binding(
             matched_field_count = matched_field_count.saturating_add(1);
         }
     }
-    if matched_field_count == 0 {
+    if matched_field_count != 1 {
         return Err(super::Error::Invalid(
-            "mutating operation plan arguments must bind the mutation approval digest".to_string(),
+            "mutating operation plan arguments must bind exactly one mutation approval digest".to_string(),
         ));
     }
     Ok(())
 }
 
-fn method_side_effect(
-    catalog: &super::model::ValidatedCatalog,
+fn catalog_method<'a>(
+    catalog: &'a super::model::ValidatedCatalog,
     plan: &super::model::InvocationPlan,
-) -> Result<super::model::SideEffectClass, super::Error> {
+) -> Result<&'a super::model::Method, super::Error> {
     let operation_type = catalog
         .types
         .get(&plan.type_id)
         .ok_or_else(|| super::Error::Invalid("operation type is absent from catalog".to_string()))?;
-    let method = operation_type
+    operation_type
         .definition
         .methods
         .iter()
         .find(|method| method.name == plan.method)
-        .ok_or_else(|| super::Error::Invalid("operation method is absent from catalog".to_string()))?;
-    Ok(method.side_effect)
+        .ok_or_else(|| super::Error::Invalid("operation method is absent from catalog".to_string()))
 }
 
 impl crate::engine::effect::execution::RunContextProvider for LocalReadOnlyAuthorityProvider {
@@ -314,6 +354,12 @@ impl crate::engine::effect::execution::RunContextProvider for ApprovalBoundMutat
         run_id: crate::engine::executor::RunId,
         store: Option<crate::store::Store>,
     ) -> Result<crate::engine::effect::execution::RunContext, crate::engine::effect::execution::Error> {
+        let Some(ref store_ref) = store else {
+            return Err(crate::engine::effect::execution::Error::AuthoritySource);
+        };
+        store_ref
+            .verify_or_claim_mutation_approval(&self.approval_digest, &self.plan_identity, run_id)
+            .map_err(|_| crate::engine::effect::execution::Error::AuthoritySource)?;
         let run_number = run_id.0.to_string();
         let run_reference =
             crate::engine::effect::authority::blake3_reference(LOCAL_MUTATION_AUTHORITY_RUN_DOMAIN, &[
@@ -439,6 +485,7 @@ pub struct DirectRunRequest<'a> {
     pub credentials: &'a dyn crate::credentials::CredentialProvider,
     pub clock: &'a dyn Clock,
     pub cancellation: Option<&'a std::sync::atomic::AtomicBool>,
+    pub pack_bindings: &'a [super::model::AdmittedPackBinding],
 }
 
 pub fn run_direct(request: DirectRunRequest<'_>) -> Result<super::run_model::DirectRunResult, super::Error> {
@@ -480,11 +527,8 @@ fn execute_authorized(
         return super::runtime::unknown("operation authority readiness transition failed");
     }
     let admitted_roots = session.dispatch().root_bindings();
-    let process_request = match super::runtime::prepare_process_request_with_roots(
-        request.plan,
-        request.credentials,
-        None,
-        &admitted_roots,
+    let process_request = match super::runtime::prepare_process_request_with_pack_bindings(
+        request.plan, request.credentials, None, &admitted_roots, request.pack_bindings,
     ) {
         Ok(process_request) => process_request,
         Err(observation) => return observation,

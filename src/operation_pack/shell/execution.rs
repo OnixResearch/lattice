@@ -88,7 +88,8 @@ pub fn run(request: Request<'_>) -> Result<Report, super::super::Error> {
         super::content_path(request.pack_root, &request.admitted.candidate, &operation.catalog_content_id)?;
     let executable_path = super::content_path(request.pack_root, &request.admitted.candidate, &runtime.content_id)?;
     validate_external_instances(request.instances_path)?;
-    let pack_bindings = admitted_pack_bindings(&request.admitted.candidate.manifest, &operation.catalog_content_id)?;
+    let pack_bindings =
+        admitted_pack_bindings(request.pack_root, request.admitted, &operation.catalog_content_id)?;
     let process = request.app_config.effective_agent_runtime().local_process;
     let admitted_plan = crate::operation::cli::admit_for_pack_with_options(
         crate::operation::cli::PlanInput {
@@ -105,7 +106,7 @@ pub fn run(request: Request<'_>) -> Result<Report, super::super::Error> {
             allow_mutation: request.mutation_approval_digest.is_some(),
         },
     )?;
-    validate_plan_binding(&admitted_plan.plan, operation, runtime, request.method)?;
+    validate_plan_binding(&admitted_plan.plan, operation, runtime, &executable_path, request.method)?;
     let authority = build_authority_provider(&admitted_plan, &pack_bindings, request.mutation_approval_digest)?;
     let data_root = absolute_data_root(&request.app_config.data_dir)?;
     std::fs::create_dir_all(&data_root).map_err(|_| super::super::Error::Io("operation pack data directory create"))?;
@@ -121,6 +122,7 @@ pub fn run(request: Request<'_>) -> Result<Report, super::super::Error> {
         credentials: &credentials,
         clock: &crate::operation::shell::SystemClock,
         cancellation: request.cancellation,
+        pack_bindings: &pack_bindings,
     })?;
     drop(store);
     let run_id = direct.record.run_id.0;
@@ -181,10 +183,43 @@ pub fn run(request: Request<'_>) -> Result<Report, super::super::Error> {
     })
 }
 
+pub(crate) fn preview_method_side_effect(
+    pack_root: &std::path::Path,
+    admitted: &super::super::model::AdmittedPack,
+    method_name: &str,
+) -> Result<crate::operation::model::SideEffectClass, super::super::Error> {
+    super::super::admission::validate_lock(&admitted.candidate, &admitted.lock)?;
+    let matches = admitted
+        .candidate
+        .manifest
+        .operations
+        .iter()
+        .filter(|operation| operation.methods.iter().any(|method| method == method_name))
+        .collect::<Vec<_>>();
+    let operation = match matches.as_slice() {
+        [operation] => *operation,
+        [] => return Err(super::super::Error::Invalid("pack operation method")),
+        [_, ..] => return Err(super::super::Error::Invalid("pack operation method ambiguity")),
+    };
+    let catalog_path = super::content_path(pack_root, &admitted.candidate, &operation.catalog_content_id)?;
+    let pack_bindings = admitted_pack_bindings(pack_root, admitted, &operation.catalog_content_id)?;
+    let catalog = crate::operation::format::load_catalog_for_pack(&catalog_path, &pack_bindings)?;
+    let operation_type = catalog.types.get(&operation.type_id).ok_or(super::super::Error::Invalid("pack operation type"))?;
+    let method = operation_type
+        .definition
+        .methods
+        .iter()
+        .find(|method| method.name == method_name)
+        .ok_or(super::super::Error::Invalid("pack operation method"))?;
+    Ok(method.side_effect)
+}
+
 fn admitted_pack_bindings(
-    manifest: &super::super::model::Manifest,
+    pack_root: &std::path::Path,
+    admitted: &super::super::model::AdmittedPack,
     catalog_content_id: &str,
 ) -> Result<Vec<crate::operation::AdmittedPackBinding>, super::super::Error> {
+    let manifest = &admitted.candidate.manifest;
     let mut bindings = Vec::new();
     for binding in &manifest.operations {
         if binding.catalog_content_id != catalog_content_id {
@@ -195,13 +230,24 @@ fn admitted_pack_bindings(
             .iter()
             .find(|runtime| runtime.id == binding.runtime_id)
             .ok_or(super::super::Error::Invalid("pack operation runtime"))?;
-        if runtime.kind != crate::operation::runtime::BOUNDED_PROCESS_RUNTIME_KIND || runtime.wasm.is_some() {
+        if runtime.kind != crate::operation::runtime::BOUNDED_PROCESS_RUNTIME_KIND
+            || runtime.wasm.is_some()
+            || !runtime.platforms.contains(&admitted.lock.platform)
+            || crate::operation::runtime::pack::is_builtin_runtime_key(&binding.launch_label)
+        {
             continue;
         }
+        let executable_path = super::content_path(pack_root, &admitted.candidate, &runtime.content_id)?;
+        let executor_identity = crate::operation::identity::executor_file(&executable_path)?;
+        let executable_text =
+            executable_path.to_str().ok_or(super::super::Error::Invalid("pack runtime executable path"))?.to_string();
         bindings.push(crate::operation::AdmittedPackBinding {
             type_id: binding.type_id.clone(),
             type_revision: binding.type_revision.clone(),
             launch_label: binding.launch_label.clone(),
+            executable_path: executable_text,
+            executor_identity,
+            methods: binding.methods.clone(),
             capabilities: runtime.capabilities.clone(),
             timeout_secs: runtime.timeout_seconds,
             input_bytes: runtime.input_bytes,
@@ -296,12 +342,20 @@ fn validate_plan_binding(
     plan: &crate::operation::InvocationPlan,
     operation: &super::super::model::OperationBinding,
     runtime: &super::super::model::RuntimeArtifact,
+    executable_path: &std::path::Path,
     method: &str,
 ) -> Result<(), super::super::Error> {
+    let expected_executable =
+        executable_path.to_str().ok_or(super::super::Error::Invalid("pack runtime executable path"))?;
+    let expected_executor_identity = crate::operation::identity::executor_file(executable_path)?;
     if plan.type_id != operation.type_id
         || plan.type_revision != operation.type_revision
         || plan.method != method
+        || !operation.methods.iter().any(|declared| declared == method)
+        || !crate::operation::runtime::pack::is_generic_pack_runtime_kind(&plan.runtime.kind)
         || plan.runtime.key != operation.launch_label
+        || plan.runtime.executable_path != expected_executable
+        || plan.runtime.executor_identity != expected_executor_identity
         || plan.capabilities.iter().any(|capability| !runtime.capabilities.contains(capability))
         || plan.bounds.timeout_seconds > runtime.timeout_seconds
         || plan.bounds.input_bytes > runtime.input_bytes

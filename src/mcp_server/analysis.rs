@@ -578,7 +578,7 @@ fn summarize_node_authorities(workflow: &Workflow, node: &Node) -> NodeAuthority
                     abilities.insert("agent/execute".to_owned());
                 }
                 NodeConfig::Operation(plan) => {
-                    let is_mutating = crate::operation::runtime::mantle::is_mutating_plan(plan);
+                    let is_mutating = crate::operation::runtime::is_mutating_plan(plan);
                     for cap in &plan.capabilities {
                         match cap {
                             crate::operation::CapabilityClass::ProcessRead => {

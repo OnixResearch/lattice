@@ -148,6 +148,7 @@ pub(super) fn for_kind(kind: NodeKind) -> &'static [&'static str] {
             "config.operation.bounds.input_bytes",
             "config.operation.bounds.output_bytes",
             "config.operation.bounds.artifact_bytes",
+            "config.operation.side_effect",
             "config.operation.required_non_claims[]",
         ],
     }

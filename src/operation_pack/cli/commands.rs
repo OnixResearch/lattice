@@ -36,13 +36,19 @@ fn run_command(app_config: &crate::config::AppConfig, args: &RunArgs) -> Result<
         return Err(super::Error::Invalid("mutually exclusive read-only confirmation and mutation approval digest"));
     }
     if !args.confirm_read_only && args.mutation_approval_digest.is_none() {
+        let side_effect =
+            super::shell::execution::preview_method_side_effect(&args.source.pack, &admitted, &args.method)?;
+        let required_flag = match side_effect {
+            crate::operation::model::SideEffectClass::ReadOnly => "--confirm-read-only",
+            crate::operation::model::SideEffectClass::Mutation => "--mutation-approval-digest <b3:...>",
+        };
         print_json(&serde_json::json!({
             "pack_identity": admitted.candidate.pack_identity,
             "lock_identity": admitted.lock.identity,
             "instance": args.instance,
             "method": args.method,
             "executed": false,
-            "required_flag": "--confirm-read-only"
+            "required_flag": required_flag
         }))?;
         return Ok(true);
     }

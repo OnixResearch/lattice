@@ -426,3 +426,28 @@ fn native_component_bundle_executes_and_fails_closed_without_process_fallback() 
     assert!(fixture.run(None).is_err());
     assert!(!fixture.config.data_dir.exists());
 }
+
+#[test]
+fn component_runtime_rejects_mutation_approval_digest() {
+    let fixture = Fixture::new("", "");
+    let digest = operation::identity::hash_bytes("test.wasm.v1", b"approval-not-permitted");
+    let err = pack::shell::execution::run(pack::shell::execution::Request {
+        app_config: &fixture.config,
+        pack_root: &fixture.pack_root,
+        admitted: &fixture.admitted,
+        instances_path: &fixture.instances,
+        instance_id: "component-instance",
+        method: "inspect",
+        arguments_json: "{}",
+        sequence: 1,
+        prohibited_fragments: &[],
+        cancellation: None,
+        mutation_approval_digest: Some(&digest),
+    })
+    .expect_err("wasm-component runtime must reject mutation_approval_digest");
+    assert!(
+        err.to_string().contains("component runtime does not accept mutation approval authority"),
+        "unexpected error: {err}"
+    );
+    assert!(!fixture.config.data_dir.exists());
+}

@@ -61,6 +61,13 @@ pub struct AuthorizedProcessRequest {
     pub process: crate::agent_node::ProcessRequest,
     pub secret_values: Vec<String>,
     pub requires_mutation: bool,
+    pub is_mantle: bool,
+}
+
+/// Returns true when `plan` carries a mutating side-effect class or targets a mutating
+/// `mantle.workspace` method.
+pub fn is_mutating_plan(plan: &super::model::InvocationPlan) -> bool {
+    plan.side_effect == super::model::SideEffectClass::Mutation || mantle::is_mutating_plan(plan)
 }
 
 pub fn prepare_process_request(
@@ -68,7 +75,7 @@ pub fn prepare_process_request(
     credentials: &dyn crate::credentials::CredentialProvider,
     execution: Option<&crate::render::shell::HostExecution>,
 ) -> Result<AuthorizedProcessRequest, Observation> {
-    prepare_process_request_with_roots(plan, credentials, execution, &std::collections::BTreeMap::new())
+    prepare_process_request_with_pack_bindings(plan, credentials, execution, &std::collections::BTreeMap::new(), &[])
 }
 
 pub fn prepare_process_request_with_roots(
@@ -77,7 +84,17 @@ pub fn prepare_process_request_with_roots(
     execution: Option<&crate::render::shell::HostExecution>,
     admitted_roots: &std::collections::BTreeMap<String, std::path::PathBuf>,
 ) -> Result<AuthorizedProcessRequest, Observation> {
-    let mut process = process_request_plan_with_roots(plan, admitted_roots)?;
+    prepare_process_request_with_pack_bindings(plan, credentials, execution, admitted_roots, &[])
+}
+
+pub fn prepare_process_request_with_pack_bindings(
+    plan: &super::model::InvocationPlan,
+    credentials: &dyn crate::credentials::CredentialProvider,
+    execution: Option<&crate::render::shell::HostExecution>,
+    admitted_roots: &std::collections::BTreeMap<String, std::path::PathBuf>,
+    pack_bindings: &[super::model::AdmittedPackBinding],
+) -> Result<AuthorizedProcessRequest, Observation> {
+    let mut process = process_request_plan_with_pack_bindings(plan, admitted_roots, pack_bindings)?;
     if mantle::is_logical_runtime_plan(plan) {
         mantle::validate_executable_file(std::path::Path::new(&process.program))
             .map_err(|_| unknown("operation host Mantle executable is unavailable"))?;
@@ -97,23 +114,33 @@ pub fn prepare_process_request_with_roots(
             .map_err(|_| unknown("render execution is crossed or its host context could not be retained"))?;
     }
     let secret_values = request::resolve_credentials(plan, credentials)?;
-    let requires_mutation = mantle::is_mutating_plan(plan);
+    let requires_mutation = is_mutating_plan(plan);
+    let is_mantle = mantle::uses_runtime(plan);
     Ok(AuthorizedProcessRequest {
         process,
         secret_values,
         requires_mutation,
+        is_mantle,
     })
 }
 
 pub fn process_request_plan(
     plan: &super::model::InvocationPlan,
 ) -> Result<crate::agent_node::ProcessRequest, Observation> {
-    process_request_plan_with_roots(plan, &std::collections::BTreeMap::new())
+    process_request_plan_with_pack_bindings(plan, &std::collections::BTreeMap::new(), &[])
 }
 
 pub fn process_request_plan_with_roots(
     plan: &super::model::InvocationPlan,
     admitted_roots: &std::collections::BTreeMap<String, std::path::PathBuf>,
+) -> Result<crate::agent_node::ProcessRequest, Observation> {
+    process_request_plan_with_pack_bindings(plan, admitted_roots, &[])
+}
+
+pub fn process_request_plan_with_pack_bindings(
+    plan: &super::model::InvocationPlan,
+    admitted_roots: &std::collections::BTreeMap<String, std::path::PathBuf>,
+    pack_bindings: &[super::model::AdmittedPackBinding],
 ) -> Result<crate::agent_node::ProcessRequest, Observation> {
     super::planning::validate_plan_identity(plan).map_err(|_| deterministic("invocation plan identity is invalid"))?;
     if crate::render::operation::uses_runtime(plan) {
@@ -145,20 +172,57 @@ pub fn process_request_plan_with_roots(
             output_limit_bytes: plan.bounds.output_bytes,
         });
     }
-    if pack::uses_runtime(plan) {
+    if pack::uses_runtime(plan) && pack_bindings.iter().any(|binding| pack::plan_matches_binding(plan, binding)) {
         return pack::process_request(plan);
     }
     Err(deterministic("operation runtime binding is unsupported"))
 }
 
-fn validate_repository_root_observation(root: Option<&str>) -> Result<(), Observation> {
-    let root = root.ok_or_else(|| deterministic("operation repository root target is missing"))?;
-    let metadata =
-        std::fs::symlink_metadata(root).map_err(|_| deterministic("operation repository root is unavailable"))?;
-    if metadata.file_type().is_symlink() || !metadata.is_dir() {
-        return Err(deterministic("operation repository root is unsafe"));
+pub(crate) fn is_clean_absolute_path(raw: &str) -> bool {
+    if raw.is_empty() || raw.bytes().any(|byte| byte == 0) || !raw.starts_with('/') || raw.ends_with('/') {
+        return false;
+    }
+    let mut saw_segment = false;
+    for segment in raw.split('/').skip(1) {
+        if segment.is_empty() || segment == "." || segment == ".." {
+            return false;
+        }
+        saw_segment = true;
+    }
+    if !saw_segment {
+        return false;
+    }
+    let path = std::path::Path::new(raw);
+    path.is_absolute()
+        && path
+            .components()
+            .all(|component| matches!(component, std::path::Component::RootDir | std::path::Component::Normal(_)))
+}
+
+pub(crate) fn validate_observed_directory_no_symlinks(raw: &str) -> Result<(), &'static str> {
+    if !is_clean_absolute_path(raw) {
+        return Err("operation repository root must be a clean absolute path without traversal");
+    }
+    let path = std::path::Path::new(raw);
+    let mut prefix = std::path::PathBuf::new();
+    for component in path.components() {
+        prefix.push(component.as_os_str());
+        let metadata =
+            std::fs::symlink_metadata(&prefix).map_err(|_| "operation repository root is unavailable")?;
+        if metadata.file_type().is_symlink() || !metadata.is_dir() {
+            return Err("operation repository root is unsafe");
+        }
+    }
+    let canonical = std::fs::canonicalize(path).map_err(|_| "operation repository root is unavailable")?;
+    if canonical != path {
+        return Err("operation repository root is not canonical");
     }
     Ok(())
+}
+
+fn validate_repository_root_observation(root: Option<&str>) -> Result<(), Observation> {
+    let root = root.ok_or_else(|| deterministic("operation repository root target is missing"))?;
+    validate_observed_directory_no_symlinks(root).map_err(deterministic)
 }
 
 #[allow(

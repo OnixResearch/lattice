@@ -1,5 +1,43 @@
 const OPERATION_RUN_NODE_ID: u64 = 0;
 
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ConsumedApprovalRecord {
+    approval_digest: String,
+    invocation_identity: String,
+    run_id: crate::engine::executor::RunId,
+    observed_epoch_millis: i64,
+}
+
+fn extract_plan_approval_digest(plan: &crate::operation::InvocationPlan) -> Result<Option<&str>, StoreError> {
+    let mut matched = None;
+    for key in crate::operation::shell::APPROVAL_DIGEST_ARGUMENT_KEYS {
+        if let Some(value) = plan.arguments.get(*key) {
+            let Some(digest) = value.as_str() else {
+                return Err(StoreError::Conflict("mutation approval digest must be a string".to_string()));
+            };
+            if !crate::operation::identity::validate(digest) {
+                return Err(StoreError::Conflict("mutation approval digest must be a canonical BLAKE3 identity".to_string()));
+            }
+            if matched.is_some() {
+                return Err(StoreError::Conflict(
+                    "multiple mutation approval digests cannot be bound in one invocation plan".to_string(),
+                ));
+            }
+            matched = Some(digest);
+        }
+    }
+    if matched.is_none()
+        && plan.side_effect == crate::operation::model::SideEffectClass::Mutation
+        && crate::operation::runtime::pack::uses_runtime(plan)
+    {
+        return Err(StoreError::Conflict(
+            "mutating pack operation requires a bound mutation approval digest".to_string(),
+        ));
+    }
+    Ok(matched)
+}
+
 impl Store {
     pub fn begin_operation_run(
         &self,
@@ -8,10 +46,29 @@ impl Store {
     ) -> Result<crate::operation::RunRecord, StoreError> {
         crate::operation::planning::validate_plan_identity(plan)
             .map_err(|error| StoreError::Conflict(error.to_string()))?;
+        let approval_digest = extract_plan_approval_digest(plan)?;
         let transaction = self.db.begin_write().map_err(|error| StoreError::Db(error.to_string()))?;
         let run_id = reserve_run_id(&transaction)?;
         let record = crate::operation::RunRecord::started(plan, run_id, observed_epoch_millis);
         let bytes = serialize(&record)?;
+        if let Some(digest) = approval_digest {
+            let approval_record = ConsumedApprovalRecord {
+                approval_digest: digest.to_string(),
+                invocation_identity: plan.identity.clone(),
+                run_id,
+                observed_epoch_millis,
+            };
+            let approval_bytes = serialize(&approval_record)?;
+            let mut approvals = transaction
+                .open_table(OPERATION_APPROVAL_DIGESTS)
+                .map_err(|error| StoreError::Table(error.to_string()))?;
+            if approvals.get(digest).map_err(|error| StoreError::Db(error.to_string()))?.is_some() {
+                return Err(StoreError::Conflict("mutation approval digest has already been consumed".to_string()));
+            }
+            approvals
+                .insert(digest, approval_bytes.as_slice())
+                .map_err(|error| StoreError::Db(error.to_string()))?;
+        }
         {
             let mut table =
                 transaction.open_table(OPERATION_RUNS).map_err(|error| StoreError::Table(error.to_string()))?;
@@ -24,6 +81,46 @@ impl Store {
         }
         transaction.commit().map_err(|error| StoreError::Db(error.to_string()))?;
         Ok(record)
+    }
+
+    pub fn verify_or_claim_mutation_approval(
+        &self,
+        approval_digest: &str,
+        invocation_identity: &str,
+        run_id: crate::engine::executor::RunId,
+    ) -> Result<(), StoreError> {
+        if !crate::operation::identity::validate(approval_digest)
+            || !crate::operation::identity::validate(invocation_identity)
+        {
+            return Err(StoreError::Conflict("mutation approval binding identity is invalid".to_string()));
+        }
+        let transaction = self.db.begin_write().map_err(|error| StoreError::Db(error.to_string()))?;
+        {
+            let mut approvals = transaction
+                .open_table(OPERATION_APPROVAL_DIGESTS)
+                .map_err(|error| StoreError::Table(error.to_string()))?;
+            if let Some(existing) = approvals.get(approval_digest).map_err(|error| StoreError::Db(error.to_string()))? {
+                let record: ConsumedApprovalRecord = deserialize(existing.value())?;
+                if record.invocation_identity == invocation_identity && record.run_id == run_id {
+                    return Ok(());
+                }
+                return Err(StoreError::Conflict(
+                    "mutation approval digest has already been consumed by another invocation or run".to_string(),
+                ));
+            }
+            let record = ConsumedApprovalRecord {
+                approval_digest: approval_digest.to_string(),
+                invocation_identity: invocation_identity.to_string(),
+                run_id,
+                observed_epoch_millis: 0,
+            };
+            let bytes = serialize(&record)?;
+            approvals
+                .insert(approval_digest, bytes.as_slice())
+                .map_err(|error| StoreError::Db(error.to_string()))?;
+        }
+        transaction.commit().map_err(|error| StoreError::Db(error.to_string()))?;
+        Ok(())
     }
 
     pub fn finish_operation_run(&self, record: &crate::operation::RunRecord) -> Result<(), StoreError> {

@@ -52,6 +52,11 @@ pub fn is_builtin_runtime_key(key: &str) -> bool {
     )
 }
 
+pub fn valid_pack_identifier(value: &str) -> bool {
+    crate::operation::identity::valid_identifier(value)
+        && value.as_bytes().first().is_some_and(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit())
+}
+
 pub fn is_generic_pack_runtime_kind(kind: &str) -> bool {
     kind == BOUNDED_PROCESS_RUNTIME_KIND || kind == super::CAIRN_RUNTIME_KIND
 }
@@ -59,13 +64,31 @@ pub fn is_generic_pack_runtime_kind(kind: &str) -> bool {
 pub fn is_generic_pack_runtime(runtime: &crate::operation::model::RuntimeRequirement) -> bool {
     is_generic_pack_runtime_kind(&runtime.kind)
         && !is_builtin_runtime_key(&runtime.key)
-        && crate::operation::identity::valid_identifier(&runtime.key)
+        && valid_pack_identifier(&runtime.key)
 }
 
 pub fn uses_runtime(plan: &crate::operation::model::InvocationPlan) -> bool {
     is_generic_pack_runtime_kind(&plan.runtime.kind)
         && !is_builtin_runtime_key(&plan.runtime.key)
-        && crate::operation::identity::valid_identifier(&plan.runtime.key)
+        && valid_pack_identifier(&plan.runtime.key)
+}
+
+pub fn plan_matches_binding(
+    plan: &crate::operation::model::InvocationPlan,
+    binding: &crate::operation::model::AdmittedPackBinding,
+) -> bool {
+    uses_runtime(plan)
+        && valid_pack_identifier(&plan.method)
+        && binding.type_id == plan.type_id
+        && binding.type_revision == plan.type_revision
+        && binding.launch_label == plan.runtime.key
+        && binding.executable_path == plan.runtime.executable_path
+        && binding.executor_identity == plan.runtime.executor_identity
+        && binding.methods.iter().any(|method| method == &plan.method)
+        && plan.capabilities.iter().all(|capability| binding.capabilities.contains(capability))
+        && plan.bounds.timeout_seconds <= binding.timeout_secs
+        && plan.bounds.input_bytes <= binding.input_bytes
+        && plan.bounds.output_bytes <= binding.output_bytes
 }
 
 pub fn process_request(
@@ -74,7 +97,7 @@ pub fn process_request(
     if !uses_runtime(plan) {
         return Err(super::deterministic("operation runtime binding is unsupported"));
     }
-    if !crate::operation::identity::valid_identifier(&plan.method) {
+    if !valid_pack_identifier(&plan.method) {
         return Err(super::deterministic("operation pack method identifier is invalid"));
     }
     if !crate::operation::identity::validate(&plan.runtime.executor_identity) {
@@ -134,25 +157,39 @@ fn validate_bounds(plan: &crate::operation::model::InvocationPlan) -> Result<(),
 }
 
 fn resolve_working_directory(plan: &crate::operation::model::InvocationPlan) -> Result<String, super::Observation> {
+    let executable = Path::new(&plan.runtime.executable_path);
     if let Some(raw) = plan.target.get(super::REPOSITORY_ROOT_TARGET) {
         let Some(root) = raw.as_str() else {
             return Err(super::deterministic("operation repository root target must be a string"));
         };
-        if !Path::new(root).is_absolute() {
-            return Err(super::deterministic("operation repository root must be absolute"));
+        super::validate_observed_directory_no_symlinks(root).map_err(super::deterministic)?;
+        if plan.side_effect == crate::operation::model::SideEffectClass::Mutation {
+            let Some(exec_dir) = executable.parent() else {
+                return Err(super::deterministic("operation pack executable parent directory is unavailable"));
+            };
+            let canonical_exec_dir = std::fs::canonicalize(exec_dir)
+                .map_err(|_| super::deterministic("operation pack directory could not be canonicalized"))?;
+            let root_path = Path::new(root);
+            if root_path.starts_with(&canonical_exec_dir) || canonical_exec_dir.starts_with(root_path) {
+                return Err(super::deterministic(
+                    "mutating operation pack working directory must not be inside or enclose the pack directory",
+                ));
+            }
         }
         return Ok(root.to_string());
     }
-    let executable = Path::new(&plan.runtime.executable_path);
+    if plan.side_effect == crate::operation::model::SideEffectClass::Mutation {
+        return Err(super::deterministic(
+            "mutating operation pack requires an explicit non-pack repository_root target",
+        ));
+    }
     let Some(parent) = executable.parent() else {
         return Err(super::deterministic("operation pack working directory is unavailable"));
     };
-    if !parent.is_absolute() {
-        return Err(super::deterministic("operation pack working directory must be absolute"));
-    }
     let Some(parent_text) = parent.to_str() else {
         return Err(super::deterministic("operation pack working directory is not valid UTF-8"));
     };
+    super::validate_observed_directory_no_symlinks(parent_text).map_err(super::deterministic)?;
     Ok(parent_text.to_string())
 }
 
@@ -187,5 +224,21 @@ mod tests {
             executor_identity: crate::operation::identity::hash_bytes("test", b"exec"),
         };
         assert!(is_generic_pack_runtime(&third_party));
+    }
+
+    #[test]
+    fn flag_like_and_dot_leading_pack_identifiers_are_rejected() {
+        for bad in ["", "-c", "--help", ".hidden", "_underscore", "Upper", "has space"] {
+            assert!(!valid_pack_identifier(bad), "expected invalid pack identifier: {bad:?}");
+            let req = crate::operation::model::RuntimeRequirement {
+                kind: BOUNDED_PROCESS_RUNTIME_KIND.to_string(),
+                key: bad.to_string(),
+                executor_identity: crate::operation::identity::hash_bytes("test", b"exec"),
+            };
+            assert!(!is_generic_pack_runtime(&req), "expected non-generic runtime for {bad:?}");
+        }
+        for good in ["workday-extract-v1", "0op", "acme_inspect.v1"] {
+            assert!(valid_pack_identifier(good), "expected valid pack identifier: {good:?}");
+        }
     }
 }

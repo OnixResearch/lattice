@@ -92,6 +92,7 @@ pub fn plan(mut request: super::model::PlanRequest<'_>) -> Result<super::model::
         target: request.instance.definition.target.clone(),
         credentials: request.instance.definition.credentials.clone(),
         bounds: operation_type.definition.bounds,
+        side_effect: method.side_effect,
         required_non_claims: operation_type.definition.required_non_claims.clone(),
     };
     plan.identity = super::identity::invocation(&plan)?;
@@ -221,6 +222,7 @@ pub fn validate_plan_admission_with_pack_bindings(
         && plan.execution_requirements == operation_type.definition.execution_requirements
         && plan.capabilities == method.capabilities
         && plan.bounds == operation_type.definition.bounds
+        && plan.side_effect == method.side_effect
         && plan.required_non_claims == operation_type.definition.required_non_claims;
     let is_instance_field_set_exact = plan.instance_id == instance.definition.id
         && plan.instance_identity == instance.identity
@@ -242,6 +244,15 @@ pub fn validate_plan_admission_with_pack_bindings(
     ));
     validate_input_bound(&plan.arguments, plan.bounds, &mut diagnostics);
     validate_runtime(operation_type, &plan.runtime, &mut diagnostics);
+    if super::runtime::pack::uses_runtime(plan)
+        && !pack_bindings.iter().any(|binding| super::runtime::pack::plan_matches_binding(plan, binding))
+    {
+        diagnostics.push(super::diagnostic(
+            super::model::DiagnosticCode::RuntimeUnavailable,
+            "plan.runtime",
+            "operation pack plan does not match any admitted pack binding",
+        ));
+    }
     if diagnostics.is_empty() {
         Ok(())
     } else {

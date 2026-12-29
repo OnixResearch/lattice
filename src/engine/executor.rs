@@ -858,7 +858,7 @@ fn effect_ability(config: &NodeConfig) -> Option<&'static str> {
             FileOperationKind::Write => EFFECT_ABILITY_FILE_WRITE,
             FileOperationKind::Append => EFFECT_ABILITY_FILE_APPEND,
         }),
-        NodeConfig::Operation(plan) => Some(if crate::operation::runtime::mantle::is_mutating_plan(plan) {
+        NodeConfig::Operation(plan) => Some(if crate::operation::runtime::is_mutating_plan(plan) {
             EFFECT_ABILITY_PROCESS_MUTATE
         } else {
             EFFECT_ABILITY_PROCESS

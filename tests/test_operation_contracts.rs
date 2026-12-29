@@ -243,6 +243,7 @@ fn execute_once(fixture: &Fixture, cancellation: Option<&std::sync::atomic::Atom
         credentials: &lattice::credentials::EmptyCredentialProvider,
         clock: &TestClock::new(),
         cancellation,
+        pack_bindings: &[],
     })
     .expect("durable operation result")
 }
@@ -491,6 +492,7 @@ fn direct_run_persists_started_then_terminal_metadata_and_rejects_duplicate_disp
         credentials: &credentials,
         clock: &TestClock::new(),
         cancellation: None,
+        pack_bindings: &[],
     })
     .expect("direct operation run");
 
@@ -523,6 +525,7 @@ fn direct_run_persists_started_then_terminal_metadata_and_rejects_duplicate_disp
             credentials: &credentials,
             clock: &TestClock::new(),
             cancellation: None,
+            pack_bindings: &[],
         })
         .is_err()
     );
@@ -545,6 +548,7 @@ fn missing_executor_after_planning_persists_unknown_without_retry() {
         credentials: &lattice::credentials::EmptyCredentialProvider,
         clock: &TestClock::new(),
         cancellation: None,
+        pack_bindings: &[],
     })
     .expect("unknown result remains durable");
 
@@ -560,6 +564,7 @@ fn missing_executor_after_planning_persists_unknown_without_retry() {
             credentials: &lattice::credentials::EmptyCredentialProvider,
             clock: &TestClock::new(),
             cancellation: None,
+            pack_bindings: &[],
         })
         .is_err()
     );
@@ -581,6 +586,7 @@ fn malformed_typed_output_fails_closed_without_persisting_content() {
         credentials: &lattice::credentials::EmptyCredentialProvider,
         clock: &TestClock::new(),
         cancellation: None,
+        pack_bindings: &[],
     })
     .expect("deterministic output rejection");
 
@@ -686,6 +692,7 @@ fn cairn_pilot_denies_unsafe_admission_and_bounded_process_failures() {
         credentials: &lattice::credentials::EmptyCredentialProvider,
         clock: &TestClock::new(),
         cancellation: None,
+        pack_bindings: &[],
     })
     .expect("runtime limit rejection");
     assert_eq!(limited_result.record.state, operation::RunState::Failed);

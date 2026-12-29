@@ -63,6 +63,7 @@ fn find_admitted_pack_binding<'a>(
         binding.type_id == definition.id
             && binding.type_revision == definition.revision
             && binding.launch_label == definition.runtime.key
+            && binding.executor_identity == definition.runtime.executor_identity
     })
 }
 
@@ -114,25 +115,61 @@ fn validate_admitted_pack_profile(
     diagnostics: &mut Vec<super::model::Diagnostic>,
 ) {
     use super::backend::ExecutionFormat;
+    use super::backend::FilesystemSemantics;
     use super::backend::IsolationClaim;
     use super::backend::PeripheralNeed;
+    use super::backend::PersistenceNeed;
     use super::backend::ProcessModel;
     use super::backend::TerminalNeed;
     let req = &definition.execution_requirements;
+    let is_all_read_only = definition
+        .methods
+        .iter()
+        .all(|method| method.side_effect == super::model::SideEffectClass::ReadOnly);
+    let side_effect_consistent = !is_all_read_only
+        || (req.filesystem != FilesystemSemantics::WritableWorkspace
+            && req.persistence != PersistenceNeed::DurableWorkspace);
     let execution_ok = req.format == ExecutionFormat::NativeBinary
         && matches!(req.process, ProcessModel::SingleProcess | ProcessModel::ProcessTree)
         && req.isolation == IsolationClaim::GuardedProcessIsolation
         && req.terminal == TerminalNeed::NoTerminal
-        && req.peripheral == PeripheralNeed::NoPeripheral;
+        && req.peripheral == PeripheralNeed::NoPeripheral
+        && side_effect_consistent;
     let capabilities_ok = definition.capabilities.iter().all(|cap| binding.capabilities.contains(cap));
-    let bounds_ok = definition.bounds.timeout_seconds <= binding.timeout_secs
+    let binding_bounds_ok = binding.timeout_secs >= super::model::MINIMUM_POSITIVE_BOUND
+        && binding.timeout_secs <= super::model::MAXIMUM_TIMEOUT_SECONDS
+        && binding.input_bytes > 0
+        && binding.input_bytes <= super::model::MAXIMUM_OPERATION_BYTES
+        && binding.output_bytes > 0
+        && binding.output_bytes <= super::model::MAXIMUM_OPERATION_BYTES;
+    let bounds_ok = binding_bounds_ok
+        && definition.bounds.timeout_seconds <= binding.timeout_secs
         && definition.bounds.input_bytes <= binding.input_bytes
         && definition.bounds.output_bytes <= binding.output_bytes;
-    if !execution_ok || !capabilities_ok || !bounds_ok {
+    let methods_ok = definition.methods.iter().all(|method| {
+        if !super::runtime::pack::valid_pack_identifier(&method.name) {
+            return false;
+        }
+        if method.side_effect == super::model::SideEffectClass::Mutation {
+            let approval_field_count = method
+                .arguments
+                .fields
+                .iter()
+                .filter(|field| super::schema::is_approval_digest_key(&field.name))
+                .count();
+            let valid_approval_field = method.arguments.fields.iter().any(|field| {
+                field.required && super::schema::field_is_valid_mutation_approval_digest(field)
+            });
+            method.arguments.deny_unknown_fields && approval_field_count == 1 && valid_approval_field
+        } else {
+            true
+        }
+    });
+    if !execution_ok || !capabilities_ok || !bounds_ok || !methods_ok {
         diagnostics.push(super::diagnostic(
             super::model::DiagnosticCode::RuntimeUnavailable,
             format!("{path}.runtime"),
-            "admitted pack operation exceeds bounded process execution, capability, or resource bounds",
+            "admitted pack operation exceeds bounded process execution, capability, approval, or resource bounds",
         ));
     }
 }
@@ -182,7 +219,11 @@ fn validate_methods(
                 "operation method description is outside the admitted bounds",
             ));
         }
-        diagnostics.extend(super::schema::validate_contract(&method.arguments, &format!("{method_path}.arguments")));
+        diagnostics.extend(super::schema::validate_contract_for_side_effect(
+            &method.arguments,
+            &format!("{method_path}.arguments"),
+            method.side_effect == super::model::SideEffectClass::Mutation,
+        ));
         diagnostics.extend(super::schema::validate_contract(&method.output, &format!("{method_path}.output")));
         validate_sorted_unique(
             &method.preflight,

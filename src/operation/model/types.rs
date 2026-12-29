@@ -79,9 +79,10 @@ pub enum CapabilityClass {
     FileRead,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SideEffectClass {
+    #[default]
     ReadOnly,
     Mutation,
 }
@@ -153,6 +154,9 @@ pub struct AdmittedPackBinding {
     pub type_id: String,
     pub type_revision: String,
     pub launch_label: String,
+    pub executable_path: String,
+    pub executor_identity: String,
+    pub methods: Vec<String>,
     pub capabilities: Vec<CapabilityClass>,
     pub timeout_secs: u64,
     pub input_bytes: usize,
@@ -235,6 +239,8 @@ pub struct InvocationPlan {
     pub target: BTreeMap<String, serde_json::Value>,
     pub credentials: BTreeMap<String, crate::credentials::SecretRef>,
     pub bounds: Bounds,
+    #[serde(default)]
+    pub side_effect: SideEffectClass,
     pub required_non_claims: Vec<String>,
 }
 

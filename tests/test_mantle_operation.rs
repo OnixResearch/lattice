@@ -171,6 +171,7 @@ impl MantleHarness {
             credentials: &credentials,
             clock: &FixedClock(1_700_000_000_000),
             cancellation: None,
+            pack_bindings: &[],
         })
         .expect("direct read-only run")
     }
@@ -197,6 +198,7 @@ impl MantleHarness {
             credentials: &credentials,
             clock: &FixedClock(1_700_000_000_001),
             cancellation: None,
+            pack_bindings: &[],
         })
         .expect("direct mutating run")
     }
