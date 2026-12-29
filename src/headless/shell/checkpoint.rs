@@ -103,7 +103,9 @@ async fn run_executor_from_checkpoint(
     let workflow_catalog = std::sync::Arc::new(crate::engine::WorkflowCatalogRepository::from_repository(store)?);
     let subworkflow_shell = crate::engine::RepositorySubworkflowRunnerShell::product(workflow_catalog)
         .with_root_bindings(authority.root_bindings());
-    let executor = executor.with_subworkflow_runner_shell(Box::new(subworkflow_shell));
+    let executor = executor
+        .with_subworkflow_runner_shell(Box::new(subworkflow_shell))
+        .with_operation_pack_store(store.clone());
     let mut executor = match context.progress {
         Some(sender) => executor.with_progress_sender(sender),
         None => executor,

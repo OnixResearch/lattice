@@ -126,7 +126,9 @@ pub(super) async fn run_workflow_snapshot_with_executor_factory(
     let workflow_catalog = std::sync::Arc::new(crate::engine::WorkflowCatalogRepository::from_repository(store)?);
     let subworkflow_shell = crate::engine::RepositorySubworkflowRunnerShell::product(workflow_catalog)
         .with_root_bindings(authority.root_bindings());
-    let mut executor = executor_factory().with_subworkflow_runner_shell(Box::new(subworkflow_shell));
+    let mut executor = executor_factory()
+        .with_subworkflow_runner_shell(Box::new(subworkflow_shell))
+        .with_operation_pack_store(store.clone());
     let cache = std::collections::HashMap::new();
     let outcome = executor.run_authorized_until_approval(&workflow, &cache, &authority).await;
     let facts = record::SnapshotRunFacts {

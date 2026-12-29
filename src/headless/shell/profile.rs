@@ -63,6 +63,7 @@ pub(in crate::headless) fn configured_executor_for_workflow(
     Ok(configured_executor(agent_runtime, frontier_policy)
         .with_required_shell_success()
         .with_credential_provider(Box::new(registry))
+        .with_operation_pack_app_config(app_config.clone())
         .with_cancellation(cancellation))
 }
 
