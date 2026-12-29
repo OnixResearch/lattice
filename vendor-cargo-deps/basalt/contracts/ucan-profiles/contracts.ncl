@@ -7,13 +7,9 @@ let RequiredNonClaims = [
   "profile matching does not prove replay durability or policy completeness",
   "profile matching does not prove transport or effect correctness",
 ] in
-let exact_fields = fun allowed value =>
-  std.is_record value
-  && std.array.length (std.record.fields value) == std.array.length allowed
-  && std.array.all (fun field => std.array.elem field allowed) (std.record.fields value)
-in
+let exact_fields = (import "../policy-prelude.ncl").predicates.exact_fields in
 let field = fun name value => std.record.get name value in
-let valid_cohort = fun value =>
+let valid_cohort_for = fun expected_profile compact_enabled final_enabled value =>
   exact_fields [
     "schema",
     "protocol_profile",
@@ -25,34 +21,16 @@ let valid_cohort = fun value =>
     "non_claims",
   ] value
   && field "schema" value == "basalt.ucan-protocol-cohort.v1"
-  && field "protocol_profile" value == "onix-compact-ed25519-v1"
+  && field "protocol_profile" value == expected_profile
   && field "runtime_revision" value == RuntimeRevision
   && field "support_catalog_blake3" value == SupportCatalogBlake3
   && field "basalt_policy_blake3" value == BasaltPolicyBlake3
-  && field "compact_adapter" value == true
-  && field "final_adapter" value == false
+  && field "compact_adapter" value == compact_enabled
+  && field "final_adapter" value == final_enabled
   && field "non_claims" value == RequiredNonClaims
 in
-let valid_final_cohort = fun value =>
-  exact_fields [
-    "schema",
-    "protocol_profile",
-    "runtime_revision",
-    "support_catalog_blake3",
-    "basalt_policy_blake3",
-    "compact_adapter",
-    "final_adapter",
-    "non_claims",
-  ] value
-  && field "schema" value == "basalt.ucan-protocol-cohort.v1"
-  && field "protocol_profile" value == "ucan-wg-1.0.0"
-  && field "runtime_revision" value == RuntimeRevision
-  && field "support_catalog_blake3" value == SupportCatalogBlake3
-  && field "basalt_policy_blake3" value == BasaltPolicyBlake3
-  && field "compact_adapter" value == false
-  && field "final_adapter" value == true
-  && field "non_claims" value == RequiredNonClaims
-in
+let valid_cohort = valid_cohort_for "onix-compact-ed25519-v1" true false in
+let valid_final_cohort = valid_cohort_for "ucan-wg-1.0.0" false true in
 {
   Cohort = std.contract.from_predicate valid_cohort,
   FinalCohort = std.contract.from_predicate valid_final_cohort,

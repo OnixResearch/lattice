@@ -4,13 +4,13 @@ use crate::authority_core::{
     AuthorityAdapterError, AuthorityCaveatDisposition, AuthorityClaim, AuthorityDecision,
     AuthorityEvidence, AuthorityReplayDisposition, BasaltPolicyRef, REQUIRED_AUTHORITY_NON_CLAIMS,
     UcanVerificationReceiptRef, VerificationRefDisposition, VerifiedGrantBinding,
-    VerifiedGrantKind, adapt_enforcement_request, evaluate_authority, is_blake3_reference,
+    VerifiedGrantKind, adapt_enforcement_request, evaluate_authority,
 };
 use crate::ucan_profile::VerifiedUcanAuthorityInput;
 use crate::{CapabilityGrant, EnforcementRequest, Policy};
 use ucan::{
     OperationBinding, OperationProfileAdmission, OperationProfileAdmissionError,
-    OperationProfileId, RequestBindingDigest, VerificationTime,
+    OperationProfileId, RequestBindingDigest,
 };
 
 pub(super) const OPERATION_PROFILE_DOMAIN: &[u8] = b"basalt/operation-profile/v1";
@@ -18,10 +18,6 @@ const REQUEST_BINDING_DOMAIN: &[u8] = b"basalt/ucan-enforcement-request/v1";
 const VERIFIED_GRANT_REFERENCE_DOMAIN: &[u8] = b"basalt/ucan-enforcement-grant/v1";
 const VERIFICATION_RECEIPT_REFERENCE_DOMAIN: &[u8] = b"basalt/ucan-enforcement-verification/v1";
 const BLAKE3_REFERENCE_PREFIX: &str = "blake3:";
-const HEX_CHARACTERS_PER_BYTE: usize = 2;
-const HEX_RADIX: u8 = 16;
-const HEX_ALPHA_OFFSET: u8 = 10;
-const BLAKE3_HEX_LENGTH: usize = BLAKE3_DIGEST_BYTES * HEX_CHARACTERS_PER_BYTE;
 const MAXIMUM_REQUEST_FIELD_BYTES: usize = 4_096;
 
 #[derive(Clone, Copy)]
@@ -64,7 +60,7 @@ pub fn bind_enforcement_action(
         return Err(UcanEnforcementReason::ScopeDenied);
     }
     for field in [request.contract(), request.resource(), request.ability()] {
-        if !bounded_request_field(field) {
+        if !crate::bounded_non_empty_text(field, MAXIMUM_REQUEST_FIELD_BYTES) {
             return Err(UcanEnforcementReason::LimitExceeded);
         }
     }
@@ -81,30 +77,9 @@ pub fn bind_enforcement_action(
 
 // r[impl basalt.ucan_token_flow.process_execution]
 fn exact_process_resource(resource: &str) -> bool {
-    let Some(digest) = resource.strip_prefix(EnforcementAction::ProcessExecute.resource_prefix())
-    else {
-        return false;
-    };
-    digest.len() == BLAKE3_HEX_LENGTH
-        && digest
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-}
-
-pub(super) fn build_authority_decision(
-    policy: &Policy,
-    trusted_policy_ref: &BasaltPolicyRef,
-    request: &EnforcementRequest,
-    verified: &VerifiedUcanAuthorityInput,
-    verification_time: VerificationTime,
-) -> Result<AuthorityDecision, UcanEnforcementReason> {
-    build_authority_decision_with_time(
-        policy,
-        trusted_policy_ref,
-        request,
-        verified,
-        &verification_time.as_unix_seconds().to_be_bytes(),
-    )
+    resource
+        .strip_prefix(EnforcementAction::ProcessExecute.resource_prefix())
+        .is_some_and(crate::is_canonical_blake3_hex)
 }
 
 pub fn build_final_authority_decision(
@@ -123,7 +98,7 @@ pub fn build_final_authority_decision(
     )
 }
 
-fn build_authority_decision_with_time(
+pub(super) fn build_authority_decision_with_time(
     policy: &Policy,
     trusted_policy_ref: &BasaltPolicyRef,
     request: &EnforcementRequest,
@@ -235,12 +210,6 @@ fn derive_reference(domain: &[u8], fields: &[&[u8]]) -> Option<[u8; BLAKE3_DIGES
     Some(*hasher.finalize().as_bytes())
 }
 
-fn bounded_request_field(value: &str) -> bool {
-    !value.is_empty()
-        && value.len() <= MAXIMUM_REQUEST_FIELD_BYTES
-        && !value.chars().any(char::is_control)
-}
-
 pub fn format_digest(digest: [u8; BLAKE3_DIGEST_BYTES]) -> String {
     format!(
         "{BLAKE3_REFERENCE_PREFIX}{}",
@@ -249,31 +218,9 @@ pub fn format_digest(digest: [u8; BLAKE3_DIGEST_BYTES]) -> String {
 }
 
 pub fn decode_blake3_reference(reference: &str) -> Option<[u8; BLAKE3_DIGEST_BYTES]> {
-    if !is_blake3_reference(reference) {
-        return None;
-    }
-    let hex = reference.strip_prefix(BLAKE3_REFERENCE_PREFIX)?;
-    if hex.len() != BLAKE3_HEX_LENGTH {
-        return None;
-    }
-    let bytes = hex.as_bytes();
-    let mut digest = [0_u8; BLAKE3_DIGEST_BYTES];
-    for (index, output) in digest.iter_mut().enumerate() {
-        let high_index = index.checked_mul(HEX_CHARACTERS_PER_BYTE)?;
-        let low_index = high_index.checked_add(1)?;
-        *output = hex_nibble(bytes[high_index])?
-            .checked_mul(HEX_RADIX)?
-            .checked_add(hex_nibble(bytes[low_index])?)?;
-    }
-    Some(digest)
-}
-
-const fn hex_nibble(byte: u8) -> Option<u8> {
-    match byte {
-        b'0'..=b'9' => Some(byte - b'0'),
-        b'a'..=b'f' => Some(byte - b'a' + HEX_ALPHA_OFFSET),
-        _ => None,
-    }
+    content_identity_core::Digest::from_prefixed_hex(reference, BLAKE3_REFERENCE_PREFIX)
+        .ok()
+        .map(|digest| *digest.as_bytes())
 }
 
 #[cfg(test)]

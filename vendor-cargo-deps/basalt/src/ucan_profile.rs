@@ -133,12 +133,11 @@ impl std::error::Error for UcanProtocolProfileError {}
 pub fn admit_compact_profile(
     profile: BasaltUcanProtocolProfile,
 ) -> Result<UcanProtocolCohort, UcanProtocolProfileError> {
-    let cohort = compact_ucan_cohort();
-    if profile == cohort.profile() {
-        Ok(cohort)
-    } else {
-        Err(UcanProtocolProfileError::CompactAdapterMismatch)
-    }
+    admit_profile(
+        profile,
+        compact_ucan_cohort(),
+        UcanProtocolProfileError::CompactAdapterMismatch,
+    )
 }
 
 /// Admit only the final UCAN `1.0.0` profile and exact reviewed cohort.
@@ -148,11 +147,22 @@ pub fn admit_compact_profile(
 pub fn admit_final_profile(
     profile: BasaltUcanProtocolProfile,
 ) -> Result<UcanProtocolCohort, UcanProtocolProfileError> {
-    let cohort = final_ucan_cohort();
+    admit_profile(
+        profile,
+        final_ucan_cohort(),
+        UcanProtocolProfileError::FinalAdapterMismatch,
+    )
+}
+
+fn admit_profile(
+    profile: BasaltUcanProtocolProfile,
+    cohort: UcanProtocolCohort,
+    mismatch: UcanProtocolProfileError,
+) -> Result<UcanProtocolCohort, UcanProtocolProfileError> {
     if profile == cohort.profile() {
         Ok(cohort)
     } else {
-        Err(UcanProtocolProfileError::FinalAdapterMismatch)
+        Err(mismatch)
     }
 }
 

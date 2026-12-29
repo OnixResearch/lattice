@@ -427,16 +427,10 @@ fn framed_identity(domain: &[u8], fields: &[(&[u8], &str)]) -> String {
     let mut hasher = blake3::Hasher::new();
     hasher.update(domain);
     for (tag, value) in fields {
-        update_frame(&mut hasher, tag);
-        update_frame(&mut hasher, value.as_bytes());
+        crate::update_framed_blake3_le(&mut hasher, tag);
+        crate::update_framed_blake3_le(&mut hasher, value.as_bytes());
     }
     format!("blake3:{}", hasher.finalize().to_hex())
-}
-
-fn update_frame(hasher: &mut blake3::Hasher, value: &[u8]) {
-    let length = u64::try_from(value.len()).unwrap_or(u64::MAX);
-    hasher.update(&length.to_le_bytes());
-    hasher.update(value);
 }
 
 fn bounded_claim(value: &str) -> bool {

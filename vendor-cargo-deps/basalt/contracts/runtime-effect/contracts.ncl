@@ -57,11 +57,7 @@ let ConsumerMappingsData = {
   },
   non_claims = ConsumerMappingNonClaims,
 } in
-let exact_fields = fun allowed value =>
-  std.is_record value
-  && std.array.length (std.record.fields value) == std.array.length allowed
-  && std.array.all (fun field => std.array.elem field allowed) (std.record.fields value)
-in
+let exact_fields = (import "../policy-prelude.ncl").predicates.exact_fields in
 let field = fun name value => std.record.get name value in
 let valid_policy = fun value =>
   exact_fields ["schema", "profile_id", "generation", "default_decision", "require_contract", "require_verified_ucan", "rules", "reference", "non_claims"] value

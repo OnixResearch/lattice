@@ -183,13 +183,13 @@ pub fn validate_declaration(declaration: &IssuerKeyDeclaration) -> Vec<IssuerIss
             "issuer-key declaration must use the reviewed exchange scope",
         ));
     }
-    if !bounded_non_empty(&declaration.profile) {
+    if !crate::bounded_non_empty_text(&declaration.profile, MAX_DECLARATION_FIELD_BYTES) {
         issues.push(IssuerIssue::new(
             "issuer.profile",
             "issuer-key declaration profile must be non-empty and bounded",
         ));
     }
-    if !bounded_non_empty(&declaration.key_id) {
+    if !crate::bounded_non_empty_text(&declaration.key_id, MAX_DECLARATION_FIELD_BYTES) {
         issues.push(IssuerIssue::new(
             "issuer.key-id",
             "issuer key identifier must be non-empty and bounded",
@@ -350,7 +350,7 @@ impl RotationWindow {
 #[must_use]
 pub fn validate_rotation_window(window: &RotationWindow) -> Vec<IssuerIssue> {
     let mut issues = Vec::new();
-    if !bounded_non_empty(&window.signing_key_id) {
+    if !crate::bounded_non_empty_text(&window.signing_key_id, MAX_DECLARATION_FIELD_BYTES) {
         issues.push(IssuerIssue::new(
             "issuer.rotation.signing-key",
             "rotation signing key identifier must be non-empty and bounded",
@@ -365,7 +365,7 @@ pub fn validate_rotation_window(window: &RotationWindow) -> Vec<IssuerIssue> {
     for digest in std::iter::once(window.active_verification_digest.as_str())
         .chain(window.overlap_digests.iter().map(String::as_str))
     {
-        if !bounded_non_empty(digest) {
+        if !crate::bounded_non_empty_text(digest, MAX_DECLARATION_FIELD_BYTES) {
             issues.push(IssuerIssue::new(
                 "issuer.rotation.digest",
                 "rotation window carries invalid public verification digest material",
@@ -382,10 +382,4 @@ pub fn validate_rotation_window(window: &RotationWindow) -> Vec<IssuerIssue> {
         ));
     }
     issues
-}
-
-fn bounded_non_empty(value: &str) -> bool {
-    !value.is_empty()
-        && value.len() <= MAX_DECLARATION_FIELD_BYTES
-        && !value.chars().any(char::is_control)
 }

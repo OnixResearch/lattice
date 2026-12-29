@@ -14,8 +14,6 @@ pub use crate::authority_identity::{
 };
 
 const BLAKE3_REFERENCE_PREFIX: &str = "blake3:";
-const BLAKE3_HEX_BYTES: usize = 64;
-const BLAKE3_REFERENCE_BYTES: usize = BLAKE3_REFERENCE_PREFIX.len() + BLAKE3_HEX_BYTES;
 const MAXIMUM_AUTHORITY_FIELD_BYTES: usize = 4_096;
 const MAXIMUM_AUTHORITY_GRANTS: usize = 64;
 const MAXIMUM_VERIFICATION_RECEIPTS: usize = 64;
@@ -388,14 +386,9 @@ pub fn default_authority_policy_ref(contract_id: &str) -> BasaltPolicyRef {
 /// Return whether a string is a canonical lowercase BLAKE3 content reference.
 #[must_use]
 pub fn is_blake3_reference(reference: &str) -> bool {
-    if reference.len() != BLAKE3_REFERENCE_BYTES {
-        return false;
-    }
-    let Some(hex) = reference.strip_prefix(BLAKE3_REFERENCE_PREFIX) else {
-        return false;
-    };
-    hex.bytes()
-        .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    reference
+        .strip_prefix(BLAKE3_REFERENCE_PREFIX)
+        .is_some_and(crate::is_canonical_blake3_hex)
 }
 
 /// Adapt an existing Basalt request without changing its public fields.
@@ -662,9 +655,9 @@ fn collections_exceed_limits(input: &AuthorityInput) -> bool {
 }
 
 fn request_text_is_valid(request: &AuthorityRequest) -> bool {
-    if !bounded_non_empty(request.contract_id.as_str())
-        || !bounded_non_empty(request.resource.as_str())
-        || !bounded_non_empty(request.ability.as_str())
+    if !crate::bounded_non_empty_text(request.contract_id.as_str(), MAXIMUM_AUTHORITY_FIELD_BYTES)
+        || !crate::bounded_non_empty_text(request.resource.as_str(), MAXIMUM_AUTHORITY_FIELD_BYTES)
+        || !crate::bounded_non_empty_text(request.ability.as_str(), MAXIMUM_AUTHORITY_FIELD_BYTES)
     {
         return false;
     }
@@ -674,8 +667,8 @@ fn request_text_is_valid(request: &AuthorityRequest) -> bool {
 fn verified_grant_is_well_formed(grant: &VerifiedGrantRef) -> bool {
     is_blake3_reference(grant.grant_ref.as_str())
         && is_blake3_reference(grant.verification_receipt_ref.as_str())
-        && bounded_non_empty(grant.resource.as_str())
-        && bounded_non_empty(grant.ability.as_str())
+        && crate::bounded_non_empty_text(grant.resource.as_str(), MAXIMUM_AUTHORITY_FIELD_BYTES)
+        && crate::bounded_non_empty_text(grant.ability.as_str(), MAXIMUM_AUTHORITY_FIELD_BYTES)
         && ucan::VerifiedCapability::new(grant.resource.clone(), grant.ability.clone()).is_ok()
 }
 
@@ -690,12 +683,6 @@ fn verification_receipt_is_well_formed(receipt: &UcanVerificationReceiptRef) -> 
         .verified_grant_refs
         .iter()
         .all(|grant_ref| is_blake3_reference(grant_ref.as_str()))
-}
-
-fn bounded_non_empty(value: &str) -> bool {
-    !value.is_empty()
-        && value.len() <= MAXIMUM_AUTHORITY_FIELD_BYTES
-        && !value.chars().any(char::is_control)
 }
 
 fn allowed(input: &AuthorityInput) -> AuthorityDecision {

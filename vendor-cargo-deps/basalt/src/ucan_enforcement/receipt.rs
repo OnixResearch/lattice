@@ -95,51 +95,45 @@ fn receipt_digest(
     context: &ReceiptContext,
 ) -> [u8; BLAKE3_DIGEST_BYTES] {
     let mut hasher = blake3::Hasher::new();
-    hash_field(&mut hasher, RECEIPT_HASH_DOMAIN);
-    hash_field(&mut hasher, RECEIPT_SCHEMA.as_bytes());
-    hash_field(&mut hasher, &[u8::from(allowed)]);
-    hash_field(&mut hasher, reason.as_str().as_bytes());
+    crate::update_framed_blake3_be(&mut hasher, RECEIPT_HASH_DOMAIN);
+    crate::update_framed_blake3_be(&mut hasher, RECEIPT_SCHEMA.as_bytes());
+    crate::update_framed_blake3_be(&mut hasher, &[u8::from(allowed)]);
+    crate::update_framed_blake3_be(&mut hasher, reason.as_str().as_bytes());
     hash_optional_length(&mut hasher, context.credential_bytes);
     hash_optional_digest(&mut hasher, context.credential.as_ref());
     hash_optional_digest(&mut hasher, context.request_binding.as_ref());
-    hash_field(&mut hasher, context.protocol_profile.as_str().as_bytes());
-    hash_field(&mut hasher, &context.operation_profile);
+    crate::update_framed_blake3_be(&mut hasher, context.protocol_profile.as_str().as_bytes());
+    crate::update_framed_blake3_be(&mut hasher, &context.operation_profile);
     hash_optional_digest(&mut hasher, context.policy.as_ref());
-    hash_field(&mut hasher, UCAN_RUNTIME_REVISION.as_bytes());
-    hash_field(&mut hasher, UCAN_SUPPORT_CATALOG_BLAKE3.as_bytes());
-    hash_field(&mut hasher, &(RECEIPT_NON_CLAIM_COUNT as u64).to_be_bytes());
+    crate::update_framed_blake3_be(&mut hasher, UCAN_RUNTIME_REVISION.as_bytes());
+    crate::update_framed_blake3_be(&mut hasher, UCAN_SUPPORT_CATALOG_BLAKE3.as_bytes());
+    crate::update_framed_blake3_be(&mut hasher, &(RECEIPT_NON_CLAIM_COUNT as u64).to_be_bytes());
     for non_claim in UCAN_ENFORCEMENT_NON_CLAIMS {
-        hash_field(&mut hasher, non_claim.as_bytes());
+        crate::update_framed_blake3_be(&mut hasher, non_claim.as_bytes());
     }
     *hasher.finalize().as_bytes()
 }
 
-fn hash_field(hasher: &mut blake3::Hasher, field: &[u8]) {
-    let field_length = field.len() as u64;
-    hasher.update(&field_length.to_be_bytes());
-    hasher.update(field);
-}
-
 fn hash_optional_length(hasher: &mut blake3::Hasher, length: Option<u64>) {
     let Some(length) = length else {
-        hash_field(hasher, &[OPTION_NONE_TAG]);
+        crate::update_framed_blake3_be(hasher, &[OPTION_NONE_TAG]);
         return;
     };
     let mut field = [0_u8; OPTIONAL_LENGTH_FIELD_BYTES];
     field[0] = OPTION_SOME_TAG;
     field[OPTION_TAG_BYTES..].copy_from_slice(&length.to_be_bytes());
-    hash_field(hasher, &field);
+    crate::update_framed_blake3_be(hasher, &field);
 }
 
 fn hash_optional_digest(hasher: &mut blake3::Hasher, digest: Option<&[u8; BLAKE3_DIGEST_BYTES]>) {
     let Some(digest) = digest else {
-        hash_field(hasher, &[OPTION_NONE_TAG]);
+        crate::update_framed_blake3_be(hasher, &[OPTION_NONE_TAG]);
         return;
     };
     let mut field = [0_u8; OPTIONAL_DIGEST_FIELD_BYTES];
     field[0] = OPTION_SOME_TAG;
     field[OPTION_TAG_BYTES..].copy_from_slice(digest);
-    hash_field(hasher, &field);
+    crate::update_framed_blake3_be(hasher, &field);
 }
 
 #[cfg(test)]
@@ -149,12 +143,12 @@ pub(super) const fn receipt_schema() -> &'static str {
 
 #[cfg(test)]
 mod tests {
-    use super::{BLAKE3_DIGEST_BYTES, hash_field, hash_optional_digest};
+    use super::{BLAKE3_DIGEST_BYTES, hash_optional_digest};
 
     fn digest_fields(fields: &[&[u8]]) -> [u8; super::BLAKE3_DIGEST_BYTES] {
         let mut hasher = blake3::Hasher::new();
         for field in fields {
-            hash_field(&mut hasher, field);
+            crate::update_framed_blake3_be(&mut hasher, field);
         }
         *hasher.finalize().as_bytes()
     }

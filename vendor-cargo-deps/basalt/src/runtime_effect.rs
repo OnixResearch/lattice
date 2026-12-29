@@ -29,7 +29,6 @@ const MAXIMUM_POLICY_RULES: usize = 64;
 const MAXIMUM_FIELD_BYTES: usize = 4_096;
 const MAXIMUM_RULE_PRIORITY: u32 = 1_000_000;
 const BLAKE3_REFERENCE_PREFIX: &str = "blake3:";
-const BLAKE3_HEX_BYTES: usize = 64;
 const RECEIPT_SCHEMA: &str = "basalt.runtime-effect-permission-receipt.v1";
 const RECEIPT_DOMAIN: &[u8] = b"basalt/runtime-effect-permission-receipt/v1";
 const NON_CLAIM_COUNT: usize = 8;
@@ -345,7 +344,7 @@ fn validate_reference(reference: &AgentOsReference) -> Result<(), RuntimeEffectP
 }
 
 fn validate_rule(rule: &EffectRule) -> Result<(), RuntimeEffectPolicyError> {
-    if !bounded_text(rule.rule_id.as_str())
+    if !crate::bounded_non_empty_text(rule.rule_id.as_str(), MAXIMUM_FIELD_BYTES)
         || !rule.operation.belongs_to(rule.scope)
         || rule.priority > MAXIMUM_RULE_PRIORITY
     {
@@ -650,27 +649,15 @@ fn rule_matches(rule: &EffectRule, subject: &str) -> bool {
 }
 
 fn validate_subject(scope: EffectScope, subject: &str) -> Result<(), EffectRequestError> {
-    if !bounded_text(subject) || !subject.starts_with(scope.subject_prefix()) {
+    if !crate::bounded_non_empty_text(subject, MAXIMUM_FIELD_BYTES)
+        || !subject.starts_with(scope.subject_prefix())
+    {
         return Err(EffectRequestError::InvalidSubject);
     }
-    if scope == EffectScope::Process && !canonical_blake3_reference(subject) {
+    if scope == EffectScope::Process && !crate::authority_core::is_blake3_reference(subject) {
         return Err(EffectRequestError::InvalidSubject);
     }
     Ok(())
-}
-
-fn bounded_text(value: &str) -> bool {
-    !value.is_empty() && value.len() <= MAXIMUM_FIELD_BYTES && !value.chars().any(char::is_control)
-}
-
-fn canonical_blake3_reference(value: &str) -> bool {
-    let Some(hex) = value.strip_prefix(BLAKE3_REFERENCE_PREFIX) else {
-        return false;
-    };
-    hex.len() == BLAKE3_HEX_BYTES
-        && hex
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
 }
 
 fn build_receipt(
@@ -772,17 +759,11 @@ fn receipt_digest(
 
 fn framed_digest(domain: &[u8], fields: &[&[u8]]) -> [u8; blake3::OUT_LEN] {
     let mut hasher = blake3::Hasher::new();
-    hash_field(&mut hasher, domain);
+    crate::update_framed_blake3_be(&mut hasher, domain);
     for field in fields {
-        hash_field(&mut hasher, field);
+        crate::update_framed_blake3_be(&mut hasher, field);
     }
     *hasher.finalize().as_bytes()
-}
-
-fn hash_field(hasher: &mut blake3::Hasher, value: &[u8]) {
-    let length = u64::try_from(value.len()).expect("runtime-effect identity fields must fit u64");
-    hasher.update(&length.to_be_bytes());
-    hasher.update(value);
 }
 
 fn format_blake3(digest: [u8; blake3::OUT_LEN]) -> String {

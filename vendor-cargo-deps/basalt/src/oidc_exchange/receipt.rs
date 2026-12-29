@@ -108,8 +108,8 @@ pub(super) fn bind_recipient(receipt: &mut ExchangeReceipt, recipient: &ucan::Au
     fn identity(original: &str, recipient: &ucan::AudienceDid) -> String {
         let mut hasher = blake3::Hasher::new();
         hasher.update(b"basalt.oidc.recipient-capability.v1");
-        update_frame(&mut hasher, original.as_bytes());
-        update_frame(&mut hasher, recipient.as_str().as_bytes());
+        crate::update_framed_blake3_le(&mut hasher, original.as_bytes());
+        crate::update_framed_blake3_le(&mut hasher, recipient.as_str().as_bytes());
         format!("blake3:{}", hasher.finalize().to_hex())
     }
     receipt.requested_capability_identity =
@@ -138,16 +138,10 @@ fn capability_identity(
     let mut hasher = blake3::Hasher::new();
     hasher.update(b"basalt.oidc.capability.v1");
     for value in [audience, project, operation, resource] {
-        update_frame(&mut hasher, value.as_bytes());
+        crate::update_framed_blake3_le(&mut hasher, value.as_bytes());
     }
-    update_frame(&mut hasher, &lifetime_or_expiration.to_le_bytes());
+    crate::update_framed_blake3_le(&mut hasher, &lifetime_or_expiration.to_le_bytes());
     format!("blake3:{}", hasher.finalize().to_hex())
-}
-
-fn update_frame(hasher: &mut blake3::Hasher, value: &[u8]) {
-    let length = u64::try_from(value.len()).unwrap_or(u64::MAX);
-    hasher.update(&length.to_le_bytes());
-    hasher.update(value);
 }
 
 /// Reject receipt text that contains prohibited bearer or private values.

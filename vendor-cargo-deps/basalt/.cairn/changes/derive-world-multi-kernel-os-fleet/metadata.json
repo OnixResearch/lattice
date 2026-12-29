@@ -1,0 +1,14 @@
+{
+  "depends_on": [
+    "add-bound-action-approval-matrix-and-execution-brakes"
+  ],
+  "groups": [
+    "derive-world",
+    "wave-12"
+  ],
+  "workflow_profile": {
+    "id": "spec-driven",
+    "source": "change_create",
+    "version": 1
+  }
+}

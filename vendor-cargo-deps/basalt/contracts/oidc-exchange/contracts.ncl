@@ -34,11 +34,7 @@ let NonClaims = [
   "does not prove provider or deployment trust",
   "does not grant Mantle execution or release authority",
 ] in
-let exact_fields = fun allowed value =>
-  std.is_record value
-  && std.array.length (std.record.fields value) == std.array.length allowed
-  && std.array.all (fun field => std.array.elem field allowed) (std.record.fields value)
-in
+let exact_fields = (import "../policy-prelude.ncl").predicates.exact_fields in
 let field = fun name value => std.record.get name value in
 let positive = fun value => std.is_number value && value > 0 in
 # Every selected operation appears once; `parse_policy` rejects duplicates too.

@@ -27,11 +27,7 @@ let Entries = [
   { command = "/onixos/state-sync/delete", action = "onixos-state-sync-delete", subject_class = "exact", resource_binding = "external-owner" },
   { command = "/onixos/state-sync/admin", action = "onixos-state-sync-admin", subject_class = "exact", resource_binding = "external-owner" },
 ] in
-let exact_fields = fun allowed value =>
-  std.is_record value
-  && std.array.length (std.record.fields value) == std.array.length allowed
-  && std.array.all (fun field => std.array.elem field allowed) (std.record.fields value)
-in
+let exact_fields = (import "../policy-prelude.ncl").predicates.exact_fields in
 let field = fun name value => std.record.get name value in
 let valid_archive = fun evidence spec value =>
   exact_fields ["evidence_blake3", "spec_blake3", "verdict"] value

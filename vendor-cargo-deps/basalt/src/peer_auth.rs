@@ -459,41 +459,35 @@ fn receipt_digest(
     supported_claim: &str,
 ) -> [u8; blake3::OUT_LEN] {
     let mut hasher = blake3::Hasher::new();
-    hash_field(&mut hasher, RECEIPT_DOMAIN);
-    hash_field(&mut hasher, &[u8::from(allowed)]);
-    hash_field(
+    crate::update_framed_blake3_be(&mut hasher, RECEIPT_DOMAIN);
+    crate::update_framed_blake3_be(&mut hasher, &[u8::from(allowed)]);
+    crate::update_framed_blake3_be(
         &mut hasher,
         issue.map_or("none", PeerAuthIssue::code).as_bytes(),
     );
-    hash_field(&mut hasher, &verdict.protocol_version().get().to_be_bytes());
-    hash_field(&mut hasher, verdict.message_identity().as_bytes());
-    hash_field(
+    crate::update_framed_blake3_be(&mut hasher, &verdict.protocol_version().get().to_be_bytes());
+    crate::update_framed_blake3_be(&mut hasher, verdict.message_identity().as_bytes());
+    crate::update_framed_blake3_be(
         &mut hasher,
         verdict.body_bound_signature_reference().as_bytes(),
     );
-    hash_field(&mut hasher, verdict.implementation_identity().as_bytes());
-    hash_field(&mut hasher, &policy.identity);
-    hash_field(&mut hasher, request.action.as_str().as_bytes());
-    hash_field(
+    crate::update_framed_blake3_be(&mut hasher, verdict.implementation_identity().as_bytes());
+    crate::update_framed_blake3_be(&mut hasher, &policy.identity);
+    crate::update_framed_blake3_be(&mut hasher, request.action.as_str().as_bytes());
+    crate::update_framed_blake3_be(
         &mut hasher,
         request
             .authority
             .map_or("missing", PeerAuthAuthority::as_str)
             .as_bytes(),
     );
-    hash_field(&mut hasher, supported_claim.as_bytes());
+    crate::update_framed_blake3_be(&mut hasher, supported_claim.as_bytes());
     for non_claim in POLICY_NON_CLAIMS {
-        hash_field(&mut hasher, non_claim.as_bytes());
+        crate::update_framed_blake3_be(&mut hasher, non_claim.as_bytes());
     }
     *hasher.finalize().as_bytes()
 }
 
 fn format_identity(hex: &str) -> String {
     format!("{BLAKE3_PREFIX}{hex}")
-}
-
-fn hash_field(hasher: &mut blake3::Hasher, value: &[u8]) {
-    let length = u64::try_from(value.len()).expect("peer-auth receipt fields must fit u64");
-    hasher.update(&length.to_be_bytes());
-    hasher.update(value);
 }

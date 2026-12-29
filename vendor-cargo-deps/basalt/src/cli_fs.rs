@@ -60,9 +60,9 @@ impl PolicyRoot {
     ///
     /// Returns [`FsError::OpenRoot`] when the declared root cannot be opened.
     pub fn open<P: AsRef<Path>>(root: P) -> Result<Self, FsError> {
-        let dir = Dir::open_ambient_dir(root.as_ref(), ambient_authority())
-            .map_err(|_| FsError::OpenRoot)?;
-        Ok(Self { dir })
+        Ok(Self {
+            dir: open_root_dir(root.as_ref())?,
+        })
     }
 
     /// Read a policy file that must resolve relative to this root.
@@ -84,9 +84,9 @@ impl OutputRoot {
     ///
     /// Returns [`FsError::OpenRoot`] when the declared root cannot be opened.
     pub fn open<P: AsRef<Path>>(root: P) -> Result<Self, FsError> {
-        let dir = Dir::open_ambient_dir(root.as_ref(), ambient_authority())
-            .map_err(|_| FsError::OpenRoot)?;
-        Ok(Self { dir })
+        Ok(Self {
+            dir: open_root_dir(root.as_ref())?,
+        })
     }
 
     /// Write a receipt relative to this root.
@@ -101,6 +101,10 @@ impl OutputRoot {
             .write(path, contents.as_bytes())
             .map_err(|_| FsError::Write)
     }
+}
+
+fn open_root_dir(root: &Path) -> Result<Dir, FsError> {
+    Dir::open_ambient_dir(root, ambient_authority()).map_err(|_| FsError::OpenRoot)
 }
 
 /// Reject upward traversal and absolute paths before any capability-relative effect.

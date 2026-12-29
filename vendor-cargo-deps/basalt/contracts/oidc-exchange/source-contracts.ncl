@@ -10,11 +10,7 @@ let NonClaims = [
   "source identity does not prove remote availability",
   "dependency review does not transfer issuer or authorization authority",
 ] in
-let exact_fields = fun allowed value =>
-  std.is_record value
-  && std.array.length (std.record.fields value) == std.array.length allowed
-  && std.array.all (fun field => std.array.elem field allowed) (std.record.fields value)
-in
+let exact_fields = (import "../policy-prelude.ncl").predicates.exact_fields in
 let valid = fun value =>
   exact_fields ["schema", "bounded_http", "rs256_verifier", "non_claims"] value
   && value.schema == "basalt.oidc-exchange.sources.v1"

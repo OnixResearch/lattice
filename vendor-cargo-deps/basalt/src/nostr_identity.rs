@@ -47,8 +47,11 @@ const BINDING_IDENTITY_DOMAIN: &str = "basalt.nostr-binding.v1";
 const PUBLIC_FIELD_IDENTITY_DOMAIN: &str = "basalt.nostr-public-field.v1";
 const AUTHENTICATION_RECEIPT_DOMAIN: &str = "basalt.nostr-authentication-receipt.v1";
 const COMPOSITION_RECEIPT_DOMAIN: &str = "basalt.nostr-composition-receipt.v1";
+#[cfg(test)]
 const DIGEST_HEX_BYTES: usize = 32;
+#[cfg(test)]
 const HEX_CHARS_PER_BYTE: usize = 2;
+#[cfg(test)]
 const DIGEST_HEX_CHARS: usize = DIGEST_HEX_BYTES * HEX_CHARS_PER_BYTE;
 const MAX_SUBJECTS: usize = 256;
 const MAX_AUTHENTICATORS_PER_SUBJECT: usize = 16;

@@ -86,6 +86,12 @@ let appears_more_than_once = fun values => fun target =>
 let has_no_duplicates = fun values =>
   !(std.array.any (fun item => appears_more_than_once values item) values) in
 
+let has_exact_fields = fun allowed value =>
+  std.is_record value
+  && std.array.length (std.record.fields value) == std.array.length allowed
+  && std.array.all (fun field => std.array.elem field allowed) (std.record.fields value)
+in
+
 # Require a non-empty collection with no duplicate normalized entries.
 let UniqueNonEmpty = fun label =>
   std.contract.from_predicate (fun value =>
@@ -119,6 +125,7 @@ in
     unique_non_empty = UniqueNonEmpty,
   },
   predicates = {
+    exact_fields = has_exact_fields,
     lexical_value = is_lexical_value,
     lexical_ability = is_lexical_ability,
   },

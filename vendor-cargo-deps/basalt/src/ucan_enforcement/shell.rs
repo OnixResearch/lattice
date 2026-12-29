@@ -1,5 +1,5 @@
 use super::core::{
-    ExactOperationProfile, bind_enforcement_action, build_authority_decision,
+    ExactOperationProfile, bind_enforcement_action, build_authority_decision_with_time,
     decode_blake3_reference, operation_profile_digest,
 };
 use super::error::{
@@ -280,12 +280,12 @@ fn prepare_prospective_authority(
             receipt_context,
         )
     })?;
-    let decision = build_authority_decision(
+    let decision = build_authority_decision_with_time(
         policy,
         trusted_policy_ref,
         request.enforcement,
         &verified_input,
-        boundaries.verification_time,
+        &boundaries.verification_time.as_unix_seconds().to_be_bytes(),
     )
     .map_err(|reason| failure(reason, receipt_context))?;
     if !decision.is_allowed() {

@@ -137,13 +137,15 @@ pub fn build_policy_identity_indexes(
     }
 }
 
+const MAXIMUM_POLICY_ID_BYTES: usize = 128;
+
 fn build_contract_index(
     policy: &Policy,
     contracts: &mut IdOrdMap<ContractPolicy>,
     issues: &mut Vec<PolicyIdentityIssue>,
 ) {
     for (key, value) in &policy.contracts {
-        if !bounded_non_empty(value.id.as_str()) {
+        if !crate::bounded_non_empty_text(value.id.as_str(), MAXIMUM_POLICY_ID_BYTES) {
             issues.push(PolicyIdentityIssue::new(
                 "policy-identity.contract.empty-id",
                 &format!("contract object {key} carries an empty or oversized id"),
@@ -175,7 +177,7 @@ fn build_backend_index(
     issues: &mut Vec<PolicyIdentityIssue>,
 ) {
     for (key, value) in &policy.backends {
-        if !bounded_non_empty(value.id.as_str()) {
+        if !crate::bounded_non_empty_text(value.id.as_str(), MAXIMUM_POLICY_ID_BYTES) {
             issues.push(PolicyIdentityIssue::new(
                 "policy-identity.backend.empty-id",
                 &format!("backend object {key} carries an empty or oversized id"),
@@ -206,10 +208,6 @@ fn build_backend_index(
             let _ = error;
         }
     }
-}
-
-fn bounded_non_empty(value: &str) -> bool {
-    !value.is_empty() && value.len() <= 128 && !value.chars().any(char::is_control)
 }
 
 #[cfg(test)]

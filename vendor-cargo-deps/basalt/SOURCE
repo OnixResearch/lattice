@@ -1,6 +1,6 @@
 name: basalt
 repository: https://github.com/OnixResearch/basalt.git
-revision: 8f3b63139c74e46cbddaf8dea23fdb296f5c2478
+revision: 187c1626e04d537e93447d7c4f3ac4b394af7d7e
 paths:
 - .cairn
 - .cargo

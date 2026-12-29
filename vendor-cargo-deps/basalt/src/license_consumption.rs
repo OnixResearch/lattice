@@ -173,18 +173,28 @@ fn check_exact(
     }
 }
 
+fn check_bounded_length(
+    issues: &mut Vec<LicenseConsumptionIssue>,
+    value: &str,
+    max_bytes: usize,
+    code: &str,
+    message: &str,
+) {
+    if value.is_empty() || value.len() > max_bytes {
+        issues.push(LicenseConsumptionIssue::new(
+            code.to_owned(),
+            message.to_owned(),
+        ));
+    }
+}
+
 fn check_stable_id(
     issues: &mut Vec<LicenseConsumptionIssue>,
     value: &str,
     code: &str,
     message: &str,
 ) {
-    if value.is_empty() || value.len() > MAXIMUM_STABLE_ID_BYTES {
-        issues.push(LicenseConsumptionIssue::new(
-            code.to_owned(),
-            message.to_owned(),
-        ));
-    }
+    check_bounded_length(issues, value, MAXIMUM_STABLE_ID_BYTES, code, message);
 }
 
 fn check_bounded_non_empty(
@@ -193,12 +203,7 @@ fn check_bounded_non_empty(
     code: &str,
     message: &str,
 ) {
-    if value.is_empty() || value.len() > MAXIMUM_FIELD_BYTES {
-        issues.push(LicenseConsumptionIssue::new(
-            code.to_owned(),
-            message.to_owned(),
-        ));
-    }
+    check_bounded_length(issues, value, MAXIMUM_FIELD_BYTES, code, message);
 }
 
 fn check_revision(

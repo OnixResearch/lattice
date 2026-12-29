@@ -1,9 +1,10 @@
+use serde::Serialize;
 use ucan_nostr::AuthenticationProfile;
 
 use super::policy_model::IndexedBinding;
 use super::{
     AUTHENTICATION_RECEIPT_DOMAIN, BASALT_NOSTR_IMPLEMENTATION_REVISION, BINDING_IDENTITY_DOMAIN,
-    COMPOSITION_RECEIPT_DOMAIN, DIGEST_HEX_CHARS, IMPLEMENTATION_IDENTITY_DOMAIN,
+    COMPOSITION_RECEIPT_DOMAIN, IMPLEMENTATION_IDENTITY_DOMAIN,
     NOSTR_AUTHENTICATION_RECEIPT_SCHEMA, NOSTR_COMPOSITION_RECEIPT_SCHEMA,
     NOSTR_IDENTITY_NON_CLAIMS, NOSTR_IDENTITY_POLICY_SCHEMA, NostrAuthenticationReceipt,
     NostrCompositionReceipt, NostrDigestRole, NostrIdentityIssue, NostrIdentityPolicy,
@@ -105,42 +106,35 @@ pub(super) fn authentication_receipt_identity(
 ) -> NostrTypedDigest {
     let mut material = receipt.clone();
     material.receipt_identity.hex.clear();
-    let bytes =
-        serde_json::to_vec(&material).expect("crate-owned receipt serialization is infallible");
-    NostrTypedDigest::new(
-        NostrDigestRole::BasaltBlake3,
-        tagged_blake3(AUTHENTICATION_RECEIPT_DOMAIN, &[bytes.as_slice()]),
-    )
+    receipt_identity_digest(AUTHENTICATION_RECEIPT_DOMAIN, &material)
 }
 
 pub(super) fn composition_receipt_identity(receipt: &NostrCompositionReceipt) -> NostrTypedDigest {
     let mut material = receipt.clone();
     material.receipt_identity.hex.clear();
+    receipt_identity_digest(COMPOSITION_RECEIPT_DOMAIN, &material)
+}
+
+fn receipt_identity_digest<T: Serialize>(domain: &str, material: &T) -> NostrTypedDigest {
     let bytes =
-        serde_json::to_vec(&material).expect("crate-owned receipt serialization is infallible");
+        serde_json::to_vec(material).expect("crate-owned receipt serialization is infallible");
     NostrTypedDigest::new(
         NostrDigestRole::BasaltBlake3,
-        tagged_blake3(COMPOSITION_RECEIPT_DOMAIN, &[bytes.as_slice()]),
+        tagged_blake3(domain, &[bytes.as_slice()]),
     )
 }
 
 fn tagged_blake3(domain: &str, fields: &[&[u8]]) -> String {
     let mut hasher = blake3::Hasher::new();
-    update_framed(&mut hasher, domain.as_bytes());
+    crate::update_framed_blake3_be(&mut hasher, domain.as_bytes());
     for field in fields {
-        update_framed(&mut hasher, field);
+        crate::update_framed_blake3_be(&mut hasher, field);
     }
     hasher.finalize().to_hex().to_string()
 }
 
-fn update_framed(hasher: &mut blake3::Hasher, field: &[u8]) {
-    let length = u64::try_from(field.len()).expect("bounded identity field length must fit u64");
-    hasher.update(&length.to_be_bytes());
-    hasher.update(field);
-}
-
 pub(super) fn valid_digest(digest: &NostrTypedDigest, expected_role: NostrDigestRole) -> bool {
-    digest.role == expected_role && canonical_lower_hex(&digest.hex)
+    digest.role == expected_role && crate::is_canonical_blake3_hex(&digest.hex)
 }
 
 pub(super) fn check_digest(
@@ -152,13 +146,6 @@ pub(super) fn check_digest(
     if !valid_digest(digest, expected_role) {
         issues.push(NostrIdentityIssue::new(field, "digest-role-mismatch"));
     }
-}
-
-fn canonical_lower_hex(value: &str) -> bool {
-    value.len() == DIGEST_HEX_CHARS
-        && value
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
 }
 
 pub(super) fn valid_public_text(value: &str, maximum_bytes: usize) -> bool {

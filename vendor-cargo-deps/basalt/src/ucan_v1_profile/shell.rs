@@ -437,14 +437,8 @@ fn failure(reason: FinalProfileReason, context: &ReceiptContext) -> FinalProfile
 fn identity(label: &[u8], value: &[u8]) -> [u8; blake3::OUT_LEN] {
     const IDENTITY_DOMAIN: &[u8] = b"basalt/ucan-v1-enforcement-identity/v1";
     let mut hasher = blake3::Hasher::new();
-    hash_field(&mut hasher, IDENTITY_DOMAIN);
-    hash_field(&mut hasher, label);
-    hash_field(&mut hasher, value);
+    crate::update_framed_blake3_be(&mut hasher, IDENTITY_DOMAIN);
+    crate::update_framed_blake3_be(&mut hasher, label);
+    crate::update_framed_blake3_be(&mut hasher, value);
     *hasher.finalize().as_bytes()
-}
-
-fn hash_field(hasher: &mut blake3::Hasher, value: &[u8]) {
-    let length = u64::try_from(value.len()).expect("identity fields must fit u64");
-    hasher.update(&length.to_be_bytes());
-    hasher.update(value);
 }

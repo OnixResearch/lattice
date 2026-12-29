@@ -145,6 +145,7 @@ dependencies = [
  "bounded-http",
  "cap-std",
  "clap",
+ "content-identity-core",
  "ed25519-dalek",
  "iddqd",
  "jsonwebtoken",
@@ -395,6 +396,15 @@ name = "constant_time_eq"
 version = "0.4.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3d52eff69cd5e647efe296129160853a42795992097e8af39800e1060caeea9b"
+
+[[package]]
+name = "content-identity-core"
+version = "0.1.0"
+source = "git+https://seed.radicle.garden/zA14jhTdwST4PxPBdsryc4zS7Kpq.git?rev=17a083188d360e09d0eb03b170b72a27a0977d88#17a083188d360e09d0eb03b170b72a27a0977d88"
+dependencies = [
+ "blake3",
+ "serde",
+]
 
 [[package]]
 name = "convert_case"

@@ -57,11 +57,7 @@ let ConsumerMappingsData = {
     "the mapping fixture contains no bearer capability material",
   ],
 } in
-let exact_fields = fun allowed value =>
-  std.is_record value
-  && std.array.length (std.record.fields value) == std.array.length allowed
-  && std.array.all (fun field => std.array.elem field allowed) (std.record.fields value)
-in
+let exact_fields = (import "../policy-prelude.ncl").predicates.exact_fields in
 let field = fun name value => std.record.get name value in
 let valid_rule = fun value =>
   exact_fields ["rule_id", "capability_class", "mode", "priority", "require_current", "require_ucan", "required_limits"] value

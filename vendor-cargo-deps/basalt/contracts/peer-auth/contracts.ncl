@@ -18,11 +18,7 @@ let SteelCases = [
   { id = "missing-authority", protocol_version = 1, freshness = "within-clock-bound", replay = "fresh", authority_present = false, boundary = "none", expected = "deny", issue = "peer-policy-authority-missing" },
   { id = "end-user-promotion", protocol_version = 1, freshness = "within-clock-bound", replay = "fresh", authority_present = true, boundary = "promotes-end-user-authority", expected = "deny", issue = "peer-policy-boundary-promotion" },
 ] in
-let exact_fields = fun allowed value =>
-  std.is_record value
-  && std.array.length (std.record.fields value) == std.array.length allowed
-  && std.array.all (fun field => std.array.elem field allowed) (std.record.fields value)
-in
+let exact_fields = (import "../policy-prelude.ncl").predicates.exact_fields in
 let field = fun name value => std.record.get name value in
 let valid_fixture_suite = fun value =>
   exact_fields ["schema", "policy_id", "cases", "non_claims"] value

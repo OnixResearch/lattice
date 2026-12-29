@@ -31,6 +31,19 @@ fn reviewed_ucan_consumers_resolve_one_blake3_cohort() {
 }
 
 #[test]
+fn ucan_core_does_not_enable_blake3_pure_by_default() {
+    let blake3_line = UCAN_CORE_MANIFEST
+        .lines()
+        .map(str::trim)
+        .find(|line| line.starts_with(BLAKE3_DEPENDENCY_PREFIX))
+        .expect("ucan-core must declare a blake3 dependency");
+    assert!(
+        !blake3_line.contains("\"pure\""),
+        "ucan-core blake3 dependency must not enable features = [\"pure\"] by default (poisons workspace AVX-512 unification): {blake3_line}"
+    );
+}
+
+#[test]
 fn drifted_pin_and_duplicate_lock_cohort_fail_closed() {
     let drifted_core = UCAN_CORE_MANIFEST.replacen(
         EXPECTED_BLAKE3_REQUIREMENT,
