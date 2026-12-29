@@ -3,7 +3,11 @@
 # normal whitespace checks.
 vendor-cargo-deps/*/** whitespace=-trailing-space
 vendor-cargo-deps/README.md !whitespace
-vendor-cargo-deps/*/SOURCE !whitespace
-vendor-cargo-deps/*/SOURCE.json !whitespace
+vendor-cargo-deps/**/SOURCE !whitespace
+vendor-cargo-deps/**/SOURCE.json !whitespace
 vendor-cargo-deps/aspen-render/source/Cargo.toml !whitespace
 vendor-cargo-deps/host-control/crates/host-control-core/Cargo.toml !whitespace
+vendor-cargo-deps/animus/source.ncl !whitespace
+vendor-cargo-deps/animus/Cargo.toml !whitespace
+vendor-cargo-deps/animus/crates/**/Cargo.toml !whitespace
+vendor-cargo-deps/rats/Cargo.toml !whitespace
