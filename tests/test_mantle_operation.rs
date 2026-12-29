@@ -1752,3 +1752,64 @@ async fn execute_authorized_node_enforces_process_mutate_and_confined_default_bu
     assert!(expected_state.join("signing-key").exists(), "state dir must be confined inside repo/.mantle/state");
     assert!(!Path::new("/tmp/.local/state/crunch").exists(), "must NEVER touch /tmp/.local/state/crunch");
 }
+
+#[test]
+fn instance_validation_routes_mantle_workspace_to_mantle_target_validator() {
+    let raw_catalog = mantle::catalog(&fixture_executable()).expect("build mantle catalog");
+    let catalog = operation::catalog::validate(raw_catalog).expect("validate catalog");
+    let mantle_type = &catalog.types[mantle::MANTLE_TYPE_ID].definition;
+    assert!(operation::runtime::pack::is_builtin_runtime_key(mantle::MANTLE_RUNTIME_KEY));
+    assert!(!operation::runtime::pack::is_generic_pack_runtime(&mantle_type.runtime));
+
+    let instance_file_with_target = |target: BTreeMap<String, serde_json::Value>| operation::InstanceFile {
+        schema: operation::model::INSTANCE_SCHEMA.to_string(),
+        instances: vec![operation::OperationInstance {
+            id: "mantle-local-workspace".to_string(),
+            display_alias: "Local Mantle workspace".to_string(),
+            type_id: mantle::MANTLE_TYPE_ID.to_string(),
+            type_revision: mantle_type.revision.clone(),
+            target,
+            tags: BTreeMap::from([("runtime".to_string(), "mantle".to_string())]),
+            method_defaults: BTreeMap::new(),
+            credentials: BTreeMap::new(),
+        }],
+    };
+
+    for invalid_target in [
+        BTreeMap::new(),
+        BTreeMap::from([
+            (operation::runtime::REPOSITORY_ROOT_TARGET.to_string(), serde_json::json!("/repo/../escape")),
+            ("extra".to_string(), serde_json::json!(123)),
+        ]),
+        BTreeMap::from([(
+            operation::runtime::REPOSITORY_ROOT_TARGET.to_string(),
+            serde_json::json!("/repo/../escape"),
+        )]),
+        BTreeMap::from([
+            (operation::runtime::REPOSITORY_ROOT_TARGET.to_string(), serde_json::json!("/repo")),
+            ("extra".to_string(), serde_json::json!(123)),
+        ]),
+    ] {
+        let Err(operation::Error::Diagnostics(diagnostics)) =
+            operation::instance::validate(instance_file_with_target(invalid_target.clone()), &catalog)
+        else {
+            panic!("invalid mantle target {invalid_target:?} must fail with diagnostics");
+        };
+        assert!(
+            diagnostics.iter().any(|diag| {
+                diag.code == operation::DiagnosticCode::InvalidValue
+                    && diag.path == "instances.mantle-local-workspace.target"
+            }),
+            "expected InvalidValue on instances.mantle-local-workspace.target for {invalid_target:?}, got: {diagnostics:?}"
+        );
+    }
+
+    let valid_target = BTreeMap::from([
+        (operation::runtime::REPOSITORY_ROOT_TARGET.to_string(), serde_json::json!("/repo")),
+        (mantle::STORE_DIR_TARGET.to_string(), serde_json::json!("/repo/.mantle/store")),
+        (mantle::STATE_DIR_TARGET.to_string(), serde_json::json!("/repo/.mantle/state")),
+    ]);
+    let validated = operation::instance::validate(instance_file_with_target(valid_target), &catalog)
+        .expect("valid mantle target must be accepted");
+    assert!(validated.contains_key("mantle-local-workspace"));
+}

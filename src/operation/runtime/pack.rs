@@ -43,6 +43,7 @@ pub fn is_builtin_runtime_key(key: &str) -> bool {
     matches!(
         key,
         super::CAIRN_RUNTIME_KEY
+            | super::MANTLE_RUNTIME_KEY
             | super::MNEME_RUNTIME_KEY
             | super::component::RUNTIME_KEY
             | crate::render::operation::RUNTIME_KEY
@@ -163,6 +164,7 @@ mod tests {
     fn builtin_runtime_keys_are_never_classified_as_generic_pack_runtimes() {
         for key in [
             super::super::CAIRN_RUNTIME_KEY,
+            super::super::MANTLE_RUNTIME_KEY,
             super::super::MNEME_RUNTIME_KEY,
             super::super::component::RUNTIME_KEY,
             crate::render::operation::RUNTIME_KEY,
@@ -170,12 +172,14 @@ mod tests {
             crate::chaoscontrol::route::RUNTIME_KEY,
         ] {
             assert!(is_builtin_runtime_key(key), "expected builtin key {key}");
-            let req = crate::operation::model::RuntimeRequirement {
-                kind: BOUNDED_PROCESS_RUNTIME_KIND.to_string(),
-                key: key.to_string(),
-                executor_identity: crate::operation::identity::hash_bytes("test", b"exec"),
-            };
-            assert!(!is_generic_pack_runtime(&req));
+            for kind in [BOUNDED_PROCESS_RUNTIME_KIND, super::super::CAIRN_RUNTIME_KIND] {
+                let req = crate::operation::model::RuntimeRequirement {
+                    kind: kind.to_string(),
+                    key: key.to_string(),
+                    executor_identity: crate::operation::identity::hash_bytes("test", b"exec"),
+                };
+                assert!(!is_generic_pack_runtime(&req));
+            }
         }
         let third_party = crate::operation::model::RuntimeRequirement {
             kind: BOUNDED_PROCESS_RUNTIME_KIND.to_string(),
