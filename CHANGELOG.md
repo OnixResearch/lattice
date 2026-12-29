@@ -41,6 +41,10 @@ interfaces.
 
 ### Fixed
 
+- Fixed operation-pack analyzer cancellation so skipped required analyzers cannot report success,
+  kept staged pre-commit operation-pack paths stable across snapshots and receipts, scrubbed
+  hyphenated secret headers from pre-commit incidents, and extended the vendor refresh ignore
+  check to the TOON snapshot tree.
 - Restored the ignored Mantle snapshot source
   `crates/crunch-spacewasm-core/src/results.rs` to version control and
   documented the post-refresh ignored-file check.

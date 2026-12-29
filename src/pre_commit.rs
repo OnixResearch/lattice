@@ -1356,7 +1356,7 @@ async fn run_pre_commit_pass(ctx: &PreCommitExecContext<'_>) -> Result<PreCommit
             }
 
             let workflow_result = match snapshot_dir.as_ref() {
-                Some(dir) if uses_fs_context => load_workflow_from_nickel_file(&dir.path().join(rel)),
+                Some(dir) if uses_fs_context => load_snapshot_workflow(repo_root, &dir.path().join(rel), rel),
                 _ => load_workflow_from_nickel_source(src),
             };
             let report = match workflow_result {
@@ -2319,6 +2319,12 @@ fn compute_step2_workflow_source_digest(
     }
 }
 
+fn load_snapshot_workflow(repo_root: &Path, snapshot_path: &Path, rel_path: &str) -> Result<Workflow, String> {
+    let logical_path = repo_root.join(rel_path);
+    let operation_pack_root = logical_path.parent().unwrap_or(repo_root);
+    crate::shift_left::load_workflow_from_nickel_file_with_operation_pack_root(snapshot_path, operation_pack_root)
+}
+
 fn load_step2_workflow(
     repo_root: &Path,
     wf_target: &WorkflowTarget,
@@ -2334,7 +2340,7 @@ fn load_step2_workflow(
                 };
                 if source_needs_filesystem_context(&staged_src) {
                     let snap = materialize_staged_nickel_index_with_env(repo_root, git_env)?;
-                    load_workflow_from_nickel_file(&snap.path().join(rel))
+                    load_snapshot_workflow(repo_root, &snap.path().join(rel), rel)
                 } else {
                     load_workflow_from_nickel_source(&staged_src)
                 }
@@ -5822,7 +5828,7 @@ fn load_workflow_from_tree(repo_root: &Path, tree_oid: &str, rel_path: &str) -> 
     };
     if source_needs_filesystem_context(&src) {
         let snap = materialize_tree_nickel_files(repo_root, tree_oid)?;
-        load_workflow_from_nickel_file(&snap.path().join(rel_path))
+        load_snapshot_workflow(repo_root, &snap.path().join(rel_path), rel_path)
     } else {
         load_workflow_from_nickel_source(&src)
     }
@@ -6119,6 +6125,54 @@ fi
     }
 
     #[test]
+    fn snapshot_workflow_resolves_operation_pack_paths_against_repo_root() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let repo = temp.path().join("repo");
+        let workflows = repo.join("workflows");
+        fs::create_dir_all(workflows.join("packs/demo")).expect("pack directory");
+        fs::write(workflows.join("packs/demo.lock.json"), "{}").expect("lock file");
+        fs::write(workflows.join("packs/instances.ncl"), "{}").expect("instances file");
+        let mut workflow = Workflow::new("snapshot-pack", crate::engine::workflow::WorkflowTimestamp::epoch());
+        workflow.add_operation_pack_node("pack", crate::operation_pack::OperationPackNodeConfig {
+            pack_path: "packs/demo".to_owned(),
+            lock_path: "packs/demo.lock.json".to_owned(),
+            instances_path: "packs/instances.ncl".to_owned(),
+            instance_id: "demo".to_owned(),
+            method: "inspect_state".to_owned(),
+            arguments: serde_json::json!({}),
+            input_bindings: BTreeMap::new(),
+            allow_licenses: vec!["Apache-2.0".to_owned()],
+            confirm_trust_local: true,
+            confirm_read_only: true,
+            mutation_approval_digest: None,
+            mutation_approval_binding: None,
+            side_effect: crate::operation::model::SideEffectClass::ReadOnly,
+            timeout_secs: Some(60),
+            sequence: 1,
+        });
+        let source = crate::workflow_format::try_workflow_to_nickel(&workflow).expect("workflow Nickel");
+        let logical_path = workflows.join("pack.ncl");
+        fs::write(&logical_path, &source).expect("write workflow");
+        let snapshot_path = temp.path().join("snapshot/workflows/pack.ncl");
+        fs::create_dir_all(snapshot_path.parent().expect("snapshot parent")).expect("snapshot dir");
+        fs::create_dir_all(temp.path().join("snapshot/workflows/packs/demo")).expect("snapshot pack dir");
+        fs::write(&snapshot_path, &source).expect("write snapshot workflow");
+
+        let loaded = load_snapshot_workflow(&repo, &snapshot_path, "workflows/pack.ncl").expect("snapshot load");
+        let direct = load_workflow_from_nickel_file(&logical_path).expect("direct load");
+        let loaded_revision = workflow_revision(&loaded).expect("loaded revision").content_hash;
+        let direct_revision = workflow_revision(&direct).expect("direct revision").content_hash;
+        assert_eq!(loaded_revision, direct_revision);
+        let node = loaded.graph.nodes().next().expect("node");
+        let Some(NodeConfig::OperationPack(config)) = loaded.node_config(node.id) else {
+            panic!("expected operation pack node");
+        };
+        let expected_pack = std::fs::canonicalize(&workflows).expect("canonical workflows").join("packs/demo");
+        assert_eq!(config.pack_path, expected_pack.to_string_lossy());
+        assert!(!config.pack_path.contains("snapshot"));
+    }
+
+    #[test]
     fn parse_raw_diff_z_and_nul_paths_fail_closed_on_non_utf8() {
         let valid = b":000000 100644 0000000 1111111 A\0src/lib.rs\0:000000 160000 0000000 2222222 A\0submod\0";
         let entries = parse_raw_diff_z(valid).expect("valid raw diff");
@@ -6133,6 +6187,28 @@ fi
 
         let invalid_nul = b"ok.ncl\0bad/\xff.ncl\0";
         assert!(parse_nul_paths(invalid_nul).is_err(), "non-UTF-8 nul path must fail closed");
+    }
+
+    #[test]
+    fn scrub_secret_markers_redacts_hyphenated_auth_and_secret_headers() {
+        let raw = concat!(
+            "X-Api-Key: header_api_key_secret_111\n",
+            "X-Auth-Token: header_auth_token_secret_222\n",
+            "X-Client-Secret: header_client_secret_333\n",
+            "{\"X-Api-Key\": \"json_header_api_key_secret_444\"}\n",
+            "X-Trace-Id: trace_id_keep_555\n"
+        );
+        let scrubbed = scrub_secret_markers(raw);
+        for secret in [
+            "header_api_key_secret_111",
+            "header_auth_token_secret_222",
+            "header_client_secret_333",
+            "json_header_api_key_secret_444",
+        ] {
+            assert!(!scrubbed.contains(secret), "secret leaked: {scrubbed}");
+        }
+        assert!(scrubbed.contains("trace_id_keep_555"), "non-secret header was scrubbed: {scrubbed}");
+        assert!(scrubbed.contains("X-Api-Key:"), "header key was lost: {scrubbed}");
     }
 
     #[test]

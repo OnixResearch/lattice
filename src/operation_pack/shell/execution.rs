@@ -241,7 +241,8 @@ pub fn execute_with_store(
         || analyzers.cancelled;
     let is_operation_completed =
         operation_state == crate::operation::RunState::Completed && operation_data_version.is_some();
-    let is_parent_completed = super::super::analyzer::parent_succeeded(is_operation_completed, &analyzer_outcomes);
+    let is_parent_completed =
+        !analyzers.cancelled && super::super::analyzer::parent_succeeded(is_operation_completed, &analyzer_outcomes);
     let status = if is_parent_completed {
         Status::Completed
     } else if operation_state == crate::operation::RunState::Unknown {

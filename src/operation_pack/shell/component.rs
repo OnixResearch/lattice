@@ -202,7 +202,9 @@ pub(super) fn run_with_store(
             .map_err(crate::operation_pack::Error::post_dispatch)?;
     let analyzer_outcomes = analyzers.outcomes;
     let is_completed = operation_state == crate::operation::RunState::Completed && operation_data_version.is_some();
-    let status = if crate::operation_pack::analyzer::parent_succeeded(is_completed, &analyzer_outcomes) {
+    let status = if !analyzers.cancelled
+        && crate::operation_pack::analyzer::parent_succeeded(is_completed, &analyzer_outcomes)
+    {
         super::execution::Status::Completed
     } else if operation_state == crate::operation::RunState::Unknown {
         super::execution::Status::Unknown

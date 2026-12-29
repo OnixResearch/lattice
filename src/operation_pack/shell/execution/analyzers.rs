@@ -16,6 +16,14 @@ pub(super) fn run_analyzers(
     let mut outcomes = Vec::with_capacity(selected.len());
     let mut any_cancelled = false;
     for analyzer in selected {
+        if any_cancelled {
+            outcomes.push(super::super::analyzer::failed_outcome(
+                analyzer,
+                super::super::analyzer::Status::Failed,
+                "analyzer was cancelled",
+            )?);
+            continue;
+        }
         let (outcome, was_cancelled) = run_analyzer(
             request,
             process,
@@ -27,10 +35,7 @@ pub(super) fn run_analyzers(
             analyzer,
         )?;
         outcomes.push(outcome);
-        if was_cancelled {
-            any_cancelled = true;
-            break;
-        }
+        any_cancelled = was_cancelled;
     }
     Ok(AnalyzerRunResult {
         outcomes,
@@ -209,4 +214,79 @@ fn run_analyzer(
         },
         false,
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeMap;
+    use std::sync::atomic::AtomicBool;
+
+    #[test]
+    fn cancellation_records_remaining_analyzers_and_blocks_required_parent_success() {
+        let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/operation-packs/valid");
+        let mut candidate = crate::operation_pack::shell::load(&root).expect("candidate");
+        let base = candidate.manifest.analyzers[0].clone();
+        let mut optional = base.clone();
+        optional.id = "a-optional".to_owned();
+        optional.required = false;
+        let mut required = base;
+        required.id = "z-required".to_owned();
+        required.required = true;
+        candidate.manifest.analyzers = vec![optional, required];
+        candidate.manifest = crate::operation_pack::validate_manifest(candidate.manifest).expect("manifest");
+        candidate.manifest_identity = crate::operation_pack::manifest_identity(&candidate.manifest).expect("identity");
+        candidate.pack_identity = crate::operation_pack::pack_identity(&candidate.manifest).expect("pack identity");
+        let facts = crate::operation_pack::AdmissionFacts {
+            trusted_pack_identity: candidate.pack_identity.clone(),
+            platform: crate::operation_pack::shell::platform_label(),
+            dependency_identities: BTreeMap::new(),
+            allowed_licenses: vec!["AGPL-3.0-or-later".to_owned()],
+            allowed_capabilities: candidate.manifest.admission.allowed_capabilities.clone(),
+            evidence: BTreeMap::new(),
+        };
+        let lock = crate::operation_pack::create_lock(&candidate, &facts).expect("lock");
+        let admitted = crate::operation_pack::admit(&candidate, &lock, &facts).expect("admitted");
+        let temp = tempfile::tempdir().expect("tempdir");
+        let store = crate::store::Store::new(temp.path().join("store.redb")).expect("store");
+        let data_root = temp.path().join("data");
+        let app_config = crate::config::AppConfig::default();
+        let cancellation = AtomicBool::new(true);
+        let request = Request {
+            app_config: &app_config,
+            pack_root: &root,
+            admitted: &admitted,
+            instances_path: std::path::Path::new("unused"),
+            instance_id: "local-repository",
+            method: "change_list",
+            arguments_json: "{}",
+            sequence: 1,
+            prohibited_fragments: &[],
+            cancellation: Some(&cancellation),
+            mutation_approval_digest: None,
+            timeout_secs_override: None,
+            execution_attempt_key: None,
+        };
+        let references: Vec<crate::operation_pack::analyzer::DataReference> = Vec::new();
+        let result = run_analyzers(
+            &request,
+            &crate::process::core::RuntimeConfig::default(),
+            1,
+            crate::operation::RunState::Completed,
+            &references,
+            &store,
+            &data_root,
+        )
+        .expect("analyzer run");
+        assert!(result.cancelled);
+        let ids: Vec<&str> = result.outcomes.iter().map(|outcome| outcome.analyzer_id.as_str()).collect();
+        assert_eq!(ids, vec!["a-optional", "z-required"]);
+        assert!(
+            result
+                .outcomes
+                .iter()
+                .all(|outcome| outcome.status == crate::operation_pack::analyzer::Status::Failed)
+        );
+        assert!(!crate::operation_pack::analyzer::parent_succeeded(true, &result.outcomes));
+    }
 }

@@ -31,6 +31,7 @@ pub use lint::lint_nickel_source_with_options;
 pub use lint::lint_workflow;
 pub use lint::lint_workflow_with_options;
 pub use lint::load_workflow_from_nickel_file;
+pub use lint::load_workflow_from_nickel_file_with_operation_pack_root;
 pub use lint::load_workflow_from_nickel_source;
 pub use plan::PLAN_REPORT_SCHEMA;
 pub use plan::WorkflowPlanReport;

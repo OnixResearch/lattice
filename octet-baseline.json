@@ -10,7 +10,7 @@
     "profile_hash": "b3:654f7c50ddb64cd01e3f8b8815bd3142d059beea0f507f6bd41476e9cae1aa8d",
     "config_hash": "b3:09939ff9fe88ed5031155f03c75ad4c7913fb6d6e5f08cf3c81173a3c1f31053"
   },
-  "baseline_hash": "b3:f80cd2ffb734a5f6ac92e8bc77cf31a5494b41e2b4e65edfc6874b37f403a6cc",
+  "baseline_hash": "b3:7114d3334335b6985696dadc3290e24c1bbdc9b877c96f0c7a9ed6d35efa6220",
   "findings": [
     {
       "stable_id": "b3:001babab4e4273f9",
@@ -85,7 +85,7 @@
       "group": "tigerstyle::structure",
       "severity": "warning",
       "file": "src/workflow_format.rs",
-      "line": 2611,
+      "line": 2635,
       "column": 1,
       "message": "parameter uses `&String`; accept `&str` unless ownership, capacity, or exact owned type identity is required",
       "crate_name": "lattice"
@@ -98,7 +98,7 @@
       "group": "tigerstyle::safety",
       "severity": "warning",
       "file": "src/pre_commit.rs",
-      "line": 4294,
+      "line": 4300,
       "column": 107,
       "message": "function `emit_verify_receipt_report` has 0 assertion(s) in 23 lines (need 2+)",
       "crate_name": "lattice"
@@ -202,7 +202,7 @@
       "group": "tigerstyle::safety",
       "severity": "warning",
       "file": "src/pre_commit.rs",
-      "line": 3017,
+      "line": 3023,
       "column": 68,
       "message": "function `tokenize_classify_glob` has 0 assertion(s) in 41 lines (need 2+)",
       "crate_name": "lattice"
@@ -319,7 +319,7 @@
       "group": "tigerstyle::safety",
       "severity": "warning",
       "file": "src/workflow_format.rs",
-      "line": 1883,
+      "line": 1907,
       "column": 101,
       "message": "function `reject_unwired_temporal_policies` has 0 assertion(s) in 41 lines (need 2+)",
       "crate_name": "lattice"
@@ -345,7 +345,7 @@
       "group": "tigerstyle::naming",
       "severity": "warning",
       "file": "src/pre_commit.rs",
-      "line": 2717,
+      "line": 2723,
       "column": 13,
       "message": "boolean binding `post_fix_dirty` should have a predicate prefix",
       "crate_name": "lattice"
@@ -514,7 +514,7 @@
       "group": "tigerstyle::safety",
       "severity": "warning",
       "file": "src/pre_commit.rs",
-      "line": 3704,
+      "line": 3710,
       "column": 22,
       "message": "unprotected unsigned addition may overflow",
       "crate_name": "lattice"
@@ -566,7 +566,7 @@
       "group": "tigerstyle::naming",
       "severity": "warning",
       "file": "src/shift_left/lint.rs",
-      "line": 312,
+      "line": 325,
       "column": 1,
       "message": "item name `expression_validation_covered_by_lint` repeats `lint` from ancestor path segment `lint`",
       "crate_name": "lattice"
@@ -709,7 +709,7 @@
       "group": "tigerstyle::structure",
       "severity": "warning",
       "file": "src/pre_commit.rs",
-      "line": 4318,
+      "line": 4324,
       "column": 1,
       "message": "2 `bool` parameters are easy to swap by accident",
       "crate_name": "lattice"
@@ -1164,7 +1164,7 @@
       "group": "tigerstyle::structure",
       "severity": "warning",
       "file": "src/shift_left/lint.rs",
-      "line": 619,
+      "line": 632,
       "column": 28,
       "message": "conditional nesting is 4 levels deep (limit: 3)",
       "crate_name": "lattice"
@@ -1190,7 +1190,7 @@
       "group": "tigerstyle::safety",
       "severity": "warning",
       "file": "src/shift_left/mod.rs",
-      "line": 192,
+      "line": 193,
       "column": 21,
       "message": "collection grows in loop without a prior reservation or explicit local bound",
       "crate_name": "lattice"
@@ -1294,7 +1294,7 @@
       "group": "tigerstyle::structure",
       "severity": "warning",
       "file": "src/pre_commit.rs",
-      "line": 3534,
+      "line": 3540,
       "column": 1,
       "message": "2 `&str` parameters are easy to swap by accident",
       "crate_name": "lattice"
@@ -1398,7 +1398,7 @@
       "group": "tigerstyle::structure",
       "severity": "warning",
       "file": "src/shift_left/lint.rs",
-      "line": 791,
+      "line": 804,
       "column": 5,
       "message": "3 `String` parameters are easy to swap by accident",
       "crate_name": "lattice"
@@ -1489,7 +1489,7 @@
       "group": "tigerstyle::naming",
       "severity": "warning",
       "file": "src/shift_left/lint.rs",
-      "line": 198,
+      "line": 211,
       "column": 1,
       "message": "item name `lint_nickel_file` repeats `lint` from ancestor path segment `lint`",
       "crate_name": "lattice"
@@ -1554,7 +1554,7 @@
       "group": "tigerstyle::naming",
       "severity": "warning",
       "file": "src/shift_left/lint.rs",
-      "line": 1073,
+      "line": 1086,
       "column": 21,
       "message": "boolean binding `unrestricted_tools` should have a predicate prefix",
       "crate_name": "lattice"
@@ -1567,7 +1567,7 @@
       "group": "tigerstyle::safety",
       "severity": "warning",
       "file": "src/pre_commit.rs",
-      "line": 4437,
+      "line": 4443,
       "column": 29,
       "message": "function `verify_single_receipt_path` has 0 assertion(s) in 307 lines (need 2+)",
       "crate_name": "lattice"
@@ -1697,7 +1697,7 @@
       "group": "tigerstyle::structure",
       "severity": "warning",
       "file": "src/pre_commit.rs",
-      "line": 3879,
+      "line": 3885,
       "column": 16,
       "message": "condition has 3 boolean operators",
       "crate_name": "lattice"
@@ -2165,7 +2165,7 @@
       "group": "tigerstyle::naming",
       "severity": "warning",
       "file": "src/operation_pack/shell/component.rs",
-      "line": 213,
+      "line": 215,
       "column": 9,
       "message": "boolean binding `cancelled` should have a predicate prefix",
       "crate_name": "lattice"
@@ -2217,7 +2217,7 @@
       "group": "tigerstyle::structure",
       "severity": "warning",
       "file": "src/workflow_format.rs",
-      "line": 2639,
+      "line": 2663,
       "column": 1,
       "message": "parameter uses `&String`; accept `&str` unless ownership, capacity, or exact owned type identity is required",
       "crate_name": "lattice"
@@ -2256,7 +2256,7 @@
       "group": "tigerstyle::naming",
       "severity": "warning",
       "file": "src/pre_commit.rs",
-      "line": 2638,
+      "line": 2644,
       "column": 21,
       "message": "boolean binding `node_is_dirty` should have a predicate prefix",
       "crate_name": "lattice"
@@ -2386,7 +2386,7 @@
       "group": "tigerstyle::safety",
       "severity": "warning",
       "file": "src/pre_commit.rs",
-      "line": 3735,
+      "line": 3741,
       "column": 77,
       "message": "unprotected unsigned addition may overflow",
       "crate_name": "lattice"
@@ -2412,7 +2412,7 @@
       "group": "tigerstyle::structure",
       "severity": "warning",
       "file": "src/pre_commit.rs",
-      "line": 3708,
+      "line": 3714,
       "column": 1,
       "message": "2 `&str` parameters are easy to swap by accident",
       "crate_name": "lattice"
@@ -2425,7 +2425,7 @@
       "group": "tigerstyle::structure",
       "severity": "warning",
       "file": "src/shift_left/lint.rs",
-      "line": 497,
+      "line": 510,
       "column": 1,
       "message": "parameter uses `&Vec<ShiftLeftDiagnostic>`; accept `&[ShiftLeftDiagnostic]` unless ownership, capacity, or exact owned type identity is required",
       "crate_name": "lattice"
@@ -2711,7 +2711,7 @@
       "group": "tigerstyle::safety",
       "severity": "warning",
       "file": "src/pre_commit.rs",
-      "line": 3511,
+      "line": 3517,
       "column": 55,
       "message": "function `find_toml_key_line` has 0 assertion(s) in 22 lines (need 2+)",
       "crate_name": "lattice"
@@ -2737,7 +2737,7 @@
       "group": "tigerstyle::structure",
       "severity": "warning",
       "file": "src/pre_commit.rs",
-      "line": 2992,
+      "line": 2998,
       "column": 1,
       "message": "2 `&str` parameters are easy to swap by accident",
       "crate_name": "lattice"
@@ -2867,7 +2867,7 @@
       "group": "tigerstyle::structure",
       "severity": "warning",
       "file": "src/pre_commit.rs",
-      "line": 3708,
+      "line": 3714,
       "column": 101,
       "message": "function `scan_workflow_secret_env` is 97 lines (limit: 70)",
       "crate_name": "lattice"
@@ -2945,7 +2945,7 @@
       "group": "tigerstyle::safety",
       "severity": "warning",
       "file": "src/pre_commit.rs",
-      "line": 3275,
+      "line": 3281,
       "column": 9,
       "message": "`Result` value silently discarded with `let _ = ...`",
       "crate_name": "lattice"
@@ -2971,7 +2971,7 @@
       "group": "tigerstyle::structure",
       "severity": "warning",
       "file": "src/shift_left/lint.rs",
-      "line": 325,
+      "line": 338,
       "column": 1,
       "message": "parameter uses `&Vec<ShiftLeftDiagnostic>`; accept `&[ShiftLeftDiagnostic]` unless ownership, capacity, or exact owned type identity is required",
       "crate_name": "lattice"
@@ -3127,7 +3127,7 @@
       "group": "tigerstyle::structure",
       "severity": "warning",
       "file": "src/shift_left/lint.rs",
-      "line": 990,
+      "line": 1003,
       "column": 1,
       "message": "parameter uses `&Vec<ShiftLeftDiagnostic>`; accept `&[ShiftLeftDiagnostic]` unless ownership, capacity, or exact owned type identity is required",
       "crate_name": "lattice"
@@ -3205,7 +3205,7 @@
       "group": "tigerstyle::structure",
       "severity": "warning",
       "file": "src/shift_left/lint.rs",
-      "line": 1116,
+      "line": 1129,
       "column": 8,
       "message": "condition has 3 boolean operators",
       "crate_name": "lattice"
@@ -3270,7 +3270,7 @@
       "group": "tigerstyle::safety",
       "severity": "warning",
       "file": "src/pre_commit.rs",
-      "line": 5910,
+      "line": 5916,
       "column": 13,
       "message": "`Result` value silently discarded with `let _ = ...`",
       "crate_name": "lattice"
@@ -3504,7 +3504,7 @@
       "group": "tigerstyle::safety",
       "severity": "warning",
       "file": "src/workflow_format.rs",
-      "line": 2639,
+      "line": 2663,
       "column": 103,
       "message": "function `render_config` has 0 assertion(s) in 170 lines (need 2+)",
       "crate_name": "lattice"
@@ -3517,7 +3517,7 @@
       "group": "tigerstyle::safety",
       "severity": "warning",
       "file": "src/workflow_format.rs",
-      "line": 1706,
+      "line": 1730,
       "column": 17,
       "message": "collection grows in loop without a prior reservation or explicit local bound",
       "crate_name": "lattice"
@@ -3569,7 +3569,7 @@
       "group": "tigerstyle::purity",
       "severity": "warning",
       "file": "src/pre_commit.rs",
-      "line": 5839,
+      "line": 5845,
       "column": 20,
       "message": "direct `std::env::temp_dir` access reads or mutates ambient process state",
       "crate_name": "lattice"
@@ -3725,7 +3725,7 @@
       "group": "tigerstyle::structure",
       "severity": "warning",
       "file": "src/pre_commit.rs",
-      "line": 5202,
+      "line": 5208,
       "column": 44,
       "message": "function `execute_nickel_check_captured` is 111 lines (limit: 70)",
       "crate_name": "lattice"
@@ -3884,19 +3884,6 @@
       "line": 16,
       "column": 1,
       "message": "non-trait import `ExpressionPortId` hides the owner path; prefer the qualified path at the use site",
-      "crate_name": "lattice"
-    },
-    {
-      "stable_id": "b3:18a6b08caee4a7ae",
-      "semantic_id": "b3:18a6b08caee4a7ae",
-      "identity_status": "computed",
-      "lint": "no_unwrap",
-      "group": "tigerstyle::safety",
-      "severity": "warning",
-      "file": "src/pre_commit_remediation.rs",
-      "line": 129,
-      "column": 9,
-      "message": "`.expect()` in production code will panic on failure",
       "crate_name": "lattice"
     },
     {
@@ -4251,6 +4238,19 @@
       "crate_name": "lattice"
     },
     {
+      "stable_id": "b3:1b58b268252fc57a",
+      "semantic_id": "b3:1b58b268252fc57a",
+      "identity_status": "computed",
+      "lint": "assertion_density",
+      "group": "tigerstyle::safety",
+      "severity": "warning",
+      "file": "src/pre_commit.rs",
+      "line": 1241,
+      "column": 102,
+      "message": "function `run_pre_commit_pass` has 0 assertion(s) in 212 lines (need 2+)",
+      "crate_name": "lattice"
+    },
+    {
       "stable_id": "b3:1b7b26d554bb0143",
       "semantic_id": "b3:1b7b26d554bb0143",
       "identity_status": "computed",
@@ -4297,7 +4297,7 @@
       "group": "tigerstyle::structure",
       "severity": "warning",
       "file": "src/pre_commit.rs",
-      "line": 3511,
+      "line": 3517,
       "column": 1,
       "message": "2 `&str` parameters are easy to swap by accident",
       "crate_name": "lattice"
@@ -4518,7 +4518,7 @@
       "group": "tigerstyle::safety",
       "severity": "warning",
       "file": "src/shift_left/lint.rs",
-      "line": 758,
+      "line": 771,
       "column": 36,
       "message": "unprotected unsigned addition may overflow",
       "crate_name": "lattice"
@@ -5012,7 +5012,7 @@
       "group": "tigerstyle::safety",
       "severity": "warning",
       "file": "src/shift_left/mod.rs",
-      "line": 114,
+      "line": 115,
       "column": 13,
       "message": "collection grows in loop without a prior reservation or explicit local bound",
       "crate_name": "lattice"
@@ -5025,7 +5025,7 @@
       "group": "tigerstyle::safety",
       "severity": "warning",
       "file": "src/shift_left/lint.rs",
-      "line": 501,
+      "line": 514,
       "column": 33,
       "message": "function `check_broken_template_refs` has 0 assertion(s) in 65 lines (need 2+)",
       "crate_name": "lattice"
@@ -5041,6 +5041,19 @@
       "line": 607,
       "column": 80,
       "message": "function `validate_relative_artifact_path` has 0 assertion(s) in 20 lines (need 2+)",
+      "crate_name": "lattice"
+    },
+    {
+      "stable_id": "b3:2036f2f23e899f53",
+      "semantic_id": "b3:2036f2f23e899f53",
+      "identity_status": "computed",
+      "lint": "excessive_file_length",
+      "group": "tigerstyle::structure",
+      "severity": "warning",
+      "file": "src/operation_pack/shell/execution.rs",
+      "line": 1,
+      "column": 1,
+      "message": "source file is 547 lines (limit: 300)",
       "crate_name": "lattice"
     },
     {
@@ -5168,7 +5181,7 @@
       "group": "tigerstyle::naming",
       "severity": "warning",
       "file": "src/pre_commit.rs",
-      "line": 4090,
+      "line": 4096,
       "column": 9,
       "message": "boolean binding `as_json` should have a predicate prefix",
       "crate_name": "lattice"
@@ -5220,7 +5233,7 @@
       "group": "tigerstyle::safety",
       "severity": "warning",
       "file": "src/operation_pack/shell/execution.rs",
-      "line": 358,
+      "line": 359,
       "column": 9,
       "message": "collection grows in loop without a prior reservation or explicit local bound",
       "crate_name": "lattice"
@@ -5389,7 +5402,7 @@
       "group": "tigerstyle::structure",
       "severity": "warning",
       "file": "src/shift_left/lint.rs",
-      "line": 205,
+      "line": 218,
       "column": 108,
       "message": "function `predicates_mutually_exclusive` is 96 lines (limit: 70)",
       "crate_name": "lattice"
@@ -5535,6 +5548,19 @@
       "line": 383,
       "column": 59,
       "message": "function `compile_cairn_obligations_to_intent_plan` is 75 lines (limit: 70)",
+      "crate_name": "lattice"
+    },
+    {
+      "stable_id": "b3:22d889a5b9519302",
+      "semantic_id": "b3:22d889a5b9519302",
+      "identity_status": "computed",
+      "lint": "underscore_in_module_filename",
+      "group": "tigerstyle::naming",
+      "severity": "warning",
+      "file": "src/pre_commit.rs",
+      "line": 1,
+      "column": 1,
+      "message": "module filename `pre_commit.rs` contains an underscore; prefer `pre/commit.rs`",
       "crate_name": "lattice"
     },
     {
@@ -5805,7 +5831,7 @@
       "group": "tigerstyle::safety",
       "severity": "warning",
       "file": "src/pre_commit.rs",
-      "line": 5418,
+      "line": 5424,
       "column": 5,
       "message": "fallible integer conversion hides an out-of-range error behind a sentinel fallback",
       "crate_name": "lattice"
@@ -5935,7 +5961,7 @@
       "group": "tigerstyle::naming",
       "severity": "warning",
       "file": "src/pre_commit.rs",
-      "line": 4778,
+      "line": 4784,
       "column": 9,
       "message": "boolean binding `local_matches_workflow` should have a predicate prefix",
       "crate_name": "lattice"
@@ -5974,7 +6000,7 @@
       "group": "tigerstyle::safety",
       "severity": "warning",
       "file": "src/shift_left/mod.rs",
-      "line": 112,
+      "line": 113,
       "column": 13,
       "message": "collection grows in loop without a prior reservation or explicit local bound",
       "crate_name": "lattice"
@@ -6065,7 +6091,7 @@
       "group": "tigerstyle::naming",
       "severity": "warning",
       "file": "src/shift_left/lint.rs",
-      "line": 455,
+      "line": 468,
       "column": 13,
       "message": "boolean binding `node_is_skipped` should have a predicate prefix",
       "crate_name": "lattice"
@@ -6104,7 +6130,7 @@
       "group": "tigerstyle::safety",
       "severity": "warning",
       "file": "src/pre_commit.rs",
-      "line": 5418,
+      "line": 5424,
       "column": 5,
       "message": "extreme sentinel fallback masks absence or failure",
       "crate_name": "lattice"
@@ -6351,7 +6377,7 @@
       "group": "tigerstyle::safety",
       "severity": "warning",
       "file": "src/shift_left/mod.rs",
-      "line": 233,
+      "line": 234,
       "column": 13,
       "message": "collection grows in loop without a prior reservation or explicit local bound",
       "crate_name": "lattice"
@@ -6370,19 +6396,6 @@
       "crate_name": "lattice"
     },
     {
-      "stable_id": "b3:279e993f66366d6a",
-      "semantic_id": "b3:279e993f66366d6a",
-      "identity_status": "computed",
-      "lint": "excessive_file_length",
-      "group": "tigerstyle::structure",
-      "severity": "warning",
-      "file": "src/workflow_format.rs",
-      "line": 1,
-      "column": 1,
-      "message": "source file is 3299 lines (limit: 300)",
-      "crate_name": "lattice"
-    },
-    {
       "stable_id": "b3:27c5bc47320cae37",
       "semantic_id": "b3:27c5bc47320cae37",
       "identity_status": "computed",
@@ -6390,7 +6403,7 @@
       "group": "tigerstyle::safety",
       "severity": "warning",
       "file": "src/pre_commit.rs",
-      "line": 3449,
+      "line": 3455,
       "column": 5,
       "message": "unprotected unsigned addition may overflow",
       "crate_name": "lattice"
@@ -6429,7 +6442,7 @@
       "group": "tigerstyle::structure",
       "severity": "warning",
       "file": "src/pre_commit.rs",
-      "line": 4959,
+      "line": 4965,
       "column": 27,
       "message": "function `run_proof_attest` is 103 lines (limit: 70)",
       "crate_name": "lattice"
@@ -6663,7 +6676,7 @@
       "group": "tigerstyle::safety",
       "severity": "warning",
       "file": "src/pre_commit.rs",
-      "line": 5516,
+      "line": 5522,
       "column": 74,
       "message": "function `merge_hook_content` has 0 assertion(s) in 100 lines (need 2+)",
       "crate_name": "lattice"
@@ -6767,7 +6780,7 @@
       "group": "tigerstyle::naming",
       "severity": "warning",
       "file": "src/pre_commit.rs",
-      "line": 2696,
+      "line": 2702,
       "column": 9,
       "message": "boolean binding `restaged_during_fix` should have a predicate prefix",
       "crate_name": "lattice"
@@ -6936,7 +6949,7 @@
       "group": "tigerstyle::safety",
       "severity": "warning",
       "file": "src/pre_commit.rs",
-      "line": 3284,
+      "line": 3290,
       "column": 13,
       "message": "`Result` value silently discarded with `let _ = ...`",
       "crate_name": "lattice"
@@ -6975,7 +6988,7 @@
       "group": "tigerstyle::safety",
       "severity": "warning",
       "file": "src/workflow_format.rs",
-      "line": 2115,
+      "line": 2139,
       "column": 112,
       "message": "function `portable_http_config_to_node_config` has 0 assertion(s) in 24 lines (need 2+)",
       "crate_name": "lattice"
@@ -7027,7 +7040,7 @@
       "group": "tigerstyle::safety",
       "severity": "warning",
       "file": "src/pre_commit.rs",
-      "line": 3299,
+      "line": 3305,
       "column": 47,
       "message": "function `execute_builtin_pre_commit_in_process` has 0 assertion(s) in 42 lines (need 2+)",
       "crate_name": "lattice"
@@ -7066,7 +7079,7 @@
       "group": "tigerstyle::safety",
       "severity": "warning",
       "file": "src/pre_commit.rs",
-      "line": 2645,
+      "line": 2651,
       "column": 21,
       "message": "`Result` value silently discarded with `let _ = ...`",
       "crate_name": "lattice"
@@ -7209,7 +7222,7 @@
       "group": "tigerstyle::safety",
       "severity": "warning",
       "file": "src/pre_commit.rs",
-      "line": 5413,
+      "line": 5419,
       "column": 46,
       "message": "`.expect()` in production code will panic on failure",
       "crate_name": "lattice"
@@ -7235,7 +7248,7 @@
       "group": "tigerstyle::structure",
       "severity": "warning",
       "file": "src/shift_left/lint.rs",
-      "line": 329,
+      "line": 342,
       "column": 23,
       "message": "function `check_condition_merge_all_deadlocks` is 74 lines (limit: 70)",
       "crate_name": "lattice"
@@ -7287,7 +7300,7 @@
       "group": "tigerstyle::safety",
       "severity": "warning",
       "file": "src/pre_commit.rs",
-      "line": 2420,
+      "line": 2426,
       "column": 17,
       "message": "`Result` value silently discarded with `let _ = ...`",
       "crate_name": "lattice"
@@ -7313,7 +7326,7 @@
       "group": "tigerstyle::safety",
       "severity": "warning",
       "file": "src/workflow_format.rs",
-      "line": 2043,
+      "line": 2067,
       "column": 117,
       "message": "function `portable_operation_config_to_node_config` has 0 assertion(s) in 32 lines (need 2+)",
       "crate_name": "lattice"
@@ -7352,7 +7365,7 @@
       "group": "tigerstyle::structure",
       "severity": "warning",
       "file": "src/pre_commit.rs",
-      "line": 4437,
+      "line": 4443,
       "column": 29,
       "message": "function `verify_single_receipt_path` is 307 lines (limit: 70)",
       "crate_name": "lattice"
@@ -7560,7 +7573,7 @@
       "group": "tigerstyle::structure",
       "severity": "warning",
       "file": "src/shift_left/lint.rs",
-      "line": 888,
+      "line": 901,
       "column": 1,
       "message": "parameter uses `&Vec<ShiftLeftDiagnostic>`; accept `&[ShiftLeftDiagnostic]` unless ownership, capacity, or exact owned type identity is required",
       "crate_name": "lattice"
@@ -7729,7 +7742,7 @@
       "group": "tigerstyle::structure",
       "severity": "warning",
       "file": "src/workflow_format.rs",
-      "line": 1767,
+      "line": 1791,
       "column": 3,
       "message": "function `remap_node_config_expressions` is 87 lines (limit: 70)",
       "crate_name": "lattice"
@@ -7794,7 +7807,7 @@
       "group": "tigerstyle::safety",
       "severity": "warning",
       "file": "src/pre_commit.rs",
-      "line": 2655,
+      "line": 2661,
       "column": 17,
       "message": "collection grows in loop without a prior reservation or explicit local bound",
       "crate_name": "lattice"
@@ -7989,7 +8002,7 @@
       "group": "tigerstyle::structure",
       "severity": "warning",
       "file": "src/pre_commit.rs",
-      "line": 3807,
+      "line": 3813,
       "column": 1,
       "message": "2 `&str` parameters are easy to swap by accident",
       "crate_name": "lattice"
@@ -8044,19 +8057,6 @@
       "line": 48,
       "column": 1,
       "message": "non-trait import `ReplayCursor` hides the owner path; prefer the qualified path at the use site",
-      "crate_name": "lattice"
-    },
-    {
-      "stable_id": "b3:32c278c3ff5279d7",
-      "semantic_id": "b3:32c278c3ff5279d7",
-      "identity_status": "computed",
-      "lint": "function_length",
-      "group": "tigerstyle::structure",
-      "severity": "warning",
-      "file": "src/pre_commit_remediation.rs",
-      "line": 79,
-      "column": 51,
-      "message": "function `scrub_secret_markers` is 77 lines (limit: 70)",
       "crate_name": "lattice"
     },
     {
@@ -8327,7 +8327,7 @@
       "group": "tigerstyle::safety",
       "severity": "warning",
       "file": "src/pre_commit.rs",
-      "line": 3618,
+      "line": 3624,
       "column": 35,
       "message": "unprotected unsigned addition may overflow",
       "crate_name": "lattice"
@@ -8340,7 +8340,7 @@
       "group": "tigerstyle::naming",
       "severity": "warning",
       "file": "src/workflow_format.rs",
-      "line": 1595,
+      "line": 1606,
       "column": 1,
       "message": "item name `admit_portable_workflow_from_file` repeats `workflow` from ancestor path segment `workflow_format`",
       "crate_name": "lattice"
@@ -8587,7 +8587,7 @@
       "group": "tigerstyle::naming",
       "severity": "warning",
       "file": "src/shift_left/lint.rs",
-      "line": 192,
+      "line": 205,
       "column": 1,
       "message": "item name `lint_nickel_source_with_options` repeats `lint` from ancestor path segment `lint`",
       "crate_name": "lattice"
@@ -8639,7 +8639,7 @@
       "group": "tigerstyle::safety",
       "severity": "warning",
       "file": "src/pre_commit.rs",
-      "line": 3269,
+      "line": 3275,
       "column": 13,
       "message": "`Result` value silently discarded with `let _ = ...`",
       "crate_name": "lattice"
@@ -8717,7 +8717,7 @@
       "group": "tigerstyle::structure",
       "severity": "warning",
       "file": "src/shift_left/lint.rs",
-      "line": 994,
+      "line": 1007,
       "column": 3,
       "message": "function `check_unbounded_execution` is 114 lines (limit: 70)",
       "crate_name": "lattice"
@@ -8743,7 +8743,7 @@
       "group": "tigerstyle::safety",
       "severity": "warning",
       "file": "src/pre_commit.rs",
-      "line": 2659,
+      "line": 2665,
       "column": 17,
       "message": "collection grows in loop without a prior reservation or explicit local bound",
       "crate_name": "lattice"
@@ -8769,7 +8769,7 @@
       "group": "tigerstyle::safety",
       "severity": "warning",
       "file": "src/workflow_format.rs",
-      "line": 2486,
+      "line": 2510,
       "column": 99,
       "message": "function `try_portable_to_nickel` has 0 assertion(s) in 24 lines (need 2+)",
       "crate_name": "lattice"
@@ -8834,7 +8834,7 @@
       "group": "tigerstyle::safety",
       "severity": "warning",
       "file": "src/workflow_format.rs",
-      "line": 2932,
+      "line": 2956,
       "column": 67,
       "message": "function `render_trigger` has 0 assertion(s) in 42 lines (need 2+)",
       "crate_name": "lattice"
@@ -9029,7 +9029,7 @@
       "group": "tigerstyle::structure",
       "severity": "warning",
       "file": "src/pre_commit.rs",
-      "line": 2367,
+      "line": 2373,
       "column": 63,
       "message": "function `execute_pre_commit_workflow` is 487 lines (limit: 70)",
       "crate_name": "lattice"
@@ -9042,7 +9042,7 @@
       "group": "tigerstyle::safety",
       "severity": "warning",
       "file": "src/pre_commit.rs",
-      "line": 3201,
+      "line": 3207,
       "column": 44,
       "message": "function `execute_schema_diff_captured` has 0 assertion(s) in 40 lines (need 2+)",
       "crate_name": "lattice"
@@ -9302,7 +9302,7 @@
       "group": "tigerstyle::structure",
       "severity": "warning",
       "file": "src/pre_commit.rs",
-      "line": 3113,
+      "line": 3119,
       "column": 1,
       "message": "2 `&str` parameters are easy to swap by accident",
       "crate_name": "lattice"
@@ -9354,7 +9354,7 @@
       "group": "tigerstyle::naming",
       "severity": "warning",
       "file": "src/pre_commit.rs",
-      "line": 3087,
+      "line": 3093,
       "column": 21,
       "message": "boolean binding `seen` should have a predicate prefix",
       "crate_name": "lattice"
@@ -9393,7 +9393,7 @@
       "group": "tigerstyle::safety",
       "severity": "warning",
       "file": "src/pre_commit.rs",
-      "line": 5782,
+      "line": 5788,
       "column": 9,
       "message": "collection grows in loop without a prior reservation or explicit local bound",
       "crate_name": "lattice"
@@ -9432,7 +9432,7 @@
       "group": "tigerstyle::safety",
       "severity": "warning",
       "file": "src/shift_left/lint.rs",
-      "line": 757,
+      "line": 770,
       "column": 17,
       "message": "collection grows in loop without a prior reservation or explicit local bound",
       "crate_name": "lattice"
@@ -9484,7 +9484,7 @@
       "group": "tigerstyle::safety",
       "severity": "warning",
       "file": "src/shift_left/lint.rs",
-      "line": 417,
+      "line": 430,
       "column": 43,
       "message": "function `forced_skips_when_port_disabled` has 0 assertion(s) in 53 lines (need 2+)",
       "crate_name": "lattice"
@@ -9588,7 +9588,7 @@
       "group": "tigerstyle::naming",
       "severity": "warning",
       "file": "src/workflow_format.rs",
-      "line": 2477,
+      "line": 2501,
       "column": 1,
       "message": "item name `try_workflow_to_nickel` repeats `workflow` from ancestor path segment `workflow_format`",
       "crate_name": "lattice"
@@ -9809,7 +9809,7 @@
       "group": "tigerstyle::safety",
       "severity": "warning",
       "file": "src/pre_commit.rs",
-      "line": 5528,
+      "line": 5534,
       "column": 45,
       "message": "unprotected unsigned addition may overflow",
       "crate_name": "lattice"
@@ -9939,7 +9939,7 @@
       "group": "tigerstyle::naming",
       "severity": "warning",
       "file": "src/pre_commit.rs",
-      "line": 2976,
+      "line": 2982,
       "column": 9,
       "message": "boolean binding `passed` should have a predicate prefix",
       "crate_name": "lattice"
@@ -9965,7 +9965,7 @@
       "group": "tigerstyle::safety",
       "severity": "warning",
       "file": "src/pre_commit.rs",
-      "line": 4959,
+      "line": 4965,
       "column": 27,
       "message": "function `run_proof_attest` has 0 assertion(s) in 103 lines (need 2+)",
       "crate_name": "lattice"
@@ -9991,7 +9991,7 @@
       "group": "tigerstyle::structure",
       "severity": "warning",
       "file": "src/shift_left/lint.rs",
-      "line": 583,
+      "line": 596,
       "column": 1,
       "message": "parameter uses `&Vec<ShiftLeftDiagnostic>`; accept `&[ShiftLeftDiagnostic]` unless ownership, capacity, or exact owned type identity is required",
       "crate_name": "lattice"
@@ -10043,7 +10043,7 @@
       "group": "tigerstyle::naming",
       "severity": "warning",
       "file": "src/shift_left/lint.rs",
-      "line": 382,
+      "line": 395,
       "column": 25,
       "message": "boolean binding `right_blocks_merge` should have a predicate prefix",
       "crate_name": "lattice"
@@ -10082,7 +10082,7 @@
       "group": "tigerstyle::safety",
       "severity": "warning",
       "file": "src/pre_commit.rs",
-      "line": 5153,
+      "line": 5159,
       "column": 82,
       "message": "function `normalize_repo_rel_path` has 0 assertion(s) in 27 lines (need 2+)",
       "crate_name": "lattice"
@@ -10309,6 +10309,19 @@
       "crate_name": "lattice"
     },
     {
+      "stable_id": "b3:421d4ba606e95f9e",
+      "semantic_id": "b3:421d4ba606e95f9e",
+      "identity_status": "computed",
+      "lint": "function_length",
+      "group": "tigerstyle::structure",
+      "severity": "warning",
+      "file": "src/pre_commit_remediation.rs",
+      "line": 79,
+      "column": 51,
+      "message": "function `scrub_secret_markers` is 78 lines (limit: 70)",
+      "crate_name": "lattice"
+    },
+    {
       "stable_id": "b3:4230202ef7fbc960",
       "semantic_id": "b3:4230202ef7fbc960",
       "identity_status": "computed",
@@ -10348,6 +10361,19 @@
       "crate_name": "lattice"
     },
     {
+      "stable_id": "b3:426f58b6c0678d2a",
+      "semantic_id": "b3:426f58b6c0678d2a",
+      "identity_status": "computed",
+      "lint": "function_length",
+      "group": "tigerstyle::structure",
+      "severity": "warning",
+      "file": "src/operation_pack/shell/component.rs",
+      "line": 38,
+      "column": 79,
+      "message": "function `run_with_store` is 193 lines (limit: 70)",
+      "crate_name": "lattice"
+    },
+    {
       "stable_id": "b3:427af64f210ca0ce",
       "semantic_id": "b3:427af64f210ca0ce",
       "identity_status": "computed",
@@ -10368,7 +10394,7 @@
       "group": "tigerstyle::naming",
       "severity": "warning",
       "file": "src/pre_commit.rs",
-      "line": 4992,
+      "line": 4998,
       "column": 9,
       "message": "boolean binding `want_aspen_sign` should have a predicate prefix",
       "crate_name": "lattice"
@@ -10550,7 +10576,7 @@
       "group": "tigerstyle::structure",
       "severity": "warning",
       "file": "src/pre_commit.rs",
-      "line": 3738,
+      "line": 3744,
       "column": 21,
       "message": "conditional nesting is 4 levels deep (limit: 3)",
       "crate_name": "lattice"
@@ -10914,7 +10940,7 @@
       "group": "tigerstyle::naming",
       "severity": "warning",
       "file": "src/workflow_format.rs",
-      "line": 2982,
+      "line": 3006,
       "column": 1,
       "message": "item name `load_workflow_nickel_file` repeats `workflow` from ancestor path segment `workflow_format`",
       "crate_name": "lattice"
@@ -10959,6 +10985,19 @@
       "crate_name": "lattice"
     },
     {
+      "stable_id": "b3:46bc79474507c7c7",
+      "semantic_id": "b3:46bc79474507c7c7",
+      "identity_status": "computed",
+      "lint": "excessive_file_length",
+      "group": "tigerstyle::structure",
+      "severity": "warning",
+      "file": "src/shift_left/lint.rs",
+      "line": 1,
+      "column": 1,
+      "message": "source file is 1399 lines (limit: 300)",
+      "crate_name": "lattice"
+    },
+    {
       "stable_id": "b3:46c63eb076ddfe45",
       "semantic_id": "b3:46c63eb076ddfe45",
       "identity_status": "computed",
@@ -10966,7 +11005,7 @@
       "group": "tigerstyle::structure",
       "severity": "warning",
       "file": "src/shift_left/lint.rs",
-      "line": 1157,
+      "line": 1170,
       "column": 3,
       "message": "function `check_dead_branches_and_orphans` is 94 lines (limit: 70)",
       "crate_name": "lattice"
@@ -11096,7 +11135,7 @@
       "group": "tigerstyle::safety",
       "severity": "warning",
       "file": "src/shift_left/lint.rs",
-      "line": 1157,
+      "line": 1170,
       "column": 3,
       "message": "function `check_dead_branches_and_orphans` has 0 assertion(s) in 94 lines (need 2+)",
       "crate_name": "lattice"
@@ -11252,7 +11291,7 @@
       "group": "tigerstyle::naming",
       "severity": "warning",
       "file": "src/pre_commit.rs",
-      "line": 2362,
+      "line": 2368,
       "column": 1,
       "message": "item name `execute_pre_commit_workflow` repeats `pre` from ancestor path segment `pre_commit`",
       "crate_name": "lattice"
@@ -11310,19 +11349,6 @@
       "crate_name": "lattice"
     },
     {
-      "stable_id": "b3:49524a1a3466ea57",
-      "semantic_id": "b3:49524a1a3466ea57",
-      "identity_status": "computed",
-      "lint": "path_segment_repetition",
-      "group": "tigerstyle::naming",
-      "severity": "warning",
-      "file": "src/pre_commit.rs",
-      "line": 1241,
-      "column": 1,
-      "message": "item name `run_pre_commit_pass` repeats `pre` from ancestor path segment `pre_commit`",
-      "crate_name": "lattice"
-    },
-    {
       "stable_id": "b3:495585ff518d3c62",
       "semantic_id": "b3:495585ff518d3c62",
       "identity_status": "computed",
@@ -11330,7 +11356,7 @@
       "group": "tigerstyle::structure",
       "severity": "warning",
       "file": "src/workflow_format.rs",
-      "line": 1664,
+      "line": 1688,
       "column": 44,
       "message": "function `portable_to_runtime_admitted` is 72 lines (limit: 70)",
       "crate_name": "lattice"
@@ -11346,19 +11372,6 @@
       "line": 166,
       "column": 9,
       "message": "fallible integer conversion hides an out-of-range error behind a sentinel fallback",
-      "crate_name": "lattice"
-    },
-    {
-      "stable_id": "b3:49aafb8bca91244c",
-      "semantic_id": "b3:49aafb8bca91244c",
-      "identity_status": "computed",
-      "lint": "excessive_file_length",
-      "group": "tigerstyle::structure",
-      "severity": "warning",
-      "file": "src/operation_pack/shell/execution.rs",
-      "line": 1,
-      "column": 1,
-      "message": "source file is 546 lines (limit: 300)",
       "crate_name": "lattice"
     },
     {
@@ -11603,7 +11616,7 @@
       "group": "tigerstyle::safety",
       "severity": "warning",
       "file": "src/pre_commit.rs",
-      "line": 2841,
+      "line": 2847,
       "column": 17,
       "message": "`Result` value silently discarded with `let _ = ...`",
       "crate_name": "lattice"
@@ -11986,6 +11999,19 @@
       "crate_name": "lattice"
     },
     {
+      "stable_id": "b3:4da2c14732522898",
+      "semantic_id": "b3:4da2c14732522898",
+      "identity_status": "computed",
+      "lint": "excessive_file_length",
+      "group": "tigerstyle::structure",
+      "severity": "warning",
+      "file": "src/pre_commit.rs",
+      "line": 1,
+      "column": 1,
+      "message": "source file is 6808 lines (limit: 300)",
+      "crate_name": "lattice"
+    },
+    {
       "stable_id": "b3:4dab285ae81dd8fc",
       "semantic_id": "b3:4dab285ae81dd8fc",
       "identity_status": "computed",
@@ -12136,7 +12162,7 @@
       "group": "tigerstyle::safety",
       "severity": "warning",
       "file": "src/shift_left/lint.rs",
-      "line": 929,
+      "line": 942,
       "column": 67,
       "message": "function `find_shell_injection_expressions` has 0 assertion(s) in 46 lines (need 2+)",
       "crate_name": "lattice"
@@ -12227,7 +12253,7 @@
       "group": "tigerstyle::safety",
       "severity": "warning",
       "file": "src/workflow_format.rs",
-      "line": 1712,
+      "line": 1736,
       "column": 9,
       "message": "collection grows in loop without a prior reservation or explicit local bound",
       "crate_name": "lattice"
@@ -12344,7 +12370,7 @@
       "group": "tigerstyle::naming",
       "severity": "warning",
       "file": "src/pre_commit.rs",
-      "line": 2677,
+      "line": 2683,
       "column": 9,
       "message": "boolean binding `all_nodes_accounted` should have a predicate prefix",
       "crate_name": "lattice"
@@ -12409,7 +12435,7 @@
       "group": "tigerstyle::safety",
       "severity": "warning",
       "file": "src/shift_left/lint.rs",
-      "line": 329,
+      "line": 342,
       "column": 23,
       "message": "function `check_condition_merge_all_deadlocks` has 0 assertion(s) in 74 lines (need 2+)",
       "crate_name": "lattice"
@@ -12643,7 +12669,7 @@
       "group": "tigerstyle::safety",
       "severity": "warning",
       "file": "src/pre_commit.rs",
-      "line": 4405,
+      "line": 4411,
       "column": 73,
       "message": "function `read_regular_nofollow_string` has 0 assertion(s) in 21 lines (need 2+)",
       "crate_name": "lattice"
@@ -12656,7 +12682,7 @@
       "group": "tigerstyle::safety",
       "severity": "warning",
       "file": "src/shift_left/mod.rs",
-      "line": 115,
+      "line": 116,
       "column": 13,
       "message": "collection grows in loop without a prior reservation or explicit local bound",
       "crate_name": "lattice"
@@ -12877,7 +12903,7 @@
       "group": "tigerstyle::safety",
       "severity": "warning",
       "file": "src/pre_commit.rs",
-      "line": 2367,
+      "line": 2373,
       "column": 63,
       "message": "function `execute_pre_commit_workflow` has 0 assertion(s) in 487 lines (need 2+)",
       "crate_name": "lattice"
@@ -12893,6 +12919,19 @@
       "line": 300,
       "column": 5,
       "message": "2 `&str` parameters are easy to swap by accident",
+      "crate_name": "lattice"
+    },
+    {
+      "stable_id": "b3:542dc33114dd291c",
+      "semantic_id": "b3:542dc33114dd291c",
+      "identity_status": "computed",
+      "lint": "underscore_in_module_filename",
+      "group": "tigerstyle::naming",
+      "severity": "warning",
+      "file": "src/pre_commit_remediation.rs",
+      "line": 1,
+      "column": 1,
+      "message": "module filename `pre_commit_remediation.rs` contains an underscore; prefer `pre/commit/remediation.rs`",
       "crate_name": "lattice"
     },
     {
@@ -12942,7 +12981,7 @@
       "group": "tigerstyle::naming",
       "severity": "warning",
       "file": "src/pre_commit.rs",
-      "line": 3189,
+      "line": 3195,
       "column": 1,
       "message": "item name `BuiltinPreCommitSubcommand` repeats `pre` from ancestor path segment `pre_commit`",
       "crate_name": "lattice"
@@ -13189,7 +13228,7 @@
       "group": "tigerstyle::safety",
       "severity": "warning",
       "file": "src/pre_commit.rs",
-      "line": 3627,
+      "line": 3633,
       "column": 25,
       "message": "unprotected unsigned addition may overflow",
       "crate_name": "lattice"
@@ -13228,7 +13267,7 @@
       "group": "tigerstyle::naming",
       "severity": "warning",
       "file": "src/shift_left/lint.rs",
-      "line": 187,
+      "line": 200,
       "column": 1,
       "message": "item name `lint_nickel_source` repeats `lint` from ancestor path segment `lint`",
       "crate_name": "lattice"
@@ -13280,7 +13319,7 @@
       "group": "tigerstyle::safety",
       "severity": "warning",
       "file": "src/pre_commit.rs",
-      "line": 2849,
+      "line": 2855,
       "column": 13,
       "message": "collection grows in loop without a prior reservation or explicit local bound",
       "crate_name": "lattice"
@@ -13384,7 +13423,7 @@
       "group": "tigerstyle::structure",
       "severity": "warning",
       "file": "src/pre_commit.rs",
-      "line": 3965,
+      "line": 3971,
       "column": 117,
       "message": "function `scan_diff_ratchet` is 103 lines (limit: 70)",
       "crate_name": "lattice"
@@ -13462,7 +13501,7 @@
       "group": "tigerstyle::safety",
       "severity": "warning",
       "file": "src/pre_commit.rs",
-      "line": 3062,
+      "line": 3068,
       "column": 109,
       "message": "function `advance_classify_glob_state` has 0 assertion(s) in 50 lines (need 2+)",
       "crate_name": "lattice"
@@ -13579,7 +13618,7 @@
       "group": "tigerstyle::structure",
       "severity": "warning",
       "file": "src/pre_commit.rs",
-      "line": 3965,
+      "line": 3971,
       "column": 1,
       "message": "parameter uses `&Vec<HygieneViolationJson>`; accept `&[HygieneViolationJson]` unless ownership, capacity, or exact owned type identity is required",
       "crate_name": "lattice"
@@ -13780,19 +13819,6 @@
       "crate_name": "lattice"
     },
     {
-      "stable_id": "b3:5a2b010761fffa38",
-      "semantic_id": "b3:5a2b010761fffa38",
-      "identity_status": "computed",
-      "lint": "underscore_in_module_filename",
-      "group": "tigerstyle::naming",
-      "severity": "warning",
-      "file": "src/pre_commit_remediation.rs",
-      "line": 1,
-      "column": 1,
-      "message": "module filename `pre_commit_remediation.rs` contains an underscore; prefer `pre/commit/remediation.rs`",
-      "crate_name": "lattice"
-    },
-    {
       "stable_id": "b3:5a31491f94a5f5f3",
       "semantic_id": "b3:5a31491f94a5f5f3",
       "identity_status": "computed",
@@ -13904,7 +13930,7 @@
       "group": "tigerstyle::structure",
       "severity": "warning",
       "file": "src/workflow_format.rs",
-      "line": 2537,
+      "line": 2561,
       "column": 1,
       "message": "parameter uses `&String`; accept `&str` unless ownership, capacity, or exact owned type identity is required",
       "crate_name": "lattice"
@@ -14021,7 +14047,7 @@
       "group": "tigerstyle::safety",
       "severity": "warning",
       "file": "src/pre_commit.rs",
-      "line": 5670,
+      "line": 5676,
       "column": 75,
       "message": "function `parse_raw_diff_z` has 0 assertion(s) in 45 lines (need 2+)",
       "crate_name": "lattice"
@@ -14450,7 +14476,7 @@
       "group": "tigerstyle::safety",
       "severity": "warning",
       "file": "src/workflow_format.rs",
-      "line": 1767,
+      "line": 1791,
       "column": 3,
       "message": "function `remap_node_config_expressions` has 0 assertion(s) in 87 lines (need 2+)",
       "crate_name": "lattice"
@@ -14489,7 +14515,7 @@
       "group": "tigerstyle::purity",
       "severity": "warning",
       "file": "src/pre_commit.rs",
-      "line": 4996,
+      "line": 5002,
       "column": 12,
       "message": "direct `std::env::var` access reads or mutates ambient process state",
       "crate_name": "lattice"
@@ -14528,7 +14554,7 @@
       "group": "tigerstyle::safety",
       "severity": "warning",
       "file": "src/pre_commit.rs",
-      "line": 5621,
+      "line": 5627,
       "column": 86,
       "message": "function `install_hook` has 0 assertion(s) in 42 lines (need 2+)",
       "crate_name": "lattice"
@@ -14996,7 +15022,7 @@
       "group": "tigerstyle::safety",
       "severity": "warning",
       "file": "src/pre_commit.rs",
-      "line": 4894,
+      "line": 4900,
       "column": 27,
       "message": "function `run_verify_receipt` has 0 assertion(s) in 54 lines (need 2+)",
       "crate_name": "lattice"
@@ -15243,7 +15269,7 @@
       "group": "tigerstyle::structure",
       "severity": "warning",
       "file": "src/pre_commit.rs",
-      "line": 4428,
+      "line": 4434,
       "column": 1,
       "message": "function has 8 parameters (limit: 5) — consider an options struct",
       "crate_name": "lattice"
@@ -15425,9 +15451,22 @@
       "group": "tigerstyle::naming",
       "severity": "warning",
       "file": "src/pre_commit.rs",
-      "line": 3447,
+      "line": 3453,
       "column": 36,
       "message": "`offset` looks like a raw numeric quantity but has no unit suffix",
+      "crate_name": "lattice"
+    },
+    {
+      "stable_id": "b3:64d30fedaaf95c16",
+      "semantic_id": "b3:64d30fedaaf95c16",
+      "identity_status": "computed",
+      "lint": "underscore_in_module_filename",
+      "group": "tigerstyle::naming",
+      "severity": "warning",
+      "file": "src/workflow_format.rs",
+      "line": 1,
+      "column": 1,
+      "message": "module filename `workflow_format.rs` contains an underscore; prefer `workflow/format.rs`",
       "crate_name": "lattice"
     },
     {
@@ -15594,7 +15633,7 @@
       "group": "tigerstyle::structure",
       "severity": "warning",
       "file": "src/workflow_format.rs",
-      "line": 2932,
+      "line": 2956,
       "column": 1,
       "message": "parameter uses `&String`; accept `&str` unless ownership, capacity, or exact owned type identity is required",
       "crate_name": "lattice"
@@ -15633,7 +15672,7 @@
       "group": "tigerstyle::safety",
       "severity": "warning",
       "file": "src/pre_commit.rs",
-      "line": 3598,
+      "line": 3604,
       "column": 94,
       "message": "function `try_skip_nickel_multiline_string` has 0 assertion(s) in 37 lines (need 2+)",
       "crate_name": "lattice"
@@ -15717,6 +15756,19 @@
       "crate_name": "lattice"
     },
     {
+      "stable_id": "b3:6681801d56f97cd5",
+      "semantic_id": "b3:6681801d56f97cd5",
+      "identity_status": "computed",
+      "lint": "excessive_file_length",
+      "group": "tigerstyle::structure",
+      "severity": "warning",
+      "file": "src/workflow_format.rs",
+      "line": 1,
+      "column": 1,
+      "message": "source file is 3323 lines (limit: 300)",
+      "crate_name": "lattice"
+    },
+    {
       "stable_id": "b3:668ef44114b18193",
       "semantic_id": "b3:668ef44114b18193",
       "identity_status": "computed",
@@ -15776,7 +15828,7 @@
       "group": "tigerstyle::structure",
       "severity": "warning",
       "file": "src/pre_commit.rs",
-      "line": 3534,
+      "line": 3540,
       "column": 1,
       "message": "parameter uses `&Vec<HygieneViolationJson>`; accept `&[HygieneViolationJson]` unless ownership, capacity, or exact owned type identity is required",
       "crate_name": "lattice"
@@ -15997,7 +16049,7 @@
       "group": "tigerstyle::naming",
       "severity": "warning",
       "file": "src/pre_commit.rs",
-      "line": 3088,
+      "line": 3094,
       "column": 21,
       "message": "boolean binding `prev_was_slash` should have a predicate prefix",
       "crate_name": "lattice"
@@ -16101,7 +16153,7 @@
       "group": "tigerstyle::safety",
       "severity": "warning",
       "file": "src/pre_commit.rs",
-      "line": 2630,
+      "line": 2636,
       "column": 17,
       "message": "collection grows in loop without a prior reservation or explicit local bound",
       "crate_name": "lattice"
@@ -16263,19 +16315,6 @@
       "crate_name": "lattice"
     },
     {
-      "stable_id": "b3:69d766cb9548fe90",
-      "semantic_id": "b3:69d766cb9548fe90",
-      "identity_status": "computed",
-      "lint": "excessive_file_length",
-      "group": "tigerstyle::structure",
-      "severity": "warning",
-      "file": "src/pre_commit_remediation.rs",
-      "line": 1,
-      "column": 1,
-      "message": "source file is 1633 lines (limit: 300)",
-      "crate_name": "lattice"
-    },
-    {
       "stable_id": "b3:69d7d556b7cda1eb",
       "semantic_id": "b3:69d7d556b7cda1eb",
       "identity_status": "computed",
@@ -16426,7 +16465,7 @@
       "group": "tigerstyle::safety",
       "severity": "warning",
       "file": "src/pre_commit.rs",
-      "line": 5598,
+      "line": 5604,
       "column": 34,
       "message": "unprotected unsigned subtraction may overflow",
       "crate_name": "lattice"
@@ -16556,7 +16595,7 @@
       "group": "tigerstyle::safety",
       "severity": "warning",
       "file": "src/pre_commit.rs",
-      "line": 3520,
+      "line": 3526,
       "column": 24,
       "message": "unprotected unsigned addition may overflow",
       "crate_name": "lattice"
@@ -16673,7 +16712,7 @@
       "group": "tigerstyle::naming",
       "severity": "warning",
       "file": "src/shift_left/lint.rs",
-      "line": 369,
+      "line": 382,
       "column": 21,
       "message": "boolean binding `reported_for_pair` should have a predicate prefix",
       "crate_name": "lattice"
@@ -16738,7 +16777,7 @@
       "group": "tigerstyle::purity",
       "severity": "warning",
       "file": "src/pre_commit.rs",
-      "line": 5242,
+      "line": 5248,
       "column": 28,
       "message": "direct system clock read in production code",
       "crate_name": "lattice"
@@ -16920,7 +16959,7 @@
       "group": "tigerstyle::safety",
       "severity": "warning",
       "file": "src/pre_commit.rs",
-      "line": 3829,
+      "line": 3835,
       "column": 23,
       "message": "unprotected unsigned addition may overflow",
       "crate_name": "lattice"
@@ -17102,7 +17141,7 @@
       "group": "tigerstyle::structure",
       "severity": "warning",
       "file": "src/pre_commit.rs",
-      "line": 3171,
+      "line": 3177,
       "column": 1,
       "message": "2 `&str` parameters are easy to swap by accident",
       "crate_name": "lattice"
@@ -17118,19 +17157,6 @@
       "line": 211,
       "column": 5,
       "message": "2 `&str` parameters are easy to swap by accident",
-      "crate_name": "lattice"
-    },
-    {
-      "stable_id": "b3:6e207b8c208093b6",
-      "semantic_id": "b3:6e207b8c208093b6",
-      "identity_status": "computed",
-      "lint": "path_segment_repetition",
-      "group": "tigerstyle::naming",
-      "severity": "warning",
-      "file": "src/workflow_format.rs",
-      "line": 1534,
-      "column": 1,
-      "message": "item name `portable_to_workflow_from_file` repeats `workflow` from ancestor path segment `workflow_format`",
       "crate_name": "lattice"
     },
     {
@@ -17284,7 +17310,7 @@
       "group": "tigerstyle::naming",
       "severity": "warning",
       "file": "src/shift_left/lint.rs",
-      "line": 1225,
+      "line": 1238,
       "column": 17,
       "message": "boolean binding `blocked` should have a predicate prefix",
       "crate_name": "lattice"
@@ -17362,7 +17388,7 @@
       "group": "tigerstyle::structure",
       "severity": "warning",
       "file": "src/pre_commit.rs",
-      "line": 4318,
+      "line": 4324,
       "column": 1,
       "message": "function has 10 parameters (limit: 5) — consider an options struct",
       "crate_name": "lattice"
@@ -17388,7 +17414,7 @@
       "group": "tigerstyle::safety",
       "severity": "warning",
       "file": "src/pre_commit.rs",
-      "line": 3739,
+      "line": 3745,
       "column": 31,
       "message": "unprotected unsigned addition may overflow",
       "crate_name": "lattice"
@@ -17414,7 +17440,7 @@
       "group": "tigerstyle::structure",
       "severity": "warning",
       "file": "src/pre_commit.rs",
-      "line": 3561,
+      "line": 3567,
       "column": 1,
       "message": "parameter uses `&Vec<HygieneViolationJson>`; accept `&[HygieneViolationJson]` unless ownership, capacity, or exact owned type identity is required",
       "crate_name": "lattice"
@@ -17479,7 +17505,7 @@
       "group": "tigerstyle::safety",
       "severity": "warning",
       "file": "src/pre_commit.rs",
-      "line": 5591,
+      "line": 5597,
       "column": 41,
       "message": "unprotected unsigned addition may overflow",
       "crate_name": "lattice"
@@ -17544,7 +17570,7 @@
       "group": "tigerstyle::safety",
       "severity": "warning",
       "file": "src/shift_left/lint.rs",
-      "line": 583,
+      "line": 596,
       "column": 103,
       "message": "function `validate_template_body` has 0 assertion(s) in 134 lines (need 2+)",
       "crate_name": "lattice"
@@ -17752,7 +17778,7 @@
       "group": "tigerstyle::structure",
       "severity": "warning",
       "file": "src/pre_commit.rs",
-      "line": 4951,
+      "line": 4957,
       "column": 1,
       "message": "2 `bool` parameters are easy to swap by accident",
       "crate_name": "lattice"
@@ -17921,7 +17947,7 @@
       "group": "tigerstyle::safety",
       "severity": "warning",
       "file": "src/pre_commit.rs",
-      "line": 3696,
+      "line": 3702,
       "column": 38,
       "message": "unprotected unsigned addition may overflow",
       "crate_name": "lattice"
@@ -18161,19 +18187,6 @@
       "crate_name": "lattice"
     },
     {
-      "stable_id": "b3:754f66262a5016c7",
-      "semantic_id": "b3:754f66262a5016c7",
-      "identity_status": "computed",
-      "lint": "assertion_density",
-      "group": "tigerstyle::safety",
-      "severity": "warning",
-      "file": "src/workflow_format.rs",
-      "line": 1639,
-      "column": 38,
-      "message": "function `resolve_portable_operation_pack_paths` has 0 assertion(s) in 21 lines (need 2+)",
-      "crate_name": "lattice"
-    },
-    {
       "stable_id": "b3:75570e7e217bf1f8",
       "semantic_id": "b3:75570e7e217bf1f8",
       "identity_status": "computed",
@@ -18233,7 +18246,7 @@
       "group": "tigerstyle::structure",
       "severity": "warning",
       "file": "src/pre_commit.rs",
-      "line": 3135,
+      "line": 3141,
       "column": 1,
       "message": "2 `&str` parameters are easy to swap by accident",
       "crate_name": "lattice"
@@ -18545,7 +18558,7 @@
       "group": "tigerstyle::naming",
       "severity": "warning",
       "file": "src/workflow_format.rs",
-      "line": 3119,
+      "line": 3143,
       "column": 1,
       "message": "item name `workflow_root_dir` repeats `workflow` from ancestor path segment `workflow_format`",
       "crate_name": "lattice"
@@ -18649,7 +18662,7 @@
       "group": "tigerstyle::safety",
       "severity": "warning",
       "file": "src/pre_commit.rs",
-      "line": 3226,
+      "line": 3232,
       "column": 9,
       "message": "`Result` value silently discarded with `let _ = ...`",
       "crate_name": "lattice"
@@ -18740,7 +18753,7 @@
       "group": "tigerstyle::naming",
       "severity": "warning",
       "file": "src/pre_commit.rs",
-      "line": 2692,
+      "line": 2698,
       "column": 9,
       "message": "boolean binding `succeeded` should have a predicate prefix",
       "crate_name": "lattice"
@@ -18831,7 +18844,7 @@
       "group": "tigerstyle::naming",
       "severity": "warning",
       "file": "src/shift_left/lint.rs",
-      "line": 381,
+      "line": 394,
       "column": 25,
       "message": "boolean binding `left_blocks_merge` should have a predicate prefix",
       "crate_name": "lattice"
@@ -18886,19 +18899,6 @@
       "line": 797,
       "column": 72,
       "message": "function `merge_prepare_commit_msg_hook` has 0 assertion(s) in 24 lines (need 2+)",
-      "crate_name": "lattice"
-    },
-    {
-      "stable_id": "b3:7939c8d59a60f27f",
-      "semantic_id": "b3:7939c8d59a60f27f",
-      "identity_status": "computed",
-      "lint": "ambiguous_params",
-      "group": "tigerstyle::structure",
-      "severity": "warning",
-      "file": "src/pre_commit.rs",
-      "line": 5819,
-      "column": 1,
-      "message": "2 `&str` parameters are easy to swap by accident",
       "crate_name": "lattice"
     },
     {
@@ -19039,7 +19039,7 @@
       "group": "tigerstyle::safety",
       "severity": "warning",
       "file": "src/pre_commit.rs",
-      "line": 3599,
+      "line": 3605,
       "column": 8,
       "message": "unprotected unsigned addition may overflow",
       "crate_name": "lattice"
@@ -19091,7 +19091,7 @@
       "group": "tigerstyle::naming",
       "severity": "warning",
       "file": "src/pre_commit.rs",
-      "line": 3073,
+      "line": 3079,
       "column": 21,
       "message": "boolean binding `active` should have a predicate prefix",
       "crate_name": "lattice"
@@ -19481,7 +19481,7 @@
       "group": "tigerstyle::safety",
       "severity": "warning",
       "file": "src/shift_left/lint.rs",
-      "line": 800,
+      "line": 813,
       "column": 71,
       "message": "function `collect_template_fields` has 0 assertion(s) in 87 lines (need 2+)",
       "crate_name": "lattice"
@@ -19728,7 +19728,7 @@
       "group": "tigerstyle::safety",
       "severity": "warning",
       "file": "src/pre_commit.rs",
-      "line": 5591,
+      "line": 5597,
       "column": 41,
       "message": "unprotected unsigned addition may overflow",
       "crate_name": "lattice"
@@ -19975,7 +19975,7 @@
       "group": "tigerstyle::safety",
       "severity": "warning",
       "file": "src/shift_left/mod.rs",
-      "line": 140,
+      "line": 141,
       "column": 13,
       "message": "collection grows in loop without a prior reservation or explicit local bound",
       "crate_name": "lattice"
@@ -20134,6 +20134,19 @@
       "line": 1309,
       "column": 21,
       "message": "collection grows in loop without a prior reservation or explicit local bound",
+      "crate_name": "lattice"
+    },
+    {
+      "stable_id": "b3:81b117be37419685",
+      "semantic_id": "b3:81b117be37419685",
+      "identity_status": "computed",
+      "lint": "function_length",
+      "group": "tigerstyle::structure",
+      "severity": "warning",
+      "file": "src/pre_commit.rs",
+      "line": 1241,
+      "column": 102,
+      "message": "function `run_pre_commit_pass` is 212 lines (limit: 70)",
       "crate_name": "lattice"
     },
     {
@@ -20339,7 +20352,7 @@
       "group": "tigerstyle::naming",
       "severity": "warning",
       "file": "src/workflow_format.rs",
-      "line": 2537,
+      "line": 2561,
       "column": 1,
       "message": "item name `render_portable_workflow` repeats `workflow` from ancestor path segment `workflow_format`",
       "crate_name": "lattice"
@@ -20488,19 +20501,6 @@
       "crate_name": "lattice"
     },
     {
-      "stable_id": "b3:846b133803b00e18",
-      "semantic_id": "b3:846b133803b00e18",
-      "identity_status": "computed",
-      "lint": "excessive_file_length",
-      "group": "tigerstyle::structure",
-      "severity": "warning",
-      "file": "src/pre_commit.rs",
-      "line": 1,
-      "column": 1,
-      "message": "source file is 6732 lines (limit: 300)",
-      "crate_name": "lattice"
-    },
-    {
       "stable_id": "b3:847f95cc04d14e87",
       "semantic_id": "b3:847f95cc04d14e87",
       "identity_status": "computed",
@@ -20560,7 +20560,7 @@
       "group": "tigerstyle::safety",
       "severity": "warning",
       "file": "src/workflow_format.rs",
-      "line": 2254,
+      "line": 2278,
       "column": 117,
       "message": "function `portable_condition_config_to_node_config` has 0 assertion(s) in 25 lines (need 2+)",
       "crate_name": "lattice"
@@ -20664,7 +20664,7 @@
       "group": "tigerstyle::structure",
       "severity": "warning",
       "file": "src/pre_commit.rs",
-      "line": 5803,
+      "line": 5809,
       "column": 1,
       "message": "2 `&str` parameters are easy to swap by accident",
       "crate_name": "lattice"
@@ -20703,7 +20703,7 @@
       "group": "tigerstyle::safety",
       "severity": "warning",
       "file": "src/shift_left/lint.rs",
-      "line": 374,
+      "line": 387,
       "column": 34,
       "message": "unprotected unsigned addition may overflow",
       "crate_name": "lattice"
@@ -20755,7 +20755,7 @@
       "group": "tigerstyle::purity",
       "severity": "warning",
       "file": "src/pre_commit.rs",
-      "line": 4992,
+      "line": 4998,
       "column": 46,
       "message": "direct `std::env::var` access reads or mutates ambient process state",
       "crate_name": "lattice"
@@ -20807,7 +20807,7 @@
       "group": "tigerstyle::safety",
       "severity": "warning",
       "file": "src/pre_commit.rs",
-      "line": 3247,
+      "line": 3253,
       "column": 44,
       "message": "function `execute_claim_fence_captured` has 0 assertion(s) in 47 lines (need 2+)",
       "crate_name": "lattice"
@@ -20963,7 +20963,7 @@
       "group": "tigerstyle::safety",
       "severity": "warning",
       "file": "src/shift_left/mod.rs",
-      "line": 111,
+      "line": 112,
       "column": 13,
       "message": "collection grows in loop without a prior reservation or explicit local bound",
       "crate_name": "lattice"
@@ -21047,19 +21047,6 @@
       "crate_name": "lattice"
     },
     {
-      "stable_id": "b3:888b5516c3813ac6",
-      "semantic_id": "b3:888b5516c3813ac6",
-      "identity_status": "computed",
-      "lint": "excessive_file_length",
-      "group": "tigerstyle::structure",
-      "severity": "warning",
-      "file": "src/shift_left/lint.rs",
-      "line": 1,
-      "column": 1,
-      "message": "source file is 1386 lines (limit: 300)",
-      "crate_name": "lattice"
-    },
-    {
       "stable_id": "b3:889981c2f80c5223",
       "semantic_id": "b3:889981c2f80c5223",
       "identity_status": "computed",
@@ -21067,7 +21054,7 @@
       "group": "tigerstyle::naming",
       "severity": "warning",
       "file": "src/pre_commit.rs",
-      "line": 3295,
+      "line": 3301,
       "column": 1,
       "message": "item name `execute_builtin_pre_commit_in_process` repeats `pre` from ancestor path segment `pre_commit`",
       "crate_name": "lattice"
@@ -21080,7 +21067,7 @@
       "group": "tigerstyle::safety",
       "severity": "warning",
       "file": "src/pre_commit.rs",
-      "line": 5202,
+      "line": 5208,
       "column": 44,
       "message": "function `execute_nickel_check_captured` has 0 assertion(s) in 111 lines (need 2+)",
       "crate_name": "lattice"
@@ -21171,7 +21158,7 @@
       "group": "tigerstyle::naming",
       "severity": "warning",
       "file": "src/pre_commit.rs",
-      "line": 4794,
+      "line": 4800,
       "column": 9,
       "message": "boolean binding `must_be_signed` should have a predicate prefix",
       "crate_name": "lattice"
@@ -21288,7 +21275,7 @@
       "group": "tigerstyle::naming",
       "severity": "warning",
       "file": "src/pre_commit.rs",
-      "line": 4235,
+      "line": 4241,
       "column": 9,
       "message": "boolean binding `passed` should have a predicate prefix",
       "crate_name": "lattice"
@@ -21314,7 +21301,7 @@
       "group": "tigerstyle::naming",
       "severity": "warning",
       "file": "src/shift_left/lint.rs",
-      "line": 930,
+      "line": 943,
       "column": 9,
       "message": "boolean binding `invokes_nested_shell` should have a predicate prefix",
       "crate_name": "lattice"
@@ -21613,7 +21600,7 @@
       "group": "tigerstyle::structure",
       "severity": "warning",
       "file": "src/pre_commit.rs",
-      "line": 4758,
+      "line": 4764,
       "column": 98,
       "message": "function `verify_receipt_core` is 120 lines (limit: 70)",
       "crate_name": "lattice"
@@ -21652,7 +21639,7 @@
       "group": "tigerstyle::safety",
       "severity": "warning",
       "file": "src/pre_commit.rs",
-      "line": 3965,
+      "line": 3971,
       "column": 117,
       "message": "function `scan_diff_ratchet` has 0 assertion(s) in 103 lines (need 2+)",
       "crate_name": "lattice"
@@ -21665,7 +21652,7 @@
       "group": "tigerstyle::safety",
       "severity": "warning",
       "file": "src/shift_left/lint.rs",
-      "line": 363,
+      "line": 376,
       "column": 13,
       "message": "collection grows in loop without a prior reservation or explicit local bound",
       "crate_name": "lattice"
@@ -21808,7 +21795,7 @@
       "group": "tigerstyle::safety",
       "severity": "warning",
       "file": "src/pre_commit.rs",
-      "line": 5280,
+      "line": 5286,
       "column": 17,
       "message": "`Result` value silently discarded with `let _ = ...`",
       "crate_name": "lattice"
@@ -22276,7 +22263,7 @@
       "group": "tigerstyle::structure",
       "severity": "warning",
       "file": "src/pre_commit.rs",
-      "line": 2816,
+      "line": 2822,
       "column": 12,
       "message": "condition has 3 boolean operators",
       "crate_name": "lattice"
@@ -22484,7 +22471,7 @@
       "group": "tigerstyle::safety",
       "severity": "warning",
       "file": "src/pre_commit.rs",
-      "line": 2846,
+      "line": 2852,
       "column": 21,
       "message": "`Result` value silently discarded with `let _ = ...`",
       "crate_name": "lattice"
@@ -22555,6 +22542,19 @@
       "crate_name": "lattice"
     },
     {
+      "stable_id": "b3:919b2dea121c6d22",
+      "semantic_id": "b3:919b2dea121c6d22",
+      "identity_status": "computed",
+      "lint": "path_segment_repetition",
+      "group": "tigerstyle::naming",
+      "severity": "warning",
+      "file": "src/workflow_format.rs",
+      "line": 1534,
+      "column": 1,
+      "message": "item name `portable_to_workflow_from_file` repeats `workflow` from ancestor path segment `workflow_format`",
+      "crate_name": "lattice"
+    },
+    {
       "stable_id": "b3:91a70703577ccf12",
       "semantic_id": "b3:91a70703577ccf12",
       "identity_status": "computed",
@@ -22601,7 +22601,7 @@
       "group": "tigerstyle::structure",
       "severity": "warning",
       "file": "src/pre_commit.rs",
-      "line": 3431,
+      "line": 3437,
       "column": 1,
       "message": "2 `&str` parameters are easy to swap by accident",
       "crate_name": "lattice"
@@ -22913,7 +22913,7 @@
       "group": "tigerstyle::naming",
       "severity": "warning",
       "file": "src/pre_commit.rs",
-      "line": 3144,
+      "line": 3150,
       "column": 13,
       "message": "boolean binding `prefix_ok` should have a predicate prefix",
       "crate_name": "lattice"
@@ -22978,7 +22978,7 @@
       "group": "tigerstyle::structure",
       "severity": "warning",
       "file": "src/pre_commit.rs",
-      "line": 2646,
+      "line": 2652,
       "column": 21,
       "message": "conditional nesting is 4 levels deep (limit: 3)",
       "crate_name": "lattice"
@@ -23030,7 +23030,7 @@
       "group": "tigerstyle::naming",
       "severity": "warning",
       "file": "src/pre_commit.rs",
-      "line": 3619,
+      "line": 3625,
       "column": 21,
       "message": "boolean binding `all_pct` should have a predicate prefix",
       "crate_name": "lattice"
@@ -23108,7 +23108,7 @@
       "group": "tigerstyle::safety",
       "severity": "warning",
       "file": "src/pre_commit.rs",
-      "line": 4758,
+      "line": 4764,
       "column": 98,
       "message": "function `verify_receipt_core` has 0 assertion(s) in 120 lines (need 2+)",
       "crate_name": "lattice"
@@ -23680,7 +23680,7 @@
       "group": "tigerstyle::structure",
       "severity": "warning",
       "file": "src/shift_left/lint.rs",
-      "line": 583,
+      "line": 596,
       "column": 103,
       "message": "function `validate_template_body` is 134 lines (limit: 70)",
       "crate_name": "lattice"
@@ -23836,7 +23836,7 @@
       "group": "tigerstyle::structure",
       "severity": "warning",
       "file": "src/pre_commit.rs",
-      "line": 5561,
+      "line": 5567,
       "column": 28,
       "message": "conditional nesting is 4 levels deep (limit: 3)",
       "crate_name": "lattice"
@@ -23914,7 +23914,7 @@
       "group": "tigerstyle::safety",
       "severity": "warning",
       "file": "src/shift_left/lint.rs",
-      "line": 747,
+      "line": 760,
       "column": 61,
       "message": "function `extract_template_spans` has 0 assertion(s) in 27 lines (need 2+)",
       "crate_name": "lattice"
@@ -24008,6 +24008,19 @@
       "line": 103,
       "column": 5,
       "message": "implicit default on external type — construct with explicit values",
+      "crate_name": "lattice"
+    },
+    {
+      "stable_id": "b3:996b5ef7dc28921d",
+      "semantic_id": "b3:996b5ef7dc28921d",
+      "identity_status": "computed",
+      "lint": "ambiguous_params",
+      "group": "tigerstyle::structure",
+      "severity": "warning",
+      "file": "src/pre_commit.rs",
+      "line": 5825,
+      "column": 1,
+      "message": "2 `&str` parameters are easy to swap by accident",
       "crate_name": "lattice"
     },
     {
@@ -24278,7 +24291,7 @@
       "group": "tigerstyle::safety",
       "severity": "warning",
       "file": "src/workflow_format.rs",
-      "line": 1856,
+      "line": 1880,
       "column": 95,
       "message": "function `validate_portable_identity` has 0 assertion(s) in 22 lines (need 2+)",
       "crate_name": "lattice"
@@ -24434,7 +24447,7 @@
       "group": "tigerstyle::safety",
       "severity": "warning",
       "file": "src/pre_commit.rs",
-      "line": 4089,
+      "line": 4095,
       "column": 44,
       "message": "function `execute_hygiene_captured` has 0 assertion(s) in 168 lines (need 2+)",
       "crate_name": "lattice"
@@ -24694,7 +24707,7 @@
       "group": "tigerstyle::safety",
       "severity": "warning",
       "file": "src/pre_commit.rs",
-      "line": 3621,
+      "line": 3627,
       "column": 26,
       "message": "unprotected unsigned addition may overflow",
       "crate_name": "lattice"
@@ -24837,7 +24850,7 @@
       "group": "tigerstyle::safety",
       "severity": "warning",
       "file": "src/pre_commit.rs",
-      "line": 3548,
+      "line": 3554,
       "column": 21,
       "message": "function calls itself recursively",
       "crate_name": "lattice"
@@ -25110,7 +25123,7 @@
       "group": "tigerstyle::naming",
       "severity": "warning",
       "file": "src/pre_commit.rs",
-      "line": 5295,
+      "line": 5301,
       "column": 9,
       "message": "boolean binding `passed` should have a predicate prefix",
       "crate_name": "lattice"
@@ -25279,7 +25292,7 @@
       "group": "tigerstyle::structure",
       "severity": "warning",
       "file": "src/pre_commit.rs",
-      "line": 2894,
+      "line": 2900,
       "column": 1,
       "message": "2 `bool` parameters are easy to swap by accident",
       "crate_name": "lattice"
@@ -25357,7 +25370,7 @@
       "group": "tigerstyle::naming",
       "severity": "warning",
       "file": "src/workflow_format.rs",
-      "line": 1544,
+      "line": 1555,
       "column": 1,
       "message": "item name `admit_portable_workflow_shape` repeats `workflow` from ancestor path segment `workflow_format`",
       "crate_name": "lattice"
@@ -25396,7 +25409,7 @@
       "group": "tigerstyle::safety",
       "severity": "warning",
       "file": "src/pre_commit_remediation.rs",
-      "line": 136,
+      "line": 137,
       "column": 37,
       "message": "`.expect()` in production code will panic on failure",
       "crate_name": "lattice"
@@ -25513,7 +25526,7 @@
       "group": "tigerstyle::safety",
       "severity": "warning",
       "file": "src/workflow_format.rs",
-      "line": 2088,
+      "line": 2112,
       "column": 113,
       "message": "function `portable_shell_config_to_node_config` has 0 assertion(s) in 24 lines (need 2+)",
       "crate_name": "lattice"
@@ -25565,7 +25578,7 @@
       "group": "tigerstyle::safety",
       "severity": "warning",
       "file": "src/shift_left/lint.rs",
-      "line": 1110,
+      "line": 1123,
       "column": 69,
       "message": "function `check_retry_policy_unbounded` has 0 assertion(s) in 28 lines (need 2+)",
       "crate_name": "lattice"
@@ -25578,7 +25591,7 @@
       "group": "tigerstyle::safety",
       "severity": "warning",
       "file": "src/pre_commit.rs",
-      "line": 3708,
+      "line": 3714,
       "column": 101,
       "message": "function `scan_workflow_secret_env` has 0 assertion(s) in 97 lines (need 2+)",
       "crate_name": "lattice"
@@ -25708,7 +25721,7 @@
       "group": "tigerstyle::safety",
       "severity": "warning",
       "file": "src/pre_commit.rs",
-      "line": 5254,
+      "line": 5260,
       "column": 17,
       "message": "`Result` value silently discarded with `let _ = ...`",
       "crate_name": "lattice"
@@ -25825,7 +25838,7 @@
       "group": "tigerstyle::safety",
       "severity": "warning",
       "file": "src/pre_commit.rs",
-      "line": 5676,
+      "line": 5682,
       "column": 5,
       "message": "loop without visible iteration bound",
       "crate_name": "lattice"
@@ -25851,7 +25864,7 @@
       "group": "tigerstyle::structure",
       "severity": "warning",
       "file": "src/pre_commit.rs",
-      "line": 4428,
+      "line": 4434,
       "column": 1,
       "message": "3 `&str` parameters are easy to swap by accident",
       "crate_name": "lattice"
@@ -25929,7 +25942,7 @@
       "group": "tigerstyle::safety",
       "severity": "warning",
       "file": "src/pre_commit.rs",
-      "line": 2609,
+      "line": 2615,
       "column": 5,
       "message": "explicitly dropping a must-use value hides the required handling",
       "crate_name": "lattice"
@@ -26117,19 +26130,6 @@
       "crate_name": "lattice"
     },
     {
-      "stable_id": "b3:a8e836cb055932de",
-      "semantic_id": "b3:a8e836cb055932de",
-      "identity_status": "computed",
-      "lint": "function_length",
-      "group": "tigerstyle::structure",
-      "severity": "warning",
-      "file": "src/operation_pack/shell/component.rs",
-      "line": 38,
-      "column": 79,
-      "message": "function `run_with_store` is 191 lines (limit: 70)",
-      "crate_name": "lattice"
-    },
-    {
       "stable_id": "b3:a9099ff035ec631f",
       "semantic_id": "b3:a9099ff035ec631f",
       "identity_status": "computed",
@@ -26215,7 +26215,7 @@
       "group": "tigerstyle::naming",
       "severity": "warning",
       "file": "src/workflow_format.rs",
-      "line": 1769,
+      "line": 1793,
       "column": 9,
       "message": "`missing_port_id` looks like a raw numeric quantity but has no unit suffix",
       "crate_name": "lattice"
@@ -26270,19 +26270,6 @@
       "line": 1248,
       "column": 32,
       "message": "function `ingest_mneme_observations_dir` has 0 assertion(s) in 79 lines (need 2+)",
-      "crate_name": "lattice"
-    },
-    {
-      "stable_id": "b3:a9f3061b7e3c6605",
-      "semantic_id": "b3:a9f3061b7e3c6605",
-      "identity_status": "computed",
-      "lint": "assertion_density",
-      "group": "tigerstyle::safety",
-      "severity": "warning",
-      "file": "src/pre_commit_remediation.rs",
-      "line": 79,
-      "column": 51,
-      "message": "function `scrub_secret_markers` has 0 assertion(s) in 77 lines (need 2+)",
       "crate_name": "lattice"
     },
     {
@@ -26566,7 +26553,7 @@
       "group": "tigerstyle::safety",
       "severity": "warning",
       "file": "src/pre_commit.rs",
-      "line": 2649,
+      "line": 2655,
       "column": 25,
       "message": "`Result` value silently discarded with `let _ = ...`",
       "crate_name": "lattice"
@@ -26631,7 +26618,7 @@
       "group": "tigerstyle::naming",
       "severity": "warning",
       "file": "src/pre_commit.rs",
-      "line": 2729,
+      "line": 2735,
       "column": 13,
       "message": "boolean binding `worktree_clean` should have a predicate prefix",
       "crate_name": "lattice"
@@ -26657,7 +26644,7 @@
       "group": "tigerstyle::safety",
       "severity": "warning",
       "file": "src/pre_commit.rs",
-      "line": 5102,
+      "line": 5108,
       "column": 27,
       "message": "function `run_cas_pull_command` has 0 assertion(s) in 45 lines (need 2+)",
       "crate_name": "lattice"
@@ -26673,19 +26660,6 @@
       "line": 767,
       "column": 1,
       "message": "item name `validate_replay_bundle` repeats `replay` from ancestor path segment `replay`",
-      "crate_name": "lattice"
-    },
-    {
-      "stable_id": "b3:ad370385ddeaed87",
-      "semantic_id": "b3:ad370385ddeaed87",
-      "identity_status": "computed",
-      "lint": "underscore_in_module_filename",
-      "group": "tigerstyle::naming",
-      "severity": "warning",
-      "file": "src/pre_commit.rs",
-      "line": 1,
-      "column": 1,
-      "message": "module filename `pre_commit.rs` contains an underscore; prefer `pre/commit.rs`",
       "crate_name": "lattice"
     },
     {
@@ -26930,7 +26904,7 @@
       "group": "tigerstyle::naming",
       "severity": "warning",
       "file": "src/pre_commit.rs",
-      "line": 4002,
+      "line": 4008,
       "column": 13,
       "message": "boolean binding `in_hunk` should have a predicate prefix",
       "crate_name": "lattice"
@@ -26982,7 +26956,7 @@
       "group": "tigerstyle::safety",
       "severity": "warning",
       "file": "src/pre_commit.rs",
-      "line": 3218,
+      "line": 3224,
       "column": 13,
       "message": "`Result` value silently discarded with `let _ = ...`",
       "crate_name": "lattice"
@@ -27034,7 +27008,7 @@
       "group": "tigerstyle::naming",
       "severity": "warning",
       "file": "src/pre_commit.rs",
-      "line": 2718,
+      "line": 2724,
       "column": 17,
       "message": "boolean binding `staged_dirty` should have a predicate prefix",
       "crate_name": "lattice"
@@ -27060,7 +27034,7 @@
       "group": "tigerstyle::structure",
       "severity": "warning",
       "file": "src/pre_commit.rs",
-      "line": 4886,
+      "line": 4892,
       "column": 1,
       "message": "2 `bool` parameters are easy to swap by accident",
       "crate_name": "lattice"
@@ -27203,7 +27177,7 @@
       "group": "tigerstyle::naming",
       "severity": "warning",
       "file": "src/pre_commit.rs",
-      "line": 4993,
+      "line": 4999,
       "column": 9,
       "message": "boolean binding `want_sign` should have a predicate prefix",
       "crate_name": "lattice"
@@ -27242,7 +27216,7 @@
       "group": "tigerstyle::structure",
       "severity": "warning",
       "file": "src/shift_left/lint.rs",
-      "line": 800,
+      "line": 813,
       "column": 71,
       "message": "function `collect_template_fields` is 87 lines (limit: 70)",
       "crate_name": "lattice"
@@ -27437,7 +27411,7 @@
       "group": "tigerstyle::naming",
       "severity": "warning",
       "file": "src/pre_commit.rs",
-      "line": 3020,
+      "line": 3026,
       "column": 13,
       "message": "boolean binding `prev_was_boundary` should have a predicate prefix",
       "crate_name": "lattice"
@@ -27541,7 +27515,7 @@
       "group": "tigerstyle::naming",
       "severity": "warning",
       "file": "src/pre_commit.rs",
-      "line": 2719,
+      "line": 2725,
       "column": 17,
       "message": "boolean binding `scope_dirty` should have a predicate prefix",
       "crate_name": "lattice"
@@ -27658,7 +27632,7 @@
       "group": "tigerstyle::naming",
       "severity": "warning",
       "file": "src/pre_commit.rs",
-      "line": 3183,
+      "line": 3189,
       "column": 1,
       "message": "item name `BuiltinPreCommitCli` repeats `pre` from ancestor path segment `pre_commit`",
       "crate_name": "lattice"
@@ -27846,6 +27820,19 @@
       "crate_name": "lattice"
     },
     {
+      "stable_id": "b3:b5c8d3e30a87456f",
+      "semantic_id": "b3:b5c8d3e30a87456f",
+      "identity_status": "computed",
+      "lint": "excessive_file_length",
+      "group": "tigerstyle::structure",
+      "severity": "warning",
+      "file": "src/pre_commit_remediation.rs",
+      "line": 1,
+      "column": 1,
+      "message": "source file is 1633 lines (limit: 300)",
+      "crate_name": "lattice"
+    },
+    {
       "stable_id": "b3:b5f3fb443f2595d1",
       "semantic_id": "b3:b5f3fb443f2595d1",
       "identity_status": "computed",
@@ -27866,7 +27853,7 @@
       "group": "tigerstyle::safety",
       "severity": "warning",
       "file": "src/pre_commit.rs",
-      "line": 4239,
+      "line": 4245,
       "column": 9,
       "message": "`Result` value silently discarded with `let _ = ...`",
       "crate_name": "lattice"
@@ -28009,7 +27996,7 @@
       "group": "tigerstyle::safety",
       "severity": "warning",
       "file": "src/pre_commit.rs",
-      "line": 5452,
+      "line": 5458,
       "column": 67,
       "message": "function `resolve_hook_path` has 0 assertion(s) in 31 lines (need 2+)",
       "crate_name": "lattice"
@@ -28074,7 +28061,7 @@
       "group": "tigerstyle::safety",
       "severity": "warning",
       "file": "src/pre_commit.rs",
-      "line": 2899,
+      "line": 2905,
       "column": 26,
       "message": "function `evaluate_loaded_workflow` has 0 assertion(s) in 85 lines (need 2+)",
       "crate_name": "lattice"
@@ -28230,7 +28217,7 @@
       "group": "tigerstyle::naming",
       "severity": "warning",
       "file": "src/pre_commit.rs",
-      "line": 5866,
+      "line": 5872,
       "column": 5,
       "message": "non-trait import `Stdio` hides the owner path; prefer the qualified path at the use site",
       "crate_name": "lattice"
@@ -28457,6 +28444,19 @@
       "crate_name": "lattice"
     },
     {
+      "stable_id": "b3:b92ec43541f2f706",
+      "semantic_id": "b3:b92ec43541f2f706",
+      "identity_status": "computed",
+      "lint": "path_segment_repetition",
+      "group": "tigerstyle::naming",
+      "severity": "warning",
+      "file": "src/pre_commit.rs",
+      "line": 1241,
+      "column": 1,
+      "message": "item name `run_pre_commit_pass` repeats `pre` from ancestor path segment `pre_commit`",
+      "crate_name": "lattice"
+    },
+    {
       "stable_id": "b3:b94d9bd5d95f0354",
       "semantic_id": "b3:b94d9bd5d95f0354",
       "identity_status": "computed",
@@ -28594,7 +28594,7 @@
       "group": "tigerstyle::safety",
       "severity": "warning",
       "file": "src/pre_commit.rs",
-      "line": 3666,
+      "line": 3672,
       "column": 85,
       "message": "function `is_field_assignment_ahead` has 0 assertion(s) in 41 lines (need 2+)",
       "crate_name": "lattice"
@@ -28607,7 +28607,7 @@
       "group": "tigerstyle::safety",
       "severity": "warning",
       "file": "src/pre_commit.rs",
-      "line": 5237,
+      "line": 5243,
       "column": 42,
       "message": "unprotected unsigned addition may overflow",
       "crate_name": "lattice"
@@ -28750,7 +28750,7 @@
       "group": "tigerstyle::naming",
       "severity": "warning",
       "file": "src/pre_commit.rs",
-      "line": 2594,
+      "line": 2600,
       "column": 9,
       "message": "boolean binding `disable_cache` should have a predicate prefix",
       "crate_name": "lattice"
@@ -28815,7 +28815,7 @@
       "group": "tigerstyle::safety",
       "severity": "warning",
       "file": "src/pre_commit.rs",
-      "line": 5168,
+      "line": 5174,
       "column": 17,
       "message": "collection grows in loop without a prior reservation or explicit local bound",
       "crate_name": "lattice"
@@ -28841,7 +28841,7 @@
       "group": "tigerstyle::structure",
       "severity": "warning",
       "file": "src/pre_commit.rs",
-      "line": 3666,
+      "line": 3672,
       "column": 1,
       "message": "2 `usize` parameters are easy to swap by accident",
       "crate_name": "lattice"
@@ -29166,7 +29166,7 @@
       "group": "tigerstyle::safety",
       "severity": "warning",
       "file": "src/pre_commit.rs",
-      "line": 5426,
+      "line": 5432,
       "column": 119,
       "message": "function `resolve_repo_root_with_env` has 0 assertion(s) in 25 lines (need 2+)",
       "crate_name": "lattice"
@@ -29257,7 +29257,7 @@
       "group": "tigerstyle::safety",
       "severity": "warning",
       "file": "src/workflow_format.rs",
-      "line": 2537,
+      "line": 2561,
       "column": 114,
       "message": "function `render_portable_workflow` has 0 assertion(s) in 73 lines (need 2+)",
       "crate_name": "lattice"
@@ -29627,6 +29627,19 @@
       "crate_name": "lattice"
     },
     {
+      "stable_id": "b3:c0de741fbbccee7c",
+      "semantic_id": "b3:c0de741fbbccee7c",
+      "identity_status": "computed",
+      "lint": "assertion_density",
+      "group": "tigerstyle::safety",
+      "severity": "warning",
+      "file": "src/pre_commit_remediation.rs",
+      "line": 79,
+      "column": 51,
+      "message": "function `scrub_secret_markers` has 0 assertion(s) in 78 lines (need 2+)",
+      "crate_name": "lattice"
+    },
+    {
       "stable_id": "b3:c0ec680d26277fbe",
       "semantic_id": "b3:c0ec680d26277fbe",
       "identity_status": "computed",
@@ -29855,7 +29868,7 @@
       "group": "tigerstyle::structure",
       "severity": "warning",
       "file": "src/pre_commit.rs",
-      "line": 3561,
+      "line": 3567,
       "column": 1,
       "message": "2 `&str` parameters are easy to swap by accident",
       "crate_name": "lattice"
@@ -29920,7 +29933,7 @@
       "group": "tigerstyle::naming",
       "severity": "warning",
       "file": "src/pre_commit.rs",
-      "line": 2733,
+      "line": 2739,
       "column": 13,
       "message": "boolean binding `want_aspen_sign` should have a predicate prefix",
       "crate_name": "lattice"
@@ -29959,7 +29972,7 @@
       "group": "tigerstyle::structure",
       "severity": "warning",
       "file": "src/operation_pack/shell/component.rs",
-      "line": 236,
+      "line": 238,
       "column": 1,
       "message": "function has 6 parameters (limit: 5) — consider an options struct",
       "crate_name": "lattice"
@@ -29972,7 +29985,7 @@
       "group": "tigerstyle::naming",
       "severity": "warning",
       "file": "src/pre_commit.rs",
-      "line": 3207,
+      "line": 3213,
       "column": 9,
       "message": "boolean binding `failed` should have a predicate prefix",
       "crate_name": "lattice"
@@ -30375,7 +30388,7 @@
       "group": "tigerstyle::safety",
       "severity": "warning",
       "file": "src/pre_commit.rs",
-      "line": 5864,
+      "line": 5870,
       "column": 40,
       "message": "function `materialize_patterns_with_git_env` has 0 assertion(s) in 64 lines (need 2+)",
       "crate_name": "lattice"
@@ -30443,6 +30456,19 @@
       "line": 420,
       "column": 99,
       "message": "function `edit_port` has 0 assertion(s) in 88 lines (need 2+)",
+      "crate_name": "lattice"
+    },
+    {
+      "stable_id": "b3:c5c42964878139b5",
+      "semantic_id": "b3:c5c42964878139b5",
+      "identity_status": "computed",
+      "lint": "no_unwrap",
+      "group": "tigerstyle::safety",
+      "severity": "warning",
+      "file": "src/pre_commit_remediation.rs",
+      "line": 129,
+      "column": 9,
+      "message": "`.expect()` in production code will panic on failure",
       "crate_name": "lattice"
     },
     {
@@ -30570,7 +30596,7 @@
       "group": "tigerstyle::structure",
       "severity": "warning",
       "file": "src/pre_commit.rs",
-      "line": 3011,
+      "line": 3017,
       "column": 1,
       "message": "parameter uses `&Vec<ClassifyGlobToken>`; accept `&[ClassifyGlobToken]` unless ownership, capacity, or exact owned type identity is required",
       "crate_name": "lattice"
@@ -31311,7 +31337,7 @@
       "group": "tigerstyle::safety",
       "severity": "warning",
       "file": "src/pre_commit.rs",
-      "line": 3452,
+      "line": 3458,
       "column": 51,
       "message": "function `is_placeholder_secret_value` has 0 assertion(s) in 47 lines (need 2+)",
       "crate_name": "lattice"
@@ -31597,7 +31623,7 @@
       "group": "tigerstyle::naming",
       "severity": "warning",
       "file": "src/pre_commit.rs",
-      "line": 3376,
+      "line": 3382,
       "column": 13,
       "message": "boolean binding `matched` should have a predicate prefix",
       "crate_name": "lattice"
@@ -31831,7 +31857,7 @@
       "group": "tigerstyle::safety",
       "severity": "warning",
       "file": "src/pre_commit.rs",
-      "line": 5694,
+      "line": 5700,
       "column": 9,
       "message": "collection grows in loop without a prior reservation or explicit local bound",
       "crate_name": "lattice"
@@ -31974,7 +32000,7 @@
       "group": "tigerstyle::safety",
       "severity": "warning",
       "file": "src/workflow_format.rs",
-      "line": 1607,
+      "line": 1618,
       "column": 105,
       "message": "function `reject_relative_operation_pack_paths` has 0 assertion(s) in 28 lines (need 2+)",
       "crate_name": "lattice"
@@ -32104,7 +32130,7 @@
       "group": "tigerstyle::safety",
       "severity": "warning",
       "file": "src/pre_commit.rs",
-      "line": 4269,
+      "line": 4275,
       "column": 94,
       "message": "function `resolve_head_tree_oid` has 0 assertion(s) in 24 lines (need 2+)",
       "crate_name": "lattice"
@@ -32169,7 +32195,7 @@
       "group": "tigerstyle::safety",
       "severity": "warning",
       "file": "src/pre_commit.rs",
-      "line": 3602,
+      "line": 3608,
       "column": 17,
       "message": "unprotected unsigned addition may overflow",
       "crate_name": "lattice"
@@ -32273,7 +32299,7 @@
       "group": "tigerstyle::naming",
       "severity": "warning",
       "file": "src/workflow_format.rs",
-      "line": 1776,
+      "line": 1800,
       "column": 17,
       "message": "`new_port` looks like a raw numeric quantity but has no unit suffix",
       "crate_name": "lattice"
@@ -32377,7 +32403,7 @@
       "group": "tigerstyle::structure",
       "severity": "warning",
       "file": "src/workflow_format.rs",
-      "line": 2639,
+      "line": 2663,
       "column": 103,
       "message": "function `render_config` is 170 lines (limit: 70)",
       "crate_name": "lattice"
@@ -32494,7 +32520,7 @@
       "group": "tigerstyle::structure",
       "severity": "warning",
       "file": "src/pre_commit.rs",
-      "line": 3708,
+      "line": 3714,
       "column": 1,
       "message": "parameter uses `&Vec<HygieneViolationJson>`; accept `&[HygieneViolationJson]` unless ownership, capacity, or exact owned type identity is required",
       "crate_name": "lattice"
@@ -32520,7 +32546,7 @@
       "group": "tigerstyle::structure",
       "severity": "warning",
       "file": "src/pre_commit.rs",
-      "line": 4272,
+      "line": 4278,
       "column": 12,
       "message": "condition has 4 boolean operators",
       "crate_name": "lattice"
@@ -32598,7 +32624,7 @@
       "group": "tigerstyle::safety",
       "severity": "warning",
       "file": "src/pre_commit.rs",
-      "line": 3305,
+      "line": 3311,
       "column": 13,
       "message": "collection grows in loop without a prior reservation or explicit local bound",
       "crate_name": "lattice"
@@ -32637,7 +32663,7 @@
       "group": "tigerstyle::naming",
       "severity": "warning",
       "file": "src/shift_left/lint.rs",
-      "line": 483,
+      "line": 496,
       "column": 9,
       "message": "boolean binding `data_blocked` should have a predicate prefix",
       "crate_name": "lattice"
@@ -32676,7 +32702,7 @@
       "group": "tigerstyle::safety",
       "severity": "warning",
       "file": "src/pre_commit.rs",
-      "line": 5073,
+      "line": 5079,
       "column": 27,
       "message": "function `run_cas_share_command` has 0 assertion(s) in 21 lines (need 2+)",
       "crate_name": "lattice"
@@ -32702,7 +32728,7 @@
       "group": "tigerstyle::safety",
       "severity": "warning",
       "file": "src/workflow_format.rs",
-      "line": 1551,
+      "line": 1562,
       "column": 118,
       "message": "function `admit_portable_mantle_operations` has 0 assertion(s) in 35 lines (need 2+)",
       "crate_name": "lattice"
@@ -33027,7 +33053,7 @@
       "group": "tigerstyle::safety",
       "severity": "warning",
       "file": "src/shift_left/lint.rs",
-      "line": 510,
+      "line": 523,
       "column": 13,
       "message": "collection grows in loop without a prior reservation or explicit local bound",
       "crate_name": "lattice"
@@ -33183,7 +33209,7 @@
       "group": "tigerstyle::safety",
       "severity": "warning",
       "file": "src/pre_commit.rs",
-      "line": 3255,
+      "line": 3261,
       "column": 13,
       "message": "collection grows in loop without a prior reservation or explicit local bound",
       "crate_name": "lattice"
@@ -33547,7 +33573,7 @@
       "group": "tigerstyle::structure",
       "severity": "warning",
       "file": "src/shift_left/lint.rs",
-      "line": 726,
+      "line": 739,
       "column": 1,
       "message": "2 `&str` parameters are easy to swap by accident",
       "crate_name": "lattice"
@@ -33560,7 +33586,7 @@
       "group": "tigerstyle::naming",
       "severity": "warning",
       "file": "src/pre_commit.rs",
-      "line": 2732,
+      "line": 2738,
       "column": 13,
       "message": "boolean binding `require_receipt_signing` should have a predicate prefix",
       "crate_name": "lattice"
@@ -33755,7 +33781,7 @@
       "group": "tigerstyle::safety",
       "severity": "warning",
       "file": "src/shift_left/mod.rs",
-      "line": 113,
+      "line": 114,
       "column": 13,
       "message": "collection grows in loop without a prior reservation or explicit local bound",
       "crate_name": "lattice"
@@ -33911,7 +33937,7 @@
       "group": "tigerstyle::structure",
       "severity": "warning",
       "file": "src/pre_commit.rs",
-      "line": 4089,
+      "line": 4095,
       "column": 44,
       "message": "function `execute_hygiene_captured` is 168 lines (limit: 70)",
       "crate_name": "lattice"
@@ -34106,7 +34132,7 @@
       "group": "tigerstyle::naming",
       "severity": "warning",
       "file": "src/workflow_format.rs",
-      "line": 1587,
+      "line": 1598,
       "column": 1,
       "message": "item name `prepare_portable_workflow_from_value` repeats `workflow` from ancestor path segment `workflow_format`",
       "crate_name": "lattice"
@@ -34379,7 +34405,7 @@
       "group": "tigerstyle::structure",
       "severity": "warning",
       "file": "src/pre_commit.rs",
-      "line": 4951,
+      "line": 4957,
       "column": 1,
       "message": "function has 7 parameters (limit: 5) — consider an options struct",
       "crate_name": "lattice"
@@ -34619,19 +34645,6 @@
       "crate_name": "lattice"
     },
     {
-      "stable_id": "b3:df637155b287ff8f",
-      "semantic_id": "b3:df637155b287ff8f",
-      "identity_status": "computed",
-      "lint": "function_length",
-      "group": "tigerstyle::structure",
-      "severity": "warning",
-      "file": "src/pre_commit.rs",
-      "line": 1241,
-      "column": 102,
-      "message": "function `run_pre_commit_pass` is 212 lines (limit: 70)",
-      "crate_name": "lattice"
-    },
-    {
       "stable_id": "b3:df740e8191dd19b4",
       "semantic_id": "b3:df740e8191dd19b4",
       "identity_status": "computed",
@@ -34639,7 +34652,7 @@
       "group": "tigerstyle::structure",
       "severity": "warning",
       "file": "src/pre_commit.rs",
-      "line": 4886,
+      "line": 4892,
       "column": 1,
       "message": "function has 7 parameters (limit: 5) — consider an options struct",
       "crate_name": "lattice"
@@ -34678,7 +34691,7 @@
       "group": "tigerstyle::safety",
       "severity": "warning",
       "file": "src/pre_commit.rs",
-      "line": 3135,
+      "line": 3141,
       "column": 67,
       "message": "function `path_matches_classify_clause` has 0 assertion(s) in 35 lines (need 2+)",
       "crate_name": "lattice"
@@ -34886,7 +34899,7 @@
       "group": "tigerstyle::safety",
       "severity": "warning",
       "file": "src/pre_commit.rs",
-      "line": 2843,
+      "line": 2849,
       "column": 21,
       "message": "`Result` value silently discarded with `let _ = ...`",
       "crate_name": "lattice"
@@ -34925,7 +34938,7 @@
       "group": "tigerstyle::naming",
       "severity": "warning",
       "file": "src/workflow_format.rs",
-      "line": 2482,
+      "line": 2506,
       "column": 1,
       "message": "item name `workflow_to_nickel` repeats `workflow` from ancestor path segment `workflow_format`",
       "crate_name": "lattice"
@@ -34964,7 +34977,7 @@
       "group": "tigerstyle::safety",
       "severity": "warning",
       "file": "src/pre_commit.rs",
-      "line": 3599,
+      "line": 3605,
       "column": 64,
       "message": "unprotected unsigned addition may overflow",
       "crate_name": "lattice"
@@ -34977,7 +34990,7 @@
       "group": "tigerstyle::safety",
       "severity": "warning",
       "file": "src/workflow_format.rs",
-      "line": 1925,
+      "line": 1949,
       "column": 102,
       "message": "function `validate_portable_temporal_config` has 0 assertion(s) in 66 lines (need 2+)",
       "crate_name": "lattice"
@@ -35107,7 +35120,7 @@
       "group": "tigerstyle::safety",
       "severity": "warning",
       "file": "src/pre_commit.rs",
-      "line": 3705,
+      "line": 3711,
       "column": 22,
       "message": "unprotected unsigned addition may overflow",
       "crate_name": "lattice"
@@ -35289,7 +35302,7 @@
       "group": "tigerstyle::structure",
       "severity": "warning",
       "file": "src/shift_left/lint.rs",
-      "line": 1152,
+      "line": 1165,
       "column": 1,
       "message": "parameter uses `&Vec<ShiftLeftDiagnostic>`; accept `&[ShiftLeftDiagnostic]` unless ownership, capacity, or exact owned type identity is required",
       "crate_name": "lattice"
@@ -35354,7 +35367,7 @@
       "group": "tigerstyle::safety",
       "severity": "warning",
       "file": "src/pre_commit.rs",
-      "line": 3360,
+      "line": 3366,
       "column": 44,
       "message": "function `execute_classify_captured` has 0 assertion(s) in 36 lines (need 2+)",
       "crate_name": "lattice"
@@ -35406,7 +35419,7 @@
       "group": "tigerstyle::structure",
       "severity": "warning",
       "file": "src/shift_left/lint.rs",
-      "line": 1139,
+      "line": 1152,
       "column": 1,
       "message": "2 `&str` parameters are easy to swap by accident",
       "crate_name": "lattice"
@@ -35750,19 +35763,6 @@
       "crate_name": "lattice"
     },
     {
-      "stable_id": "b3:e69b898654ecbf03",
-      "semantic_id": "b3:e69b898654ecbf03",
-      "identity_status": "computed",
-      "lint": "underscore_in_module_filename",
-      "group": "tigerstyle::naming",
-      "severity": "warning",
-      "file": "src/workflow_format.rs",
-      "line": 1,
-      "column": 1,
-      "message": "module filename `workflow_format.rs` contains an underscore; prefer `workflow/format.rs`",
-      "crate_name": "lattice"
-    },
-    {
       "stable_id": "b3:e6bc2b05334e1ec6",
       "semantic_id": "b3:e6bc2b05334e1ec6",
       "identity_status": "computed",
@@ -35796,7 +35796,7 @@
       "group": "tigerstyle::safety",
       "severity": "warning",
       "file": "src/pre_commit.rs",
-      "line": 3611,
+      "line": 3617,
       "column": 12,
       "message": "unprotected unsigned addition may overflow",
       "crate_name": "lattice"
@@ -35812,19 +35812,6 @@
       "line": 15,
       "column": 1,
       "message": "non-trait import `LayoutConfig` hides the owner path; prefer the qualified path at the use site",
-      "crate_name": "lattice"
-    },
-    {
-      "stable_id": "b3:e700bf0d35d7da24",
-      "semantic_id": "b3:e700bf0d35d7da24",
-      "identity_status": "computed",
-      "lint": "assertion_density",
-      "group": "tigerstyle::safety",
-      "severity": "warning",
-      "file": "src/pre_commit.rs",
-      "line": 1241,
-      "column": 102,
-      "message": "function `run_pre_commit_pass` has 0 assertion(s) in 212 lines (need 2+)",
       "crate_name": "lattice"
     },
     {
@@ -35861,7 +35848,7 @@
       "group": "tigerstyle::structure",
       "severity": "warning",
       "file": "src/pre_commit.rs",
-      "line": 3812,
+      "line": 3818,
       "column": 3,
       "message": "function `scan_hygiene_blob` is 111 lines (limit: 70)",
       "crate_name": "lattice"
@@ -35939,7 +35926,7 @@
       "group": "tigerstyle::structure",
       "severity": "warning",
       "file": "src/pre_commit.rs",
-      "line": 3469,
+      "line": 3475,
       "column": 8,
       "message": "condition has 5 boolean operators",
       "crate_name": "lattice"
@@ -36069,7 +36056,7 @@
       "group": "tigerstyle::naming",
       "severity": "warning",
       "file": "src/pre_commit.rs",
-      "line": 2570,
+      "line": 2576,
       "column": 13,
       "message": "boolean binding `staged_sandbox` should have a predicate prefix",
       "crate_name": "lattice"
@@ -36199,7 +36186,7 @@
       "group": "tigerstyle::structure",
       "severity": "warning",
       "file": "src/pre_commit.rs",
-      "line": 5516,
+      "line": 5522,
       "column": 74,
       "message": "function `merge_hook_content` is 100 lines (limit: 70)",
       "crate_name": "lattice"
@@ -36290,7 +36277,7 @@
       "group": "tigerstyle::structure",
       "severity": "warning",
       "file": "src/pre_commit.rs",
-      "line": 2899,
+      "line": 2905,
       "column": 26,
       "message": "function `evaluate_loaded_workflow` is 85 lines (limit: 70)",
       "crate_name": "lattice"
@@ -36342,7 +36329,7 @@
       "group": "tigerstyle::structure",
       "severity": "warning",
       "file": "src/pre_commit.rs",
-      "line": 4382,
+      "line": 4388,
       "column": 1,
       "message": "3 `&str` parameters are easy to swap by accident",
       "crate_name": "lattice"
@@ -36537,7 +36524,7 @@
       "group": "tigerstyle::safety",
       "severity": "warning",
       "file": "src/pre_commit.rs",
-      "line": 2467,
+      "line": 2473,
       "column": 9,
       "message": "`Result` value silently discarded with `let _ = ...`",
       "crate_name": "lattice"
@@ -36615,7 +36602,7 @@
       "group": "tigerstyle::structure",
       "severity": "warning",
       "file": "src/pre_commit.rs",
-      "line": 5153,
+      "line": 5159,
       "column": 1,
       "message": "2 `&str` parameters are easy to swap by accident",
       "crate_name": "lattice"
@@ -36628,7 +36615,7 @@
       "group": "tigerstyle::safety",
       "severity": "warning",
       "file": "src/pre_commit.rs",
-      "line": 5527,
+      "line": 5533,
       "column": 19,
       "message": "unprotected unsigned addition may overflow",
       "crate_name": "lattice"
@@ -36706,7 +36693,7 @@
       "group": "tigerstyle::safety",
       "severity": "warning",
       "file": "src/shift_left/lint.rs",
-      "line": 958,
+      "line": 971,
       "column": 17,
       "message": "collection grows in loop without a prior reservation or explicit local bound",
       "crate_name": "lattice"
@@ -36875,7 +36862,7 @@
       "group": "tigerstyle::safety",
       "severity": "warning",
       "file": "src/pre_commit.rs",
-      "line": 5321,
+      "line": 5327,
       "column": 79,
       "message": "function `emit_report` has 0 assertion(s) in 46 lines (need 2+)",
       "crate_name": "lattice"
@@ -36914,7 +36901,7 @@
       "group": "tigerstyle::structure",
       "severity": "warning",
       "file": "src/shift_left/lint.rs",
-      "line": 756,
+      "line": 769,
       "column": 13,
       "message": "conditional nesting is 4 levels deep (limit: 3)",
       "crate_name": "lattice"
@@ -37018,7 +37005,7 @@
       "group": "tigerstyle::structure",
       "severity": "warning",
       "file": "src/workflow_format.rs",
-      "line": 2537,
+      "line": 2561,
       "column": 114,
       "message": "function `render_portable_workflow` is 73 lines (limit: 70)",
       "crate_name": "lattice"
@@ -37720,7 +37707,7 @@
       "group": "tigerstyle::naming",
       "severity": "warning",
       "file": "src/pre_commit.rs",
-      "line": 3153,
+      "line": 3159,
       "column": 13,
       "message": "boolean binding `suffix_ok` should have a predicate prefix",
       "crate_name": "lattice"
@@ -37746,7 +37733,7 @@
       "group": "tigerstyle::safety",
       "severity": "warning",
       "file": "src/pre_commit.rs",
-      "line": 2821,
+      "line": 2827,
       "column": 13,
       "message": "`Result` value silently discarded with `let _ = ...`",
       "crate_name": "lattice"
@@ -37850,7 +37837,7 @@
       "group": "tigerstyle::structure",
       "severity": "warning",
       "file": "src/pre_commit.rs",
-      "line": 3807,
+      "line": 3813,
       "column": 1,
       "message": "parameter uses `&Vec<HygieneViolationJson>`; accept `&[HygieneViolationJson]` unless ownership, capacity, or exact owned type identity is required",
       "crate_name": "lattice"
@@ -37967,7 +37954,7 @@
       "group": "tigerstyle::safety",
       "severity": "warning",
       "file": "src/pre_commit.rs",
-      "line": 5840,
+      "line": 5846,
       "column": 9,
       "message": "`Result` value silently discarded with `let _ = ...`",
       "crate_name": "lattice"
@@ -38149,7 +38136,7 @@
       "group": "tigerstyle::purity",
       "severity": "warning",
       "file": "src/pre_commit.rs",
-      "line": 5429,
+      "line": 5435,
       "column": 17,
       "message": "direct `std::env::current_dir` access reads or mutates ambient process state",
       "crate_name": "lattice"
@@ -38240,7 +38227,7 @@
       "group": "tigerstyle::safety",
       "severity": "warning",
       "file": "src/shift_left/lint.rs",
-      "line": 893,
+      "line": 906,
       "column": 3,
       "message": "function `check_shell_injection_hazards` has 0 assertion(s) in 34 lines (need 2+)",
       "crate_name": "lattice"
@@ -38292,7 +38279,7 @@
       "group": "tigerstyle::safety",
       "severity": "warning",
       "file": "src/shift_left/mod.rs",
-      "line": 284,
+      "line": 285,
       "column": 13,
       "message": "collection grows in loop without a prior reservation or explicit local bound",
       "crate_name": "lattice"
@@ -38344,7 +38331,7 @@
       "group": "tigerstyle::naming",
       "severity": "warning",
       "file": "src/pre_commit.rs",
-      "line": 2618,
+      "line": 2624,
       "column": 13,
       "message": "boolean binding `executed_node_dirty` should have a predicate prefix",
       "crate_name": "lattice"
@@ -38851,7 +38838,7 @@
       "group": "tigerstyle::structure",
       "severity": "warning",
       "file": "src/workflow_format.rs",
-      "line": 2630,
+      "line": 2654,
       "column": 1,
       "message": "parameter uses `&String`; accept `&str` unless ownership, capacity, or exact owned type identity is required",
       "crate_name": "lattice"
@@ -38903,7 +38890,7 @@
       "group": "tigerstyle::safety",
       "severity": "warning",
       "file": "src/pre_commit.rs",
-      "line": 3812,
+      "line": 3818,
       "column": 3,
       "message": "function `scan_hygiene_blob` has 0 assertion(s) in 111 lines (need 2+)",
       "crate_name": "lattice"
@@ -39631,7 +39618,7 @@
       "group": "tigerstyle::safety",
       "severity": "warning",
       "file": "src/workflow_format.rs",
-      "line": 2292,
+      "line": 2316,
       "column": 119,
       "message": "function `portable_subworkflow_config_to_node_config` has 0 assertion(s) in 28 lines (need 2+)",
       "crate_name": "lattice"

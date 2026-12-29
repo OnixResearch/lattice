@@ -1535,8 +1535,19 @@ pub fn portable_to_workflow_from_file(
     workflow_path: &Path,
     portable: PortableWorkflow,
 ) -> Result<Workflow, WorkflowFormatError> {
+    portable_to_runtime_from_file_with_operation_pack_root(workflow_path, workflow_root_dir(workflow_path), portable)
+}
+
+/// Decode a `PortableWorkflow` while resolving Markdown agent prompt files relative to
+/// `workflow_path`'s parent directory and relative operation-pack paths against
+/// `operation_pack_root`.
+pub fn portable_to_runtime_from_file_with_operation_pack_root(
+    workflow_path: &Path,
+    operation_pack_root: &Path,
+    portable: PortableWorkflow,
+) -> Result<Workflow, WorkflowFormatError> {
     let mut portable = admit_portable_workflow_shape(portable)?;
-    resolve_portable_operation_pack_paths(workflow_path, &mut portable)?;
+    resolve_portable_operation_pack_paths_against_root(operation_pack_root, &mut portable)?;
     let resolved_agent_prompts = load_markdown_agent_prompts(workflow_path, &portable)?;
     portable_to_runtime_admitted(portable, &resolved_agent_prompts)
 }
@@ -1637,7 +1648,20 @@ fn resolve_portable_operation_pack_paths(
     workflow_path: &Path,
     portable: &mut PortableWorkflow,
 ) -> Result<(), WorkflowFormatError> {
-    let workflow_root = workflow_root_dir(workflow_path);
+    resolve_portable_operation_pack_paths_against_root(workflow_root_dir(workflow_path), portable)
+}
+
+fn resolve_portable_operation_pack_paths_against_root(
+    operation_pack_root: &Path,
+    portable: &mut PortableWorkflow,
+) -> Result<(), WorkflowFormatError> {
+    debug_assert!(!operation_pack_root.as_os_str().is_empty());
+    debug_assert!(
+        portable
+            .configs
+            .iter()
+            .all(|config| config.operation_pack.is_none() || config.kind == "operation_pack")
+    );
     for config in &mut portable.configs {
         let Some(pack_config) = config.operation_pack.as_mut() else {
             continue;
@@ -1648,7 +1672,7 @@ fn resolve_portable_operation_pack_paths(
                 message: "operation_pack configuration is only valid on operation_pack nodes".to_string(),
             });
         }
-        crate::operation_pack::node::resolve_config_paths_against_root(workflow_root, pack_config).map_err(
+        crate::operation_pack::node::resolve_config_paths_against_root(operation_pack_root, pack_config).map_err(
             |message| WorkflowFormatError::InvalidOperationConfig {
                 node_id: config.node_id,
                 message,

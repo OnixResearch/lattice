@@ -503,10 +503,14 @@ fn saga_compensates_strictly_lifo_only_completed_and_continues_after_undo_failur
     );
     let second_pass = journal.compensate_lifo_with_mode(EffectExecutionMode::LiveAuthorized, &ctx);
     assert!(matches!(second_pass.records[0].outcome, CompensationOutcome::AlreadyCompensated));
-    assert!(matches!(second_pass.records[1].outcome, CompensationOutcome::Failed {
-        exit_code: Some(17),
-        ..
-    }));
+    assert!(
+        matches!(second_pass.records[1].outcome, CompensationOutcome::Failed {
+            exit_code: Some(17),
+            ..
+        }),
+        "unexpected retry outcome: {:?}",
+        second_pass.records[1].outcome
+    );
     assert!(matches!(second_pass.records[2].outcome, CompensationOutcome::AlreadyCompensated));
     let lines_after: Vec<String> = fs::read_to_string(&log_file)
         .expect("read saga log after retry")

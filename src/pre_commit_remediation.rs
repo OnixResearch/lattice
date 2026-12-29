@@ -127,14 +127,14 @@ pub fn scrub_secret_markers(text: &str) -> String {
         .get_or_init(|| Regex::new(r"eyJ[A-Za-z0-9_-]+\.eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+").expect("valid JWT regex"));
     let secret_env_assign_re = SECRET_ENV_ASSIGN_RE.get_or_init(|| {
         Regex::new(concat!(
-            r#"(?i)\b([A-Z0-9_]*(?:_SECRET|_TOKEN|_PASSWORD)|AWS_SECRET_"#,
-            r#"ACCESS_KEY)(\s*=\s*)(?:"[^"\r\n]{4,}"|'[^'\r\n]{4,}'|[^\s"'`<>]{4,})"#
+            r#"(?i)(["']?\b(?:[a-z0-9_-]+[-_])*(?:api[-_]?key|auth[-_]?token|access[-_]?token|"#,
+            r#"refresh[-_]?token|client[-_]?secret|secret[-_]?key|private[-_]?key|password|passwd|token|secret|"#,
+            r#"aws_secret_access_key)(?:["']?\s*[:=]\s*))(?:"[^"\r\n]{4,}"|'[^'\r\n]{4,}'|[^\s"'`<>]{4,})"#
         ))
         .expect("valid secret env assignment regex")
     });
     let url_creds_re =
         URL_CREDS_RE.get_or_init(|| Regex::new(r"://[^:/@\s]+:[^/@\s]+@").expect("valid URL credentials regex"));
-
     let s = pem_block_re.replace_all(text, "[REDACTED_PRIVATE_KEY]");
     let s = pem_unclosed_re.replace_all(&s, "[REDACTED_PRIVATE_KEY]");
     let s = aws_key_re.replace_all(&s, "[REDACTED_AWS_KEY]");
@@ -150,7 +150,7 @@ pub fn scrub_secret_markers(text: &str) -> String {
         if full.contains("[REDACTED_") {
             full.to_owned()
         } else {
-            format!("{}{}[REDACTED_SECRET]", &caps[1], &caps[2])
+            format!("{}[REDACTED_SECRET]", &caps[1])
         }
     });
     url_creds_re.replace_all(&s, "://[REDACTED_CREDENTIALS]@").into_owned()

@@ -62,7 +62,7 @@ After refreshing a snapshot, confirm that no selected source file is hidden by
 an upstream `.gitignore` rule:
 
 ```bash
-git ls-files --others --ignored --exclude-standard -- vendor-cargo-deps
+git ls-files --others --ignored --exclude-standard -- vendor-cargo-deps src/vendor-cargo-deps
 ```
 
 The command must print nothing. Force-add legitimate snapshot sources that
