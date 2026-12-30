@@ -9,6 +9,7 @@
 // r[impl lattice.architecture.core_crate]
 // r[impl lattice.architecture.core_crate.pure]
 pub mod agent_revision;
+pub mod cas_proof_cache;
 pub mod content_identity;
 #[path = "control/flow.rs"]
 pub mod control_flow;
@@ -17,6 +18,7 @@ pub mod execution_binding;
 pub mod guest_reconnect;
 #[path = "expression/dependencies.rs"]
 pub mod mapping;
+// justification: compatibility re-export keeps the existing expression_dependencies API
 #[allow(
     unknown_lints,
     renamed_imports,
@@ -30,6 +32,17 @@ pub mod scheduling;
 pub mod temporal;
 pub mod value;
 
+pub use cas_proof_cache::CAS_ACTION_PROOF_SCHEMA;
+pub use cas_proof_cache::CasActionProofCache;
+pub use cas_proof_cache::CasActionProofInput;
+pub use cas_proof_cache::CasActionProofRecord;
+pub use cas_proof_cache::CasProofError;
+pub use cas_proof_cache::CasProofLookup;
+pub use cas_proof_cache::CasProofStore;
+pub use cas_proof_cache::InMemoryCasProofStore;
+pub use cas_proof_cache::decode_and_verify_proof;
+pub use cas_proof_cache::hash_bytes_hex;
+pub use cas_proof_cache::verify_proof_record;
 pub use temporal::HeartbeatError;
 pub use temporal::HeartbeatPolicy;
 pub use temporal::HeartbeatRecord;

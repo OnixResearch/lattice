@@ -17,6 +17,7 @@ extern crate alloc;
 
 // r[impl lattice.workflow_interchange.contract]
 mod admission;
+pub mod aspen_iroh;
 mod identity;
 mod model;
 mod observation;
@@ -28,6 +29,16 @@ pub use admission::validate_control_request;
 pub use admission::validate_log_read_request;
 pub use admission::validate_profile;
 pub use admission::validate_request;
+pub use aspen_iroh::ASPEN_IROH_EXECUTOR_SCHEMA;
+pub use aspen_iroh::AspenIrohExecutorSpec;
+pub use aspen_iroh::AspenIrohSpecError;
+pub use aspen_iroh::MAX_ASPEN_IROH_FIELD_BYTES;
+pub use aspen_iroh::MAX_ASPEN_IROH_RAM_MIB;
+pub use aspen_iroh::MAX_ASPEN_IROH_TTL_SECS;
+pub use aspen_iroh::MIN_ASPEN_IROH_RAM_MIB;
+pub use aspen_iroh::MIN_ASPEN_IROH_TTL_SECS;
+pub use aspen_iroh::aspen_iroh_plan_digest;
+pub use aspen_iroh::validate_aspen_iroh_spec;
 pub use identity::graph_identity;
 pub use identity::observation_identity;
 pub use identity::profile_identity;
