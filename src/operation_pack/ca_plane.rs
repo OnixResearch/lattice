@@ -60,6 +60,11 @@ pub const MAX_BUNDLE_TOTAL_BYTES: usize = 64 * 1024 * 1024;
 pub const MAX_BUNDLE_MANIFESTS: usize = 4_096;
 /// Maximum step entries permitted inside a single imported `VerifiedCacheBundle`.
 pub const MAX_BUNDLE_ENTRIES: usize = 4_096;
+/// Maximum serialized JSON payload bytes accepted when hashing a [`VerifiedCacheBundle`]
+/// (`128 MiB`).
+pub const MAX_BUNDLE_SERIALIZED_BYTES: usize = 128 * 1024 * 1024;
+
+const MAX_MANIFEST_SCHEMA_BYTES: usize = 64;
 
 const BAO_LEAF_DOMAIN: &[u8] = b"ca-bao.16k.leaf.v1\0";
 const BAO_PARENT_DOMAIN: &[u8] = b"ca-bao.16k.parent.v1\0";
@@ -74,6 +79,7 @@ pub const CA_CACHE_BUNDLE_SIGNATURE_ALG: &str = "ed25519-blake3-v1";
 const CHUNKS_DIR_NAME: &str = "chunks";
 const MANIFESTS_DIR_NAME: &str = "manifests";
 const STEP_CACHE_DIR_NAME: &str = "step_cache";
+const STEP_CACHE_LOCK_FILENAME: &str = ".step_cache.lock";
 
 static TEMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -234,11 +240,30 @@ struct CacheBundleSigningPayload<'a> {
     chunks: &'a BTreeMap<String, String>,
 }
 
-struct Blake3Writer(blake3::Hasher);
+struct Blake3Writer {
+    hasher: blake3::Hasher,
+    remaining: usize,
+    budget_exceeded: bool,
+}
+
+impl Blake3Writer {
+    fn new(budget: usize) -> Self {
+        Self {
+            hasher: blake3::Hasher::new(),
+            remaining: budget,
+            budget_exceeded: false,
+        }
+    }
+}
 
 impl std::io::Write for Blake3Writer {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        self.0.update(buf);
+        if buf.len() > self.remaining {
+            self.budget_exceeded = true;
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "bundle serialized size exceeded"));
+        }
+        self.remaining = self.remaining.saturating_sub(buf.len());
+        self.hasher.update(buf);
         Ok(buf.len())
     }
 
@@ -742,6 +767,22 @@ fn is_valid_non_blob_ref_bao_object(
     false
 }
 
+fn is_leading_ca_uri_obfuscation(c: char) -> bool {
+    c.is_whitespace()
+        || c.is_control()
+        || matches!(
+            c,
+            '\u{00AD}'
+                | '\u{034F}'
+                | '\u{061C}'
+                | '\u{180E}'
+                | '\u{200B}'..='\u{200F}'
+                | '\u{202A}'..='\u{202E}'
+                | '\u{2060}'..='\u{206F}'
+                | '\u{FEFF}'
+        )
+}
+
 fn scan_json_for_ca_refs(
     value: &serde_json::Value,
     depth: usize,
@@ -752,7 +793,7 @@ fn scan_json_for_ca_refs(
     }
     match value {
         serde_json::Value::String(text) => {
-            let trimmed = text.trim_start_matches(|c: char| c.is_whitespace() || c.is_control() || c == '\u{feff}');
+            let trimmed = text.trim_start_matches(is_leading_ca_uri_obfuscation);
             if trimmed
                 .as_bytes()
                 .get(..CA_URI_PREFIX.len())
@@ -760,7 +801,7 @@ fn scan_json_for_ca_refs(
             {
                 let Some(root) = text.strip_prefix(CA_URI_PREFIX) else {
                     return Err(CaPlaneError::InvalidCaUri(format!(
-                        "ca:// URI must begin with exact lowercase 'ca://' without leading whitespace/control characters, got '{text}'"
+                        "ca:// URI must begin with exact lowercase 'ca://' without leading whitespace/control/format characters, got '{text}'"
                     )));
                 };
                 if !is_canonical_blake3_hex(root) {
@@ -1032,6 +1073,7 @@ fn check_same_cap_and_std_inode(_lstat: &cap_std::fs::Metadata, _fstat: &fs::Met
     Ok(())
 }
 
+#[cfg(any(test, not(all(target_os = "linux", target_env = "gnu"))))]
 fn sync_directory(path: &Path) -> Result<(), CaPlaneError> {
     #[cfg(unix)]
     {
@@ -1056,20 +1098,48 @@ fn sync_cap_dir(dir: &cap_std::fs::Dir) -> Result<(), CaPlaneError> {
     #[cfg(unix)]
     {
         use std::os::fd::AsFd as _;
-        let owned = dir
-            .as_fd()
-            .try_clone_to_owned()
-            .map_err(|error| CaPlaneError::Io(format!("failed to clone CA directory fd for sync: {error}")))?;
-        let directory = fs::File::from(owned);
-        directory
-            .sync_all()
-            .map_err(|error| CaPlaneError::Io(format!("failed to sync CA directory: {error}")))?;
+        loop {
+            match nix::unistd::fsync(dir.as_fd()) {
+                Ok(()) => break,
+                Err(nix::errno::Errno::EINTR) => continue,
+                Err(error) => {
+                    return Err(CaPlaneError::Io(format!("failed to sync CA directory: {error}")));
+                }
+            }
+        }
     }
     #[cfg(not(unix))]
     {
         let _ = dir;
     }
     Ok(())
+}
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn open_verified_parent_dir(parent: &Path) -> Result<cap_std::fs::Dir, CaPlaneError> {
+    use std::os::unix::fs::OpenOptionsExt as _;
+
+    check_ancestors_no_symlinks(parent, true)?;
+    let lstat = fs::symlink_metadata(parent)
+        .map_err(|_| CaPlaneError::NotFound("CA store parent directory missing".to_string()))?;
+    if lstat.file_type().is_symlink() || !lstat.is_dir() {
+        return Err(CaPlaneError::UnsafePath("CA store parent path must be a non-symlink directory".to_string()));
+    }
+    let mut options = fs::OpenOptions::new();
+    options.read(true).custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    let file = options.open(parent).map_err(|err| {
+        if err.kind() == std::io::ErrorKind::NotFound {
+            CaPlaneError::NotFound("CA store parent directory missing".to_string())
+        } else {
+            CaPlaneError::UnsafePath(format!("failed to open CA store parent safely: {err}"))
+        }
+    })?;
+    let fstat = file.metadata().map_err(|err| CaPlaneError::Io(format!("failed to stat CA store parent: {err}")))?;
+    if !fstat.is_dir() {
+        return Err(CaPlaneError::UnsafePath("CA store parent is not a directory".to_string()));
+    }
+    check_same_std_inode(&lstat, &fstat)?;
+    Ok(cap_std::fs::Dir::from_std_file(file))
 }
 
 fn open_verified_root_dir(root: &Path) -> Result<cap_std::fs::Dir, CaPlaneError> {
@@ -1107,40 +1177,144 @@ fn ensure_verified_root_dir(root: &Path) -> Result<cap_std::fs::Dir, CaPlaneErro
     match fs::symlink_metadata(root) {
         Ok(_) => open_verified_root_dir(root),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            #[cfg(unix)]
-            let create_res = {
-                use std::os::unix::fs::DirBuilderExt as _;
-                fs::DirBuilder::new().mode(0o700).create(root)
-            };
-            #[cfg(not(unix))]
-            let create_res = fs::create_dir(root);
-            match create_res {
-                Ok(()) => {}
-                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
-                    return open_verified_root_dir(root);
-                }
-                Err(err) => {
-                    return Err(CaPlaneError::Io(format!("failed to create CA directory: {err}")));
-                }
-            }
-            #[cfg(unix)]
+            #[cfg(all(target_os = "linux", target_env = "gnu"))]
             {
-                use std::os::unix::fs::OpenOptionsExt as _;
+                use std::os::fd::AsFd as _;
                 use std::os::unix::fs::PermissionsExt as _;
-                let mut options = fs::OpenOptions::new();
-                options.read(true).custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_NONBLOCK);
-                let created_fd = options
-                    .open(root)
-                    .map_err(|err| CaPlaneError::UnsafePath(format!("failed to open created CA root safely: {err}")))?;
-                created_fd
-                    .set_permissions(fs::Permissions::from_mode(0o700))
-                    .map_err(|err| CaPlaneError::Io(format!("failed to set 0700 permissions on CA root: {err}")))?;
+
+                use cap_std::fs::DirBuilderExt as _;
+                use cap_std::fs::OpenOptionsExt as _;
+
+                let parent = root.parent().ok_or_else(|| {
+                    CaPlaneError::UnsafePath("CA store root must have a parent directory".to_string())
+                })?;
+                let root_name = root.file_name().and_then(std::ffi::OsStr::to_str).ok_or_else(|| {
+                    CaPlaneError::UnsafePath("CA store root must have a valid UTF-8 directory name".to_string())
+                })?;
+                validate_plain_filename(root_name)?;
+                let parent_dir = open_verified_parent_dir(parent)?;
+
+                let mut dir_builder = cap_std::fs::DirBuilder::new();
+                dir_builder.mode(0o700);
+                let tmp_name = {
+                    let mut created = None;
+                    for _ in 0..16 {
+                        let seq = TEMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
+                        let nonce: [u8; 16] = rand::random();
+                        let candidate = format!(".tmp.ca-root.{}.{seq}", hex::encode(nonce));
+                        match parent_dir.create_dir_with(&candidate, &dir_builder) {
+                            Ok(()) => {
+                                created = Some(candidate);
+                                break;
+                            }
+                            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                            Err(err) => {
+                                return Err(CaPlaneError::Io(format!(
+                                    "failed to create staging CA root directory: {err}"
+                                )));
+                            }
+                        }
+                    }
+                    created.ok_or_else(|| {
+                        CaPlaneError::Io(
+                            "failed to allocate unique staging CA root directory after retries".to_string(),
+                        )
+                    })?
+                };
+
+                let mut open_opts = cap_std::fs::OpenOptions::new();
+                open_opts.read(true).custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_NONBLOCK);
+                let staged_fd = match parent_dir.open_with(&tmp_name, &open_opts) {
+                    Ok(fd) => fd.into_std(),
+                    Err(err) => {
+                        let _ = parent_dir.remove_dir(&tmp_name);
+                        return Err(CaPlaneError::UnsafePath(format!("failed to open staged CA root safely: {err}")));
+                    }
+                };
+                if let Err(err) = staged_fd.set_permissions(fs::Permissions::from_mode(0o700)) {
+                    drop(staged_fd);
+                    let _ = parent_dir.remove_dir(&tmp_name);
+                    return Err(CaPlaneError::Io(format!("failed to set 0700 permissions on staged CA root: {err}")));
+                }
+                let fstat = match staged_fd.metadata() {
+                    Ok(meta) => meta,
+                    Err(err) => {
+                        drop(staged_fd);
+                        let _ = parent_dir.remove_dir(&tmp_name);
+                        return Err(CaPlaneError::Io(format!("failed to stat staged CA root: {err}")));
+                    }
+                };
+                if !fstat.is_dir() {
+                    drop(staged_fd);
+                    let _ = parent_dir.remove_dir(&tmp_name);
+                    return Err(CaPlaneError::UnsafePath("staged CA root is not a directory".to_string()));
+                }
+                if let Err(err) = check_dir_private_owner(&fstat) {
+                    drop(staged_fd);
+                    let _ = parent_dir.remove_dir(&tmp_name);
+                    return Err(err);
+                }
+                drop(staged_fd);
+
+                match nix::fcntl::renameat2(
+                    parent_dir.as_fd(),
+                    tmp_name.as_str(),
+                    parent_dir.as_fd(),
+                    root_name,
+                    nix::fcntl::RenameFlags::RENAME_NOREPLACE,
+                ) {
+                    Ok(()) => {
+                        let root_dir = open_verified_root_dir(root)?;
+                        sync_cap_dir(&parent_dir)?;
+                        Ok(root_dir)
+                    }
+                    Err(nix::errno::Errno::EEXIST | nix::errno::Errno::ENOTEMPTY) => {
+                        let _ = parent_dir.remove_dir(&tmp_name);
+                        open_verified_root_dir(root)
+                    }
+                    Err(err) => {
+                        let _ = parent_dir.remove_dir(&tmp_name);
+                        Err(CaPlaneError::Io(format!("failed to atomically publish CA root directory: {err}")))
+                    }
+                }
             }
-            let root_dir = open_verified_root_dir(root)?;
-            if let Some(parent) = root.parent() {
-                sync_directory(parent)?;
+            #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+            {
+                #[cfg(unix)]
+                let create_res = {
+                    use std::os::unix::fs::DirBuilderExt as _;
+                    fs::DirBuilder::new().mode(0o700).create(root)
+                };
+                #[cfg(not(unix))]
+                let create_res = fs::create_dir(root);
+                match create_res {
+                    Ok(()) => {}
+                    Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                        return open_verified_root_dir(root);
+                    }
+                    Err(err) => {
+                        return Err(CaPlaneError::Io(format!("failed to create CA directory: {err}")));
+                    }
+                }
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::OpenOptionsExt as _;
+                    use std::os::unix::fs::PermissionsExt as _;
+                    let mut options = fs::OpenOptions::new();
+                    options.read(true).custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_NONBLOCK);
+                    let created_fd = options.open(root).map_err(|err| {
+                        CaPlaneError::UnsafePath(format!("failed to open created CA root safely: {err}"))
+                    })?;
+                    created_fd
+                        .set_permissions(fs::Permissions::from_mode(0o700))
+                        .map_err(|err| CaPlaneError::Io(format!("failed to set 0700 permissions on CA root: {err}")))?;
+                }
+                let root_dir = open_verified_root_dir(root)?;
+                if let Some(parent) = root.parent() {
+                    sync_directory(parent)?;
+                }
+                Ok(root_dir)
             }
-            Ok(root_dir)
         }
         Err(error) => Err(CaPlaneError::Io(format!("failed to inspect CA directory: {error}"))),
     }
@@ -1375,25 +1549,93 @@ fn write_private_file_atomic_in_dir(dir: &cap_std::fs::Dir, filename: &str, byte
     sync_cap_dir(dir)
 }
 
-fn write_private_file_create_new_in_dir(
+fn write_private_file_create_new_in_dir_with_sync<F>(
     dir: &cap_std::fs::Dir,
     filename: &str,
     bytes: &[u8],
-) -> Result<bool, CaPlaneError> {
+    sync_dir: F,
+) -> Result<bool, CaPlaneError>
+where
+    F: FnOnce(&cap_std::fs::Dir) -> Result<(), CaPlaneError>,
+{
     let tmp_name = stage_private_temp_file_in_dir(dir, filename, bytes)?;
     let link_res = dir.hard_link(&tmp_name, dir, filename);
     let _ = dir.remove_file(&tmp_name);
     match link_res {
         Ok(()) => {
-            sync_cap_dir(dir)?;
+            if let Err(err) = sync_dir(dir) {
+                let _ = dir.remove_file(filename);
+                return Err(err);
+            }
             Ok(true)
         }
         Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
-            sync_cap_dir(dir)?;
+            sync_dir(dir)?;
             Ok(false)
         }
         Err(err) => Err(CaPlaneError::Io(format!("failed to atomically link CA file: {err}"))),
     }
+}
+
+fn write_private_file_create_new_in_dir(
+    dir: &cap_std::fs::Dir,
+    filename: &str,
+    bytes: &[u8],
+) -> Result<bool, CaPlaneError> {
+    write_private_file_create_new_in_dir_with_sync(dir, filename, bytes, sync_cap_dir)
+}
+
+struct StepCacheLockGuard {
+    file: fs::File,
+}
+
+impl Drop for StepCacheLockGuard {
+    fn drop(&mut self) {
+        let _ = self.file.unlock();
+    }
+}
+
+fn acquire_step_cache_lock(root_dir: &cap_std::fs::Dir) -> Result<StepCacheLockGuard, CaPlaneError> {
+    let dir_meta = root_dir
+        .dir_metadata()
+        .map_err(|err| CaPlaneError::Io(format!("failed to stat CA store root before locking: {err}")))?;
+    check_cap_dir_private_owner(&dir_meta)?;
+
+    let mut options = cap_std::fs::OpenOptions::new();
+    options.read(true).write(true).create(true);
+    #[cfg(unix)]
+    {
+        use cap_std::fs::OpenOptionsExt as _;
+        options.mode(0o600).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = root_dir
+        .open_with(STEP_CACHE_LOCK_FILENAME, &options)
+        .map_err(|err| CaPlaneError::UnsafePath(format!("failed to open CA step cache lockfile safely: {err}")))?
+        .into_std();
+    let lstat = root_dir
+        .symlink_metadata(STEP_CACHE_LOCK_FILENAME)
+        .map_err(|err| CaPlaneError::Io(format!("failed to inspect CA step cache lockfile: {err}")))?;
+    if lstat.file_type().is_symlink() || !lstat.is_file() {
+        return Err(CaPlaneError::UnsafePath("CA step cache lockfile must be a non-symlink regular file".to_string()));
+    }
+    let meta = file
+        .metadata()
+        .map_err(|err| CaPlaneError::Io(format!("failed to stat CA step cache lockfile: {err}")))?;
+    if !meta.is_file() {
+        return Err(CaPlaneError::UnsafePath("CA step cache lockfile is not a regular file".to_string()));
+    }
+    check_file_private_owner(&meta)?;
+    check_same_cap_and_std_inode(&lstat, &meta)?;
+    loop {
+        match file.lock() {
+            Ok(()) => break,
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(err) => {
+                return Err(CaPlaneError::Io(format!("failed to lock CA step cache lockfile: {err}")));
+            }
+        }
+    }
+    Ok(StepCacheLockGuard { file })
 }
 
 // ---------------------------------------------------------------------------
@@ -1486,6 +1728,11 @@ impl LatticeCaBaoStore {
     fn ensure_verified_step_cache_dir(&self) -> Result<cap_std::fs::Dir, CaPlaneError> {
         let root_dir = open_verified_root_dir(&self.root)?;
         ensure_verified_subdir(&root_dir, STEP_CACHE_DIR_NAME)
+    }
+
+    fn lock_step_cache(&self) -> Result<StepCacheLockGuard, CaPlaneError> {
+        let root_dir = open_verified_root_dir(&self.root)?;
+        acquire_step_cache_lock(&root_dir)
     }
 
     /// Return the exact on-disk path for a deduplicated chunk keyed by `chunk_content_hash`.
@@ -1867,7 +2114,6 @@ impl CaStepCache {
     pub fn put_entry(&self, entry: &CaStepCacheEntry) -> Result<(), CaPlaneError> {
         Self::validate_step_entry_digests(entry)?;
         let bytes = serialize_step_entry_bounded(entry)?;
-        let already_exists = self.check_non_conflicting_existing_entry(entry)?;
         let output_bytes = self.store.read_verified_bytes(&entry.output_json_bao_root, MAX_BUNDLE_TOTAL_BYTES)?;
         let output_value: serde_json::Value = serde_json::from_slice(&output_bytes)
             .map_err(|err| CaPlaneError::Encoding(format!("step cache output is not valid JSON: {err}")))?;
@@ -1878,7 +2124,8 @@ impl CaStepCache {
                 let _ = self.store.verify_root(root)?;
             }
         }
-        if already_exists {
+        let _lock = self.store.lock_step_cache()?;
+        if self.check_non_conflicting_existing_entry(entry)? {
             return Ok(());
         }
         let step_cache_dir = self.store.ensure_verified_step_cache_dir()?;
@@ -2113,6 +2360,7 @@ fn commit_step_cache_entries_with_rollback(
     entry_commits: &BTreeMap<String, (&CaStepCacheEntry, Vec<u8>)>,
     existing_step_keys: &BTreeSet<String>,
 ) -> Result<(), CaPlaneError> {
+    let _lock = cache.store.lock_step_cache()?;
     let mut newly_written: Vec<String> = Vec::new();
     let rollback = |newly_written: &[String]| {
         for created in newly_written.iter().rev() {
@@ -2122,7 +2370,14 @@ fn commit_step_cache_entries_with_rollback(
     };
     for (step_key, (entry, bytes)) in entry_commits {
         if existing_step_keys.contains(step_key) {
-            continue;
+            match cache.check_non_conflicting_existing_entry(entry) {
+                Ok(true) => continue,
+                Ok(false) => {}
+                Err(err) => {
+                    rollback(&newly_written);
+                    return Err(err);
+                }
+            }
         }
         let filename = match CaStepCache::step_entry_filename(step_key) {
             Ok(name) => name,
@@ -2150,17 +2405,115 @@ fn commit_step_cache_entries_with_rollback(
     Ok(())
 }
 
-fn cache_bundle_blake3(bundle: &VerifiedCacheBundle) -> Result<String, CaPlaneError> {
+fn cache_bundle_blake3_with_budget(bundle: &VerifiedCacheBundle, max_bytes: usize) -> Result<String, CaPlaneError> {
     let payload = CacheBundleSigningPayload {
         schema: &bundle.schema,
         entries: &bundle.entries,
         manifests: &bundle.manifests,
         chunks: &bundle.chunks,
     };
-    let mut writer = Blake3Writer(blake3::Hasher::new());
-    serde_json::to_writer(&mut writer, &payload)
-        .map_err(|err| CaPlaneError::Encoding(format!("failed to serialize CA cache bundle payload: {err}")))?;
-    Ok(writer.0.finalize().to_hex().to_string())
+    let mut writer = Blake3Writer::new(max_bytes);
+    if let Err(err) = serde_json::to_writer(&mut writer, &payload) {
+        if writer.budget_exceeded {
+            return Err(CaPlaneError::LimitExceeded(format!(
+                "CA cache bundle serialized payload exceeds maximum budget of {max_bytes} bytes"
+            )));
+        }
+        return Err(CaPlaneError::Encoding(format!("failed to serialize CA cache bundle payload: {err}")));
+    }
+    Ok(writer.hasher.finalize().to_hex().to_string())
+}
+
+fn cache_bundle_blake3(bundle: &VerifiedCacheBundle) -> Result<String, CaPlaneError> {
+    cache_bundle_blake3_with_budget(bundle, MAX_BUNDLE_SERIALIZED_BYTES)
+}
+
+fn validate_bundle_pre_hash_bounds(bundle: &VerifiedCacheBundle) -> Result<(), CaPlaneError> {
+    let max_chunk_b64_len = BAO_CHUNK_BYTES.div_ceil(3).saturating_mul(4);
+    let max_total_chunk_b64_len = MAX_BUNDLE_TOTAL_BYTES.div_ceil(3).saturating_mul(4);
+    let mut cumulative_chunk_b64_len: usize = 0;
+    for (content_hash, b64) in &bundle.chunks {
+        if !is_canonical_blake3_hex(content_hash) {
+            return Err(CaPlaneError::InvalidBundle("bundle chunk key must be 64 lowercase hex chars".to_string()));
+        }
+        if b64.len() > max_chunk_b64_len {
+            return Err(CaPlaneError::LimitExceeded(format!(
+                "bundle chunk base64 length {} exceeds encoded 16 KiB limit {max_chunk_b64_len}",
+                b64.len()
+            )));
+        }
+        cumulative_chunk_b64_len = cumulative_chunk_b64_len.checked_add(b64.len()).ok_or_else(|| {
+            CaPlaneError::LimitExceeded("cache bundle cumulative base64 byte count overflow".to_string())
+        })?;
+        if cumulative_chunk_b64_len > max_total_chunk_b64_len {
+            return Err(CaPlaneError::LimitExceeded(format!(
+                "cache bundle cumulative base64 bytes {cumulative_chunk_b64_len} exceed limit of {max_total_chunk_b64_len}"
+            )));
+        }
+    }
+
+    let max_manifest_digest_budget = MAX_BUNDLE_SERIALIZED_BYTES / 64;
+    let mut cumulative_digest_count: usize = 0;
+    for (bao_root, manifest) in &bundle.manifests {
+        if !is_canonical_blake3_hex(bao_root) {
+            return Err(CaPlaneError::InvalidBundle("bundle manifest key must be 64 lowercase hex chars".to_string()));
+        }
+        if manifest.schema.len() > MAX_MANIFEST_SCHEMA_BYTES {
+            return Err(CaPlaneError::LimitExceeded(format!(
+                "bundle manifest schema length {} exceeds limit of {MAX_MANIFEST_SCHEMA_BYTES} bytes",
+                manifest.schema.len()
+            )));
+        }
+        if !is_canonical_blake3_hex(&manifest.bao_root_blake3) {
+            return Err(CaPlaneError::InvalidManifest(
+                "manifest bao_root_blake3 must be 64 lowercase hex chars".to_string(),
+            ));
+        }
+        if !is_canonical_blake3_hex(&manifest.content_blake3) {
+            return Err(CaPlaneError::InvalidManifest(
+                "manifest content_blake3 must be 64 lowercase hex chars".to_string(),
+            ));
+        }
+        if manifest.chunk_hashes.len() > MAX_MANIFEST_CHUNKS
+            || manifest.chunk_content_hashes.len() > MAX_MANIFEST_CHUNKS
+        {
+            return Err(CaPlaneError::LimitExceeded(format!(
+                "CA manifest exceeds maximum chunk count of {MAX_MANIFEST_CHUNKS}"
+            )));
+        }
+        cumulative_digest_count = cumulative_digest_count
+            .saturating_add(manifest.chunk_hashes.len())
+            .saturating_add(manifest.chunk_content_hashes.len());
+        if cumulative_digest_count > max_manifest_digest_budget {
+            return Err(CaPlaneError::LimitExceeded(format!(
+                "cache bundle manifest digest count exceeds serialized budget of {MAX_BUNDLE_SERIALIZED_BYTES} bytes"
+            )));
+        }
+        for digest in &manifest.chunk_hashes {
+            if !is_canonical_blake3_hex(digest) {
+                return Err(CaPlaneError::InvalidDigest("chunk leaf hash must be 64 lowercase hex chars"));
+            }
+        }
+        for digest in &manifest.chunk_content_hashes {
+            if !is_canonical_blake3_hex(digest) {
+                return Err(CaPlaneError::InvalidManifest(
+                    "manifest chunk_content_hash must be 64 hex chars".to_string(),
+                ));
+            }
+        }
+    }
+
+    let max_entry_artifact_roots = MAX_STEP_ENTRY_BYTES / 64;
+    for entry in &bundle.entries {
+        if entry.output_artifact_roots.len() > max_entry_artifact_roots {
+            return Err(CaPlaneError::LimitExceeded(format!(
+                "CA step cache entry exceeds maximum artifact root count for {MAX_STEP_ENTRY_BYTES} bytes"
+            )));
+        }
+        CaStepCache::validate_step_entry_digests(entry)?;
+    }
+
+    Ok(())
 }
 
 fn cache_bundle_signature_message(bundle_blake3: &str) -> Vec<u8> {
@@ -2242,6 +2595,7 @@ pub fn verify_cache_bundle_signature(
     if !verified {
         return Err(CaPlaneError::VerificationFailed("cache bundle Ed25519 signature verification failed".to_string()));
     }
+    validate_bundle_pre_hash_bounds(bundle)?;
     let actual_bundle_blake3 = cache_bundle_blake3(bundle)?;
     if signature.bundle_blake3 != actual_bundle_blake3 {
         return Err(CaPlaneError::VerificationFailed(
@@ -2840,6 +3194,189 @@ mod tests {
         }
         for handle in handles {
             handle.join().expect("thread join").expect("LAT2-L1: concurrent open_or_create must succeed");
+        }
+    }
+
+    #[test]
+    fn pass3_blake3_writer_enforces_hard_byte_ceiling() {
+        let mut writer = Blake3Writer::new(8);
+        assert_eq!(writer.write(b"1234").expect("within budget"), 4);
+        assert_eq!(writer.remaining, 4);
+        assert!(!writer.budget_exceeded);
+        assert_eq!(writer.write(b"5678").expect("exact budget"), 4);
+        assert_eq!(writer.remaining, 0);
+        assert!(!writer.budget_exceeded);
+        let err = writer.write(b"9").expect_err("exceeding budget must fail");
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+        assert_eq!(err.to_string(), "bundle serialized size exceeded");
+        assert!(writer.budget_exceeded);
+
+        let bundle = VerifiedCacheBundle {
+            schema: CA_STEP_CACHE_BUNDLE_SCHEMA.to_string(),
+            entries: Vec::new(),
+            manifests: BTreeMap::new(),
+            chunks: BTreeMap::new(),
+            signature: CaCacheBundleSignature {
+                schema: CA_CACHE_BUNDLE_SIGNATURE_SCHEMA.to_string(),
+                bundle_blake3: "0".repeat(64),
+                signature_alg: CA_CACHE_BUNDLE_SIGNATURE_ALG.to_string(),
+                signer_pubkey_hex: "0".repeat(64),
+                ed25519_signature_hex: "0".repeat(128),
+            },
+        };
+        assert!(
+            matches!(cache_bundle_blake3_with_budget(&bundle, 32), Err(CaPlaneError::LimitExceeded(_))),
+            "LAT3-M1: Blake3Writer byte ceiling must map to CaPlaneError::LimitExceeded"
+        );
+    }
+
+    #[test]
+    fn pass3_write_private_file_create_new_cleans_up_on_post_hard_link_sync_error() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let store = LatticeCaBaoStore::open_or_create(temp.path().join("ca")).expect("store");
+        let dir = store.ensure_verified_step_cache_dir().expect("step_cache dir");
+
+        let err = write_private_file_create_new_in_dir_with_sync(&dir, "sync-fail.json", b"payload", |_| {
+            Err(CaPlaneError::Io("injected post-hard_link dir sync failure".to_string()))
+        })
+        .expect_err("injected sync error must propagate");
+        assert!(matches!(err, CaPlaneError::Io(_)), "unexpected error: {err:?}");
+        assert!(
+            !store.root().join(STEP_CACHE_DIR_NAME).join("sync-fail.json").exists(),
+            "LAT3-L1: newly linked file must be removed when post-hard_link sync_cap_dir fails"
+        );
+        for entry in dir.entries().expect("entries") {
+            let name = entry.expect("entry").file_name();
+            assert!(!name.to_string_lossy().starts_with(".tmp."), "temp file leaked: {name:?}");
+        }
+
+        // Pre-existing file on AlreadyExists must NOT be removed if sync fails.
+        assert!(write_private_file_create_new_in_dir(&dir, "existing.json", b"keep").expect("seed existing"));
+        let err = write_private_file_create_new_in_dir_with_sync(&dir, "existing.json", b"new", |_| {
+            Err(CaPlaneError::Io("injected already-exists sync failure".to_string()))
+        })
+        .expect_err("sync error on AlreadyExists must propagate");
+        assert!(matches!(err, CaPlaneError::Io(_)), "unexpected error: {err:?}");
+        let kept = read_private_file_bounded_in_dir(&dir, "existing.json", 64).expect("existing file must survive");
+        assert_eq!(kept, b"keep");
+    }
+
+    #[test]
+    fn pass3_step_cache_lock_serializes_commit_rollback_and_rejects_unsafe_lockfile() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let store = LatticeCaBaoStore::open_or_create(temp.path().join("ca")).expect("store");
+        let cache = CaStepCache::new(store.clone());
+        let out_a = store.put_bytes(br#"{"v":"locked"}"#).expect("put a");
+        let out_b = store.put_bytes(br#"{"v":"blocked"}"#).expect("put b");
+
+        // 1. Deterministic lock serialization: holding `.step_cache.lock` blocks `put_entry` until
+        //    released.
+        let serialized_key = "e".repeat(64);
+        let serialized_entry = CaStepCacheEntry {
+            step_key: serialized_key.clone(),
+            output_json_bao_root: out_a.bao_root_blake3.clone(),
+            output_artifact_roots: Vec::new(),
+            recorded_at_unix_secs: 500,
+        };
+        let guard = store.lock_step_cache().expect("acquire step_cache lock");
+        let started = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let finished = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let t_started = std::sync::Arc::clone(&started);
+        let t_finished = std::sync::Arc::clone(&finished);
+        let t_cache = cache.clone();
+        let t_entry = serialized_entry.clone();
+        let handle = std::thread::spawn(move || {
+            t_started.wait();
+            let res = t_cache.put_entry(&t_entry);
+            t_finished.store(true, Ordering::SeqCst);
+            res
+        });
+        started.wait();
+        std::thread::sleep(std::time::Duration::from_millis(40));
+        assert!(
+            !finished.load(Ordering::SeqCst),
+            "LAT3-L2: put_entry must block while .step_cache.lock is held exclusively"
+        );
+        drop(guard);
+        handle.join().expect("join blocked put_entry").expect("put_entry succeeds after unlock");
+        assert!(cache.get_verified_entry(&serialized_key).expect("read").is_some());
+
+        // 2. Concurrent race between a failing multi-entry rollback writing K and put_entry(K):
+        //    put_entry(K) must NEVER lose K to the rolling-back import.
+        let step_cache_dir = store.ensure_verified_step_cache_dir().expect("step_cache dir");
+        for round in 0u8..16 {
+            let key_a = format!("{round:02x}{}", "a".repeat(62));
+            let key_block = format!("{round:02x}{}", "f".repeat(62));
+            step_cache_dir.create_dir(format!("{key_block}.json")).expect("create blocking dir");
+
+            let entry_a = CaStepCacheEntry {
+                step_key: key_a.clone(),
+                output_json_bao_root: out_a.bao_root_blake3.clone(),
+                output_artifact_roots: Vec::new(),
+                recorded_at_unix_secs: 600 + u64::from(round),
+            };
+            let entry_block = CaStepCacheEntry {
+                step_key: key_block.clone(),
+                output_json_bao_root: out_b.bao_root_blake3.clone(),
+                output_artifact_roots: Vec::new(),
+                recorded_at_unix_secs: 700 + u64::from(round),
+            };
+            let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+            let b1 = std::sync::Arc::clone(&barrier);
+            let b2 = std::sync::Arc::clone(&barrier);
+            let c1 = cache.clone();
+            let c2 = cache.clone();
+            let e_a_1 = entry_a.clone();
+            let e_a_2 = entry_a.clone();
+            let t1 = std::thread::spawn(move || {
+                let dir = c1.store().ensure_verified_step_cache_dir().expect("dir");
+                let mut commits = BTreeMap::new();
+                commits.insert(e_a_1.step_key.clone(), (&e_a_1, serialize_step_entry_bounded(&e_a_1).expect("ser")));
+                commits.insert(
+                    entry_block.step_key.clone(),
+                    (&entry_block, serialize_step_entry_bounded(&entry_block).expect("ser")),
+                );
+                b1.wait();
+                commit_step_cache_entries_with_rollback(&c1, &dir, &commits, &BTreeSet::new())
+            });
+            let t2 = std::thread::spawn(move || {
+                b2.wait();
+                c2.put_entry(&e_a_2)
+            });
+            let rollback_res = t1.join().expect("join rollback");
+            let put_res = t2.join().expect("join put");
+            assert!(rollback_res.is_err(), "blocked import must fail closed");
+            put_res.expect("concurrent put_entry must succeed");
+            assert!(
+                cache.get_verified_entry(&key_a).expect("verify surviving entry").is_some(),
+                "LAT3-L2: rolling-back import must NEVER unlink an entry committed by concurrent put_entry (round {round})"
+            );
+        }
+
+        // 3. Unsafe lockfile permissions and symlinks must fail closed with UnsafePath.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let lock_path = store.root().join(STEP_CACHE_LOCK_FILENAME);
+            let mode = fs::metadata(&lock_path).expect("lock meta").permissions().mode() & 0o7777;
+            assert_eq!(mode, 0o600, "LAT3-L2: .step_cache.lock must have exact 0600 permissions");
+
+            for bad_mode in [0o644u32, 0o2600u32, 0o4600u32] {
+                fs::set_permissions(&lock_path, fs::Permissions::from_mode(bad_mode)).expect("chmod bad lock");
+                assert!(
+                    matches!(store.lock_step_cache(), Err(CaPlaneError::UnsafePath(_))),
+                    "LAT3-L2: lockfile with mode {bad_mode:04o} must fail closed"
+                );
+            }
+            fs::remove_file(&lock_path).expect("remove lockfile");
+            let decoy = temp.path().join("decoy.lock");
+            fs::write(&decoy, b"").expect("write decoy");
+            fs::set_permissions(&decoy, fs::Permissions::from_mode(0o600)).expect("chmod decoy");
+            std::os::unix::fs::symlink(&decoy, &lock_path).expect("symlink lockfile");
+            assert!(
+                matches!(store.lock_step_cache(), Err(CaPlaneError::UnsafePath(_))),
+                "LAT3-L2: symlinked .step_cache.lock must fail closed via O_NOFOLLOW"
+            );
         }
     }
 }

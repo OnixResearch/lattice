@@ -41,7 +41,9 @@ use lattice::operation_pack::ca_plane::LatticeCaBaoStore;
 use lattice::operation_pack::ca_plane::MAX_BUNDLE_CHUNKS;
 use lattice::operation_pack::ca_plane::MAX_BUNDLE_ENTRIES;
 use lattice::operation_pack::ca_plane::MAX_BUNDLE_MANIFESTS;
+use lattice::operation_pack::ca_plane::MAX_BUNDLE_TOTAL_BYTES;
 use lattice::operation_pack::ca_plane::MAX_INCLUSION_PROOF_SIBLINGS;
+use lattice::operation_pack::ca_plane::MAX_MANIFEST_CHUNKS;
 use lattice::operation_pack::ca_plane::MAX_STEP_ENTRY_BYTES;
 use lattice::operation_pack::ca_plane::VerifiedCacheBundle;
 use lattice::operation_pack::ca_plane::build_bao_blob_ref;
@@ -1913,4 +1915,247 @@ fn pass2_special_mode_bits_rejected_fail_closed() {
         );
     }
     std::fs::set_permissions(&store_root, std::fs::Permissions::from_mode(0o700)).expect("restore root 0700");
+}
+
+#[test]
+fn pass3_verify_cache_bundle_signature_pre_hash_bounds_reject_replayed_sig_oversized_payload() {
+    let trusted_key = test_signing_key(51);
+    let trusted = vec![trusted_key.public_key_hex()];
+
+    // Construct and sign a valid trusted bundle, then replay its valid Ed25519 signature onto
+    // mutated bundles to verify pre-hash per-element structural size bounds trigger BEFORE hashing.
+    let mut valid_bundle = VerifiedCacheBundle {
+        schema: CA_STEP_CACHE_BUNDLE_SCHEMA.to_string(),
+        entries: Vec::new(),
+        manifests: BTreeMap::new(),
+        chunks: BTreeMap::new(),
+        signature: CaCacheBundleSignature {
+            schema: CA_CACHE_BUNDLE_SIGNATURE_SCHEMA.to_string(),
+            bundle_blake3: String::new(),
+            signature_alg: CA_CACHE_BUNDLE_SIGNATURE_ALG.to_string(),
+            signer_pubkey_hex: String::new(),
+            ed25519_signature_hex: String::new(),
+        },
+    };
+    sign_cache_bundle(&mut valid_bundle, &trusted_key).expect("sign baseline bundle");
+    verify_cache_bundle_signature(&valid_bundle, &trusted).expect("baseline bundle verifies");
+    let replayed_sig = valid_bundle.signature.clone();
+
+    // 1. Replaying valid trusted signature onto chunks.len() == 1 with oversized base64 string must
+    //    fail fast with LimitExceeded (NOT VerificationFailed from payload hash mismatch!).
+    let max_chunk_b64 = BAO_CHUNK_BYTES.div_ceil(3) * 4;
+    let oversized_chunk_bundle = VerifiedCacheBundle {
+        schema: CA_STEP_CACHE_BUNDLE_SCHEMA.to_string(),
+        entries: Vec::new(),
+        manifests: BTreeMap::new(),
+        chunks: BTreeMap::from([("a".repeat(64), "A".repeat(max_chunk_b64 + 4))]),
+        signature: replayed_sig.clone(),
+    };
+    assert!(
+        matches!(
+            verify_cache_bundle_signature(&oversized_chunk_bundle, &trusted),
+            Err(CaPlaneError::LimitExceeded(_))
+        ),
+        "LAT3-M1: replayed valid signature with oversized single chunk base64 must fail fast with LimitExceeded"
+    );
+
+    // 2. Cumulative base64 bytes exceeding MAX_BUNDLE_TOTAL_BYTES.div_ceil(3) * 4 must fail fast.
+    let max_total_b64 = MAX_BUNDLE_TOTAL_BYTES.div_ceil(3) * 4;
+    let chunks_needed = max_total_b64 / max_chunk_b64 + 1;
+    let max_chunk_str = "A".repeat(max_chunk_b64);
+    let mut cumulative_chunks = BTreeMap::new();
+    for idx in 0..chunks_needed {
+        cumulative_chunks.insert(format!("{idx:064x}"), max_chunk_str.clone());
+    }
+    let cumulative_oversized_bundle = VerifiedCacheBundle {
+        schema: CA_STEP_CACHE_BUNDLE_SCHEMA.to_string(),
+        entries: Vec::new(),
+        manifests: BTreeMap::new(),
+        chunks: cumulative_chunks,
+        signature: replayed_sig.clone(),
+    };
+    assert!(
+        matches!(
+            verify_cache_bundle_signature(&cumulative_oversized_bundle, &trusted),
+            Err(CaPlaneError::LimitExceeded(_))
+        ),
+        "LAT3-M1: cumulative chunk base64 exceeding ceiling must fail fast with LimitExceeded"
+    );
+
+    // 3. Non-canonical chunk key must fail fast with InvalidBundle before hashing.
+    let bad_chunk_key_bundle = VerifiedCacheBundle {
+        schema: CA_STEP_CACHE_BUNDLE_SCHEMA.to_string(),
+        entries: Vec::new(),
+        manifests: BTreeMap::new(),
+        chunks: BTreeMap::from([("NOT-HEX".to_string(), String::new())]),
+        signature: replayed_sig.clone(),
+    };
+    assert!(
+        matches!(verify_cache_bundle_signature(&bad_chunk_key_bundle, &trusted), Err(CaPlaneError::InvalidBundle(_))),
+        "LAT3-M1: non-canonical chunk key must fail before hashing"
+    );
+
+    // 4. Manifest with oversized schema (> 64 bytes) or chunk_hashes.len() > MAX_MANIFEST_CHUNKS must
+    //    fail fast with LimitExceeded before hashing.
+    let oversized_schema_manifest = CaBlobManifest {
+        schema: "s".repeat(65),
+        bao_root_blake3: EMPTY_BAO_ROOT_BLAKE3.to_string(),
+        content_blake3: EMPTY_CONTENT_BLAKE3.to_string(),
+        total_bytes: 0,
+        chunk_bytes: BAO_CHUNK_BYTES_U32,
+        chunk_hashes: Vec::new(),
+        chunk_content_hashes: Vec::new(),
+    };
+    let oversized_schema_bundle = VerifiedCacheBundle {
+        schema: CA_STEP_CACHE_BUNDLE_SCHEMA.to_string(),
+        entries: Vec::new(),
+        manifests: BTreeMap::from([(EMPTY_BAO_ROOT_BLAKE3.to_string(), oversized_schema_manifest)]),
+        chunks: BTreeMap::new(),
+        signature: replayed_sig.clone(),
+    };
+    assert!(
+        matches!(
+            verify_cache_bundle_signature(&oversized_schema_bundle, &trusted),
+            Err(CaPlaneError::LimitExceeded(_))
+        ),
+        "LAT3-M1: manifest schema > 64 bytes must fail fast with LimitExceeded"
+    );
+
+    let oversized_manifest_chunks = CaBlobManifest {
+        schema: CA_MANIFEST_SCHEMA.to_string(),
+        bao_root_blake3: EMPTY_BAO_ROOT_BLAKE3.to_string(),
+        content_blake3: EMPTY_CONTENT_BLAKE3.to_string(),
+        total_bytes: 0,
+        chunk_bytes: BAO_CHUNK_BYTES_U32,
+        chunk_hashes: vec!["0".repeat(64); MAX_MANIFEST_CHUNKS + 1],
+        chunk_content_hashes: Vec::new(),
+    };
+    let oversized_manifest_bundle = VerifiedCacheBundle {
+        schema: CA_STEP_CACHE_BUNDLE_SCHEMA.to_string(),
+        entries: Vec::new(),
+        manifests: BTreeMap::from([(EMPTY_BAO_ROOT_BLAKE3.to_string(), oversized_manifest_chunks)]),
+        chunks: BTreeMap::new(),
+        signature: replayed_sig.clone(),
+    };
+    assert!(
+        matches!(
+            verify_cache_bundle_signature(&oversized_manifest_bundle, &trusted),
+            Err(CaPlaneError::LimitExceeded(_))
+        ),
+        "LAT3-M1: manifest chunk_hashes > MAX_MANIFEST_CHUNKS must fail fast with LimitExceeded"
+    );
+
+    // 5. Entry with output_artifact_roots.len() > MAX_STEP_ENTRY_BYTES / 64 must fail fast.
+    let oversized_entry_bundle = VerifiedCacheBundle {
+        schema: CA_STEP_CACHE_BUNDLE_SCHEMA.to_string(),
+        entries: vec![CaStepCacheEntry {
+            step_key: "0".repeat(64),
+            output_json_bao_root: EMPTY_BAO_ROOT_BLAKE3.to_string(),
+            output_artifact_roots: vec!["0".repeat(64); MAX_STEP_ENTRY_BYTES / 64 + 1],
+            recorded_at_unix_secs: 0,
+        }],
+        manifests: BTreeMap::new(),
+        chunks: BTreeMap::new(),
+        signature: replayed_sig,
+    };
+    assert!(
+        matches!(
+            verify_cache_bundle_signature(&oversized_entry_bundle, &trusted),
+            Err(CaPlaneError::LimitExceeded(_))
+        ),
+        "LAT3-M1: oversized entry output_artifact_roots must fail fast with LimitExceeded"
+    );
+}
+
+#[test]
+fn pass3_ca_uri_rejects_unicode_cf_zero_width_and_bidi_obfuscation_while_allowing_prose() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let store = LatticeCaBaoStore::open_or_create(temp.path().join("ca")).expect("store");
+    let blob = store.put_bytes(b"unicode format obfuscation test").expect("put");
+    let root = &blob.bao_root_blake3;
+
+    // LAT3-M2: Zero-width, soft hyphen, bidi controls, and invisible format characters before ca://
+    // must fail closed in both extract_ca_refs and verify_json_ca_refs.
+    for prefix in [
+        "\u{200B}",
+        "\u{200C}",
+        "\u{200D}",
+        "\u{2060}",
+        "\u{200E}",
+        "\u{202E}",
+        "\u{00AD}",
+        "\u{180E}",
+        "\u{034F}",
+        "\u{061C}",
+        "\u{202A}",
+        "\u{206F}",
+        " \u{200B}\u{202E}",
+    ] {
+        for scheme in ["ca://", "CA://"] {
+            let smuggled = format!("{prefix}{scheme}{root}");
+            let doc = serde_json::json!({ "uri": smuggled });
+            assert!(
+                matches!(extract_ca_refs(&doc), Err(CaPlaneError::InvalidCaUri(_))),
+                "LAT3-M2: prefix {prefix:?} + {scheme} must fail closed in extract_ca_refs"
+            );
+            assert!(
+                matches!(verify_json_ca_refs(&store, &doc), Err(CaPlaneError::InvalidCaUri(_))),
+                "LAT3-M2: prefix {prefix:?} + {scheme} must fail closed in verify_json_ca_refs"
+            );
+        }
+    }
+
+    // Normal prose mentioning ca:// mid-sentence must still pass cleanly without false-positive.
+    let prose = serde_json::json!({
+        "note": format!("See ca://{root} for the artifact"),
+        "help": "Use ca://<64-hex> to address blobs",
+    });
+    assert_eq!(extract_ca_refs(&prose).expect("normal prose must pass").len(), 0);
+    assert_eq!(verify_json_ca_refs(&store, &prose).expect("normal prose must verify"), 0);
+}
+
+#[test]
+fn pass3_concurrent_open_or_create_under_setgid_parent_dir_succeeds_cleanly() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let setgid_parent = temp.path().join("setgid-parent");
+    std::fs::create_dir(&setgid_parent).expect("create setgid parent");
+    std::fs::set_permissions(&setgid_parent, std::fs::Permissions::from_mode(0o2755)).expect("chmod 02755 parent");
+    let parent_mode = std::fs::metadata(&setgid_parent).expect("parent meta").permissions().mode() & 0o7777;
+    assert_eq!(parent_mode, 0o2755, "test parent directory must have setgid bit 0o2755 set");
+
+    for round in 0..8 {
+        let root = setgid_parent.join(format!("ca-root-{round}"));
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(12));
+        let mut handles = Vec::new();
+        for _ in 0..12 {
+            let barrier = std::sync::Arc::clone(&barrier);
+            let root = root.clone();
+            handles.push(std::thread::spawn(move || {
+                barrier.wait();
+                LatticeCaBaoStore::open_or_create(&root)
+            }));
+        }
+        for handle in handles {
+            handle
+                .join()
+                .expect("thread join")
+                .expect("LAT3-M3: concurrent open_or_create under 02755 parent must succeed");
+        }
+        let root_mode = std::fs::metadata(&root).expect("root meta").permissions().mode() & 0o7777;
+        assert_eq!(root_mode, 0o700, "LAT3-M3: published CA root must have exact 0700 mode without setgid bit");
+        for subdir in ["chunks", "manifests", "step_cache"] {
+            let sub_mode = std::fs::metadata(root.join(subdir)).expect("subdir meta").permissions().mode() & 0o7777;
+            assert_eq!(sub_mode, 0o700, "LAT3-M3: subdir {subdir} must have exact 0700 mode");
+        }
+    }
+
+    // Confirm zero staging temp directories leaked in the setgid parent directory.
+    let leftover_tmps: Vec<String> = std::fs::read_dir(&setgid_parent)
+        .expect("read setgid parent")
+        .filter_map(|entry| {
+            let name = entry.expect("entry").file_name().to_string_lossy().into_owned();
+            name.starts_with(".tmp.ca-root.").then_some(name)
+        })
+        .collect();
+    assert!(leftover_tmps.is_empty(), "LAT3-M3: staging temp directories must be cleaned up: {leftover_tmps:?}");
 }
