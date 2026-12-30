@@ -15,6 +15,11 @@ enum OperationPackExecutionOutcome {
     Cancelled(String),
 }
 
+struct AdmittedPackNode {
+    admitted: crate::operation_pack::AdmittedPack,
+    ca_store: Option<crate::operation_pack::ca_plane::LatticeCaBaoStore>,
+}
+
 impl super::Executor {
     pub(super) async fn dispatch_exact_operation(
         &self,
@@ -105,14 +110,16 @@ impl super::Executor {
         validate_operation_pack_effect_preconditions(&effect, &payload)?;
         let admit_config = pack_config.clone();
         let admit_resolved = resolved.clone();
-        let admitted = tokio::task::spawn_blocking(move || admit_and_verify_pack_node(&admit_config, &admit_resolved))
-            .await
-            .map_err(|_| super::PROCESS_TASK_FAILURE_DIAGNOSTIC.to_owned())??;
+        let admitted_node =
+            tokio::task::spawn_blocking(move || admit_and_verify_pack_node(&admit_config, &admit_resolved))
+                .await
+                .map_err(|_| super::PROCESS_TASK_FAILURE_DIAGNOSTIC.to_owned())??;
         match effect {
             super::EffectExecution::Exact { binding, dispatch } => {
                 let authorized = dispatch.authorize(binding.clone()).map_err(super::dispatch_error)?;
-                let result =
-                    self.spawn_admitted_operation_pack(app_config, admitted, pack_config, resolved, &authorized).await;
+                let result = self
+                    .spawn_admitted_operation_pack(app_config, admitted_node, pack_config, resolved, &authorized)
+                    .await;
                 self.finish_operation_pack_dispatch(dispatch, &authorized, result)
             }
             super::EffectExecution::Product(session) => {
@@ -122,8 +129,9 @@ impl super::Executor {
                     (binding, session.dispatch_handle())
                 };
                 let authorized = dispatch.authorize(binding).map_err(super::dispatch_error)?;
-                let result =
-                    self.spawn_admitted_operation_pack(app_config, admitted, pack_config, resolved, &authorized).await;
+                let result = self
+                    .spawn_admitted_operation_pack(app_config, admitted_node, pack_config, resolved, &authorized)
+                    .await;
                 self.finish_operation_pack_dispatch(dispatch.as_ref(), &authorized, result)
             }
             super::EffectExecution::Compatibility => {
@@ -135,7 +143,7 @@ impl super::Executor {
     async fn spawn_admitted_operation_pack(
         &self,
         app_config: crate::config::AppConfig,
-        admitted: crate::operation_pack::AdmittedPack,
+        admitted_node: AdmittedPackNode,
         pack_config: &crate::operation_pack::OperationPackNodeConfig,
         resolved: crate::operation_pack::node::ResolvedPackInputs,
         authorized: &crate::engine::effect::dispatch::AuthorizedAttempt,
@@ -149,7 +157,7 @@ impl super::Executor {
             execute_admitted_operation_pack(
                 &app_config,
                 store.as_ref(),
-                &admitted,
+                &admitted_node,
                 &pack_config,
                 &resolved,
                 cancellation.as_ref(),
@@ -276,7 +284,7 @@ fn operation_pack_payload_identity(
 fn admit_and_verify_pack_node(
     pack_config: &crate::operation_pack::OperationPackNodeConfig,
     resolved: &crate::operation_pack::node::ResolvedPackInputs,
-) -> Result<crate::operation_pack::AdmittedPack, String> {
+) -> Result<AdmittedPackNode, String> {
     crate::operation::runtime::validate_observed_directory_no_symlinks(&pack_config.pack_path)
         .map_err(str::to_string)?;
     crate::operation_pack::node::validate_observed_file_no_symlinks(&pack_config.lock_path).map_err(str::to_string)?;
@@ -328,7 +336,10 @@ fn admit_and_verify_pack_node(
             }
         }
     }
-    Ok(admitted)
+    // Verify CA-plane store and input references strictly BEFORE effect authorization so pre-dispatch
+    // CA failures never burn authorizations or persist ObservedFailure (LAT-BAO-H3).
+    let ca_store = verify_ca_plane_inputs(pack_config, &resolved.arguments_json)?;
+    Ok(AdmittedPackNode { admitted, ca_store })
 }
 
 fn verify_ca_plane_inputs(
@@ -373,10 +384,10 @@ fn classify_operation_pack_outcome(
         crate::operation_pack::shell::execution::Status::Completed => match outcome.output {
             Some(value) => match verify_ca_plane_output(ca_store, &value) {
                 Ok(()) => OperationPackExecutionOutcome::Completed(value),
-                Err(error) if pack_config.side_effect == crate::operation::model::SideEffectClass::Mutation => {
-                    OperationPackExecutionOutcome::UnknownOutcome(error)
-                }
-                Err(error) => OperationPackExecutionOutcome::DeterministicFailure(error),
+                // LAT2-H2 / LAT-BAO-H3: primary dispatch already completed; any post-dispatch CA
+                // output verification failure must record UnknownAfterDispatch for BOTH ReadOnly
+                // and Mutation nodes (never ObservedFailure).
+                Err(error) => OperationPackExecutionOutcome::UnknownOutcome(error),
             },
             None => OperationPackExecutionOutcome::UnknownOutcome(
                 "operation pack completed without producing structured JSON output".to_string(),
@@ -406,23 +417,19 @@ fn classify_operation_pack_outcome(
 fn execute_admitted_operation_pack(
     app_config: &crate::config::AppConfig,
     store: Option<&crate::store::Store>,
-    admitted: &crate::operation_pack::AdmittedPack,
+    admitted_node: &AdmittedPackNode,
     pack_config: &crate::operation_pack::OperationPackNodeConfig,
     resolved: &crate::operation_pack::node::ResolvedPackInputs,
     cancellation: &std::sync::atomic::AtomicBool,
     execution_attempt_key: Option<&str>,
 ) -> OperationPackExecutionOutcome {
-    let ca_store = match verify_ca_plane_inputs(pack_config, &resolved.arguments_json) {
-        Ok(ca_store) => ca_store,
-        Err(error) => return OperationPackExecutionOutcome::DeterministicFailure(error),
-    };
     let pack_root = std::path::Path::new(&pack_config.pack_path);
     let instances_path = std::path::Path::new(&pack_config.instances_path);
     let outcome = match crate::operation_pack::shell::execution::execute_with_store(
         crate::operation_pack::shell::execution::Request {
             app_config,
             pack_root,
-            admitted,
+            admitted: &admitted_node.admitted,
             instances_path,
             instance_id: &pack_config.instance_id,
             method: &pack_config.method,
@@ -442,7 +449,7 @@ fn execute_admitted_operation_pack(
         }
         Err(error) => return OperationPackExecutionOutcome::DeterministicFailure(error.to_string()),
     };
-    classify_operation_pack_outcome(pack_config, ca_store.as_ref(), outcome)
+    classify_operation_pack_outcome(pack_config, admitted_node.ca_store.as_ref(), outcome)
 }
 
 #[cfg(test)]
@@ -513,5 +520,48 @@ mod tests {
         let mut timeout_cfg = base_cfg.clone();
         timeout_cfg.timeout_secs = Some(10);
         assert_ne!(base_id, operation_pack_payload_identity(&timeout_cfg, &r1));
+    }
+
+    #[test]
+    fn classify_operation_pack_outcome_maps_post_dispatch_ca_failure_to_unknown_for_both_side_effect_classes() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ca_store =
+            crate::operation_pack::ca_plane::LatticeCaBaoStore::open_or_create(dir.path().join("ca")).expect("store");
+        let missing_root = "0".repeat(64);
+        let forged_output = serde_json::json!({ "uri": format!("ca://{missing_root}") });
+
+        for side_effect in [
+            crate::operation::model::SideEffectClass::ReadOnly,
+            crate::operation::model::SideEffectClass::Mutation,
+        ] {
+            let mut cfg = sample_pack_config();
+            cfg.side_effect = side_effect;
+            cfg.confirm_read_only = side_effect == crate::operation::model::SideEffectClass::ReadOnly;
+            let outcome = crate::operation_pack::shell::execution::ExecutionOutcome {
+                report: crate::operation_pack::shell::execution::Report {
+                    pack_identity: "b3:1111".to_string(),
+                    lock_identity: "b3:2222".to_string(),
+                    invocation_identity: "b3:3333".to_string(),
+                    run_id: 1,
+                    operation_state: crate::operation::RunState::Completed,
+                    status: crate::operation_pack::shell::execution::Status::Completed,
+                    operation_data_version: None,
+                    analyzer_outcomes: Vec::new(),
+                    component: None,
+                    effect_run_ids: Vec::new(),
+                    output_content_omitted: true,
+                    credentials_omitted: true,
+                    private_paths_omitted: true,
+                },
+                output: Some(forged_output.clone()),
+                diagnostic: None,
+                cancelled: false,
+            };
+            let classified = classify_operation_pack_outcome(&cfg, Some(&ca_store), outcome);
+            assert!(
+                matches!(classified, OperationPackExecutionOutcome::UnknownOutcome(_)),
+                "LAT-BAO-H3: post-dispatch CA output failure for {side_effect:?} must map to UnknownOutcome"
+            );
+        }
     }
 }

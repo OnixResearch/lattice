@@ -42,10 +42,14 @@ pub const CA_MANIFEST_SCHEMA: &str = "lattice.ca-bao-manifest.v1";
 pub const CA_STEP_CACHE_BUNDLE_SCHEMA: &str = "lattice.ca-step-cache-bundle.v1";
 /// Maximum JSON recursion depth when scanning for `BaoBlobRef` / `ca://` references.
 pub const MAX_CA_JSON_DEPTH: usize = 32;
+/// Maximum Merkle sibling steps permitted in a [`BaoInclusionProof`] (`u64` chunk index depth).
+pub const MAX_INCLUSION_PROOF_SIBLINGS: usize = 64;
 /// Maximum permitted byte length for `BaoBlobRef::iroh_blob_ticket`.
 pub const MAX_IROH_TICKET_BYTES: usize = 2_048;
 /// Maximum serialized manifest size accepted when reading from disk (`4 MiB`).
 pub const MAX_MANIFEST_BYTES: usize = 4 * 1024 * 1024;
+/// Maximum chunk entries permitted inside a single [`CaBlobManifest`] (`4 MiB / 128`).
+pub const MAX_MANIFEST_CHUNKS: usize = MAX_MANIFEST_BYTES / 128;
 /// Maximum serialized step-cache entry size accepted when reading from disk (`256 KiB`).
 pub const MAX_STEP_ENTRY_BYTES: usize = 256 * 1024;
 /// Maximum chunks permitted inside a single imported `VerifiedCacheBundle`.
@@ -568,6 +572,12 @@ pub fn build_inclusion_proof_from_bytes(bytes: &[u8], chunk_index: usize) -> Res
 
 /// Verify an `O(log N)` [`BaoInclusionProof`] against `chunk_bytes` fail-closed.
 pub fn verify_inclusion_proof(proof: &BaoInclusionProof, chunk_bytes: &[u8]) -> Result<(), CaPlaneError> {
+    if proof.siblings.len() > MAX_INCLUSION_PROOF_SIBLINGS {
+        return Err(CaPlaneError::InvalidProof(format!(
+            "inclusion proof sibling count {} exceeds maximum depth of {MAX_INCLUSION_PROOF_SIBLINGS}",
+            proof.siblings.len()
+        )));
+    }
     if !is_canonical_blake3_hex(&proof.bao_root_blake3) {
         return Err(CaPlaneError::InvalidProof("proof bao_root_blake3 must be 64 lowercase hex chars".to_string()));
     }
@@ -671,9 +681,60 @@ pub fn compute_step_key(input: &CaStepKeyInput) -> Result<String, CaPlaneError> 
     Ok(hasher.finalize().to_hex().to_string())
 }
 
-fn looks_like_bao_blob_ref(entries: &serde_json::Map<String, serde_json::Value>) -> bool {
-    entries.contains_key("bao_root_blake3")
-        && (entries.contains_key("content_blake3") || entries.contains_key("chunk_bytes"))
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EvidenceBaoManifestWire {
+    total_bytes: u64,
+    chunk_bytes: u64,
+    content_blake3: String,
+    bao_root_blake3: String,
+    chunk_hashes: Vec<String>,
+}
+
+fn is_valid_evidence_bao_manifest(value: &serde_json::Value) -> bool {
+    let Ok(manifest) = serde_json::from_value::<EvidenceBaoManifestWire>(value.clone()) else {
+        return false;
+    };
+    if manifest.chunk_bytes != u64::from(BAO_CHUNK_BYTES_U32)
+        || !is_canonical_blake3_hex(&manifest.content_blake3)
+        || !is_canonical_blake3_hex(&manifest.bao_root_blake3)
+        || manifest.chunk_hashes.len() > MAX_MANIFEST_CHUNKS
+    {
+        return false;
+    }
+    if manifest.total_bytes == 0 && manifest.content_blake3 != EMPTY_CONTENT_BLAKE3 {
+        return false;
+    }
+    fold_bao_root_from_chunk_hashes(&manifest.chunk_hashes, manifest.total_bytes)
+        .is_ok_and(|folded| folded == manifest.bao_root_blake3)
+}
+
+fn is_valid_non_blob_ref_bao_object(
+    value: &serde_json::Value,
+    entries: &serde_json::Map<String, serde_json::Value>,
+) -> bool {
+    if entries.get("schema").and_then(serde_json::Value::as_str) == Some(CA_MANIFEST_SCHEMA)
+        && let Ok(manifest) = serde_json::from_value::<CaBlobManifest>(value.clone())
+        && validate_manifest_structure(&manifest, &manifest.bao_root_blake3).is_ok()
+    {
+        return true;
+    }
+    if entries.contains_key("chunk_hashes") && !entries.contains_key("schema") && is_valid_evidence_bao_manifest(value)
+    {
+        return true;
+    }
+    if entries.contains_key("siblings")
+        && let Ok(proof) = serde_json::from_value::<BaoInclusionProof>(value.clone())
+        && proof.siblings.len() <= MAX_INCLUSION_PROOF_SIBLINGS
+        && is_canonical_blake3_hex(&proof.bao_root_blake3)
+        && proof.total_bytes > 0
+        && expected_chunk_count(proof.total_bytes) == proof.chunk_count
+        && proof.chunk_index < proof.chunk_count
+        && proof.siblings.iter().all(|step| is_canonical_blake3_hex(&step.sibling_hash_blake3))
+    {
+        return true;
+    }
+    false
 }
 
 fn scan_json_for_ca_refs(
@@ -686,7 +747,16 @@ fn scan_json_for_ca_refs(
     }
     match value {
         serde_json::Value::String(text) => {
-            if let Some(root) = text.strip_prefix(CA_URI_PREFIX) {
+            if text
+                .as_bytes()
+                .get(..CA_URI_PREFIX.len())
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case(CA_URI_PREFIX.as_bytes()))
+            {
+                let Some(root) = text.strip_prefix(CA_URI_PREFIX) else {
+                    return Err(CaPlaneError::InvalidCaUri(format!(
+                        "ca:// URI scheme must be lowercase 'ca://', got '{text}'"
+                    )));
+                };
                 if !is_canonical_blake3_hex(root) {
                     return Err(CaPlaneError::InvalidCaUri(format!(
                         "ca:// URI must reference a 64-char lowercase hex bao_root_blake3, got '{text}'"
@@ -701,12 +771,14 @@ fn scan_json_for_ca_refs(
             }
         }
         serde_json::Value::Object(entries) => {
-            if looks_like_bao_blob_ref(entries) {
-                let blob_ref: BaoBlobRef = serde_json::from_value(value.clone()).map_err(|error| {
-                    CaPlaneError::InvalidBlobRef(format!("malformed embedded BaoBlobRef object: {error}"))
-                })?;
-                validate_bao_blob_ref(&blob_ref)?;
-                out.push(CaJsonRef::BlobRef(blob_ref));
+            if entries.contains_key("bao_root_blake3") {
+                if !is_valid_non_blob_ref_bao_object(value, entries) {
+                    let blob_ref: BaoBlobRef = serde_json::from_value(value.clone()).map_err(|error| {
+                        CaPlaneError::InvalidBlobRef(format!("malformed embedded BaoBlobRef object: {error}"))
+                    })?;
+                    validate_bao_blob_ref(&blob_ref)?;
+                    out.push(CaJsonRef::BlobRef(blob_ref));
+                }
             } else {
                 for item in entries.values() {
                     scan_json_for_ca_refs(item, depth.saturating_add(1), out)?;
@@ -737,6 +809,7 @@ pub fn extract_bao_blob_refs(
     value: &serde_json::Value,
 ) -> Result<Vec<BaoBlobRef>, CaPlaneError> {
     let refs = extract_ca_refs(value)?;
+    let mut resolved_uris: BTreeMap<String, BaoBlobRef> = BTreeMap::new();
     let mut out = Vec::with_capacity(refs.len());
     for item in refs {
         match item {
@@ -744,7 +817,15 @@ pub fn extract_bao_blob_refs(
                 validate_bao_blob_ref(&blob_ref)?;
                 out.push(blob_ref);
             }
-            CaJsonRef::UriRoot(root) => out.push(store.verify_root(&root)?),
+            CaJsonRef::UriRoot(root) => {
+                if let Some(cached) = resolved_uris.get(&root) {
+                    out.push(cached.clone());
+                } else {
+                    let verified = store.verify_root(&root)?;
+                    resolved_uris.insert(root, verified.clone());
+                    out.push(verified);
+                }
+            }
         }
     }
     Ok(out)
@@ -838,8 +919,16 @@ fn check_ancestors_no_symlinks(path: &Path, require_all_exist: bool) -> Result<(
 }
 
 #[cfg(unix)]
-fn check_dir_mode_0700(meta: &fs::Metadata) -> Result<(), CaPlaneError> {
+fn check_dir_private_owner(meta: &fs::Metadata) -> Result<(), CaPlaneError> {
+    use std::os::unix::fs::MetadataExt as _;
     use std::os::unix::fs::PermissionsExt as _;
+    let expected_uid = nix::unistd::Uid::effective().as_raw();
+    if meta.uid() != expected_uid {
+        return Err(CaPlaneError::UnsafePath(format!(
+            "CA store directory must be owned by effective uid {expected_uid}, found uid {}",
+            meta.uid()
+        )));
+    }
     let mode = meta.permissions().mode() & 0o777;
     if mode != 0o700 {
         return Err(CaPlaneError::UnsafePath(format!(
@@ -850,13 +939,45 @@ fn check_dir_mode_0700(meta: &fs::Metadata) -> Result<(), CaPlaneError> {
 }
 
 #[cfg(not(unix))]
-fn check_dir_mode_0700(_meta: &fs::Metadata) -> Result<(), CaPlaneError> {
+fn check_dir_private_owner(_meta: &fs::Metadata) -> Result<(), CaPlaneError> {
     Ok(())
 }
 
 #[cfg(unix)]
-fn check_file_mode_0600(meta: &fs::Metadata) -> Result<(), CaPlaneError> {
+fn check_cap_dir_private_owner(meta: &cap_std::fs::Metadata) -> Result<(), CaPlaneError> {
+    use cap_std::fs::MetadataExt as _;
+    let expected_uid = nix::unistd::Uid::effective().as_raw();
+    if meta.uid() != expected_uid {
+        return Err(CaPlaneError::UnsafePath(format!(
+            "CA store directory must be owned by effective uid {expected_uid}, found uid {}",
+            meta.uid()
+        )));
+    }
+    let mode = meta.mode() & 0o777;
+    if mode != 0o700 {
+        return Err(CaPlaneError::UnsafePath(format!(
+            "CA store directory must have owner-only 0700 permissions, found {mode:04o}"
+        )));
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn check_cap_dir_private_owner(_meta: &cap_std::fs::Metadata) -> Result<(), CaPlaneError> {
+    Ok(())
+}
+
+#[cfg(unix)]
+fn check_file_private_owner(meta: &fs::Metadata) -> Result<(), CaPlaneError> {
+    use std::os::unix::fs::MetadataExt as _;
     use std::os::unix::fs::PermissionsExt as _;
+    let expected_uid = nix::unistd::Uid::effective().as_raw();
+    if meta.uid() != expected_uid {
+        return Err(CaPlaneError::UnsafePath(format!(
+            "CA store file must be owned by effective uid {expected_uid}, found uid {}",
+            meta.uid()
+        )));
+    }
     let mode = meta.permissions().mode() & 0o777;
     if mode != 0o600 {
         return Err(CaPlaneError::UnsafePath(format!(
@@ -867,30 +988,42 @@ fn check_file_mode_0600(meta: &fs::Metadata) -> Result<(), CaPlaneError> {
 }
 
 #[cfg(not(unix))]
-fn check_file_mode_0600(_meta: &fs::Metadata) -> Result<(), CaPlaneError> {
+fn check_file_private_owner(_meta: &fs::Metadata) -> Result<(), CaPlaneError> {
     Ok(())
 }
 
-fn verify_existing_private_dir(path: &Path) -> Result<(), CaPlaneError> {
-    let meta =
-        fs::symlink_metadata(path).map_err(|_| CaPlaneError::NotFound("CA store directory missing".to_string()))?;
-    if meta.file_type().is_symlink() || !meta.is_dir() {
-        return Err(CaPlaneError::UnsafePath("CA store directory must be a non-symlink directory".to_string()));
+#[cfg(unix)]
+fn check_same_std_inode(lstat: &fs::Metadata, fstat: &fs::Metadata) -> Result<(), CaPlaneError> {
+    use std::os::unix::fs::MetadataExt as _;
+    if lstat.dev() != fstat.dev() || lstat.ino() != fstat.ino() {
+        return Err(CaPlaneError::UnsafePath(
+            "CA store directory changed concurrently during open (inode mismatch)".to_string(),
+        ));
     }
-    check_dir_mode_0700(&meta)
+    Ok(())
 }
 
-fn verify_optional_private_dir(path: &Path) -> Result<(), CaPlaneError> {
-    match fs::symlink_metadata(path) {
-        Ok(meta) => {
-            if meta.file_type().is_symlink() || !meta.is_dir() {
-                return Err(CaPlaneError::UnsafePath("CA store directory must be a non-symlink directory".to_string()));
-            }
-            check_dir_mode_0700(&meta)
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(CaPlaneError::Io(format!("failed to inspect CA directory: {error}"))),
+#[cfg(not(unix))]
+fn check_same_std_inode(_lstat: &fs::Metadata, _fstat: &fs::Metadata) -> Result<(), CaPlaneError> {
+    Ok(())
+}
+
+#[cfg(unix)]
+fn check_same_cap_and_std_inode(lstat: &cap_std::fs::Metadata, fstat: &fs::Metadata) -> Result<(), CaPlaneError> {
+    use cap_std::fs::MetadataExt as _;
+    if lstat.dev() != std::os::unix::fs::MetadataExt::dev(fstat)
+        || lstat.ino() != std::os::unix::fs::MetadataExt::ino(fstat)
+    {
+        return Err(CaPlaneError::UnsafePath(
+            "CA store subdirectory changed concurrently during open (inode mismatch)".to_string(),
+        ));
     }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn check_same_cap_and_std_inode(_lstat: &cap_std::fs::Metadata, _fstat: &fs::Metadata) -> Result<(), CaPlaneError> {
+    Ok(())
 }
 
 fn sync_directory(path: &Path) -> Result<(), CaPlaneError> {
@@ -909,38 +1042,191 @@ fn sync_directory(path: &Path) -> Result<(), CaPlaneError> {
     Ok(())
 }
 
-fn ensure_private_dir(path: &Path) -> Result<(), CaPlaneError> {
-    match fs::symlink_metadata(path) {
-        Ok(meta) => {
-            if meta.file_type().is_symlink() || !meta.is_dir() {
-                return Err(CaPlaneError::UnsafePath("CA store directory must be a non-symlink directory".to_string()));
-            }
-            check_dir_mode_0700(&meta)
+fn sync_cap_dir(dir: &cap_std::fs::Dir) -> Result<(), CaPlaneError> {
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsFd as _;
+        let owned = dir
+            .as_fd()
+            .try_clone_to_owned()
+            .map_err(|error| CaPlaneError::Io(format!("failed to clone CA directory fd for sync: {error}")))?;
+        let directory = fs::File::from(owned);
+        directory
+            .sync_all()
+            .map_err(|error| CaPlaneError::Io(format!("failed to sync CA directory: {error}")))?;
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = dir;
+    }
+    Ok(())
+}
+
+fn open_verified_root_dir(root: &Path) -> Result<cap_std::fs::Dir, CaPlaneError> {
+    check_ancestors_no_symlinks(root, true)?;
+    let lstat =
+        fs::symlink_metadata(root).map_err(|_| CaPlaneError::NotFound("CA store directory missing".to_string()))?;
+    if lstat.file_type().is_symlink() || !lstat.is_dir() {
+        return Err(CaPlaneError::UnsafePath("CA store directory must be a non-symlink directory".to_string()));
+    }
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = options.open(root).map_err(|err| {
+        if err.kind() == std::io::ErrorKind::NotFound {
+            CaPlaneError::NotFound("CA store directory missing".to_string())
+        } else {
+            CaPlaneError::UnsafePath(format!("failed to open CA store root safely: {err}"))
         }
+    })?;
+    let fstat = file.metadata().map_err(|err| CaPlaneError::Io(format!("failed to stat CA store root: {err}")))?;
+    if !fstat.is_dir() {
+        return Err(CaPlaneError::UnsafePath("CA store root is not a directory".to_string()));
+    }
+    check_dir_private_owner(&fstat)?;
+    check_same_std_inode(&lstat, &fstat)?;
+    Ok(cap_std::fs::Dir::from_std_file(file))
+}
+
+fn ensure_verified_root_dir(root: &Path) -> Result<cap_std::fs::Dir, CaPlaneError> {
+    check_ancestors_no_symlinks(root, false)?;
+    match fs::symlink_metadata(root) {
+        Ok(_) => open_verified_root_dir(root),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             #[cfg(unix)]
             {
                 use std::os::unix::fs::DirBuilderExt as _;
-                use std::os::unix::fs::PermissionsExt as _;
                 fs::DirBuilder::new()
                     .mode(0o700)
-                    .create(path)
+                    .create(root)
                     .map_err(|err| CaPlaneError::Io(format!("failed to create CA directory: {err}")))?;
-                fs::set_permissions(path, fs::Permissions::from_mode(0o700))
-                    .map_err(|err| CaPlaneError::Io(format!("failed to set 0700 permissions: {err}")))?;
             }
             #[cfg(not(unix))]
             {
-                fs::create_dir(path)
+                fs::create_dir(root)
                     .map_err(|err| CaPlaneError::Io(format!("failed to create CA directory: {err}")))?;
             }
-            verify_existing_private_dir(path)?;
-            if let Some(parent) = path.parent() {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt as _;
+                use std::os::unix::fs::PermissionsExt as _;
+                let mut options = fs::OpenOptions::new();
+                options.read(true).custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_NONBLOCK);
+                let created_fd = options
+                    .open(root)
+                    .map_err(|err| CaPlaneError::UnsafePath(format!("failed to open created CA root safely: {err}")))?;
+                created_fd
+                    .set_permissions(fs::Permissions::from_mode(0o700))
+                    .map_err(|err| CaPlaneError::Io(format!("failed to set 0700 permissions on CA root: {err}")))?;
+            }
+            let root_dir = open_verified_root_dir(root)?;
+            if let Some(parent) = root.parent() {
                 sync_directory(parent)?;
             }
-            Ok(())
+            Ok(root_dir)
         }
         Err(error) => Err(CaPlaneError::Io(format!("failed to inspect CA directory: {error}"))),
+    }
+}
+
+fn open_verified_subdir(root_dir: &cap_std::fs::Dir, subdir: &str) -> Result<cap_std::fs::Dir, CaPlaneError> {
+    validate_plain_filename(subdir)?;
+    let lstat = root_dir.symlink_metadata(subdir).map_err(|err| {
+        if err.kind() == std::io::ErrorKind::NotFound {
+            CaPlaneError::NotFound(format!("CA store subdirectory '{subdir}' missing"))
+        } else {
+            CaPlaneError::Io(format!("failed to inspect CA subdirectory '{subdir}': {err}"))
+        }
+    })?;
+    if lstat.file_type().is_symlink() || !lstat.is_dir() {
+        return Err(CaPlaneError::UnsafePath(format!(
+            "CA store subdirectory '{subdir}' must be a non-symlink directory"
+        )));
+    }
+    let mut options = cap_std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use cap_std::fs::OpenOptionsExt as _;
+        options.custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = root_dir.open_with(subdir, &options).map_err(|err| {
+        if err.kind() == std::io::ErrorKind::NotFound {
+            CaPlaneError::NotFound(format!("CA store subdirectory '{subdir}' missing"))
+        } else {
+            CaPlaneError::UnsafePath(format!("failed to open CA subdirectory '{subdir}' safely: {err}"))
+        }
+    })?;
+    let std_file = file.into_std();
+    let fstat = std_file
+        .metadata()
+        .map_err(|err| CaPlaneError::Io(format!("failed to stat CA subdirectory '{subdir}': {err}")))?;
+    if !fstat.is_dir() {
+        return Err(CaPlaneError::UnsafePath(format!("CA store subdirectory '{subdir}' is not a directory")));
+    }
+    check_dir_private_owner(&fstat)?;
+    check_same_cap_and_std_inode(&lstat, &fstat)?;
+    Ok(cap_std::fs::Dir::from_std_file(std_file))
+}
+
+fn open_optional_verified_subdir(
+    root_dir: &cap_std::fs::Dir,
+    subdir: &str,
+) -> Result<Option<cap_std::fs::Dir>, CaPlaneError> {
+    validate_plain_filename(subdir)?;
+    match root_dir.symlink_metadata(subdir) {
+        Ok(_) => open_verified_subdir(root_dir, subdir).map(Some),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(CaPlaneError::Io(format!("failed to inspect CA subdirectory '{subdir}': {error}"))),
+    }
+}
+
+fn ensure_verified_subdir(root_dir: &cap_std::fs::Dir, subdir: &str) -> Result<cap_std::fs::Dir, CaPlaneError> {
+    validate_plain_filename(subdir)?;
+    match root_dir.symlink_metadata(subdir) {
+        Ok(_) => open_verified_subdir(root_dir, subdir),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            #[cfg(unix)]
+            {
+                use cap_std::fs::DirBuilderExt as _;
+                let mut builder = cap_std::fs::DirBuilder::new();
+                builder.mode(0o700);
+                root_dir
+                    .create_dir_with(subdir, &builder)
+                    .map_err(|err| CaPlaneError::Io(format!("failed to create CA subdirectory '{subdir}': {err}")))?;
+            }
+            #[cfg(not(unix))]
+            {
+                root_dir
+                    .create_dir(subdir)
+                    .map_err(|err| CaPlaneError::Io(format!("failed to create CA subdirectory '{subdir}': {err}")))?;
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+
+                use cap_std::fs::OpenOptionsExt as _;
+                let mut options = cap_std::fs::OpenOptions::new();
+                options.read(true).custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_NONBLOCK);
+                let created_fd = root_dir
+                    .open_with(subdir, &options)
+                    .map_err(|err| {
+                        CaPlaneError::UnsafePath(format!("failed to open created CA subdirectory '{subdir}': {err}"))
+                    })?
+                    .into_std();
+                created_fd
+                    .set_permissions(fs::Permissions::from_mode(0o700))
+                    .map_err(|err| CaPlaneError::Io(format!("failed to set 0700 permissions on '{subdir}': {err}")))?;
+            }
+            let verified = open_verified_subdir(root_dir, subdir)?;
+            sync_cap_dir(root_dir)?;
+            Ok(verified)
+        }
+        Err(error) => Err(CaPlaneError::Io(format!("failed to inspect CA subdirectory '{subdir}': {error}"))),
     }
 }
 
@@ -957,31 +1243,37 @@ fn validate_plain_filename(name: &str) -> Result<(), CaPlaneError> {
     Ok(())
 }
 
-fn open_private_file_read(path: &Path) -> Result<fs::File, CaPlaneError> {
-    let mut options = fs::OpenOptions::new();
+fn open_private_file_read_in_dir(dir: &cap_std::fs::Dir, filename: &str) -> Result<fs::File, CaPlaneError> {
+    validate_plain_filename(filename)?;
+    let mut options = cap_std::fs::OpenOptions::new();
     options.read(true);
     #[cfg(unix)]
     {
-        use std::os::unix::fs::OpenOptionsExt as _;
+        use cap_std::fs::OpenOptionsExt as _;
         options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     }
-    let file = options.open(path).map_err(|err| {
+    let file = dir.open_with(filename, &options).map_err(|err| {
         if err.kind() == std::io::ErrorKind::NotFound {
             CaPlaneError::NotFound("CA object file not found".to_string())
         } else {
             CaPlaneError::UnsafePath(format!("failed to open CA file safely: {err}"))
         }
     })?;
-    let meta = file.metadata().map_err(|err| CaPlaneError::Io(format!("failed to stat CA file: {err}")))?;
+    let std_file = file.into_std();
+    let meta = std_file.metadata().map_err(|err| CaPlaneError::Io(format!("failed to stat CA file: {err}")))?;
     if !meta.is_file() {
         return Err(CaPlaneError::UnsafePath("CA object path is not a regular file".to_string()));
     }
-    check_file_mode_0600(&meta)?;
-    Ok(file)
+    check_file_private_owner(&meta)?;
+    Ok(std_file)
 }
 
-fn read_private_file_bounded(path: &Path, max_bytes: usize) -> Result<Vec<u8>, CaPlaneError> {
-    let file = open_private_file_read(path)?;
+fn read_private_file_bounded_in_dir(
+    dir: &cap_std::fs::Dir,
+    filename: &str,
+    max_bytes: usize,
+) -> Result<Vec<u8>, CaPlaneError> {
+    let file = open_private_file_read_in_dir(dir, filename)?;
     let meta = file.metadata().map_err(|err| CaPlaneError::Io(format!("failed to stat CA file: {err}")))?;
     let max_u64 = u64::try_from(max_bytes).unwrap_or(u64::MAX);
     if meta.len() > max_u64 {
@@ -1000,44 +1292,62 @@ fn read_private_file_bounded(path: &Path, max_bytes: usize) -> Result<Vec<u8>, C
     Ok(bytes)
 }
 
-fn write_private_file_atomic(dir: &Path, filename: &str, bytes: &[u8]) -> Result<(), CaPlaneError> {
+fn write_private_file_atomic_in_dir(dir: &cap_std::fs::Dir, filename: &str, bytes: &[u8]) -> Result<(), CaPlaneError> {
     validate_plain_filename(filename)?;
-    verify_existing_private_dir(dir)?;
-    let seq = TEMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let tmp_name = format!(".tmp.{}.{seq}.{filename}", std::process::id());
-    let tmp_path = dir.join(tmp_name);
-    let final_path = dir.join(filename);
+    let dir_meta = dir
+        .dir_metadata()
+        .map_err(|err| CaPlaneError::Io(format!("failed to stat CA directory before write: {err}")))?;
+    check_cap_dir_private_owner(&dir_meta)?;
 
-    let mut options = fs::OpenOptions::new();
+    let mut options = cap_std::fs::OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
     {
-        use std::os::unix::fs::OpenOptionsExt as _;
+        use cap_std::fs::OpenOptionsExt as _;
         options.mode(0o600).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     }
-    let mut file = options
-        .open(&tmp_path)
-        .map_err(|err| CaPlaneError::Io(format!("failed to stage private CA file: {err}")))?;
+
+    let (tmp_name, mut file) = {
+        let mut created = None;
+        for _ in 0..16 {
+            let seq = TEMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
+            let nonce: [u8; 16] = rand::random();
+            let candidate = format!(".tmp.{}.{seq}.{filename}", hex::encode(nonce));
+            match dir.open_with(&candidate, &options) {
+                Ok(file) => {
+                    created = Some((candidate, file.into_std()));
+                    break;
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(err) => {
+                    return Err(CaPlaneError::Io(format!("failed to stage private CA file: {err}")));
+                }
+            }
+        }
+        created
+            .ok_or_else(|| CaPlaneError::Io("failed to allocate unique temporary CA file after retries".to_string()))?
+    };
+
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt as _;
         if let Err(err) = file.set_permissions(fs::Permissions::from_mode(0o600)) {
             drop(file);
-            let _ = fs::remove_file(&tmp_path);
+            let _ = dir.remove_file(&tmp_name);
             return Err(CaPlaneError::Io(format!("failed to set 0600 permissions: {err}")));
         }
     }
     let write_res = file.write_all(bytes).and_then(|()| file.sync_all());
     drop(file);
     if let Err(err) = write_res {
-        let _ = fs::remove_file(&tmp_path);
+        let _ = dir.remove_file(&tmp_name);
         return Err(CaPlaneError::Io(format!("failed to write staged CA file: {err}")));
     }
-    if let Err(err) = fs::rename(&tmp_path, &final_path) {
-        let _ = fs::remove_file(&tmp_path);
+    if let Err(err) = dir.rename(&tmp_name, dir, filename) {
+        let _ = dir.remove_file(&tmp_name);
         return Err(CaPlaneError::Io(format!("failed to atomically commit CA file: {err}")));
     }
-    sync_directory(dir)
+    sync_cap_dir(dir)
 }
 
 // ---------------------------------------------------------------------------
@@ -1045,11 +1355,9 @@ fn write_private_file_atomic(dir: &Path, filename: &str, bytes: &[u8]) -> Result
 // ---------------------------------------------------------------------------
 
 fn serialize_manifest_bounded(manifest: &CaBlobManifest) -> Result<Vec<u8>, CaPlaneError> {
-    if manifest.chunk_hashes.len() > MAX_MANIFEST_BYTES / 64
-        || manifest.chunk_content_hashes.len() > MAX_MANIFEST_BYTES / 64
-    {
+    if manifest.chunk_hashes.len() > MAX_MANIFEST_CHUNKS || manifest.chunk_content_hashes.len() > MAX_MANIFEST_CHUNKS {
         return Err(CaPlaneError::LimitExceeded(format!(
-            "CA manifest exceeds maximum chunk count for {MAX_MANIFEST_BYTES} bytes"
+            "CA manifest exceeds maximum chunk count of {MAX_MANIFEST_CHUNKS} for {MAX_MANIFEST_BYTES} bytes"
         )));
     }
     let bytes = serde_json::to_vec(manifest)
@@ -1084,12 +1392,10 @@ impl LatticeCaBaoStore {
     /// Open or create a private `0700` content-addressed 16 KiB Bao store at `root`.
     pub fn open_or_create(root: impl AsRef<Path>) -> Result<Self, CaPlaneError> {
         let root_path = root.as_ref();
-        check_ancestors_no_symlinks(root_path, false)?;
-        ensure_private_dir(root_path)?;
-        check_ancestors_no_symlinks(root_path, true)?;
-        ensure_private_dir(&root_path.join(CHUNKS_DIR_NAME))?;
-        ensure_private_dir(&root_path.join(MANIFESTS_DIR_NAME))?;
-        ensure_private_dir(&root_path.join(STEP_CACHE_DIR_NAME))?;
+        let root_dir = ensure_verified_root_dir(root_path)?;
+        let _ = ensure_verified_subdir(&root_dir, CHUNKS_DIR_NAME)?;
+        let _ = ensure_verified_subdir(&root_dir, MANIFESTS_DIR_NAME)?;
+        let _ = ensure_verified_subdir(&root_dir, STEP_CACHE_DIR_NAME)?;
         Ok(Self {
             root: root_path.to_path_buf(),
         })
@@ -1098,11 +1404,10 @@ impl LatticeCaBaoStore {
     /// Open an existing private `0700` content-addressed 16 KiB Bao store fail-closed.
     pub fn open_existing(root: impl AsRef<Path>) -> Result<Self, CaPlaneError> {
         let root_path = root.as_ref();
-        check_ancestors_no_symlinks(root_path, true)?;
-        verify_existing_private_dir(root_path)?;
-        verify_existing_private_dir(&root_path.join(CHUNKS_DIR_NAME))?;
-        verify_existing_private_dir(&root_path.join(MANIFESTS_DIR_NAME))?;
-        verify_optional_private_dir(&root_path.join(STEP_CACHE_DIR_NAME))?;
+        let root_dir = open_verified_root_dir(root_path)?;
+        let _ = open_verified_subdir(&root_dir, CHUNKS_DIR_NAME)?;
+        let _ = open_verified_subdir(&root_dir, MANIFESTS_DIR_NAME)?;
+        let _ = open_optional_verified_subdir(&root_dir, STEP_CACHE_DIR_NAME)?;
         Ok(Self {
             root: root_path.to_path_buf(),
         })
@@ -1117,12 +1422,24 @@ impl LatticeCaBaoStore {
         self.root.join(CHUNKS_DIR_NAME)
     }
 
-    fn manifests_dir(&self) -> PathBuf {
-        self.root.join(MANIFESTS_DIR_NAME)
+    fn open_verified_chunks_dir(&self) -> Result<cap_std::fs::Dir, CaPlaneError> {
+        let root_dir = open_verified_root_dir(&self.root)?;
+        open_verified_subdir(&root_dir, CHUNKS_DIR_NAME)
     }
 
-    fn step_cache_dir(&self) -> PathBuf {
-        self.root.join(STEP_CACHE_DIR_NAME)
+    fn open_verified_manifests_dir(&self) -> Result<cap_std::fs::Dir, CaPlaneError> {
+        let root_dir = open_verified_root_dir(&self.root)?;
+        open_verified_subdir(&root_dir, MANIFESTS_DIR_NAME)
+    }
+
+    fn open_optional_verified_step_cache_dir(&self) -> Result<Option<cap_std::fs::Dir>, CaPlaneError> {
+        let root_dir = open_verified_root_dir(&self.root)?;
+        open_optional_verified_subdir(&root_dir, STEP_CACHE_DIR_NAME)
+    }
+
+    fn ensure_verified_step_cache_dir(&self) -> Result<cap_std::fs::Dir, CaPlaneError> {
+        let root_dir = open_verified_root_dir(&self.root)?;
+        ensure_verified_subdir(&root_dir, STEP_CACHE_DIR_NAME)
     }
 
     /// Return the exact on-disk path for a deduplicated chunk keyed by `chunk_content_hash`.
@@ -1133,22 +1450,32 @@ impl LatticeCaBaoStore {
         Ok(self.chunks_dir().join(format!("{chunk_content_hash}.chunk")))
     }
 
-    fn manifest_file_path(&self, bao_root: &str) -> Result<PathBuf, CaPlaneError> {
+    fn chunk_filename(chunk_content_hash: &str) -> Result<String, CaPlaneError> {
+        if !is_canonical_blake3_hex(chunk_content_hash) {
+            return Err(CaPlaneError::InvalidDigest("chunk_content_hash must be 64 lowercase hex chars"));
+        }
+        Ok(format!("{chunk_content_hash}.chunk"))
+    }
+
+    fn manifest_filename(bao_root: &str) -> Result<String, CaPlaneError> {
         if !is_canonical_blake3_hex(bao_root) {
             return Err(CaPlaneError::InvalidDigest("bao_root must be 64 lowercase hex chars"));
         }
-        Ok(self.manifests_dir().join(format!("{bao_root}.json")))
+        Ok(format!("{bao_root}.json"))
     }
 
-    fn write_dedup_chunk(&self, chunk_content_hash: &str, chunk_bytes: &[u8]) -> Result<bool, CaPlaneError> {
-        let path = self.chunk_file_path(chunk_content_hash)?;
-        if let Ok(existing) = read_private_file_bounded(&path, BAO_CHUNK_BYTES)
+    fn write_dedup_chunk_in_dir(
+        chunks_dir: &cap_std::fs::Dir,
+        chunk_content_hash: &str,
+        chunk_bytes: &[u8],
+    ) -> Result<bool, CaPlaneError> {
+        let filename = Self::chunk_filename(chunk_content_hash)?;
+        if let Ok(existing) = read_private_file_bounded_in_dir(chunks_dir, &filename, BAO_CHUNK_BYTES)
             && blake3::hash(&existing).to_hex().as_str() == chunk_content_hash
         {
             return Ok(false);
         }
-        let filename = format!("{chunk_content_hash}.chunk");
-        write_private_file_atomic(&self.chunks_dir(), &filename, chunk_bytes)?;
+        write_private_file_atomic_in_dir(chunks_dir, &filename, chunk_bytes)?;
         Ok(true)
     }
 
@@ -1157,6 +1484,11 @@ impl LatticeCaBaoStore {
         let total_bytes = u64::try_from(bytes.len())
             .map_err(|_| CaPlaneError::LimitExceeded("payload length exceeds u64".to_string()))?;
         let chunk_count = bytes.len().div_ceil(BAO_CHUNK_BYTES);
+        if chunk_count > MAX_MANIFEST_CHUNKS {
+            return Err(CaPlaneError::LimitExceeded(format!(
+                "blob chunk count {chunk_count} exceeds manifest limit of {MAX_MANIFEST_CHUNKS}"
+            )));
+        }
         let mut chunk_hashes = Vec::with_capacity(chunk_count);
         let mut chunk_content_hashes = Vec::with_capacity(chunk_count);
         let mut content_hasher = blake3::Hasher::new();
@@ -1182,11 +1514,14 @@ impl LatticeCaBaoStore {
             chunk_content_hashes: chunk_content_hashes.clone(),
         };
         let manifest_bytes = serialize_manifest_bounded(&manifest)?;
+        let root_dir = open_verified_root_dir(&self.root)?;
+        let chunks_dir = open_verified_subdir(&root_dir, CHUNKS_DIR_NAME)?;
+        let manifests_dir = open_verified_subdir(&root_dir, MANIFESTS_DIR_NAME)?;
         for (chunk, content_hex) in bytes.chunks(BAO_CHUNK_BYTES).zip(&chunk_content_hashes) {
-            let _ = self.write_dedup_chunk(content_hex, chunk)?;
+            let _ = Self::write_dedup_chunk_in_dir(&chunks_dir, content_hex, chunk)?;
         }
-        let manifest_name = format!("{bao_root_blake3}.json");
-        write_private_file_atomic(&self.manifests_dir(), &manifest_name, &manifest_bytes)?;
+        let manifest_name = Self::manifest_filename(&bao_root_blake3)?;
+        write_private_file_atomic_in_dir(&manifests_dir, &manifest_name, &manifest_bytes)?;
 
         let blob_ref = BaoBlobRef {
             bao_root_blake3,
@@ -1202,8 +1537,9 @@ impl LatticeCaBaoStore {
 
     /// Read and structurally validate the persisted [`CaBlobManifest`] for `bao_root`.
     pub fn read_manifest(&self, bao_root: &str) -> Result<CaBlobManifest, CaPlaneError> {
-        let path = self.manifest_file_path(bao_root)?;
-        let bytes = read_private_file_bounded(&path, MAX_MANIFEST_BYTES)?;
+        let filename = Self::manifest_filename(bao_root)?;
+        let manifests_dir = self.open_verified_manifests_dir()?;
+        let bytes = read_private_file_bounded_in_dir(&manifests_dir, &filename, MAX_MANIFEST_BYTES)?;
         let manifest: CaBlobManifest = serde_json::from_slice(&bytes)
             .map_err(|err| CaPlaneError::InvalidManifest(format!("failed to parse CA manifest: {err}")))?;
         validate_manifest_structure(&manifest, bao_root)?;
@@ -1239,7 +1575,8 @@ impl LatticeCaBaoStore {
             iroh_blob_ticket: None,
             redaction_proof_blake3: None,
         };
-        self.verify_ref(&blob_ref)?;
+        validate_bao_blob_ref(&blob_ref)?;
+        self.verify_manifest_chunks_on_disk(&manifest, None)?;
         Ok(blob_ref)
     }
 
@@ -1271,8 +1608,9 @@ impl LatticeCaBaoStore {
         let content_hash = manifest.chunk_content_hashes.get(idx).ok_or_else(|| {
             CaPlaneError::InvalidProof(format!("chunk_index {chunk_index} out of bounds for manifest"))
         })?;
-        let chunk_path = self.chunk_file_path(content_hash)?;
-        let chunk_bytes = read_private_file_bounded(&chunk_path, BAO_CHUNK_BYTES)?;
+        let chunks_dir = self.open_verified_chunks_dir()?;
+        let chunk_name = Self::chunk_filename(content_hash)?;
+        let chunk_bytes = read_private_file_bounded_in_dir(&chunks_dir, &chunk_name, BAO_CHUNK_BYTES)?;
         if blake3::hash(&chunk_bytes).to_hex().as_str() != content_hash {
             return Err(CaPlaneError::VerificationFailed(format!(
                 "chunk {chunk_index} failed content digest check on disk"
@@ -1285,11 +1623,10 @@ impl LatticeCaBaoStore {
 
     /// List all chunk content digests currently stored in the local deduplicated chunk pool.
     pub fn list_chunk_hashes(&self) -> Result<BTreeSet<String>, CaPlaneError> {
-        let chunks_dir = self.chunks_dir();
-        verify_existing_private_dir(&chunks_dir)?;
+        let chunks_dir = self.open_verified_chunks_dir()?;
         let mut hashes = BTreeSet::new();
         let entries =
-            fs::read_dir(&chunks_dir).map_err(|err| CaPlaneError::Io(format!("failed to read chunks dir: {err}")))?;
+            chunks_dir.entries().map_err(|err| CaPlaneError::Io(format!("failed to read chunks dir: {err}")))?;
         for entry in entries {
             let entry = entry.map_err(|err| CaPlaneError::Io(format!("failed to read chunk dir entry: {err}")))?;
             let name = entry.file_name();
@@ -1310,6 +1647,7 @@ impl LatticeCaBaoStore {
         manifest: &CaBlobManifest,
         mut collector: Option<&mut Vec<u8>>,
     ) -> Result<(), CaPlaneError> {
+        let chunks_dir = self.open_verified_chunks_dir()?;
         let chunk_count = expected_chunk_count(manifest.total_bytes);
         let mut recomputed_leaves = Vec::with_capacity(manifest.chunk_hashes.len());
         let mut content_hasher = blake3::Hasher::new();
@@ -1324,8 +1662,8 @@ impl LatticeCaBaoStore {
                 chunk_index,
             };
             let expected_len = expected_chunk_len(target, chunk_count)?;
-            let chunk_path = self.chunk_file_path(content_hash)?;
-            let chunk_bytes = read_private_file_bounded(&chunk_path, BAO_CHUNK_BYTES)?;
+            let chunk_name = Self::chunk_filename(content_hash)?;
+            let chunk_bytes = read_private_file_bounded_in_dir(&chunks_dir, &chunk_name, BAO_CHUNK_BYTES)?;
             if chunk_bytes.len() != expected_len {
                 return Err(CaPlaneError::VerificationFailed(format!(
                     "chunk {chunk_index} byte length mismatch on disk"
@@ -1379,6 +1717,14 @@ fn validate_manifest_structure(manifest: &CaBlobManifest, expected_bao_root: &st
     if manifest.chunk_bytes != BAO_CHUNK_BYTES_U32 {
         return Err(CaPlaneError::InvalidManifest(format!("manifest chunk_bytes must equal {BAO_CHUNK_BYTES_U32}")));
     }
+    if manifest.total_bytes == 0 && manifest.content_blake3 != EMPTY_CONTENT_BLAKE3 {
+        return Err(CaPlaneError::InvalidManifest("empty manifest content_blake3 must equal BLAKE3(\"\")".to_string()));
+    }
+    if manifest.chunk_hashes.len() > MAX_MANIFEST_CHUNKS || manifest.chunk_content_hashes.len() > MAX_MANIFEST_CHUNKS {
+        return Err(CaPlaneError::LimitExceeded(format!(
+            "CA manifest exceeds maximum chunk count of {MAX_MANIFEST_CHUNKS}"
+        )));
+    }
     if manifest.chunk_hashes.len() != manifest.chunk_content_hashes.len() {
         return Err(CaPlaneError::InvalidManifest(
             "manifest chunk_hashes and chunk_content_hashes lengths differ".to_string(),
@@ -1413,11 +1759,11 @@ impl CaStepCache {
         &self.store
     }
 
-    fn step_entry_path(&self, step_key: &str) -> Result<PathBuf, CaPlaneError> {
+    fn step_entry_filename(step_key: &str) -> Result<String, CaPlaneError> {
         if !is_canonical_blake3_hex(step_key) {
             return Err(CaPlaneError::InvalidDigest("step_key must be 64 lowercase hex chars"));
         }
-        Ok(self.store.step_cache_dir().join(format!("{step_key}.json")))
+        Ok(format!("{step_key}.json"))
     }
 
     fn validate_step_entry_digests(entry: &CaStepCacheEntry) -> Result<(), CaPlaneError> {
@@ -1437,17 +1783,40 @@ impl CaStepCache {
         Ok(())
     }
 
-    /// Persist a step-cache entry after verifying every referenced output blob in the local store.
+    fn check_non_conflicting_existing_entry(&self, entry: &CaStepCacheEntry) -> Result<bool, CaPlaneError> {
+        let Some(existing) = self.get_verified_entry(&entry.step_key)? else {
+            return Ok(false);
+        };
+        if existing.output_json_bao_root != entry.output_json_bao_root
+            || existing.output_artifact_roots != entry.output_artifact_roots
+        {
+            return Err(CaPlaneError::VerificationFailed(format!(
+                "refusing to overwrite existing step_cache entry '{}' with conflicting output roots",
+                entry.step_key
+            )));
+        }
+        Ok(true)
+    }
+
+    /// Persist a step-cache entry after verifying every referenced output blob and embedded CA
+    /// reference in the local store, refusing to overwrite an existing key with conflicting roots.
     pub fn put_entry(&self, entry: &CaStepCacheEntry) -> Result<(), CaPlaneError> {
         Self::validate_step_entry_digests(entry)?;
         let bytes = serialize_step_entry_bounded(entry)?;
-        let _ = self.store.verify_root(&entry.output_json_bao_root)?;
+        let _ = self.check_non_conflicting_existing_entry(entry)?;
+        let output_bytes = self.store.read_verified_bytes(&entry.output_json_bao_root, MAX_BUNDLE_TOTAL_BYTES)?;
+        let output_value: serde_json::Value = serde_json::from_slice(&output_bytes)
+            .map_err(|err| CaPlaneError::Encoding(format!("step cache output is not valid JSON: {err}")))?;
+        let _ = verify_json_ca_refs(&self.store, &output_value)?;
+        let mut verified_artifacts = BTreeSet::new();
         for root in &entry.output_artifact_roots {
-            let _ = self.store.verify_root(root)?;
+            if verified_artifacts.insert(root.as_str()) {
+                let _ = self.store.verify_root(root)?;
+            }
         }
-        ensure_private_dir(&self.store.step_cache_dir())?;
-        let filename = format!("{}.json", entry.step_key);
-        write_private_file_atomic(&self.store.step_cache_dir(), &filename, &bytes)
+        let step_cache_dir = self.store.ensure_verified_step_cache_dir()?;
+        let filename = Self::step_entry_filename(&entry.step_key)?;
+        write_private_file_atomic_in_dir(&step_cache_dir, &filename, &bytes)
     }
 
     /// Store a step's structured JSON output into the CA store and record its verified cache entry.
@@ -1467,6 +1836,7 @@ impl CaStepCache {
         };
         Self::validate_step_entry_digests(&provisional)?;
         let _ = serialize_step_entry_bounded(&provisional)?;
+        let _ = verify_json_ca_refs(&self.store, output_json)?;
         let encoded_output = serde_json::to_vec(output_json)
             .map_err(|err| CaPlaneError::Encoding(format!("failed to encode step output JSON: {err}")))?;
         let output_ref = self.store.put_bytes(&encoded_output)?;
@@ -1482,9 +1852,11 @@ impl CaStepCache {
 
     /// Look up `step_key` and cryptographically verify its output JSON and artifact blobs on disk.
     pub fn get_verified_entry(&self, step_key: &str) -> Result<Option<CaStepCacheEntry>, CaPlaneError> {
-        let path = self.step_entry_path(step_key)?;
-        verify_optional_private_dir(&self.store.step_cache_dir())?;
-        let bytes = match read_private_file_bounded(&path, MAX_STEP_ENTRY_BYTES) {
+        let filename = Self::step_entry_filename(step_key)?;
+        let Some(step_cache_dir) = self.store.open_optional_verified_step_cache_dir()? else {
+            return Ok(None);
+        };
+        let bytes = match read_private_file_bounded_in_dir(&step_cache_dir, &filename, MAX_STEP_ENTRY_BYTES) {
             Ok(bytes) => bytes,
             Err(CaPlaneError::NotFound(_)) => return Ok(None),
             Err(err) => return Err(err),
@@ -1515,6 +1887,7 @@ impl CaStepCache {
         let output_bytes = self.store.read_verified_bytes(&entry.output_json_bao_root, max_bytes)?;
         let output_value: serde_json::Value = serde_json::from_slice(&output_bytes)
             .map_err(|err| CaPlaneError::Encoding(format!("cached step output is not valid JSON: {err}")))?;
+        let _ = verify_json_ca_refs(&self.store, &output_value)?;
         Ok(Some((entry, output_value)))
     }
 
@@ -1538,12 +1911,22 @@ impl CaStepCache {
                     "duplicate step_key '{step_key}' in cache bundle export"
                 )));
             }
-            let entry = self
-                .get_verified_entry(step_key)?
+            let (entry, output_value) = self
+                .get_verified_output_json(step_key, MAX_BUNDLE_TOTAL_BYTES)?
                 .ok_or_else(|| CaPlaneError::NotFound(format!("step cache key '{step_key}' not found")))?;
             required_roots.insert(entry.output_json_bao_root.clone());
             for artifact_root in &entry.output_artifact_roots {
                 required_roots.insert(artifact_root.clone());
+            }
+            for ca_ref in extract_ca_refs(&output_value)? {
+                match ca_ref {
+                    CaJsonRef::BlobRef(blob_ref) => {
+                        required_roots.insert(blob_ref.bao_root_blake3);
+                    }
+                    CaJsonRef::UriRoot(root) => {
+                        required_roots.insert(root);
+                    }
+                }
             }
             entries.push(entry);
         }
@@ -1551,6 +1934,7 @@ impl CaStepCache {
             return Err(CaPlaneError::LimitExceeded("cache bundle exceeds maximum manifest count".to_string()));
         }
 
+        let chunks_dir = self.store.open_verified_chunks_dir()?;
         let mut manifests = BTreeMap::new();
         let mut chunks = BTreeMap::new();
         let mut total_chunk_bytes: usize = 0;
@@ -1563,8 +1947,8 @@ impl CaStepCache {
                 if chunks.len() >= MAX_BUNDLE_CHUNKS {
                     return Err(CaPlaneError::LimitExceeded("cache bundle exceeds maximum chunk count".to_string()));
                 }
-                let chunk_path = self.store.chunk_file_path(content_hash)?;
-                let chunk_bytes = read_private_file_bounded(&chunk_path, BAO_CHUNK_BYTES)?;
+                let chunk_name = LatticeCaBaoStore::chunk_filename(content_hash)?;
+                let chunk_bytes = read_private_file_bounded_in_dir(&chunks_dir, &chunk_name, BAO_CHUNK_BYTES)?;
                 if blake3::hash(&chunk_bytes).to_hex().as_str() != content_hash {
                     return Err(CaPlaneError::VerificationFailed(
                         "local chunk failed verification during bundle export".to_string(),
@@ -1611,11 +1995,7 @@ impl CaStepCache {
     ) -> Result<CacheImportReport, CaPlaneError> {
         verify_cache_bundle_signature(bundle, trusted_pubkeys_hex)?;
         let decoded_chunks = decode_and_verify_bundle_chunks(bundle)?;
-        verify_bundle_reference_closure(bundle)?;
-        for (bao_root, manifest) in &bundle.manifests {
-            verify_bundle_manifest(self.store(), bao_root, manifest, &decoded_chunks)?;
-        }
-        verify_bundle_entries(self.store(), bundle)?;
+        let existing_step_keys = verify_bundle_entries_and_closure(self, bundle, &decoded_chunks)?;
 
         let mut manifest_bytes = BTreeMap::new();
         for (bao_root, manifest) in &bundle.manifests {
@@ -1626,22 +2006,25 @@ impl CaStepCache {
             entry_bytes.insert(entry.step_key.clone(), serialize_step_entry_bounded(entry)?);
         }
 
-        ensure_private_dir(&self.store.step_cache_dir())?;
+        let root_dir = open_verified_root_dir(&self.store.root)?;
+        let chunks_dir = open_verified_subdir(&root_dir, CHUNKS_DIR_NAME)?;
+        let manifests_dir = open_verified_subdir(&root_dir, MANIFESTS_DIR_NAME)?;
+        let step_cache_dir = ensure_verified_subdir(&root_dir, STEP_CACHE_DIR_NAME)?;
+
         let mut chunks_imported: usize = 0;
         let mut chunks_reused: usize = 0;
         for (content_hash, chunk_bytes) in &decoded_chunks {
-            if self.store.write_dedup_chunk(content_hash, chunk_bytes)? {
+            if LatticeCaBaoStore::write_dedup_chunk_in_dir(&chunks_dir, content_hash, chunk_bytes)? {
                 chunks_imported = chunks_imported.saturating_add(1);
             } else {
                 chunks_reused = chunks_reused.saturating_add(1);
             }
         }
         for (bao_root, bytes) in &manifest_bytes {
-            write_private_file_atomic(&self.store.manifests_dir(), &format!("{bao_root}.json"), bytes)?;
+            let manifest_name = LatticeCaBaoStore::manifest_filename(bao_root)?;
+            write_private_file_atomic_in_dir(&manifests_dir, &manifest_name, bytes)?;
         }
-        for (step_key, bytes) in &entry_bytes {
-            write_private_file_atomic(&self.store.step_cache_dir(), &format!("{step_key}.json"), bytes)?;
-        }
+        commit_step_cache_entries_with_rollback(&step_cache_dir, &entry_bytes, &existing_step_keys)?;
         Ok(CacheImportReport {
             entries_imported: bundle.entries.len(),
             manifests_imported: bundle.manifests.len(),
@@ -1649,6 +2032,29 @@ impl CaStepCache {
             chunks_reused,
         })
     }
+}
+
+fn commit_step_cache_entries_with_rollback(
+    step_cache_dir: &cap_std::fs::Dir,
+    entry_bytes: &BTreeMap<String, Vec<u8>>,
+    existing_step_keys: &BTreeSet<String>,
+) -> Result<(), CaPlaneError> {
+    let mut newly_written: Vec<String> = Vec::new();
+    for (step_key, bytes) in entry_bytes {
+        if existing_step_keys.contains(step_key) {
+            continue;
+        }
+        let filename = CaStepCache::step_entry_filename(step_key)?;
+        if let Err(err) = write_private_file_atomic_in_dir(step_cache_dir, &filename, bytes) {
+            for created in newly_written.iter().rev() {
+                let _ = step_cache_dir.remove_file(created);
+            }
+            let _ = sync_cap_dir(step_cache_dir);
+            return Err(err);
+        }
+        newly_written.push(filename);
+    }
+    Ok(())
 }
 
 fn cache_bundle_blake3(bundle: &VerifiedCacheBundle) -> Result<String, CaPlaneError> {
@@ -1790,15 +2196,79 @@ fn decode_and_verify_bundle_chunks(bundle: &VerifiedCacheBundle) -> Result<BTree
     Ok(decoded)
 }
 
-fn verify_bundle_reference_closure(bundle: &VerifiedCacheBundle) -> Result<(), CaPlaneError> {
-    let mut referenced_roots = BTreeSet::new();
-    for entry in &bundle.entries {
-        CaStepCache::validate_step_entry_digests(entry)?;
-        referenced_roots.insert(entry.output_json_bao_root.as_str());
-        for root in &entry.output_artifact_roots {
-            referenced_roots.insert(root.as_str());
+fn verify_bundle_manifest_with_collector(
+    chunks_dir: &cap_std::fs::Dir,
+    bao_root: &str,
+    manifest: &CaBlobManifest,
+    bundle_chunks: &BTreeMap<String, Vec<u8>>,
+    mut collector: Option<(&mut Vec<u8>, usize)>,
+) -> Result<(), CaPlaneError> {
+    let _ = serialize_manifest_bounded(manifest)?;
+    validate_manifest_structure(manifest, bao_root)?;
+    if let Some((_, max_bytes)) = collector.as_ref() {
+        let max_u64 = u64::try_from(*max_bytes).unwrap_or(u64::MAX);
+        if manifest.total_bytes > max_u64 {
+            return Err(CaPlaneError::LimitExceeded(format!(
+                "bundle blob size {} exceeds limit of {max_bytes} bytes",
+                manifest.total_bytes
+            )));
         }
     }
+    let chunk_count = expected_chunk_count(manifest.total_bytes);
+    let mut content_hasher = blake3::Hasher::new();
+    let mut observed_bytes: u64 = 0;
+
+    for (idx, (expected_leaf, content_hash)) in
+        manifest.chunk_hashes.iter().zip(&manifest.chunk_content_hashes).enumerate()
+    {
+        let chunk_index = u64::try_from(idx).unwrap_or(u64::MAX);
+        let target = ChunkTarget {
+            total_bytes: manifest.total_bytes,
+            chunk_index,
+        };
+        let expected_len = expected_chunk_len(target, chunk_count)?;
+        let local_bytes;
+        let chunk_slice: &[u8] = if let Some(bytes) = bundle_chunks.get(content_hash) {
+            bytes.as_slice()
+        } else {
+            let chunk_name = LatticeCaBaoStore::chunk_filename(content_hash)?;
+            local_bytes = read_private_file_bounded_in_dir(chunks_dir, &chunk_name, BAO_CHUNK_BYTES)?;
+            if blake3::hash(&local_bytes).to_hex().as_str() != content_hash {
+                return Err(CaPlaneError::VerificationFailed(
+                    "local reusable chunk failed digest check during bundle import".to_string(),
+                ));
+            }
+            local_bytes.as_slice()
+        };
+        if chunk_slice.len() != expected_len {
+            return Err(CaPlaneError::VerificationFailed(format!("bundle chunk {chunk_index} byte length mismatch")));
+        }
+        let actual_leaf = compute_bao_leaf_hash(chunk_index, chunk_slice).to_hex().to_string();
+        if actual_leaf != *expected_leaf {
+            return Err(CaPlaneError::VerificationFailed(format!(
+                "bundle chunk {chunk_index} failed ca-bao.16k.v1 leaf hash verification"
+            )));
+        }
+        content_hasher.update(chunk_slice);
+        observed_bytes = observed_bytes.saturating_add(u64::try_from(chunk_slice.len()).unwrap_or(u64::MAX));
+        if let Some((buf, _)) = collector.as_mut() {
+            buf.extend_from_slice(chunk_slice);
+        }
+    }
+
+    if observed_bytes != manifest.total_bytes {
+        return Err(CaPlaneError::VerificationFailed("bundle manifest total_bytes mismatch".to_string()));
+    }
+    if content_hasher.finalize().to_hex().as_str() != manifest.content_blake3 {
+        return Err(CaPlaneError::VerificationFailed("bundle manifest content_blake3 mismatch".to_string()));
+    }
+    Ok(())
+}
+
+fn verify_bundle_closure(
+    bundle: &VerifiedCacheBundle,
+    referenced_roots: &BTreeSet<String>,
+) -> Result<(), CaPlaneError> {
     for root in bundle.manifests.keys() {
         if !referenced_roots.contains(root.as_str()) {
             return Err(CaPlaneError::InvalidBundle(format!("cache bundle contains unreferenced manifest '{root}'")));
@@ -1820,80 +2290,144 @@ fn verify_bundle_reference_closure(bundle: &VerifiedCacheBundle) -> Result<(), C
     Ok(())
 }
 
-fn verify_bundle_manifest(
-    store: &LatticeCaBaoStore,
-    bao_root: &str,
-    manifest: &CaBlobManifest,
-    bundle_chunks: &BTreeMap<String, Vec<u8>>,
-) -> Result<(), CaPlaneError> {
-    let _ = serialize_manifest_bounded(manifest)?;
-    validate_manifest_structure(manifest, bao_root)?;
-    let chunk_count = expected_chunk_count(manifest.total_bytes);
-    let mut content_hasher = blake3::Hasher::new();
-    let mut observed_bytes: u64 = 0;
-
-    for (idx, (expected_leaf, content_hash)) in
-        manifest.chunk_hashes.iter().zip(&manifest.chunk_content_hashes).enumerate()
-    {
-        let chunk_index = u64::try_from(idx).unwrap_or(u64::MAX);
-        let target = ChunkTarget {
-            total_bytes: manifest.total_bytes,
-            chunk_index,
-        };
-        let expected_len = expected_chunk_len(target, chunk_count)?;
-        let local_bytes;
-        let chunk_slice: &[u8] = if let Some(bytes) = bundle_chunks.get(content_hash) {
-            bytes.as_slice()
-        } else {
-            let chunk_path = store.chunk_file_path(content_hash)?;
-            local_bytes = read_private_file_bounded(&chunk_path, BAO_CHUNK_BYTES)?;
-            if blake3::hash(&local_bytes).to_hex().as_str() != content_hash {
-                return Err(CaPlaneError::VerificationFailed(
-                    "local reusable chunk failed digest check during bundle import".to_string(),
-                ));
-            }
-            local_bytes.as_slice()
-        };
-        if chunk_slice.len() != expected_len {
-            return Err(CaPlaneError::VerificationFailed(format!("bundle chunk {chunk_index} byte length mismatch")));
-        }
-        let actual_leaf = compute_bao_leaf_hash(chunk_index, chunk_slice).to_hex().to_string();
-        if actual_leaf != *expected_leaf {
-            return Err(CaPlaneError::VerificationFailed(format!(
-                "bundle chunk {chunk_index} failed ca-bao.16k.v1 leaf hash verification"
-            )));
-        }
-        content_hasher.update(chunk_slice);
-        observed_bytes = observed_bytes.saturating_add(u64::try_from(chunk_slice.len()).unwrap_or(u64::MAX));
-    }
-
-    if observed_bytes != manifest.total_bytes {
-        return Err(CaPlaneError::VerificationFailed("bundle manifest total_bytes mismatch".to_string()));
-    }
-    if content_hasher.finalize().to_hex().as_str() != manifest.content_blake3 {
-        return Err(CaPlaneError::VerificationFailed("bundle manifest content_blake3 mismatch".to_string()));
-    }
-    Ok(())
-}
-
-fn verify_bundle_entries(store: &LatticeCaBaoStore, bundle: &VerifiedCacheBundle) -> Result<(), CaPlaneError> {
+fn verify_bundle_entries_and_closure(
+    cache: &CaStepCache,
+    bundle: &VerifiedCacheBundle,
+    decoded_chunks: &BTreeMap<String, Vec<u8>>,
+) -> Result<BTreeSet<String>, CaPlaneError> {
+    let store = cache.store();
+    let chunks_dir = store.open_verified_chunks_dir()?;
     let mut seen_keys = BTreeSet::new();
+    let mut existing_step_keys = BTreeSet::new();
+    let mut referenced_roots: BTreeSet<String> = BTreeSet::new();
+
     for entry in &bundle.entries {
         CaStepCache::validate_step_entry_digests(entry)?;
         let _ = serialize_step_entry_bounded(entry)?;
         if !seen_keys.insert(entry.step_key.as_str()) {
             return Err(CaPlaneError::InvalidBundle("duplicate step_key in cache bundle".to_string()));
         }
-        if !bundle.manifests.contains_key(&entry.output_json_bao_root) {
-            let _ = store.verify_root(&entry.output_json_bao_root)?;
+        if cache.check_non_conflicting_existing_entry(entry)? {
+            existing_step_keys.insert(entry.step_key.clone());
         }
+        referenced_roots.insert(entry.output_json_bao_root.clone());
         for artifact_root in &entry.output_artifact_roots {
-            if !bundle.manifests.contains_key(artifact_root) {
-                let _ = store.verify_root(artifact_root)?;
+            referenced_roots.insert(artifact_root.clone());
+        }
+    }
+
+    // Reconstruct and parse every entry's output_json_bao_root as JSON and extract all embedded
+    // ca:// URIs and BaoBlobRef objects BEFORE checking closure or committing any files.
+    let mut verified_bundle_manifests: BTreeSet<String> = BTreeSet::new();
+    let mut verified_local_manifests: BTreeMap<String, CaBlobManifest> = BTreeMap::new();
+    let mut decoded_output_refs: BTreeMap<String, Vec<CaJsonRef>> = BTreeMap::new();
+    let mut all_embedded_refs: Vec<CaJsonRef> = Vec::new();
+
+    for entry in &bundle.entries {
+        let root = &entry.output_json_bao_root;
+        if let Some(cached_refs) = decoded_output_refs.get(root) {
+            all_embedded_refs.extend(cached_refs.iter().cloned());
+            continue;
+        }
+        let output_bytes = if let Some(manifest) = bundle.manifests.get(root) {
+            let mut buf = Vec::with_capacity(usize::try_from(manifest.total_bytes).unwrap_or(0).min(1024 * 1024));
+            verify_bundle_manifest_with_collector(
+                &chunks_dir,
+                root,
+                manifest,
+                decoded_chunks,
+                Some((&mut buf, MAX_BUNDLE_TOTAL_BYTES)),
+            )?;
+            verified_bundle_manifests.insert(root.clone());
+            buf
+        } else {
+            let manifest = store.read_manifest(root)?;
+            let max_u64 = u64::try_from(MAX_BUNDLE_TOTAL_BYTES).unwrap_or(u64::MAX);
+            if manifest.total_bytes > max_u64 {
+                return Err(CaPlaneError::LimitExceeded(format!(
+                    "step output JSON blob size {} exceeds limit of {MAX_BUNDLE_TOTAL_BYTES} bytes",
+                    manifest.total_bytes
+                )));
+            }
+            let mut buf = Vec::with_capacity(usize::try_from(manifest.total_bytes).unwrap_or(0).min(1024 * 1024));
+            store.verify_manifest_chunks_on_disk(&manifest, Some(&mut buf))?;
+            verified_local_manifests.insert(root.clone(), manifest);
+            buf
+        };
+        let output_value: serde_json::Value = serde_json::from_slice(&output_bytes).map_err(|err| {
+            CaPlaneError::InvalidBundle(format!("bundle entry output_json_bao_root is not valid JSON: {err}"))
+        })?;
+        let embedded = extract_ca_refs(&output_value)?;
+        for item in &embedded {
+            match item {
+                CaJsonRef::BlobRef(blob_ref) => {
+                    referenced_roots.insert(blob_ref.bao_root_blake3.clone());
+                }
+                CaJsonRef::UriRoot(uri_root) => {
+                    referenced_roots.insert(uri_root.clone());
+                }
+            }
+        }
+        all_embedded_refs.extend(embedded.iter().cloned());
+        decoded_output_refs.insert(root.clone(), embedded);
+    }
+
+    // Strict reachability: reject any orphan manifests or orphan chunks in the bundle.
+    verify_bundle_closure(bundle, &referenced_roots)?;
+
+    // Verify every remaining reachable manifest carried in the bundle.
+    for (bao_root, manifest) in &bundle.manifests {
+        if verified_bundle_manifests.contains(bao_root) {
+            continue;
+        }
+        verify_bundle_manifest_with_collector(&chunks_dir, bao_root, manifest, decoded_chunks, None)?;
+        verified_bundle_manifests.insert(bao_root.clone());
+    }
+
+    // Verify every artifact root not carried in bundle.manifests against the local store.
+    for entry in &bundle.entries {
+        for artifact_root in &entry.output_artifact_roots {
+            if !bundle.manifests.contains_key(artifact_root) && !verified_local_manifests.contains_key(artifact_root) {
+                let manifest = store.read_manifest(artifact_root)?;
+                store.verify_manifest_chunks_on_disk(&manifest, None)?;
+                verified_local_manifests.insert(artifact_root.clone(), manifest);
             }
         }
     }
-    Ok(())
+
+    // Verify every embedded ca:// URI and BaoBlobRef inside every entry's decoded output JSON.
+    for item in &all_embedded_refs {
+        let (root, blob_ref) = match item {
+            CaJsonRef::BlobRef(blob_ref) => {
+                validate_bao_blob_ref(blob_ref)?;
+                (blob_ref.bao_root_blake3.as_str(), Some(blob_ref))
+            }
+            CaJsonRef::UriRoot(root) => (root.as_str(), None),
+        };
+        let manifest = if let Some(manifest) = bundle.manifests.get(root) {
+            manifest
+        } else {
+            if !verified_local_manifests.contains_key(root) {
+                let manifest = store.read_manifest(root)?;
+                store.verify_manifest_chunks_on_disk(&manifest, None)?;
+                verified_local_manifests.insert(root.to_string(), manifest);
+            }
+            verified_local_manifests
+                .get(root)
+                .ok_or_else(|| CaPlaneError::VerificationFailed("verified local manifest cache miss".to_string()))?
+        };
+        if let Some(blob_ref) = blob_ref
+            && (manifest.content_blake3 != blob_ref.content_blake3
+                || manifest.total_bytes != blob_ref.total_bytes
+                || manifest.chunk_bytes != blob_ref.chunk_bytes)
+        {
+            return Err(CaPlaneError::VerificationFailed(
+                "bundle output JSON embedded BaoBlobRef metadata does not match manifest".to_string(),
+            ));
+        }
+    }
+
+    Ok(existing_step_keys)
 }
 
 #[cfg(test)]
@@ -2012,5 +2546,42 @@ mod tests {
             recorded_at_unix_secs: 0,
         };
         assert!(matches!(serialize_step_entry_bounded(&entry), Err(CaPlaneError::LimitExceeded(_))));
+    }
+
+    #[test]
+    fn commit_step_cache_entries_rolls_back_newly_written_files_on_mid_import_error() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let store = LatticeCaBaoStore::open_or_create(temp.path().join("ca")).expect("store");
+        let step_cache_dir = store.ensure_verified_step_cache_dir().expect("step_cache dir");
+
+        let existing_key = "1".repeat(64);
+        let new_key_first = "2".repeat(64);
+        let new_key_second = "3".repeat(64);
+
+        let existing_filename = format!("{existing_key}.json");
+        write_private_file_atomic_in_dir(&step_cache_dir, &existing_filename, b"{\"existing\":true}")
+            .expect("seed existing entry");
+        // Block the second new key by placing a directory at its target path so rename fails
+        // deterministically mid-import.
+        let blocking_dir_name = format!("{new_key_second}.json");
+        step_cache_dir.create_dir(&blocking_dir_name).expect("create blocking dir");
+
+        let mut entry_bytes = BTreeMap::new();
+        entry_bytes.insert(existing_key.clone(), b"{\"existing\":true}".to_vec());
+        entry_bytes.insert(new_key_first.clone(), b"{\"first\":true}".to_vec());
+        entry_bytes.insert(new_key_second.clone(), b"{\"second\":true}".to_vec());
+        let existing_keys = BTreeSet::from([existing_key]);
+
+        let err = commit_step_cache_entries_with_rollback(&step_cache_dir, &entry_bytes, &existing_keys)
+            .expect_err("mid-import rename failure must error");
+        assert!(matches!(err, CaPlaneError::Io(_)), "unexpected error: {err:?}");
+        assert!(
+            !store.root().join(STEP_CACHE_DIR_NAME).join(format!("{new_key_first}.json")).exists(),
+            "LAT-BAO-L3: newly written step_cache file must be rolled back on mid-import error"
+        );
+        assert!(
+            store.root().join(STEP_CACHE_DIR_NAME).join(&existing_filename).exists(),
+            "LAT-BAO-L3: pre-existing step_cache file must remain untouched during rollback"
+        );
     }
 }

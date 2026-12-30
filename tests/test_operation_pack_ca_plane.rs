@@ -20,19 +20,30 @@ use lattice::engine::workflow::WorkflowTimestamp;
 use lattice::operation;
 use lattice::operation_pack as pack;
 use lattice::operation_pack::ca_plane::BAO_CHUNK_BYTES;
+use lattice::operation_pack::ca_plane::BAO_CHUNK_BYTES_U32;
 use lattice::operation_pack::ca_plane::BaoBlobRef;
 use lattice::operation_pack::ca_plane::BaoBlobRefMetadata;
+use lattice::operation_pack::ca_plane::BaoInclusionProof;
+use lattice::operation_pack::ca_plane::BaoProofSibling;
+use lattice::operation_pack::ca_plane::CA_MANIFEST_SCHEMA;
+use lattice::operation_pack::ca_plane::CaBlobManifest;
 use lattice::operation_pack::ca_plane::CaPlaneError;
 use lattice::operation_pack::ca_plane::CaStepCache;
+use lattice::operation_pack::ca_plane::CaStepCacheEntry;
 use lattice::operation_pack::ca_plane::CaStepKeyInput;
 use lattice::operation_pack::ca_plane::EMPTY_BAO_ROOT_BLAKE3;
 use lattice::operation_pack::ca_plane::EMPTY_CONTENT_BLAKE3;
 use lattice::operation_pack::ca_plane::LatticeCaBaoStore;
+use lattice::operation_pack::ca_plane::MAX_INCLUSION_PROOF_SIBLINGS;
 use lattice::operation_pack::ca_plane::MAX_STEP_ENTRY_BYTES;
 use lattice::operation_pack::ca_plane::build_bao_blob_ref;
 use lattice::operation_pack::ca_plane::build_inclusion_proof_from_bytes;
+use lattice::operation_pack::ca_plane::compute_bao_chunk_hashes;
 use lattice::operation_pack::ca_plane::compute_canonical_bao_root_hex;
+use lattice::operation_pack::ca_plane::extract_ca_refs;
+use lattice::operation_pack::ca_plane::sign_cache_bundle;
 use lattice::operation_pack::ca_plane::verify_inclusion_proof;
+use lattice::operation_pack::ca_plane::verify_json_ca_refs;
 use lattice::pre_commit_mesh::HostSigningKey;
 use lattice::store::Store;
 use lattice::workflow_format::workflow_to_portable;
@@ -627,6 +638,32 @@ fn one_bit_disk_corruption_in_ca_store_fails_closed_before_spawning_process() {
 
     let spawn_log_path = fixture.repository_root.join("spawn-audit.log");
     assert!(!spawn_log_path.exists(), "bounded process must NEVER be spawned when input CA verification fails!");
+    drop(run_store);
+
+    // LAT-BAO-H3: Pre-dispatch CA input failure must fail BEFORE dispatch.authorize(), burning
+    // ZERO effect authorizations and persisting ZERO ObservedFailure outcomes.
+    {
+        use redb::ReadableDatabase as _;
+        use redb::ReadableTable as _;
+        let db = redb::Database::open(lattice::config::store_path(&fixture.data_dir)).expect("open redb");
+        let txn = db.begin_read().expect("begin read");
+        let attempts_table: redb::TableDefinition<&str, &[u8]> = redb::TableDefinition::new("effect_attempts_v1");
+        if let Ok(table) = txn.open_table(attempts_table) {
+            assert_eq!(
+                table.iter().expect("iter attempts").count(),
+                0,
+                "LAT-BAO-H3: pre-dispatch CA input failure must burn ZERO effect authorizations"
+            );
+        }
+        let outcomes_table: redb::TableDefinition<&str, &[u8]> = redb::TableDefinition::new("effect_outcomes_v1");
+        if let Ok(table) = txn.open_table(outcomes_table) {
+            assert_eq!(
+                table.iter().expect("iter outcomes").count(),
+                0,
+                "LAT-BAO-H3: pre-dispatch CA input failure must not persist any effect outcome"
+            );
+        }
+    }
 }
 
 #[test]
@@ -935,6 +972,42 @@ fn forged_output_bao_blob_ref_fails_post_dispatch_and_store_refuses_symlinks_and
         err_msg.contains("output CA verification failed"),
         "expected post-dispatch output CA verification failure, got: {err_msg:?}"
     );
+    drop(run_store);
+
+    // LAT-BAO-H3: Post-dispatch ReadOnly CA output verification failure must record
+    // OutcomeState::UnknownAfterDispatch and NEVER ObservedFailure.
+    {
+        use redb::ReadableDatabase as _;
+        use redb::ReadableTable as _;
+        let db = redb::Database::open(lattice::config::store_path(&fixture.data_dir)).expect("open redb");
+        let txn = db.begin_read().expect("begin read");
+        let outcomes_table: redb::TableDefinition<&str, &[u8]> = redb::TableDefinition::new("effect_outcomes_v1");
+        let table = txn.open_table(outcomes_table).expect("open effect_outcomes_v1");
+        let mut saw_unknown_after_dispatch = false;
+        let mut saw_observed_failure = false;
+        for entry in table.iter().expect("iter outcomes") {
+            let (_, value) = entry.expect("entry");
+            let event: lattice::engine::effect::authority::AuthorizationOutcomeEvent =
+                serde_json::from_slice(value.value()).expect("decode outcome event");
+            match event.state {
+                lattice::engine::effect::authority::OutcomeState::UnknownAfterDispatch => {
+                    saw_unknown_after_dispatch = true;
+                }
+                lattice::engine::effect::authority::OutcomeState::ObservedFailure => {
+                    saw_observed_failure = true;
+                }
+                _ => {}
+            }
+        }
+        assert!(
+            saw_unknown_after_dispatch,
+            "LAT-BAO-H3: post-dispatch ReadOnly CA output failure must persist OutcomeState::UnknownAfterDispatch"
+        );
+        assert!(
+            !saw_observed_failure,
+            "LAT-BAO-H3: post-dispatch ReadOnly CA output failure must NEVER persist OutcomeState::ObservedFailure"
+        );
+    }
 }
 
 #[test]
@@ -1135,4 +1208,328 @@ fn authority_audit_includes_operation_pack_ca_store_root() {
         "ca_store_path must be reported in authority audit: {:?}",
         summary.allowed_roots
     );
+}
+
+#[test]
+fn post_open_subdir_chmod_and_symlink_swap_fail_closed_across_reads_and_verifies() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let store_root = temp.path().join("ca");
+    let created = LatticeCaBaoStore::open_or_create(&store_root).expect("create store");
+    let blob_ref = created.put_bytes(b"post-open subdir tamper payload").expect("put blob");
+
+    // Open store while valid (0700 dirs, no symlinks).
+    let store = LatticeCaBaoStore::open_existing(&store_root).expect("open existing");
+    let doc = serde_json::json!({ "blob": blob_ref.clone() });
+    assert_eq!(verify_json_ca_refs(&store, &doc).expect("valid before tamper"), 1);
+
+    // 1. Mutating manifests/ mode to 0755 AFTER open_existing must fail closed in read_manifest &
+    //    verify_json_ca_refs.
+    let manifests_dir = store_root.join("manifests");
+    std::fs::set_permissions(&manifests_dir, std::fs::Permissions::from_mode(0o755)).expect("chmod 0755 manifests");
+    assert!(
+        matches!(store.read_manifest(&blob_ref.bao_root_blake3), Err(CaPlaneError::UnsafePath(_))),
+        "LAT-BAO-H2: post-open chmod 0755 on manifests/ must fail closed in read_manifest"
+    );
+    assert!(
+        matches!(verify_json_ca_refs(&store, &doc), Err(CaPlaneError::UnsafePath(_))),
+        "LAT-BAO-H2: post-open chmod 0755 on manifests/ must fail closed in verify_json_ca_refs"
+    );
+    std::fs::set_permissions(&manifests_dir, std::fs::Permissions::from_mode(0o700)).expect("restore 0700 manifests");
+
+    // 2. Swapping manifests/ with a symlink to an external copy AFTER open_existing must fail closed.
+    let external_manifests = temp.path().join("external-manifests");
+    std::fs::create_dir(&external_manifests).expect("create external manifests dir");
+    std::fs::set_permissions(&external_manifests, std::fs::Permissions::from_mode(0o700)).expect("chmod 0700 ext");
+    let manifest_name = format!("{}.json", blob_ref.bao_root_blake3);
+    std::fs::copy(manifests_dir.join(&manifest_name), external_manifests.join(&manifest_name)).expect("copy manifest");
+    std::fs::set_permissions(external_manifests.join(&manifest_name), std::fs::Permissions::from_mode(0o600))
+        .expect("chmod 0600 copied manifest");
+    std::fs::remove_dir_all(&manifests_dir).expect("remove original manifests");
+    std::os::unix::fs::symlink(&external_manifests, &manifests_dir).expect("symlink manifests");
+    assert!(
+        matches!(store.read_manifest(&blob_ref.bao_root_blake3), Err(CaPlaneError::UnsafePath(_))),
+        "LAT-BAO-H2: post-open symlink swap on manifests/ must fail closed in read_manifest"
+    );
+    assert!(
+        matches!(verify_json_ca_refs(&store, &doc), Err(CaPlaneError::UnsafePath(_))),
+        "LAT-BAO-H2: post-open symlink swap on manifests/ must fail closed in verify_json_ca_refs"
+    );
+
+    // Restore real manifests/ dir and test chunks/ post-open chmod + symlink swap too.
+    std::fs::remove_file(&manifests_dir).expect("remove manifests symlink");
+    std::fs::rename(&external_manifests, &manifests_dir).expect("restore real manifests dir");
+    assert_eq!(verify_json_ca_refs(&store, &doc).expect("valid after restore"), 1);
+
+    let chunks_dir = store_root.join("chunks");
+    std::fs::set_permissions(&chunks_dir, std::fs::Permissions::from_mode(0o755)).expect("chmod 0755 chunks");
+    assert!(
+        matches!(store.verify_ref(&blob_ref), Err(CaPlaneError::UnsafePath(_))),
+        "LAT-BAO-H2: post-open chmod 0755 on chunks/ must fail closed in verify_ref"
+    );
+    std::fs::set_permissions(&chunks_dir, std::fs::Permissions::from_mode(0o700)).expect("restore 0700 chunks");
+
+    let external_chunks = temp.path().join("external-chunks");
+    std::fs::rename(&chunks_dir, &external_chunks).expect("move chunks out");
+    std::os::unix::fs::symlink(&external_chunks, &chunks_dir).expect("symlink chunks");
+    assert!(
+        matches!(store.verify_ref(&blob_ref), Err(CaPlaneError::UnsafePath(_))),
+        "LAT-BAO-H2: post-open symlink swap on chunks/ must fail closed in verify_ref"
+    );
+    assert!(
+        matches!(verify_json_ca_refs(&store, &doc), Err(CaPlaneError::UnsafePath(_))),
+        "LAT-BAO-H2: post-open symlink swap on chunks/ must fail closed in verify_json_ca_refs"
+    );
+}
+
+#[test]
+fn shift_left_ca_plane_security_invariants_guardrail() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let store_a = LatticeCaBaoStore::open_or_create(temp.path().join("ca-a")).expect("store a");
+    let store_b = LatticeCaBaoStore::open_or_create(temp.path().join("ca-b")).expect("store b");
+    let cache_a = CaStepCache::new(store_a.clone());
+    let cache_b = CaStepCache::new(store_b.clone());
+    let signing_key = test_signing_key(29);
+    let trusted = vec![signing_key.public_key_hex()];
+
+    // 1. LAT-BAO-M1: Case-insensitive CA:// / Ca:// / cA:// smuggling must fail closed.
+    let valid_blob = store_a.put_bytes(b"smuggling check payload").expect("put valid blob");
+    for smuggled in [
+        format!("CA://{}", valid_blob.bao_root_blake3),
+        format!("Ca://{}", valid_blob.bao_root_blake3),
+        format!("cA://{}", valid_blob.bao_root_blake3),
+        "CA://not-hex".to_string(),
+    ] {
+        let doc = serde_json::json!({ "uri": smuggled });
+        assert!(
+            matches!(extract_ca_refs(&doc), Err(CaPlaneError::InvalidCaUri(_))),
+            "LAT-BAO-M1: non-lowercase ca:// URI scheme smuggling must fail closed"
+        );
+        assert!(
+            matches!(verify_json_ca_refs(&store_a, &doc), Err(CaPlaneError::InvalidCaUri(_))),
+            "LAT-BAO-M1: verify_json_ca_refs must reject non-lowercase ca:// smuggling"
+        );
+    }
+
+    // 2. LAT-BAO-M1: Partial {"bao_root_blake3": ...} objects must be rejected without
+    // false-positiving on valid CaBlobManifest or EvidenceBaoManifest objects.
+    let partial_only_root = serde_json::json!({ "bao_root_blake3": valid_blob.bao_root_blake3 });
+    assert!(
+        matches!(extract_ca_refs(&partial_only_root), Err(CaPlaneError::InvalidBlobRef(_))),
+        "LAT-BAO-M1: partial bao_root_blake3 object must fail closed"
+    );
+    let partial_fake_schema = serde_json::json!({
+        "schema": "fake.schema.v1",
+        "bao_root_blake3": valid_blob.bao_root_blake3,
+    });
+    assert!(
+        matches!(extract_ca_refs(&partial_fake_schema), Err(CaPlaneError::InvalidBlobRef(_))),
+        "LAT-BAO-M1: fake schema field must not bypass partial bao_root_blake3 rejection"
+    );
+
+    let valid_ca_manifest = store_a.read_manifest(&valid_blob.bao_root_blake3).expect("read manifest");
+    let ca_manifest_doc = serde_json::json!({ "manifest": valid_ca_manifest });
+    assert_eq!(extract_ca_refs(&ca_manifest_doc).expect("valid CaBlobManifest must not false-positive").len(), 0);
+
+    let sample_bytes = b"evidence bao manifest sample payload";
+    let valid_evidence_manifest = serde_json::json!({
+        "evidence_manifest": {
+            "total_bytes": sample_bytes.len() as u64,
+            "chunk_bytes": u64::from(BAO_CHUNK_BYTES_U32),
+            "content_blake3": blake3::hash(sample_bytes).to_hex().to_string(),
+            "bao_root_blake3": compute_canonical_bao_root_hex(sample_bytes),
+            "chunk_hashes": compute_bao_chunk_hashes(sample_bytes),
+        }
+    });
+    assert_eq!(
+        extract_ca_refs(&valid_evidence_manifest)
+            .expect("valid EvidenceBaoManifest must not false-positive")
+            .len(),
+        0
+    );
+    let forged_evidence_manifest = serde_json::json!({
+        "evidence_manifest": {
+            "total_bytes": sample_bytes.len() as u64,
+            "chunk_bytes": u64::from(BAO_CHUNK_BYTES_U32),
+            "content_blake3": blake3::hash(sample_bytes).to_hex().to_string(),
+            "bao_root_blake3": "0".repeat(64),
+            "chunk_hashes": compute_bao_chunk_hashes(sample_bytes),
+        }
+    });
+    assert!(
+        matches!(extract_ca_refs(&forged_evidence_manifest), Err(CaPlaneError::InvalidBlobRef(_))),
+        "LAT-BAO-M1: tampered EvidenceBaoManifest must fail closed"
+    );
+
+    // 3. LAT-BAO-L4: Upfront proof.siblings.len() > 64 cap in verify_inclusion_proof.
+    let oversized_siblings = vec![
+        BaoProofSibling {
+            tree_level: 0,
+            pair_index: 0,
+            is_left_sibling: false,
+            sibling_hash_blake3: "0".repeat(64),
+        };
+        MAX_INCLUSION_PROOF_SIBLINGS + 1
+    ];
+    let oversized_proof = BaoInclusionProof {
+        bao_root_blake3: valid_blob.bao_root_blake3.clone(),
+        total_bytes: valid_blob.total_bytes,
+        chunk_count: 1,
+        chunk_index: 0,
+        siblings: oversized_siblings,
+    };
+    assert!(
+        matches!(
+            verify_inclusion_proof(&oversized_proof, b"smuggling check payload"),
+            Err(CaPlaneError::InvalidProof(_))
+        ),
+        "LAT-BAO-L4: inclusion proof with > 64 siblings must fail closed upfront"
+    );
+
+    // 4. LAT-BAO-L1: Empty-blob manifest with mismatched content_blake3 must fail read_manifest.
+    let empty_manifest_bad_content = CaBlobManifest {
+        schema: CA_MANIFEST_SCHEMA.to_string(),
+        bao_root_blake3: EMPTY_BAO_ROOT_BLAKE3.to_string(),
+        content_blake3: "0".repeat(64),
+        total_bytes: 0,
+        chunk_bytes: BAO_CHUNK_BYTES_U32,
+        chunk_hashes: Vec::new(),
+        chunk_content_hashes: Vec::new(),
+    };
+    let empty_manifest_path = store_a.root().join("manifests").join(format!("{EMPTY_BAO_ROOT_BLAKE3}.json"));
+    std::fs::write(&empty_manifest_path, serde_json::to_vec(&empty_manifest_bad_content).expect("json"))
+        .expect("write bad empty manifest");
+    std::fs::set_permissions(&empty_manifest_path, std::fs::Permissions::from_mode(0o600)).expect("chmod 0600");
+    assert!(
+        matches!(store_a.read_manifest(EMPTY_BAO_ROOT_BLAKE3), Err(CaPlaneError::InvalidManifest(_))),
+        "LAT-BAO-L1: empty manifest with content_blake3 != EMPTY_CONTENT_BLAKE3 must fail closed"
+    );
+    std::fs::remove_file(&empty_manifest_path).expect("cleanup bad empty manifest");
+
+    // 5. LAT-BAO-M2: Stale PID temp file collision must not break atomic writes.
+    let stale_payload = b"pid collision resilience payload";
+    let expected_root = compute_canonical_bao_root_hex(stale_payload);
+    let stale_tmp =
+        store_a.root().join("manifests").join(format!(".tmp.{}.0.{expected_root}.json", std::process::id()));
+    std::fs::write(&stale_tmp, b"stale temp file").expect("seed stale temp");
+    std::fs::set_permissions(&stale_tmp, std::fs::Permissions::from_mode(0o600)).expect("chmod 0600");
+    let written_ref = store_a.put_bytes(stale_payload).expect("random temp file must bypass stale PID temp file");
+    assert_eq!(written_ref.bao_root_blake3, expected_root);
+
+    // 6. LAT-BAO-C1: Existing step_cache/<step_key>.json cannot be overwritten with a conflicting
+    // root (both on bundle import and local put_entry), and output_json_bao_root is decoded as
+    // JSON with all embedded ca:// / BaoBlobRef verified on import.
+    let key_input = CaStepKeyInput {
+        pack_identity: "b3:1111111111111111111111111111111111111111111111111111111111111111".to_string(),
+        catalog_identity: "b3:2222222222222222222222222222222222222222222222222222222222222222".to_string(),
+        type_id: "acme.guardrail".to_string(),
+        type_revision: "b3:3333333333333333333333333333333333333333333333333333333333333333".to_string(),
+        method: "run".to_string(),
+        arguments_identity: "b3:4444444444444444444444444444444444444444444444444444444444444444".to_string(),
+        input_bao_roots: Vec::new(),
+    };
+    let original_entry = cache_a
+        .record_step_output(&key_input, &serde_json::json!({ "ok": 1 }), Vec::new(), 1_767_000_000)
+        .expect("record original entry");
+    let valid_bundle = cache_a
+        .export_cache_bundle(std::slice::from_ref(&original_entry.step_key), &BTreeSet::new(), &signing_key)
+        .expect("export valid bundle");
+    cache_b.import_verified_cache_bundle(&valid_bundle, &trusted).expect("initial import");
+    // Re-importing identical roots is idempotent.
+    cache_b.import_verified_cache_bundle(&valid_bundle, &trusted).expect("idempotent re-import");
+
+    // Conflicting root from the SAME trusted signer must be refused fail-closed!
+    let conflicting_store = LatticeCaBaoStore::open_or_create(temp.path().join("ca-conflict")).expect("conflict store");
+    let conflicting_cache = CaStepCache::new(conflicting_store.clone());
+    let conflicting_entry = conflicting_cache
+        .record_step_output(&key_input, &serde_json::json!({ "ok": 2 }), Vec::new(), 1_767_000_001)
+        .expect("record conflicting entry");
+    assert_eq!(conflicting_entry.step_key, original_entry.step_key);
+    assert_ne!(conflicting_entry.output_json_bao_root, original_entry.output_json_bao_root);
+    let conflicting_bundle = conflicting_cache
+        .export_cache_bundle(std::slice::from_ref(&conflicting_entry.step_key), &BTreeSet::new(), &signing_key)
+        .expect("export conflicting bundle");
+    let chunks_before = store_b.list_chunk_hashes().expect("chunks before conflict").len();
+    assert!(
+        matches!(
+            cache_b.import_verified_cache_bundle(&conflicting_bundle, &trusted),
+            Err(CaPlaneError::VerificationFailed(_))
+        ),
+        "LAT-BAO-C1: trusted bundle must not overwrite existing step_key with conflicting root"
+    );
+    assert_eq!(
+        store_b.list_chunk_hashes().expect("chunks after conflict").len(),
+        chunks_before,
+        "conflicting bundle import must leave zero new chunks on disk"
+    );
+    assert_eq!(
+        cache_b
+            .get_verified_entry(&original_entry.step_key)
+            .expect("read original")
+            .expect("still present")
+            .output_json_bao_root,
+        original_entry.output_json_bao_root
+    );
+
+    // Local put_entry must also refuse conflicting root for existing step_key.
+    let alt_local_blob = store_b.put_bytes(br#"{"ok":3}"#).expect("put alt json");
+    let alt_local_entry = CaStepCacheEntry {
+        step_key: original_entry.step_key.clone(),
+        output_json_bao_root: alt_local_blob.bao_root_blake3,
+        output_artifact_roots: Vec::new(),
+        recorded_at_unix_secs: 1_767_000_002,
+    };
+    assert!(
+        matches!(cache_b.put_entry(&alt_local_entry), Err(CaPlaneError::VerificationFailed(_))),
+        "LAT-BAO-C1: local put_entry must refuse overwriting existing step_key with conflicting root"
+    );
+
+    // Bundle whose output_json_bao_root is non-JSON must fail closed on import with zero pollution.
+    let store_c = LatticeCaBaoStore::open_or_create(temp.path().join("ca-c")).expect("store c");
+    let cache_c = CaStepCache::new(store_c.clone());
+    let non_json_ref = store_a.put_bytes(b"not valid json {{{").expect("put non-json");
+    let non_json_manifest = store_a.read_manifest(&non_json_ref.bao_root_blake3).expect("non-json manifest");
+    let non_json_chunk_hash = non_json_manifest.chunk_content_hashes[0].clone();
+    let non_json_chunk_bytes =
+        std::fs::read(store_a.chunk_file_path(&non_json_chunk_hash).expect("path")).expect("chunk");
+    let mut non_json_bundle = valid_bundle.clone();
+    non_json_bundle.entries[0].step_key = "a".repeat(64);
+    non_json_bundle.entries[0].output_json_bao_root = non_json_ref.bao_root_blake3.clone();
+    non_json_bundle.manifests.clear();
+    non_json_bundle.manifests.insert(non_json_ref.bao_root_blake3.clone(), non_json_manifest);
+    non_json_bundle.chunks.clear();
+    non_json_bundle
+        .chunks
+        .insert(non_json_chunk_hash, base64::engine::general_purpose::STANDARD.encode(&non_json_chunk_bytes));
+    sign_cache_bundle(&mut non_json_bundle, &signing_key).expect("sign non-json bundle");
+    assert!(
+        matches!(
+            cache_c.import_verified_cache_bundle(&non_json_bundle, &trusted),
+            Err(CaPlaneError::InvalidBundle(_))
+        ),
+        "LAT-BAO-C1: non-JSON output_json_bao_root must fail closed on import"
+    );
+    assert!(store_c.list_chunk_hashes().expect("chunks").is_empty());
+
+    // Bundle whose output_json_bao_root embeds a missing ca:// URI must fail closed on import.
+    let dangling_json = format!(r#"{{"dangling":"ca://{}"}}"#, "f".repeat(64));
+    let dangling_ref = store_a.put_bytes(dangling_json.as_bytes()).expect("put dangling json");
+    let dangling_manifest = store_a.read_manifest(&dangling_ref.bao_root_blake3).expect("dangling manifest");
+    let dangling_chunk_hash = dangling_manifest.chunk_content_hashes[0].clone();
+    let dangling_chunk_bytes =
+        std::fs::read(store_a.chunk_file_path(&dangling_chunk_hash).expect("path")).expect("chunk");
+    let mut dangling_bundle = valid_bundle;
+    dangling_bundle.entries[0].step_key = "b".repeat(64);
+    dangling_bundle.entries[0].output_json_bao_root = dangling_ref.bao_root_blake3.clone();
+    dangling_bundle.manifests.clear();
+    dangling_bundle.manifests.insert(dangling_ref.bao_root_blake3.clone(), dangling_manifest);
+    dangling_bundle.chunks.clear();
+    dangling_bundle
+        .chunks
+        .insert(dangling_chunk_hash, base64::engine::general_purpose::STANDARD.encode(&dangling_chunk_bytes));
+    sign_cache_bundle(&mut dangling_bundle, &signing_key).expect("sign dangling bundle");
+    assert!(
+        matches!(cache_c.import_verified_cache_bundle(&dangling_bundle, &trusted), Err(CaPlaneError::NotFound(_))),
+        "LAT-BAO-C1: output_json_bao_root embedding unverified ca:// URI must fail closed on import"
+    );
+    assert!(store_c.list_chunk_hashes().expect("chunks").is_empty());
 }
