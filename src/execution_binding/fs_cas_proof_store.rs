@@ -18,11 +18,15 @@ use std::sync::atomic::Ordering;
 use lattice_core::cas_proof_cache::CasActionProofCache;
 use lattice_core::cas_proof_cache::CasProofError;
 use lattice_core::cas_proof_cache::CasProofStore;
+use lattice_core::cas_proof_cache::hash_bytes_hex;
 
 /// Environment variable overriding the shared CAS directory for Lattice action proofs.
 pub const LATTICE_CAS_DIR_ENV: &str = "LATTICE_CAS_DIR";
 /// Default shared CAS directory compatible with `/var/lib/kiln2/cas`.
 pub const DEFAULT_KILN2_CAS_DIR: &str = "/var/lib/kiln2/cas";
+const STDOUT_BLOB_PREFIX: &str = "lattice-stdout-";
+const STDOUT_BLOB_SUFFIX: &str = ".bin";
+const BLAKE3_HEX_LEN: usize = 64;
 
 static TEMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -73,6 +77,59 @@ impl FsCasProofStore {
     pub fn into_cache(self) -> CasActionProofCache<Self> {
         let cas_dir = self.cas_dir.clone();
         CasActionProofCache::new(cas_dir, self)
+    }
+
+    /// Compute the confined path `<cas_dir>/lattice-stdout-<stdout_b3>.bin` for a content-addressed
+    /// stdout payload blob.
+    pub fn stdout_blob_path(&self, stdout_b3: &str) -> Result<PathBuf, CasProofError> {
+        let is_valid_lower_hex = stdout_b3.len() == BLAKE3_HEX_LEN
+            && !stdout_b3.bytes().any(|byte| byte.is_ascii_uppercase())
+            && blake3::Hash::from_hex(stdout_b3).is_ok();
+        if !is_valid_lower_hex {
+            return Err(CasProofError::InvalidDigest { field: "stdout_b3" });
+        }
+        Ok(self.cas_dir.join(format!("{STDOUT_BLOB_PREFIX}{stdout_b3}{STDOUT_BLOB_SUFFIX}")))
+    }
+
+    /// Atomically persist raw `stdout_bytes` at `<cas_dir>/lattice-stdout-<stdout_b3>.bin` and
+    /// return its 64-character lowercase hex BLAKE3 digest.
+    pub fn write_stdout_blob(&self, stdout_bytes: &[u8]) -> Result<String, CasProofError> {
+        let stdout_b3 = hash_bytes_hex(stdout_bytes);
+        let path = self.stdout_blob_path(&stdout_b3)?;
+        self.write_proof(&path, stdout_bytes).map_err(|message| CasProofError::Storage {
+            context: "write_stdout_blob",
+            message,
+        })?;
+        Ok(stdout_b3)
+    }
+
+    /// Read and cryptographically verify `<cas_dir>/lattice-stdout-<stdout_b3>.bin`.
+    ///
+    /// Returns `Ok(None)` when no blob exists yet, `Ok(Some(bytes))` when its BLAKE3 digest
+    /// matches `stdout_b3`, and fails closed with `Err` on any digest mismatch or I/O error.
+    pub fn read_verified_stdout_blob(&self, stdout_b3: &str) -> Result<Option<Vec<u8>>, CasProofError> {
+        let path = self.stdout_blob_path(stdout_b3)?;
+        let Some(bytes) = self.read_proof(&path).map_err(|message| CasProofError::Storage {
+            context: "read_stdout_blob",
+            message,
+        })?
+        else {
+            return Ok(None);
+        };
+        let expected =
+            blake3::Hash::from_hex(stdout_b3).map_err(|_| CasProofError::InvalidDigest { field: "stdout_b3" })?;
+        let observed = blake3::hash(&bytes);
+        if observed != expected {
+            return Err(CasProofError::Storage {
+                context: "verify_stdout_blob",
+                message: format!(
+                    "CAS stdout blob `{}` failed BLAKE3 integrity verification (expected {stdout_b3}, got {})",
+                    path.display(),
+                    observed.to_hex()
+                ),
+            });
+        }
+        Ok(Some(bytes))
     }
 
     fn validate_confined_path(&self, path: &Path) -> Result<String, String> {
@@ -258,5 +315,23 @@ mod tests {
         let outside = temp_dir.path().join("..").join("escape.json");
         assert!(store.read_proof(&outside).is_err());
         assert!(store.write_proof(&outside, b"{}").is_err());
+    }
+
+    #[test]
+    fn fs_cas_stdout_blob_round_trip_and_tamper_fail_closed() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let store = FsCasProofStore::new(temp_dir.path()).unwrap();
+        let digest = store.write_stdout_blob(b"deterministic-output\n").unwrap();
+        assert_eq!(digest, hash_bytes_hex(b"deterministic-output\n"));
+        assert_eq!(store.read_verified_stdout_blob(&digest).unwrap(), Some(b"deterministic-output\n".to_vec()));
+
+        let blob_path = store.stdout_blob_path(&digest).unwrap();
+        fs::write(&blob_path, b"corrupted-output-----\n").unwrap();
+        let err = store.read_verified_stdout_blob(&digest).unwrap_err();
+        assert!(matches!(err, lattice_core::cas_proof_cache::CasProofError::Storage {
+            context: "verify_stdout_blob",
+            ..
+        }));
+        assert!(store.read_verified_stdout_blob("not-a-blake3-digest").is_err());
     }
 }

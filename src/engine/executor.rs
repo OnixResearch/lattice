@@ -83,6 +83,7 @@ const CHOREGRAPH_EXECUTION_FAILURE: &str = "Choregraph product execution failed"
 const APPROVAL_REQUIRES_DURABLE_SHELL: &str = "approval nodes require the durable workflow approval shell";
 
 mod branch_frontier;
+mod cas;
 mod choice;
 mod operation;
 pub mod progress;
@@ -1597,6 +1598,7 @@ pub struct Executor {
     failed_shell_outputs: parking_lot::Mutex<HashMap<crate::engine::workflow::NodeId, (String, String)>>,
     operation_pack_app_config: Option<crate::config::AppConfig>,
     operation_pack_store: Option<crate::store::Store>,
+    cas_execution: cas::CasExecutionConfig,
 }
 
 // r[impl n8nclone.workflow_execution.image_input_nodes.production_io.default_executor]
@@ -1648,6 +1650,7 @@ impl Executor {
             failed_shell_outputs: parking_lot::Mutex::new(HashMap::new()),
             operation_pack_app_config: None,
             operation_pack_store: None,
+            cas_execution: cas::CasExecutionConfig::disabled(),
         }
     }
 
@@ -2187,6 +2190,51 @@ impl Executor {
                     None
                 };
 
+                let mut local_cas_miss = None;
+                if in_process_output.is_none() {
+                    let has_secrets =
+                        node_credentials.is_some_and(|creds| !creds.env.is_empty()) || !sensitive_fragments.is_empty();
+                    let cas_ctx = cas::ShellCasContext {
+                        node_id,
+                        node_label: &node.label,
+                        command: &resolved_command.value,
+                        cwd: resolved_cwd_value.as_deref(),
+                        environment: &resolved_env,
+                        env_remove: &self.shell_env_remove,
+                        timeout_secs: *timeout_secs,
+                        is_pipe_stdin: *pipe_stdin,
+                        stdin_value,
+                        input_hash,
+                        shell_program: &self.local_process.shell_program,
+                        is_cache_disabled: Self::node_cache_disabled(workflow, node_id),
+                        has_secrets,
+                        is_construction_profile: workflow.construction_profile,
+                        is_exact_effect: matches!(effect, EffectExecution::Exact { .. }),
+                    };
+                    match self.try_resolve_shell_cas(&cas_ctx).await? {
+                        cas::PreShellCasOutcome::Resolved { output, is_cached } => {
+                            if let EffectExecution::Product(session) = effect {
+                                session.lock().start_pure(node_id).map_err(choregraph_execution_error)?;
+                            }
+                            if self.require_successful_shells && output.exit_code != SHELL_SUCCESS_EXIT_CODE {
+                                self.failed_shell_outputs.lock().insert(node_id, (output.stdout, output.stderr));
+                                return Err(format!("shell command exited with status {}", output.exit_code));
+                            }
+                            return Ok(completed_step_result(
+                                node_id,
+                                input_hash,
+                                node,
+                                shell_outputs_by_real_port(output_ports, output),
+                                is_cached,
+                            ));
+                        }
+                        cas::PreShellCasOutcome::LocalMiss { cache, proof_input } => {
+                            local_cas_miss = Some((cache, proof_input));
+                        }
+                        cas::PreShellCasOutcome::Bypass => {}
+                    }
+                }
+
                 let output = if let Some(in_proc) = in_process_output {
                     if let EffectExecution::Product(session) = effect {
                         session.lock().start_pure(node_id).map_err(choregraph_execution_error)?;
@@ -2333,6 +2381,15 @@ impl Executor {
                         "shell command exited with status {}",
                         status_code.unwrap_or(UNKNOWN_EXIT_CODE)
                     ));
+                }
+                if let Some((cache, proof_input)) = local_cas_miss {
+                    cas::persist_local_cas_proof(
+                        cache,
+                        proof_input,
+                        redacted_outputs.exit_code,
+                        redacted_outputs.stdout.as_bytes().to_vec(),
+                    )
+                    .await?;
                 }
                 Ok(completed_step_result(
                     node_id,

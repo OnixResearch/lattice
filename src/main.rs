@@ -197,6 +197,14 @@ struct RunCommandArgs {
     /// outputs as cache hits
     #[arg(long, value_name = "RUN_ID|latest")]
     resume: Option<String>,
+
+    /// Shared BLAKE3 CAS action proof directory (also honors `LATTICE_CAS_DIR`)
+    #[arg(long, env = lattice::execution_binding::LATTICE_CAS_DIR_ENV, value_name = "DIR")]
+    cas_dir: Option<PathBuf>,
+
+    /// Path to a JSON Aspen-Iroh remote executor spec (`lattice.aspen-iroh-executor-spec.v1`)
+    #[arg(long, env = "LATTICE_ASPEN_IROH_SPEC", value_name = "PATH")]
+    aspen_iroh_spec: Option<PathBuf>,
 }
 
 /// Typed inputs for a saved workflow retained from a parameterized workflow-template bundle.
@@ -2081,10 +2089,90 @@ fn collect_workflow_env_credential_keys(workflow: &lattice::engine::Workflow) ->
     keys.into_iter().collect()
 }
 
+#[derive(Debug, Default)]
+struct CliCasExecutionOptions {
+    cas_dir: Option<PathBuf>,
+    aspen_iroh_spec: Option<lattice::execution_binding::AspenIrohExecutorSpec>,
+}
+
+impl CliCasExecutionOptions {
+    fn from_run_args(args: &RunCommandArgs) -> Result<Self, headless::HeadlessRunError> {
+        let cas_dir = args.cas_dir.as_ref().filter(|path| !path.as_os_str().is_empty()).cloned();
+        let aspen_iroh_spec = match args.aspen_iroh_spec.as_deref() {
+            Some(path) if !path.as_os_str().is_empty() => {
+                let raw = std::fs::read_to_string(path).map_err(|error| {
+                    headless::HeadlessRunError::Validation(vec![workflow_validation::WorkflowDiagnostic {
+                        code: workflow_validation::WorkflowDiagnosticCode::RunnerRuntimeFailure,
+                        severity: workflow_validation::DiagnosticSeverity::Fatal,
+                        node_id: None,
+                        port_id: None,
+                        message: format!("failed to read Aspen-Iroh spec `{}`: {error}", path.display()),
+                    }])
+                })?;
+                let spec: lattice::execution_binding::AspenIrohExecutorSpec =
+                    serde_json::from_str(&raw).map_err(|error| {
+                        headless::HeadlessRunError::Validation(vec![workflow_validation::WorkflowDiagnostic {
+                            code: workflow_validation::WorkflowDiagnosticCode::RunnerRuntimeFailure,
+                            severity: workflow_validation::DiagnosticSeverity::Fatal,
+                            node_id: None,
+                            port_id: None,
+                            message: format!("invalid Aspen-Iroh spec JSON `{}`: {error}", path.display()),
+                        }])
+                    })?;
+                spec.validate().map_err(|error| {
+                    headless::HeadlessRunError::Validation(vec![workflow_validation::WorkflowDiagnostic {
+                        code: workflow_validation::WorkflowDiagnosticCode::RunnerRuntimeFailure,
+                        severity: workflow_validation::DiagnosticSeverity::Fatal,
+                        node_id: None,
+                        port_id: None,
+                        message: format!("invalid Aspen-Iroh spec `{}`: {error}", path.display()),
+                    }])
+                })?;
+                Some(spec)
+            }
+            Some(_) | None => None,
+        };
+        Ok(Self {
+            cas_dir,
+            aspen_iroh_spec,
+        })
+    }
+
+    fn apply_to_executor(
+        &self,
+        mut executor: lattice::engine::Executor,
+    ) -> Result<lattice::engine::Executor, headless::HeadlessRunError> {
+        if let Some(cas_dir) = self.cas_dir.as_ref() {
+            executor = executor.with_cas_proof_dir(cas_dir).map_err(|error| {
+                headless::HeadlessRunError::Validation(vec![workflow_validation::WorkflowDiagnostic {
+                    code: workflow_validation::WorkflowDiagnosticCode::RunnerRuntimeFailure,
+                    severity: workflow_validation::DiagnosticSeverity::Fatal,
+                    node_id: None,
+                    port_id: None,
+                    message: format!("invalid CAS proof directory `{}`: {error}", cas_dir.display()),
+                }])
+            })?;
+        }
+        if let Some(spec) = self.aspen_iroh_spec.clone() {
+            executor = executor.with_aspen_iroh_executor(spec).map_err(|error| {
+                headless::HeadlessRunError::Validation(vec![workflow_validation::WorkflowDiagnostic {
+                    code: workflow_validation::WorkflowDiagnosticCode::RunnerRuntimeFailure,
+                    severity: workflow_validation::DiagnosticSeverity::Fatal,
+                    node_id: None,
+                    port_id: None,
+                    message: format!("invalid Aspen-Iroh executor configuration: {error}"),
+                }])
+            })?;
+        }
+        Ok(executor)
+    }
+}
+
 fn build_headless_snapshot_executor(
     app_config: &config::AppConfig,
     workflow: &lattice::engine::Workflow,
     cancellation: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    cas_options: &CliCasExecutionOptions,
 ) -> Result<lattice::engine::Executor, headless::HeadlessRunError> {
     let agent_runtime = app_config.effective_agent_runtime();
     let frontier_policy = app_config.frontier_capacity_policy().unwrap_or_else(|error| {
@@ -2118,24 +2206,42 @@ fn build_headless_snapshot_executor(
             lattice::engine::Executor::new_with_agent_runtime_config(fallback_runtime)
         }
     };
-    Ok(executor
+    let executor = executor
         .with_credential_provider(Box::new(registry))
         .with_required_shell_success()
         .with_operation_pack_app_config(app_config.clone())
-        .with_cancellation(cancellation))
+        .with_cancellation(cancellation);
+    cas_options.apply_to_executor(executor)
+}
+
+struct SnapshotRunRequest<'a> {
+    store: &'a Store,
+    app_config: &'a config::AppConfig,
+    workflow: lattice::engine::Workflow,
+    run_id: lattice::engine::RunId,
+    authority_provider: &'a dyn lattice::engine::effect::execution::RunContextProvider,
+    local_effect_roots: Option<&'a std::collections::BTreeMap<String, PathBuf>>,
+    env_overrides: &'a [(String, String)],
+    resume_checkpoint: &'a [lattice::engine::executor::StepResult],
+    progress: Option<lattice::engine::executor::progress::Sender>,
+    cas_options: &'a CliCasExecutionOptions,
 }
 
 async fn run_headless_snapshot_with_app_config(
-    store: &Store,
-    app_config: &config::AppConfig,
-    workflow: lattice::engine::Workflow,
-    run_id: lattice::engine::RunId,
-    authority_provider: &dyn lattice::engine::effect::execution::RunContextProvider,
-    local_effect_roots: Option<&std::collections::BTreeMap<String, PathBuf>>,
-    env_overrides: &[(String, String)],
-    resume_checkpoint: &[lattice::engine::executor::StepResult],
-    progress: Option<lattice::engine::executor::progress::Sender>,
+    request: SnapshotRunRequest<'_>,
 ) -> Result<headless::HeadlessRunSummary, headless::HeadlessRunError> {
+    let SnapshotRunRequest {
+        store,
+        app_config,
+        workflow,
+        run_id,
+        authority_provider,
+        local_effect_roots,
+        env_overrides,
+        resume_checkpoint,
+        progress,
+        cas_options,
+    } = request;
     let diagnostics = workflow_validation::validate_workflow(&workflow);
     if workflow_validation::has_fatal_diagnostics(&diagnostics) {
         return Err(headless::HeadlessRunError::Validation(workflow_validation::fatal_diagnostics(&diagnostics)));
@@ -2155,7 +2261,7 @@ async fn run_headless_snapshot_with_app_config(
     {
         subworkflow_shell = subworkflow_shell.with_root_bindings(profile_roots);
     }
-    let executor = build_headless_snapshot_executor(app_config, &workflow, cancellation)?
+    let executor = build_headless_snapshot_executor(app_config, &workflow, cancellation, cas_options)?
         .with_subworkflow_runner_shell(Box::new(subworkflow_shell))
         .with_operation_pack_store(store.clone());
     let mut executor = match progress {
@@ -2271,6 +2377,10 @@ async fn execute_headless_snapshot_with_overrides(
     root_bindings: &std::collections::BTreeMap<String, PathBuf>,
     resume_checkpoint: &[lattice::engine::executor::StepResult],
 ) -> Option<Result<lattice::headless::HeadlessRunSummary, headless::HeadlessRunError>> {
+    let cas_options = match CliCasExecutionOptions::from_run_args(args) {
+        Ok(options) => options,
+        Err(error) => return Some(Err(error)),
+    };
     if args.allow_local_effects {
         let provider = match headless::local_authority::LocalExactWorkflowAuthorityProvider::for_workflow_with_roots(
             &workflow,
@@ -2284,34 +2394,36 @@ async fn execute_headless_snapshot_with_overrides(
             }
         };
         let (sender, handle) = spawn_progress_stream(&workflow, args.progress);
-        let result = run_headless_snapshot_with_app_config(
+        let result = run_headless_snapshot_with_app_config(SnapshotRunRequest {
             store,
             app_config,
             workflow,
             run_id,
-            &provider,
-            Some(root_bindings),
+            authority_provider: &provider,
+            local_effect_roots: Some(root_bindings),
             env_overrides,
             resume_checkpoint,
-            sender,
-        )
+            progress: sender,
+            cas_options: &cas_options,
+        })
         .await;
         finish_progress_stream(handle).await;
         return Some(result);
     }
     let provider = app_config.effect_authority_provider();
     let (sender, handle) = spawn_progress_stream(&workflow, args.progress);
-    let result = run_headless_snapshot_with_app_config(
+    let result = run_headless_snapshot_with_app_config(SnapshotRunRequest {
         store,
         app_config,
         workflow,
         run_id,
-        provider.as_ref(),
-        None,
+        authority_provider: provider.as_ref(),
+        local_effect_roots: None,
         env_overrides,
         resume_checkpoint,
-        sender,
-    )
+        progress: sender,
+        cas_options: &cas_options,
+    })
     .await;
     finish_progress_stream(handle).await;
     Some(result)
@@ -2363,7 +2475,8 @@ fn preflight_headless_snapshot_run(
     }
     let _ = lattice::engine::WorkflowCatalogRepository::from_repository(store)?;
     let cancellation = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let _ = build_headless_snapshot_executor(app_config, workflow, cancellation)?;
+    let cas_options = CliCasExecutionOptions::from_run_args(args)?;
+    let _ = build_headless_snapshot_executor(app_config, workflow, cancellation, &cas_options)?;
     if args.allow_local_effects {
         headless::local_authority::LocalExactWorkflowAuthorityProvider::for_workflow_with_roots(
             workflow,
@@ -2429,8 +2542,13 @@ async fn execute_headless_run(
     root_bindings: &std::collections::BTreeMap<String, PathBuf>,
     resume_target: Option<headless::resume::ResumeTarget>,
 ) -> Option<Result<lattice::headless::HeadlessRunSummary, headless::HeadlessRunError>> {
-    let has_execution_overrides =
-        args.allow_local_effects || !env_overrides.is_empty() || !root_bindings.is_empty() || resume_target.is_some();
+    let has_cas_override = args.cas_dir.as_ref().is_some_and(|path| !path.as_os_str().is_empty())
+        || args.aspen_iroh_spec.as_ref().is_some_and(|path| !path.as_os_str().is_empty());
+    let has_execution_overrides = args.allow_local_effects
+        || !env_overrides.is_empty()
+        || !root_bindings.is_empty()
+        || resume_target.is_some()
+        || has_cas_override;
     if let Some(read) = inputs {
         debug_assert!(
             env_overrides.is_empty(),
@@ -4944,5 +5062,76 @@ mod tests {
         assert!(super::parse_root_bindings(&["rel=relative/path".to_string()]).is_err());
         assert!(super::parse_root_bindings(&["esc=/tmp/../etc".to_string()]).is_err());
         assert!(super::parse_root_bindings(&["dup=/tmp/a".to_string(), "dup=/tmp/b".to_string()]).is_err());
+    }
+
+    #[test]
+    fn cli_cas_and_aspen_iroh_options_parse_and_fail_closed() {
+        use clap::Parser;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let valid_spec_path = dir.path().join("aspen-valid.json");
+        let valid_spec = lattice::execution_binding::AspenIrohExecutorSpec {
+            target_host: "aspen3".to_owned(),
+            iroh_peer: Some("a".repeat(64)),
+            compute_view: "rust-build".to_owned(),
+            ram_mib: 4096,
+            ttl_secs: 300,
+            workspace_cas_root: dir.path().display().to_string(),
+            fallback_local: false,
+        };
+        std::fs::write(&valid_spec_path, serde_json::to_vec(&valid_spec).expect("serialize spec")).expect("write spec");
+
+        let parsed = super::Args::try_parse_from([
+            "lattice",
+            "run",
+            "demo",
+            "--cas-dir",
+            &dir.path().display().to_string(),
+            "--aspen-iroh-spec",
+            &valid_spec_path.display().to_string(),
+        ])
+        .expect("valid cli args parse");
+        let Some(super::CliCommand::Run(run_args)) = parsed.command else {
+            panic!("expected Run subcommand");
+        };
+        let options = super::CliCasExecutionOptions::from_run_args(&run_args).expect("valid options");
+        assert_eq!(options.cas_dir, Some(dir.path().to_path_buf()));
+        assert_eq!(options.aspen_iroh_spec, Some(valid_spec));
+        let _executor = options.apply_to_executor(lattice::engine::Executor::new()).expect("wire onto executor");
+
+        // Invalid spec fails closed.
+        let invalid_spec_path = dir.path().join("aspen-invalid.json");
+        let invalid_spec = lattice::execution_binding::AspenIrohExecutorSpec {
+            target_host: "aspen3; rm -rf /".to_owned(),
+            iroh_peer: None,
+            compute_view: "rust-build".to_owned(),
+            ram_mib: 4096,
+            ttl_secs: 300,
+            workspace_cas_root: "/var/lib/kiln2/cas".to_owned(),
+            fallback_local: false,
+        };
+        std::fs::write(&invalid_spec_path, serde_json::to_vec(&invalid_spec).expect("serialize"))
+            .expect("write invalid spec");
+        let parsed_invalid = super::Args::try_parse_from([
+            "lattice",
+            "run",
+            "demo",
+            "--aspen-iroh-spec",
+            &invalid_spec_path.display().to_string(),
+        ])
+        .expect("cli args parse");
+        let Some(super::CliCommand::Run(invalid_run_args)) = parsed_invalid.command else {
+            panic!("expected Run subcommand");
+        };
+        assert!(super::CliCasExecutionOptions::from_run_args(&invalid_run_args).is_err());
+
+        // Path-traversal CAS dir fails closed when applied to executor.
+        let parsed_bad_cas =
+            super::Args::try_parse_from(["lattice", "run", "demo", "--cas-dir", "/tmp/../etc"]).expect("parse");
+        let Some(super::CliCommand::Run(bad_cas_args)) = parsed_bad_cas.command else {
+            panic!("expected Run subcommand");
+        };
+        let bad_cas_opts = super::CliCasExecutionOptions::from_run_args(&bad_cas_args).expect("parse opts");
+        assert!(bad_cas_opts.apply_to_executor(lattice::engine::Executor::new()).is_err());
     }
 }

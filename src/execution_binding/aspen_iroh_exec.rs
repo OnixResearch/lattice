@@ -10,6 +10,7 @@
 use std::fmt;
 use std::path::PathBuf;
 use std::process::Command;
+use std::sync::Arc;
 
 use lattice_core::cas_proof_cache::CasActionProofCache;
 use lattice_core::cas_proof_cache::CasActionProofInput;
@@ -88,6 +89,13 @@ pub struct AspenIrohExecOutcome {
     pub execution_mode: AspenIrohExecutionMode,
 }
 
+/// Execution outcome paired with the verified captured `stdout` bytes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AspenIrohCapturedExecOutcome {
+    pub outcome: AspenIrohExecOutcome,
+    pub stdout: Vec<u8>,
+}
+
 /// Fail-closed error returned by [`build_aspen_iroh_command_plan`] or
 /// [`AspenIrohExecutorBridge::execute`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -149,6 +157,36 @@ pub trait BoundedCommandRunner {
 /// Live OS process runner executing `argv[0]` directly with `argv[1..]` (zero shell).
 #[derive(Debug, Clone, Copy, Default)]
 pub struct ProcessBoundedCommandRunner;
+
+/// Thread-safe shared wrapper around an injected [`BoundedCommandRunner`] port.
+#[derive(Clone)]
+pub struct SharedBoundedCommandRunner(Arc<dyn BoundedCommandRunner + Send + Sync>);
+
+impl SharedBoundedCommandRunner {
+    /// Wrap any `Send + Sync` [`BoundedCommandRunner`] adapter for shared runtime use.
+    #[must_use]
+    pub fn new(runner: Arc<dyn BoundedCommandRunner + Send + Sync>) -> Self {
+        Self(runner)
+    }
+
+    /// Construct the default live OS process runner wrapped for shared runtime use.
+    #[must_use]
+    pub fn process() -> Self {
+        Self(Arc::new(ProcessBoundedCommandRunner))
+    }
+}
+
+impl fmt::Debug for SharedBoundedCommandRunner {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("SharedBoundedCommandRunner(..)")
+    }
+}
+
+impl BoundedCommandRunner for SharedBoundedCommandRunner {
+    fn run(&self, argv: &[String]) -> Result<BoundedCommandOutput, String> {
+        self.0.run(argv)
+    }
+}
 
 impl BoundedCommandRunner for ProcessBoundedCommandRunner {
     fn run(&self, argv: &[String]) -> Result<BoundedCommandOutput, String> {
@@ -260,6 +298,63 @@ impl AspenIrohExecutorBridge<FsCasProofStore, ProcessBoundedCommandRunner> {
     }
 }
 
+impl<R: BoundedCommandRunner> AspenIrohExecutorBridge<FsCasProofStore, R> {
+    /// Execute an action against `spec` using [`FsCasProofStore`], verifying and returning
+    /// captured `stdout` bytes on both CAS proof hits and live remote/fallback executions.
+    pub fn execute_with_captured_stdout(
+        &self,
+        spec: &AspenIrohExecutorSpec,
+        request: &AspenIrohActionRequest,
+    ) -> Result<AspenIrohCapturedExecOutcome, AspenIrohExecError> {
+        let plan = build_aspen_iroh_command_plan(spec, request)?;
+
+        match self.cache.lookup(&request.proof_input)? {
+            CasProofLookup::Hit(proof) => {
+                let stdout = match self.cache.store().read_verified_stdout_blob(&proof.stdout_b3) {
+                    Ok(Some(bytes)) => bytes,
+                    Ok(None) => Vec::new(),
+                    Err(CasProofError::Storage {
+                        context: "verify_stdout_blob",
+                        message,
+                    }) => {
+                        let path = self.cache.store().stdout_blob_path(&proof.stdout_b3)?;
+                        return Err(AspenIrohExecError::TamperedProof { path, reason: message });
+                    }
+                    Err(error) => return Err(AspenIrohExecError::Cache(error)),
+                };
+                return Ok(AspenIrohCapturedExecOutcome {
+                    outcome: AspenIrohExecOutcome {
+                        plan,
+                        proof,
+                        cache_hit: true,
+                        execution_mode: AspenIrohExecutionMode::CasProofHit,
+                    },
+                    stdout,
+                });
+            }
+            CasProofLookup::Tampered { reason } => {
+                let path = self.cache.proof_path(&plan.input_b3)?;
+                return Err(AspenIrohExecError::TamperedProof { path, reason });
+            }
+            CasProofLookup::Miss => {}
+        }
+
+        let (output, execution_mode) = self.execute_uncached(&plan)?;
+        let _stdout_b3 = self.cache.store().write_stdout_blob(&output.stdout)?;
+        let proof = self.cache.put(&request.proof_input, output.exit_code, &output.stdout)?;
+
+        Ok(AspenIrohCapturedExecOutcome {
+            outcome: AspenIrohExecOutcome {
+                plan,
+                proof,
+                cache_hit: false,
+                execution_mode,
+            },
+            stdout: output.stdout,
+        })
+    }
+}
+
 impl<S: CasProofStore, R: BoundedCommandRunner> AspenIrohExecutorBridge<S, R> {
     /// Construct a bridge with injected CAS proof cache and command runner.
     #[must_use]
@@ -298,21 +393,7 @@ impl<S: CasProofStore, R: BoundedCommandRunner> AspenIrohExecutorBridge<S, R> {
             CasProofLookup::Miss => {}
         }
 
-        let (output, execution_mode) = match self.run_remote(&plan) {
-            Ok(output) => (output, AspenIrohExecutionMode::RemoteIroh),
-            Err((stage, message)) => {
-                if let Some(fallback_argv) = plan.local_fallback_argv.as_deref() {
-                    let output = self.runner.run(fallback_argv).map_err(|fallback_error| {
-                        AspenIrohExecError::LocalFallbackFailed {
-                            message: fallback_error,
-                        }
-                    })?;
-                    (output, AspenIrohExecutionMode::LocalFallback)
-                } else {
-                    return Err(AspenIrohExecError::RemoteExecutionFailed { stage, message });
-                }
-            }
-        };
+        let (output, execution_mode) = self.execute_uncached(&plan)?;
 
         let proof = self.cache.put(&request.proof_input, output.exit_code, &output.stdout)?;
 
@@ -322,6 +403,50 @@ impl<S: CasProofStore, R: BoundedCommandRunner> AspenIrohExecutorBridge<S, R> {
             cache_hit: false,
             execution_mode,
         })
+    }
+
+    /// Execute an action against `spec` without consulting or writing the persistent proof cache,
+    /// returning the verified outcome and raw `stdout` bytes (used when `cache_policy =
+    /// "disabled"`).
+    pub fn execute_uncached_capturing_stdout(
+        &self,
+        spec: &AspenIrohExecutorSpec,
+        request: &AspenIrohActionRequest,
+    ) -> Result<AspenIrohCapturedExecOutcome, AspenIrohExecError> {
+        let plan = build_aspen_iroh_command_plan(spec, request)?;
+        let (output, execution_mode) = self.execute_uncached(&plan)?;
+        let ephemeral = CasActionProofCache::in_memory(self.cache.cas_dir().to_path_buf());
+        let proof = ephemeral.put(&request.proof_input, output.exit_code, &output.stdout)?;
+        Ok(AspenIrohCapturedExecOutcome {
+            outcome: AspenIrohExecOutcome {
+                plan,
+                proof,
+                cache_hit: false,
+                execution_mode,
+            },
+            stdout: output.stdout,
+        })
+    }
+
+    fn execute_uncached(
+        &self,
+        plan: &AspenIrohCommandPlan,
+    ) -> Result<(BoundedCommandOutput, AspenIrohExecutionMode), AspenIrohExecError> {
+        match self.run_remote(plan) {
+            Ok(output) => Ok((output, AspenIrohExecutionMode::RemoteIroh)),
+            Err((stage, message)) => {
+                if let Some(fallback_argv) = plan.local_fallback_argv.as_deref() {
+                    let output = self.runner.run(fallback_argv).map_err(|fallback_error| {
+                        AspenIrohExecError::LocalFallbackFailed {
+                            message: fallback_error,
+                        }
+                    })?;
+                    Ok((output, AspenIrohExecutionMode::LocalFallback))
+                } else {
+                    Err(AspenIrohExecError::RemoteExecutionFailed { stage, message })
+                }
+            }
+        }
     }
 
     fn run_remote(&self, plan: &AspenIrohCommandPlan) -> Result<BoundedCommandOutput, (&'static str, String)> {
