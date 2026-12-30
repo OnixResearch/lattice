@@ -25,8 +25,12 @@ use lattice::operation_pack::ca_plane::BaoBlobRef;
 use lattice::operation_pack::ca_plane::BaoBlobRefMetadata;
 use lattice::operation_pack::ca_plane::BaoInclusionProof;
 use lattice::operation_pack::ca_plane::BaoProofSibling;
+use lattice::operation_pack::ca_plane::CA_CACHE_BUNDLE_SIGNATURE_ALG;
+use lattice::operation_pack::ca_plane::CA_CACHE_BUNDLE_SIGNATURE_SCHEMA;
 use lattice::operation_pack::ca_plane::CA_MANIFEST_SCHEMA;
+use lattice::operation_pack::ca_plane::CA_STEP_CACHE_BUNDLE_SCHEMA;
 use lattice::operation_pack::ca_plane::CaBlobManifest;
+use lattice::operation_pack::ca_plane::CaCacheBundleSignature;
 use lattice::operation_pack::ca_plane::CaPlaneError;
 use lattice::operation_pack::ca_plane::CaStepCache;
 use lattice::operation_pack::ca_plane::CaStepCacheEntry;
@@ -34,14 +38,19 @@ use lattice::operation_pack::ca_plane::CaStepKeyInput;
 use lattice::operation_pack::ca_plane::EMPTY_BAO_ROOT_BLAKE3;
 use lattice::operation_pack::ca_plane::EMPTY_CONTENT_BLAKE3;
 use lattice::operation_pack::ca_plane::LatticeCaBaoStore;
+use lattice::operation_pack::ca_plane::MAX_BUNDLE_CHUNKS;
+use lattice::operation_pack::ca_plane::MAX_BUNDLE_ENTRIES;
+use lattice::operation_pack::ca_plane::MAX_BUNDLE_MANIFESTS;
 use lattice::operation_pack::ca_plane::MAX_INCLUSION_PROOF_SIBLINGS;
 use lattice::operation_pack::ca_plane::MAX_STEP_ENTRY_BYTES;
+use lattice::operation_pack::ca_plane::VerifiedCacheBundle;
 use lattice::operation_pack::ca_plane::build_bao_blob_ref;
 use lattice::operation_pack::ca_plane::build_inclusion_proof_from_bytes;
 use lattice::operation_pack::ca_plane::compute_bao_chunk_hashes;
 use lattice::operation_pack::ca_plane::compute_canonical_bao_root_hex;
 use lattice::operation_pack::ca_plane::extract_ca_refs;
 use lattice::operation_pack::ca_plane::sign_cache_bundle;
+use lattice::operation_pack::ca_plane::verify_cache_bundle_signature;
 use lattice::operation_pack::ca_plane::verify_inclusion_proof;
 use lattice::operation_pack::ca_plane::verify_json_ca_refs;
 use lattice::pre_commit_mesh::HostSigningKey;
@@ -1532,4 +1541,376 @@ fn shift_left_ca_plane_security_invariants_guardrail() {
         "LAT-BAO-C1: output_json_bao_root embedding unverified ca:// URI must fail closed on import"
     );
     assert!(store_c.list_chunk_hashes().expect("chunks").is_empty());
+}
+
+#[test]
+fn pass2_write_once_put_entry_and_concurrent_conflict_guardrail() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let store = LatticeCaBaoStore::open_or_create(temp.path().join("ca")).expect("store");
+    let cache = CaStepCache::new(store.clone());
+
+    let out_a = store.put_bytes(br#"{"v":"alpha"}"#).expect("put a");
+    let out_b = store.put_bytes(br#"{"v":"beta"}"#).expect("put b");
+    let step_key = "a".repeat(64);
+
+    let first = CaStepCacheEntry {
+        step_key: step_key.clone(),
+        output_json_bao_root: out_a.bao_root_blake3.clone(),
+        output_artifact_roots: vec![out_a.bao_root_blake3.clone()],
+        recorded_at_unix_secs: 1_767_100_000,
+    };
+    cache.put_entry(&first).expect("initial put_entry");
+
+    // Re-putting identical roots with a different timestamp must be idempotent and MUST NOT
+    // mutate recorded_at_unix_secs on disk.
+    let same_roots_later = CaStepCacheEntry {
+        recorded_at_unix_secs: 1_767_999_999,
+        ..first.clone()
+    };
+    cache.put_entry(&same_roots_later).expect("idempotent put_entry");
+    let stored = cache.get_verified_entry(&step_key).expect("read").expect("present");
+    assert_eq!(
+        stored.recorded_at_unix_secs, 1_767_100_000,
+        "LAT2-M1: idempotent put_entry must preserve original recorded_at_unix_secs"
+    );
+
+    // Concurrent racing put_entry calls with conflicting roots on a fresh key:
+    // exactly one must succeed and the other must fail closed with VerificationFailed.
+    let race_key = "b".repeat(64);
+    let entry_a = CaStepCacheEntry {
+        step_key: race_key.clone(),
+        output_json_bao_root: out_a.bao_root_blake3.clone(),
+        output_artifact_roots: Vec::new(),
+        recorded_at_unix_secs: 10,
+    };
+    let entry_b = CaStepCacheEntry {
+        step_key: race_key.clone(),
+        output_json_bao_root: out_b.bao_root_blake3.clone(),
+        output_artifact_roots: Vec::new(),
+        recorded_at_unix_secs: 20,
+    };
+    let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+    let cache_1 = cache.clone();
+    let cache_2 = cache.clone();
+    let b1 = std::sync::Arc::clone(&barrier);
+    let b2 = std::sync::Arc::clone(&barrier);
+    let t1 = std::thread::spawn(move || {
+        b1.wait();
+        cache_1.put_entry(&entry_a)
+    });
+    let t2 = std::thread::spawn(move || {
+        b2.wait();
+        cache_2.put_entry(&entry_b)
+    });
+    let r1 = t1.join().expect("join t1");
+    let r2 = t2.join().expect("join t2");
+    match (&r1, &r2) {
+        (Ok(()), Err(CaPlaneError::VerificationFailed(_))) | (Err(CaPlaneError::VerificationFailed(_)), Ok(())) => {}
+        other => panic!("LAT2-M1: expected exactly one Ok and one VerificationFailed, got {other:?}"),
+    }
+    let winner = cache.get_verified_entry(&race_key).expect("verify winner").expect("winner exists");
+    assert!(
+        winner.output_json_bao_root == out_a.bao_root_blake3 || winner.output_json_bao_root == out_b.bao_root_blake3
+    );
+}
+
+#[test]
+fn pass2_verify_cache_bundle_signature_rejects_caps_allowlist_and_sig_before_hashing() {
+    let trusted_key = test_signing_key(41);
+    let untrusted_key = test_signing_key(42);
+    let trusted = vec![trusted_key.public_key_hex()];
+
+    let dummy_sig = |signer_hex: String| CaCacheBundleSignature {
+        schema: CA_CACHE_BUNDLE_SIGNATURE_SCHEMA.to_string(),
+        bundle_blake3: "1".repeat(64), // intentionally NOT matching payload hash!
+        signature_alg: CA_CACHE_BUNDLE_SIGNATURE_ALG.to_string(),
+        signer_pubkey_hex: signer_hex,
+        ed25519_signature_hex: "0".repeat(128),
+    };
+
+    // 1. Oversized entries count with untrusted signer must fail on cap (LimitExceeded) BEFORE hashing
+    //    or signature verification.
+    let dummy_entry = CaStepCacheEntry {
+        step_key: "0".repeat(64),
+        output_json_bao_root: EMPTY_BAO_ROOT_BLAKE3.to_string(),
+        output_artifact_roots: Vec::new(),
+        recorded_at_unix_secs: 0,
+    };
+    let oversized_entries_bundle = VerifiedCacheBundle {
+        schema: CA_STEP_CACHE_BUNDLE_SCHEMA.to_string(),
+        entries: vec![dummy_entry.clone(); MAX_BUNDLE_ENTRIES + 1],
+        manifests: BTreeMap::new(),
+        chunks: BTreeMap::new(),
+        signature: dummy_sig(untrusted_key.public_key_hex()),
+    };
+    assert!(
+        matches!(
+            verify_cache_bundle_signature(&oversized_entries_bundle, &trusted),
+            Err(CaPlaneError::LimitExceeded(_))
+        ),
+        "LAT2-M2: oversized entries count must fail on LimitExceeded before hashing"
+    );
+
+    // 2. Oversized manifests count with untrusted signer must fail on cap (LimitExceeded).
+    let dummy_manifest = CaBlobManifest {
+        schema: CA_MANIFEST_SCHEMA.to_string(),
+        bao_root_blake3: EMPTY_BAO_ROOT_BLAKE3.to_string(),
+        content_blake3: EMPTY_CONTENT_BLAKE3.to_string(),
+        total_bytes: 0,
+        chunk_bytes: BAO_CHUNK_BYTES_U32,
+        chunk_hashes: Vec::new(),
+        chunk_content_hashes: Vec::new(),
+    };
+    let mut oversized_manifests = BTreeMap::new();
+    for i in 0..=MAX_BUNDLE_MANIFESTS {
+        oversized_manifests.insert(format!("{i:064x}"), dummy_manifest.clone());
+    }
+    let oversized_manifests_bundle = VerifiedCacheBundle {
+        schema: CA_STEP_CACHE_BUNDLE_SCHEMA.to_string(),
+        entries: Vec::new(),
+        manifests: oversized_manifests,
+        chunks: BTreeMap::new(),
+        signature: dummy_sig(untrusted_key.public_key_hex()),
+    };
+    assert!(
+        matches!(
+            verify_cache_bundle_signature(&oversized_manifests_bundle, &trusted),
+            Err(CaPlaneError::LimitExceeded(_))
+        ),
+        "LAT2-M2: oversized manifests count must fail on LimitExceeded before hashing"
+    );
+
+    // 3. Oversized chunks count with untrusted signer must fail on cap (LimitExceeded).
+    let mut oversized_chunks = BTreeMap::new();
+    for i in 0..=MAX_BUNDLE_CHUNKS {
+        oversized_chunks.insert(format!("{i:064x}"), String::new());
+    }
+    let oversized_chunks_bundle = VerifiedCacheBundle {
+        schema: CA_STEP_CACHE_BUNDLE_SCHEMA.to_string(),
+        entries: Vec::new(),
+        manifests: BTreeMap::new(),
+        chunks: oversized_chunks,
+        signature: dummy_sig(untrusted_key.public_key_hex()),
+    };
+    assert!(
+        matches!(
+            verify_cache_bundle_signature(&oversized_chunks_bundle, &trusted),
+            Err(CaPlaneError::LimitExceeded(_))
+        ),
+        "LAT2-M2: oversized chunks count must fail on LimitExceeded before hashing"
+    );
+
+    // 4. Untrusted signer with non-matching bundle_blake3 must fail on allowlist BEFORE hashing.
+    let untrusted_bundle = VerifiedCacheBundle {
+        schema: CA_STEP_CACHE_BUNDLE_SCHEMA.to_string(),
+        entries: vec![dummy_entry.clone(); 64],
+        manifests: BTreeMap::new(),
+        chunks: BTreeMap::new(),
+        signature: dummy_sig(untrusted_key.public_key_hex()),
+    };
+    let err = verify_cache_bundle_signature(&untrusted_bundle, &trusted).expect_err("untrusted signer must fail");
+    assert!(
+        matches!(&err, CaPlaneError::VerificationFailed(msg) if msg.contains("allowlist")),
+        "LAT2-M2: untrusted signer must fail on allowlist before hashing payload, got {err:?}"
+    );
+
+    // 5. Trusted signer with bogus Ed25519 signature over a huge bundle whose bundle_blake3 does NOT
+    //    match payload must fail fast on Ed25519 verification BEFORE hashing the payload.
+    let huge_bogus_sig_bundle = VerifiedCacheBundle {
+        schema: CA_STEP_CACHE_BUNDLE_SCHEMA.to_string(),
+        entries: vec![dummy_entry; MAX_BUNDLE_ENTRIES],
+        manifests: BTreeMap::new(),
+        chunks: BTreeMap::new(),
+        signature: dummy_sig(trusted_key.public_key_hex()),
+    };
+    let err = verify_cache_bundle_signature(&huge_bogus_sig_bundle, &trusted).expect_err("bogus Ed25519 sig must fail");
+    assert!(
+        matches!(&err, CaPlaneError::VerificationFailed(msg) if msg.contains("Ed25519")),
+        "LAT2-M2: bogus Ed25519 signature must fail on signature check before payload hashing, got {err:?}"
+    );
+}
+
+#[test]
+fn pass2_get_verified_entry_deduplicates_artifact_roots() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let store = LatticeCaBaoStore::open_or_create(temp.path().join("ca")).expect("store");
+    let cache = CaStepCache::new(store.clone());
+
+    let output_ref = store.put_bytes(br#"{"ok":true}"#).expect("put output");
+    let artifact_ref = store.put_bytes(b"shared artifact bytes").expect("put artifact");
+
+    let mut repeated_roots = Vec::with_capacity(200);
+    for _ in 0..100 {
+        repeated_roots.push(output_ref.bao_root_blake3.clone());
+        repeated_roots.push(artifact_ref.bao_root_blake3.clone());
+    }
+    let step_key = "c".repeat(64);
+    let entry = CaStepCacheEntry {
+        step_key: step_key.clone(),
+        output_json_bao_root: output_ref.bao_root_blake3.clone(),
+        output_artifact_roots: repeated_roots,
+        recorded_at_unix_secs: 42,
+    };
+    cache.put_entry(&entry).expect("put entry with repeated artifact roots");
+
+    let verified = cache.get_verified_entry(&step_key).expect("get verified").expect("present");
+    assert_eq!(verified.output_artifact_roots.len(), 200);
+
+    // Tampering a distinct artifact's manifest on disk must still fail closed.
+    let artifact_manifest = store.root().join("manifests").join(format!("{}.json", artifact_ref.bao_root_blake3));
+    std::fs::remove_file(&artifact_manifest).expect("remove artifact manifest");
+    assert!(
+        matches!(cache.get_verified_entry(&step_key), Err(CaPlaneError::NotFound(_))),
+        "LAT2-M3: missing distinct artifact root must still fail closed"
+    );
+}
+
+#[test]
+fn pass2_ca_uri_whitespace_control_bom_and_inclusion_proof_geometry_guardrail() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let store = LatticeCaBaoStore::open_or_create(temp.path().join("ca")).expect("store");
+    let blob = store.put_bytes(b"guardrail payload").expect("put");
+
+    // LAT2-L3: Leading whitespace, control characters, and BOM before ca:// / CA:// must fail closed.
+    for smuggled in [
+        format!(" ca://{}", blob.bao_root_blake3),
+        format!("\tca://{}", blob.bao_root_blake3),
+        format!("\nca://{}", blob.bao_root_blake3),
+        format!("\u{feff}ca://{}", blob.bao_root_blake3),
+        format!("\u{0000}ca://{}", blob.bao_root_blake3),
+        format!(" \u{feff}\tCA://{}", blob.bao_root_blake3),
+        " \u{feff}ca://not-a-digest".to_string(),
+    ] {
+        let doc = serde_json::json!({ "uri": smuggled });
+        assert!(
+            matches!(extract_ca_refs(&doc), Err(CaPlaneError::InvalidCaUri(_))),
+            "LAT2-L3: leading whitespace/control/BOM before ca:// must fail closed in extract_ca_refs"
+        );
+        assert!(
+            matches!(verify_json_ca_refs(&store, &doc), Err(CaPlaneError::InvalidCaUri(_))),
+            "LAT2-L3: leading whitespace/control/BOM before ca:// must fail closed in verify_json_ca_refs"
+        );
+    }
+
+    // LAT2-L4: Structurally bogus BaoInclusionProof embedded in JSON must fail closed, while
+    // genuine BaoInclusionProof objects (including odd-chunk promote-unpaired trees) still pass.
+    let multi_chunk: Vec<u8> = (0..(BAO_CHUNK_BYTES * 3 - 17)).map(|i| (i & 0xff) as u8).collect();
+    let genuine_proof_0 = build_inclusion_proof_from_bytes(&multi_chunk, 0).expect("proof 0");
+    let genuine_proof_2 = build_inclusion_proof_from_bytes(&multi_chunk, 2).expect("proof 2 (unpaired promotion)");
+    let valid_doc = serde_json::json!({
+        "proof_0": genuine_proof_0,
+        "proof_2": genuine_proof_2,
+    });
+    assert_eq!(
+        extract_ca_refs(&valid_doc).expect("valid BaoInclusionProof objects must not false-positive").len(),
+        0
+    );
+
+    // Bogus proof 1: 1-chunk blob with an unexpected trailing sibling.
+    let extra_sibling_proof = BaoInclusionProof {
+        bao_root_blake3: blob.bao_root_blake3.clone(),
+        total_bytes: blob.total_bytes,
+        chunk_count: 1,
+        chunk_index: 0,
+        siblings: vec![BaoProofSibling {
+            tree_level: 0,
+            pair_index: 0,
+            is_left_sibling: false,
+            sibling_hash_blake3: "0".repeat(64),
+        }],
+    };
+    assert!(
+        matches!(
+            extract_ca_refs(&serde_json::json!({ "proof": extra_sibling_proof })),
+            Err(CaPlaneError::InvalidBlobRef(_))
+        ),
+        "LAT2-L4: BaoInclusionProof with trailing sibling must be rejected when embedded in JSON"
+    );
+
+    // Bogus proof 2: missing sibling step for multi-chunk blob.
+    let mut missing_sibling = genuine_proof_0.clone();
+    missing_sibling.siblings.pop();
+    assert!(
+        matches!(
+            extract_ca_refs(&serde_json::json!({ "proof": missing_sibling })),
+            Err(CaPlaneError::InvalidBlobRef(_))
+        ),
+        "LAT2-L4: BaoInclusionProof with missing sibling must be rejected when embedded in JSON"
+    );
+
+    // Bogus proof 3: wrong tree_level / pair_index / is_left_sibling.
+    let mut wrong_level = genuine_proof_0.clone();
+    wrong_level.siblings[0].tree_level = 7;
+    assert!(
+        matches!(extract_ca_refs(&serde_json::json!({ "proof": wrong_level })), Err(CaPlaneError::InvalidBlobRef(_))),
+        "LAT2-L4: BaoInclusionProof with wrong tree_level must be rejected when embedded in JSON"
+    );
+
+    let mut wrong_side = genuine_proof_0.clone();
+    wrong_side.siblings[0].is_left_sibling = !wrong_side.siblings[0].is_left_sibling;
+    assert!(
+        matches!(extract_ca_refs(&serde_json::json!({ "proof": wrong_side })), Err(CaPlaneError::InvalidBlobRef(_))),
+        "LAT2-L4: BaoInclusionProof with wrong is_left_sibling must be rejected when embedded in JSON"
+    );
+
+    let mut wrong_pair = genuine_proof_0;
+    wrong_pair.siblings[0].pair_index = 99;
+    assert!(
+        matches!(extract_ca_refs(&serde_json::json!({ "proof": wrong_pair })), Err(CaPlaneError::InvalidBlobRef(_))),
+        "LAT2-L4: BaoInclusionProof with wrong pair_index must be rejected when embedded in JSON"
+    );
+}
+
+#[test]
+fn pass2_special_mode_bits_rejected_fail_closed() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let store_root = temp.path().join("ca");
+    let store = LatticeCaBaoStore::open_or_create(&store_root).expect("create store");
+    let cache = CaStepCache::new(store.clone());
+
+    let blob_ref = store.put_bytes(br#"{"mode":"check"}"#).expect("put blob");
+    let step_key = "d".repeat(64);
+    cache
+        .put_entry(&CaStepCacheEntry {
+            step_key: step_key.clone(),
+            output_json_bao_root: blob_ref.bao_root_blake3.clone(),
+            output_artifact_roots: Vec::new(),
+            recorded_at_unix_secs: 1,
+        })
+        .expect("put entry");
+
+    // 1. Setuid (0o4600) and sticky (0o1600) bits on manifest file must fail closed.
+    let manifest_path = store_root.join("manifests").join(format!("{}.json", blob_ref.bao_root_blake3));
+    for bad_file_mode in [0o4600u32, 0o2600u32, 0o1600u32] {
+        std::fs::set_permissions(&manifest_path, std::fs::Permissions::from_mode(bad_file_mode))
+            .expect("chmod special file mode");
+        assert!(
+            matches!(store.read_manifest(&blob_ref.bao_root_blake3), Err(CaPlaneError::UnsafePath(_))),
+            "LAT2-L5: file mode {bad_file_mode:04o} must fail closed in read_manifest"
+        );
+    }
+    std::fs::set_permissions(&manifest_path, std::fs::Permissions::from_mode(0o600)).expect("restore 0600");
+
+    // 2. Setgid (0o2700) and sticky (0o1700) bits on step_cache/ and manifests/ dirs must fail closed.
+    let step_cache_dir = store_root.join("step_cache");
+    for bad_dir_mode in [0o2700u32, 0o1700u32] {
+        std::fs::set_permissions(&step_cache_dir, std::fs::Permissions::from_mode(bad_dir_mode))
+            .expect("chmod special dir mode");
+        assert!(
+            matches!(cache.get_verified_entry(&step_key), Err(CaPlaneError::UnsafePath(_))),
+            "LAT2-L5: subdir mode {bad_dir_mode:04o} must fail closed in get_verified_entry"
+        );
+    }
+    std::fs::set_permissions(&step_cache_dir, std::fs::Permissions::from_mode(0o700)).expect("restore 0700");
+
+    // 3. Setgid (0o2700) and sticky (0o1700) bits on store root itself must fail closed.
+    for bad_dir_mode in [0o2700u32, 0o1700u32] {
+        std::fs::set_permissions(&store_root, std::fs::Permissions::from_mode(bad_dir_mode))
+            .expect("chmod special root mode");
+        assert!(
+            matches!(LatticeCaBaoStore::open_existing(&store_root), Err(CaPlaneError::UnsafePath(_))),
+            "LAT2-L5: root dir mode {bad_dir_mode:04o} must fail closed in open_existing"
+        );
+    }
+    std::fs::set_permissions(&store_root, std::fs::Permissions::from_mode(0o700)).expect("restore root 0700");
 }
