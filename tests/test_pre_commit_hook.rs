@@ -200,6 +200,144 @@ fn pre_commit_fans_out_when_staged_helper_module_breaks_sibling_workflow() {
 }
 
 #[test]
+fn pre_commit_helper_fanout_only_validates_direct_and_transitive_importers() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let repo = temp.path();
+    git(repo, &["init", "-q"]);
+
+    let wf_dir = repo.join("workflows");
+    let lib_dir = wf_dir.join("lib");
+    fs::create_dir_all(&lib_dir).expect("mkdir workflows/lib");
+
+    fs::write(lib_dir.join("b.ncl"), "{ cmd = \"echo ok-b\" }\n").expect("write lib/b");
+    fs::write(lib_dir.join("a.ncl"), "let b = import \"./b.ncl\" in { cmd = b.cmd }\n").expect("write lib/a");
+    fs::write(lib_dir.join("legacy.ncl"), "{ cmd = \"echo legacy\" }\n").expect("write lib/legacy");
+
+    fs::write(
+        wf_dir.join("direct.ncl"),
+        format!("let b = import \"./lib/b.ncl\" in\n{}", VALID_WORKFLOW.replace("\"echo ok\"", "b.cmd")),
+    )
+    .expect("write direct");
+    fs::write(
+        wf_dir.join("transitive.ncl"),
+        format!("let a = import \"./lib/a.ncl\" in\n{}", VALID_WORKFLOW.replace("\"echo ok\"", "a.cmd")),
+    )
+    .expect("write transitive");
+    // Unrelated workflow imports legacy.ncl and carries a deliberate syntax/validation defect;
+    // staging lib/b.ncl or a brand-new lib/v2_unused.ncl must NEVER drag it into validation.
+    fs::write(
+        wf_dir.join("unrelated_legacy.ncl"),
+        "let old = import \"./lib/legacy.ncl\" in { broken = old.missing_field }\n",
+    )
+    .expect("write unrelated_legacy");
+
+    git(repo, &["add", "workflows"]);
+    git(repo, &["commit", "-q", "-m", "seed workflows and helpers"]);
+
+    // 1. Valid edit to lib/b.ncl -> fans out to direct.ncl + transitive.ncl only, passes cleanly.
+    fs::write(lib_dir.join("b.ncl"), "{ cmd = \"echo ok-b-v2\" }\n").expect("update lib/b");
+    git(repo, &["add", "workflows/lib/b.ncl"]);
+    let pass_out = lattice_cmd()
+        .args(["pre-commit", "--repo"])
+        .arg(repo)
+        .arg("--json")
+        .output()
+        .expect("run pre-commit on valid lib/b edit");
+    assert!(
+        pass_out.status.success(),
+        "valid lib/b edit must pass without dragging unrelated_legacy.ncl: stdout={} stderr={}",
+        String::from_utf8_lossy(&pass_out.stdout),
+        String::from_utf8_lossy(&pass_out.stderr),
+    );
+    let pass_json: serde_json::Value = serde_json::from_slice(&pass_out.stdout).expect("valid json");
+    assert_eq!(pass_json["status"], "pass");
+    assert_eq!(pass_json["files_checked"], 2);
+    let checked_paths: Vec<&str> = pass_json["files"]
+        .as_array()
+        .expect("files array")
+        .iter()
+        .filter_map(|entry| entry["rel_path"].as_str())
+        .collect();
+    assert_eq!(checked_paths, vec!["workflows/direct.ncl", "workflows/transitive.ncl"]);
+
+    // 2. Breaking edit to lib/b.ncl -> fails both direct.ncl and transitive.ncl (still excluding unrelated).
+    fs::write(lib_dir.join("b.ncl"), "{ wrong_field = 123 }\n").expect("break lib/b");
+    git(repo, &["add", "workflows/lib/b.ncl"]);
+    let fail_out = lattice_cmd()
+        .args(["pre-commit", "--repo"])
+        .arg(repo)
+        .arg("--json")
+        .output()
+        .expect("run pre-commit on broken lib/b edit");
+    assert!(
+        !fail_out.status.success(),
+        "broken lib/b edit must fail direct and transitive importers: stdout={} stderr={}",
+        String::from_utf8_lossy(&fail_out.stdout),
+        String::from_utf8_lossy(&fail_out.stderr),
+    );
+    let fail_json: serde_json::Value = serde_json::from_slice(&fail_out.stdout).expect("valid json");
+    assert_eq!(fail_json["status"], "fail");
+    assert_eq!(fail_json["files_checked"], 2);
+    assert_eq!(fail_json["failed_count"], 2);
+    let failed_paths: Vec<&str> = fail_json["files"]
+        .as_array()
+        .expect("files array")
+        .iter()
+        .filter_map(|entry| entry["rel_path"].as_str())
+        .collect();
+    assert_eq!(failed_paths, vec!["workflows/direct.ncl", "workflows/transitive.ncl"]);
+
+    // Restore lib/b.ncl so only a brand-new unused helper is staged.
+    git(repo, &["checkout", "--", "workflows/lib/b.ncl"]);
+    git(repo, &["reset", "-q", "HEAD", "workflows/lib/b.ncl"]);
+
+    // 3. Brand-new unused helper lib/v2_unused.ncl -> typechecks cleanly, 0 workflows fanned out.
+    fs::write(lib_dir.join("v2_unused.ncl"), "{ greeting = \"hello\" }\n").expect("write v2_unused");
+    git(repo, &["add", "workflows/lib/v2_unused.ncl"]);
+    let unused_out = lattice_cmd()
+        .args(["pre-commit", "--repo"])
+        .arg(repo)
+        .arg("--json")
+        .output()
+        .expect("run pre-commit on brand-new unused helper");
+    assert!(
+        unused_out.status.success(),
+        "new unused helper must pass without touching historical workflows: stdout={} stderr={}",
+        String::from_utf8_lossy(&unused_out.stdout),
+        String::from_utf8_lossy(&unused_out.stderr),
+    );
+    let unused_json: serde_json::Value = serde_json::from_slice(&unused_out.stdout).expect("valid json");
+    assert_eq!(unused_json["status"], "pass");
+    assert_eq!(unused_json["files_checked"], 0);
+    assert_eq!(unused_json["failed_count"], 0);
+
+    // 4. Non-UTF-8 workflow in fanout_dirs must fail closed when a helper in that dir is staged.
+    fs::write(wf_dir.join("non_utf8.ncl"), [0xff_u8, 0xfe_u8, 0x00_u8]).expect("write non_utf8");
+    git(repo, &["add", "workflows/non_utf8.ncl"]);
+    git(repo, &["commit", "-q", "-m", "commit non-utf8 workflow fixture"]);
+
+    fs::write(lib_dir.join("v2_unused.ncl"), "{ greeting = \"hello-v2\" }\n").expect("update v2_unused");
+    git(repo, &["add", "workflows/lib/v2_unused.ncl"]);
+    let utf8_fail = lattice_cmd()
+        .args(["pre-commit", "--repo"])
+        .arg(repo)
+        .arg("--json")
+        .output()
+        .expect("run pre-commit with non-utf8 workflow in fanout dir");
+    assert!(
+        !utf8_fail.status.success(),
+        "non-UTF-8 workflow in fanout dir must fail closed: stdout={} stderr={}",
+        String::from_utf8_lossy(&utf8_fail.stdout),
+        String::from_utf8_lossy(&utf8_fail.stderr),
+    );
+    let stderr = String::from_utf8_lossy(&utf8_fail.stderr);
+    assert!(
+        stderr.contains("workflows/non_utf8.ncl") && stderr.contains("UTF-8"),
+        "expected UTF-8 error for workflows/non_utf8.ncl, got stderr={stderr}"
+    );
+}
+
+#[test]
 fn pre_commit_install_honors_core_hooks_path_and_is_idempotent() {
     let temp = tempfile::tempdir().expect("tempdir");
     let repo = temp.path();

@@ -11,6 +11,7 @@ use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::collections::HashMap;
 use std::collections::HashSet;
+use std::collections::VecDeque;
 use std::fs;
 use std::path::Component;
 use std::path::Path;
@@ -1272,17 +1273,19 @@ async fn run_pre_commit_pass(ctx: &PreCommitExecContext<'_>) -> Result<PreCommit
         }
     }
 
+    let mut pre_materialized_snapshot: Option<StagedSnapshotDir> = None;
     if !fanout_dirs.is_empty() {
-        for tracked in list_indexed_ncl_files_with_env(repo_root, &git_env)? {
-            if is_invalid_fixture_path(&tracked) || is_helper_module_path(&tracked) {
-                continue;
-            }
-            if let Some(dir) = matching_workflow_dir(&tracked, workflow_dirs)
-                && fanout_dirs.contains(dir)
-            {
-                target_workflows.insert(tracked);
-            }
-        }
+        let dir = materialize_staged_nickel_index_with_env(repo_root, &git_env)?;
+        let affected = collect_helper_fanout_workflows_with_env(
+            repo_root,
+            workflow_dirs,
+            &fanout_dirs,
+            &staged_helpers,
+            &dir,
+            &git_env,
+        )?;
+        target_workflows.extend(affected);
+        pre_materialized_snapshot = Some(dir);
     }
 
     let mut file_reports: Vec<PreCommitFileReport> = Vec::new();
@@ -1303,7 +1306,9 @@ async fn run_pre_commit_pass(ctx: &PreCommitExecContext<'_>) -> Result<PreCommit
 
         // Materialize ONLY index-tracked `.ncl`/`.md`/`.json`/`.toml`/`.yaml` blobs into a temp
         // directory when relative Nickel `import`s or Markdown agent prompt files are referenced.
-        let snapshot_dir = if needs_index_snapshot {
+        let snapshot_dir = if let Some(dir) = pre_materialized_snapshot {
+            Some(dir)
+        } else if needs_index_snapshot {
             Some(materialize_staged_nickel_index_with_env(repo_root, &git_env)?)
         } else {
             None
@@ -5452,6 +5457,385 @@ fn source_needs_filesystem_context(source: &str) -> bool {
     import_re.is_match(source) || source.contains("agent_prompt_file") || source.contains("operation_pack")
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NickelStringMode {
+    DoubleQuoted,
+    Multiline { percents: usize },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct NickelInterpFrame {
+    mode: NickelStringMode,
+    brace_depth: usize,
+}
+
+fn is_nickel_ident_char(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'\'')
+}
+
+fn match_nickel_multiline_open(bytes: &[u8], index: usize) -> Option<(usize, usize)> {
+    if bytes.get(index) != Some(&b'm') {
+        return None;
+    }
+    let mut cursor = index + 1;
+    let mut percents = 0usize;
+    while bytes.get(cursor) == Some(&b'%') {
+        percents += 1;
+        cursor += 1;
+    }
+    if percents > 0 && bytes.get(cursor) == Some(&b'"') {
+        Some((percents, cursor + 1))
+    } else {
+        None
+    }
+}
+
+fn bytes_have_repeated(bytes: &[u8], start: usize, count: usize, expected: u8) -> bool {
+    bytes
+        .get(start..start.saturating_add(count))
+        .is_some_and(|slice| slice.len() == count && slice.iter().all(|&b| b == expected))
+}
+
+fn scan_double_quoted_segment(bytes: &[u8], mut index: usize) -> (usize, bool) {
+    while index < bytes.len() {
+        match bytes[index] {
+            b'\\' => index = (index + 2).min(bytes.len()),
+            b'"' => return (index + 1, false),
+            b'%' if bytes.get(index + 1) == Some(&b'{') => return (index + 2, true),
+            _ => index += 1,
+        }
+    }
+    (bytes.len(), false)
+}
+
+fn scan_multiline_segment(bytes: &[u8], mut index: usize, percents: usize) -> (usize, bool) {
+    while index < bytes.len() {
+        if bytes[index] == b'"' && bytes_have_repeated(bytes, index + 1, percents, b'%') {
+            return (index + 1 + percents, false);
+        }
+        if bytes[index] == b'%'
+            && bytes_have_repeated(bytes, index, percents, b'%')
+            && bytes.get(index + percents) == Some(&b'{')
+        {
+            return (index + percents + 1, true);
+        }
+        index += 1;
+    }
+    (bytes.len(), false)
+}
+
+fn advance_into_string(
+    bytes: &[u8],
+    start: usize,
+    mode: NickelStringMode,
+    interp_stack: &mut Vec<NickelInterpFrame>,
+) -> usize {
+    let (next_index, entered_interp) = match mode {
+        NickelStringMode::DoubleQuoted => scan_double_quoted_segment(bytes, start),
+        NickelStringMode::Multiline { percents } => scan_multiline_segment(bytes, start, percents),
+    };
+    if entered_interp {
+        interp_stack.push(NickelInterpFrame { mode, brace_depth: 0 });
+    }
+    next_index
+}
+
+fn parse_static_double_quoted_string(source: &str, quote_index: usize) -> Option<(String, usize)> {
+    let bytes = source.as_bytes();
+    if bytes.get(quote_index) != Some(&b'"') {
+        return None;
+    }
+    let mut out = String::new();
+    let mut index = quote_index + 1;
+    let mut seg_start = index;
+    while index < bytes.len() {
+        match bytes[index] {
+            b'"' => {
+                out.push_str(&source[seg_start..index]);
+                return Some((out, index + 1));
+            }
+            b'%' if bytes.get(index + 1) == Some(&b'{') => return None,
+            b'\\' => {
+                out.push_str(&source[seg_start..index]);
+                let escaped = source[index + 1..].chars().next()?;
+                match escaped {
+                    '\\' => out.push('\\'),
+                    '"' => out.push('"'),
+                    'n' => out.push('\n'),
+                    'r' => out.push('\r'),
+                    't' => out.push('\t'),
+                    '%' => out.push('%'),
+                    other => out.push(other),
+                }
+                index += 1 + escaped.len_utf8();
+                seg_start = index;
+            }
+            _ => index += 1,
+        }
+    }
+    None
+}
+
+fn handle_nickel_closing_brace(
+    bytes: &[u8],
+    brace_index: usize,
+    interp_stack: &mut Vec<NickelInterpFrame>,
+) -> (usize, u8) {
+    let Some(top) = interp_stack.last_mut() else {
+        return (brace_index + 1, b'}');
+    };
+    if top.brace_depth > 0 {
+        top.brace_depth -= 1;
+        return (brace_index + 1, b'}');
+    }
+    let mode = top.mode;
+    interp_stack.pop();
+    let next_index = advance_into_string(bytes, brace_index + 1, mode, interp_stack);
+    (next_index, b'"')
+}
+
+fn scan_nickel_ident_or_import(
+    source: &str,
+    start: usize,
+    prev_sig_byte: Option<u8>,
+    imports: &mut Vec<String>,
+) -> (usize, u8) {
+    let bytes = source.as_bytes();
+    let mut end = start + 1;
+    while end < bytes.len() && is_nickel_ident_char(bytes[end]) {
+        end += 1;
+    }
+    let ident = &source[start..end];
+    if ident == "import" && !matches!(prev_sig_byte, Some(b'.' | b'\'')) {
+        let mut lookahead = end;
+        let mut line = 1usize;
+        skip_nickel_ws_and_comments(bytes, &mut lookahead, &mut line);
+        if let Some((raw_path, next_index)) = parse_static_double_quoted_string(source, lookahead) {
+            if !raw_path.is_empty() {
+                imports.push(raw_path);
+            }
+            return (next_index, b'"');
+        }
+    }
+    (end, b'a')
+}
+
+/// Extract static `import "..."` string literals from Nickel source text while skipping
+/// `#` comments, string literals, multiline `m%"..."%` strings, and non-keyword identifiers.
+fn extract_nickel_relative_imports(source: &str) -> Vec<String> {
+    let bytes = source.as_bytes();
+    let mut imports = Vec::new();
+    let mut interp_stack: Vec<NickelInterpFrame> = Vec::new();
+    let mut index = 0usize;
+    let mut prev_sig_byte: Option<u8> = None;
+
+    while index < bytes.len() {
+        let b = bytes[index];
+        if b.is_ascii_whitespace() {
+            index += 1;
+        } else if b == b'#' {
+            let mut line = 1usize;
+            skip_nickel_ws_and_comments(bytes, &mut index, &mut line);
+        } else if b == b'"' {
+            index = advance_into_string(bytes, index + 1, NickelStringMode::DoubleQuoted, &mut interp_stack);
+            prev_sig_byte = Some(b'"');
+        } else if let Some((percents, content_start)) = match_nickel_multiline_open(bytes, index) {
+            index = advance_into_string(
+                bytes,
+                content_start,
+                NickelStringMode::Multiline { percents },
+                &mut interp_stack,
+            );
+            prev_sig_byte = Some(b'"');
+        } else if b == b'{' {
+            if let Some(top) = interp_stack.last_mut() {
+                top.brace_depth += 1;
+            }
+            prev_sig_byte = Some(b'{');
+            index += 1;
+        } else if b == b'}' {
+            let (next_index, sig) = handle_nickel_closing_brace(bytes, index, &mut interp_stack);
+            index = next_index;
+            prev_sig_byte = Some(sig);
+        } else if b.is_ascii_alphabetic() || b == b'_' {
+            let (next_index, sig) = scan_nickel_ident_or_import(source, index, prev_sig_byte, &mut imports);
+            index = next_index;
+            prev_sig_byte = Some(sig);
+        } else {
+            prev_sig_byte = Some(b);
+            index += 1;
+        }
+    }
+
+    imports
+}
+
+fn normalize_repo_relative_segments(raw_path: &str) -> Option<Vec<String>> {
+    if raw_path.is_empty()
+        || raw_path.starts_with('/')
+        || raw_path.starts_with('\\')
+        || Path::new(raw_path).is_absolute()
+    {
+        return None;
+    }
+    let mut segments: Vec<String> = Vec::new();
+    for component in Path::new(raw_path).components() {
+        match component {
+            Component::CurDir => {}
+            Component::Normal(seg) => segments.push(seg.to_str()?.to_owned()),
+            Component::ParentDir => {
+                segments.pop()?;
+            }
+            Component::RootDir | Component::Prefix(_) => return None,
+        }
+    }
+    Some(segments)
+}
+
+fn resolve_relative_nickel_import(importer_rel_path: &str, import_literal: &str) -> Option<String> {
+    if import_literal.is_empty()
+        || import_literal.starts_with('/')
+        || import_literal.starts_with('\\')
+        || Path::new(import_literal).is_absolute()
+    {
+        return None;
+    }
+    let mut segments = normalize_repo_relative_segments(importer_rel_path)?;
+    segments.pop()?;
+    for component in Path::new(import_literal).components() {
+        match component {
+            Component::CurDir => {}
+            Component::Normal(seg) => segments.push(seg.to_str()?.to_owned()),
+            Component::ParentDir => {
+                segments.pop()?;
+            }
+            Component::RootDir | Component::Prefix(_) => return None,
+        }
+    }
+    if segments.is_empty() {
+        return None;
+    }
+    Some(segments.join("/"))
+}
+
+fn canonical_repo_relative_path(raw_path: &str) -> String {
+    normalize_repo_relative_segments(raw_path)
+        .filter(|segments| !segments.is_empty())
+        .map_or_else(|| raw_path.to_owned(), |segments| segments.join("/"))
+}
+
+/// Pure reverse transitive-closure fan-out resolver for staged Nickel helper modules.
+///
+/// Takes readable indexed `(rel_path, source)` `.ncl` pairs within `fanout_dirs` (including
+/// intermediate helper modules) and `staged_helpers`, and returns only the non-helper,
+/// non-invalid-fixture workflows that import any staged helper directly or transitively.
+fn resolve_transitive_helper_fanout_workflows(
+    indexed_ncl_sources: &[(String, String)],
+    staged_helpers: &BTreeSet<String>,
+) -> BTreeSet<String> {
+    if staged_helpers.is_empty() || indexed_ncl_sources.is_empty() {
+        return BTreeSet::new();
+    }
+
+    let mut importers_by_target: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut canonical_to_original: BTreeMap<String, String> = BTreeMap::new();
+
+    for (rel_path, source) in indexed_ncl_sources {
+        let canonical = canonical_repo_relative_path(rel_path);
+        canonical_to_original.entry(canonical.clone()).or_insert_with(|| rel_path.clone());
+        for raw_import in extract_nickel_relative_imports(source) {
+            if let Some(resolved_target) = resolve_relative_nickel_import(&canonical, &raw_import) {
+                importers_by_target.entry(resolved_target).or_default().insert(canonical.clone());
+            }
+        }
+    }
+
+    let mut visited: BTreeSet<String> = BTreeSet::new();
+    let mut queue: VecDeque<String> = VecDeque::new();
+    for helper in staged_helpers {
+        let canonical_helper = canonical_repo_relative_path(helper);
+        if visited.insert(canonical_helper.clone()) {
+            queue.push_back(canonical_helper);
+        }
+    }
+
+    while let Some(target) = queue.pop_front() {
+        if let Some(importers) = importers_by_target.get(&target) {
+            for importer in importers {
+                if visited.insert(importer.clone()) {
+                    queue.push_back(importer.clone());
+                }
+            }
+        }
+    }
+
+    let mut affected_workflows = BTreeSet::new();
+    for canonical in visited {
+        if let Some(original_rel) = canonical_to_original.get(&canonical)
+            && !is_helper_module_path(original_rel)
+            && !is_invalid_fixture_path(original_rel)
+        {
+            affected_workflows.insert(original_rel.clone());
+        }
+    }
+    affected_workflows
+}
+
+fn read_snapshot_or_staged_ncl_with_env(
+    repo_root: &Path,
+    snapshot_dir: &StagedSnapshotDir,
+    rel_path: &str,
+    git_env: &BTreeMap<String, String>,
+) -> Result<Option<String>, String> {
+    let snap_path = snapshot_dir.path().join(rel_path);
+    let is_symlink = fs::symlink_metadata(&snap_path).is_ok_and(|meta| meta.file_type().is_symlink());
+    if is_symlink {
+        return read_staged_blob_with_env(repo_root, rel_path, git_env);
+    }
+    match fs::read_to_string(&snap_path) {
+        Ok(src) => Ok(Some(src)),
+        Err(err) if err.kind() == std::io::ErrorKind::InvalidData => Ok(None),
+        Err(_) => read_staged_blob_with_env(repo_root, rel_path, git_env),
+    }
+}
+
+fn collect_helper_fanout_workflows_with_env(
+    repo_root: &Path,
+    workflow_dirs: &[String],
+    fanout_dirs: &BTreeSet<String>,
+    staged_helpers: &BTreeSet<String>,
+    snapshot_dir: &StagedSnapshotDir,
+    git_env: &BTreeMap<String, String>,
+) -> Result<BTreeSet<String>, String> {
+    let mut indexed_sources: Vec<(String, String)> = Vec::new();
+    let mut fail_closed_workflows: BTreeSet<String> = BTreeSet::new();
+
+    for tracked in list_indexed_ncl_files_with_env(repo_root, git_env)? {
+        if is_invalid_fixture_path(&tracked) {
+            continue;
+        }
+        let Some(dir) = matching_workflow_dir(&tracked, workflow_dirs) else {
+            continue;
+        };
+        if !fanout_dirs.contains(dir) {
+            continue;
+        }
+        match read_snapshot_or_staged_ncl_with_env(repo_root, snapshot_dir, &tracked, git_env)? {
+            Some(src) => indexed_sources.push((tracked, src)),
+            None if !is_helper_module_path(&tracked) => {
+                // Fail closed: non-UTF-8 workflows in fanout_dirs stay in target_workflows so
+                // validation reports the UTF-8 error cleanly.
+                fail_closed_workflows.insert(tracked);
+            }
+            None => {}
+        }
+    }
+
+    let mut affected = resolve_transitive_helper_fanout_workflows(&indexed_sources, staged_helpers);
+    affected.extend(fail_closed_workflows);
+    Ok(affected)
+}
+
 fn elapsed_millis(started: Instant) -> u64 {
     u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX)
 }
@@ -6161,6 +6545,121 @@ fi
         ));
         assert!(!source_needs_filesystem_context("let reimport = \"x\" in reimport"));
         assert!(!source_needs_filesystem_context("{ meta = { name = \"simple\" } }"));
+    }
+
+    #[test]
+    fn extract_nickel_relative_imports_handles_comments_strings_and_interpolations() {
+        let src = r#"
+            let direct = import "./lib/a.ncl" in
+            let compact = import"lib/b.ncl" in
+            let spaced = import
+              # comment between import and path
+              "../shared.ncl" as 'Nickel in
+            let wrapped = (import "local.ncl").value in
+            # let commented = import "./lib/ignored_comment.ncl" in
+            let in_str = "echo 'import \"./lib/ignored_str.ncl\"'" in
+            let in_multiline = m%"
+              let x = import "./lib/ignored_multiline.ncl" in x
+            "% in
+            let in_interp = "prefix %{ (import "./lib/from_interp.ncl").cmd } suffix" in
+            let reimport = "not an import" in
+            let field_access = rec.import "./lib/ignored_member.ncl" in
+            let enum_tag = 'import "./lib/ignored_tag.ncl" in
+            { import = "./lib/ignored_field.ncl" }
+        "#;
+        assert_eq!(extract_nickel_relative_imports(src), vec![
+            "./lib/a.ncl".to_owned(),
+            "lib/b.ncl".to_owned(),
+            "../shared.ncl".to_owned(),
+            "local.ncl".to_owned(),
+            "./lib/from_interp.ncl".to_owned(),
+        ]);
+    }
+
+    #[test]
+    fn resolve_relative_nickel_import_normalizes_paths_and_rejects_escapes() {
+        assert_eq!(
+            resolve_relative_nickel_import("workflows/run.ncl", "./lib/a.ncl").as_deref(),
+            Some("workflows/lib/a.ncl")
+        );
+        assert_eq!(
+            resolve_relative_nickel_import("workflows/run.ncl", "shared.ncl").as_deref(),
+            Some("workflows/shared.ncl")
+        );
+        assert_eq!(
+            resolve_relative_nickel_import("workflows/sub/deep.ncl", "../lib/./b.ncl").as_deref(),
+            Some("workflows/lib/b.ncl")
+        );
+        assert_eq!(
+            resolve_relative_nickel_import("root.ncl", "./lib/b.ncl").as_deref(),
+            Some("lib/b.ncl")
+        );
+        assert_eq!(resolve_relative_nickel_import("workflows/run.ncl", "/etc/passwd"), None);
+        assert_eq!(resolve_relative_nickel_import("workflows/run.ncl", "../../outside.ncl"), None);
+        assert_eq!(resolve_relative_nickel_import("workflows/run.ncl", ""), None);
+    }
+
+    #[test]
+    fn resolve_transitive_helper_fanout_workflows_is_precise_and_cycle_safe() {
+        let indexed: Vec<(String, String)> = vec![
+            ("workflows/lib/b.ncl".to_owned(), "{ cmd = \"echo ok\" }".to_owned()),
+            (
+                "workflows/lib/a.ncl".to_owned(),
+                "let b = import \"./b.ncl\" in { cmd = b.cmd }".to_owned(),
+            ),
+            ("workflows/lib/legacy.ncl".to_owned(), "{ cmd = \"echo legacy\" }".to_owned()),
+            (
+                "workflows/lib/cycle_x.ncl".to_owned(),
+                "let y = import \"./cycle_y.ncl\" in let b = import \"./b.ncl\" in b".to_owned(),
+            ),
+            (
+                "workflows/lib/cycle_y.ncl".to_owned(),
+                "let x = import \"./cycle_x.ncl\" in x".to_owned(),
+            ),
+            (
+                "workflows/direct.ncl".to_owned(),
+                "let b = import \"./lib/b.ncl\" in { cmd = b.cmd }".to_owned(),
+            ),
+            (
+                "workflows/transitive.ncl".to_owned(),
+                "let a = import \"./lib/a.ncl\" in { cmd = a.cmd }".to_owned(),
+            ),
+            (
+                "workflows/sub/deep.ncl".to_owned(),
+                "let a = import \"../lib/a.ncl\" in { cmd = a.cmd }".to_owned(),
+            ),
+            (
+                "workflows/via_cycle.ncl".to_owned(),
+                "let y = import \"./lib/cycle_y.ncl\" in y".to_owned(),
+            ),
+            (
+                "workflows/unrelated_legacy.ncl".to_owned(),
+                "let old = import \"./lib/legacy.ncl\" in { cmd = old.cmd }".to_owned(),
+            ),
+            (
+                "workflows/unrelated_commented.ncl".to_owned(),
+                "# import \"./lib/b.ncl\"\n{ cmd = \"import \\\"./lib/b.ncl\\\"\" }".to_owned(),
+            ),
+            (
+                "workflows/invalid/broken.ncl".to_owned(),
+                "let b = import \"../lib/b.ncl\" in b".to_owned(),
+            ),
+        ];
+
+        let staged_b = BTreeSet::from(["workflows/lib/b.ncl".to_owned()]);
+        let affected = resolve_transitive_helper_fanout_workflows(&indexed, &staged_b);
+        assert_eq!(
+            affected,
+            BTreeSet::from([
+                "workflows/direct.ncl".to_owned(),
+                "workflows/sub/deep.ncl".to_owned(),
+                "workflows/transitive.ncl".to_owned(),
+                "workflows/via_cycle.ncl".to_owned(),
+            ])
+        );
+
+        let staged_unused = BTreeSet::from(["workflows/lib/v2_unused.ncl".to_owned()]);
+        assert!(resolve_transitive_helper_fanout_workflows(&indexed, &staged_unused).is_empty());
     }
 
     #[test]
