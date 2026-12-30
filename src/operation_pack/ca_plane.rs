@@ -27,15 +27,15 @@ use serde::Serialize;
 use crate::pre_commit_mesh::HostSigningKey;
 
 /// Fixed chunk size (16 KiB) for `ca-bao.16k.v1` Merkle trees.
-pub const BAO_CHUNK_BYTES: usize = 16_384;
+pub const BAO_CHUNK_BYTES: usize = onix_ca_bao_core::merkle::BAO_CHUNK_BYTES;
 /// Fixed chunk size (`u32`) matching `BaoBlobRef::chunk_bytes`.
-pub const BAO_CHUNK_BYTES_U32: u32 = 16_384;
+pub const BAO_CHUNK_BYTES_U32: u32 = onix_ca_bao_core::merkle::BAO_CHUNK_BYTES_U32;
 /// Canonical `ca-bao.16k.v1` Merkle root for a 0-byte blob.
-pub const EMPTY_BAO_ROOT_BLAKE3: &str = "ccc8dd32f79bc0ea599f7c9dc4f656946dc152b6fdd1dbbf6e0e0ccbe05e9dfa";
+pub const EMPTY_BAO_ROOT_BLAKE3: &str = onix_ca_bao_core::merkle::EMPTY_BAO_ROOT_BLAKE3;
 /// Canonical BLAKE3 content digest for a 0-byte blob.
-pub const EMPTY_CONTENT_BLAKE3: &str = "af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262";
+pub const EMPTY_CONTENT_BLAKE3: &str = onix_ca_bao_core::merkle::EMPTY_CONTENT_BLAKE3;
 /// URI prefix for content-addressed `BaoBlobRef` root pointers.
-pub const CA_URI_PREFIX: &str = "ca://";
+pub const CA_URI_PREFIX: &str = onix_ca_bao_core::uri::CA_URI_PREFIX;
 /// Schema identifier for persisted `LatticeCaBaoStore` manifests.
 pub const CA_MANIFEST_SCHEMA: &str = "lattice.ca-bao-manifest.v1";
 /// Schema identifier for portable verified cross-machine cache bundles.
@@ -43,7 +43,7 @@ pub const CA_STEP_CACHE_BUNDLE_SCHEMA: &str = "lattice.ca-step-cache-bundle.v1";
 /// Maximum JSON recursion depth when scanning for `BaoBlobRef` / `ca://` references.
 pub const MAX_CA_JSON_DEPTH: usize = 32;
 /// Maximum Merkle sibling steps permitted in a [`BaoInclusionProof`] (`u64` chunk index depth).
-pub const MAX_INCLUSION_PROOF_SIBLINGS: usize = 64;
+pub const MAX_INCLUSION_PROOF_SIBLINGS: usize = onix_ca_bao_core::merkle::MAX_INCLUSION_PROOF_SIBLINGS;
 /// Maximum permitted byte length for `BaoBlobRef::iroh_blob_ticket`.
 pub const MAX_IROH_TICKET_BYTES: usize = 2_048;
 /// Maximum serialized manifest size accepted when reading from disk (`4 MiB`).
@@ -66,9 +66,6 @@ pub const MAX_BUNDLE_SERIALIZED_BYTES: usize = 128 * 1024 * 1024;
 
 const MAX_MANIFEST_SCHEMA_BYTES: usize = 64;
 
-const BAO_LEAF_DOMAIN: &[u8] = b"ca-bao.16k.leaf.v1\0";
-const BAO_PARENT_DOMAIN: &[u8] = b"ca-bao.16k.parent.v1\0";
-const BAO_ROOT_DOMAIN: &[u8] = b"ca-bao.16k.root.v1\0";
 const STEP_KEY_DOMAIN: &[u8] = b"lattice.ca-step-cache-key.v1\0";
 const CACHE_BUNDLE_SIGNATURE_DOMAIN: &[u8] = b"lattice.ca-cache-bundle-signature.v1\0";
 /// Schema identifier for Ed25519 signatures carried by `VerifiedCacheBundle`.
@@ -294,163 +291,61 @@ pub struct CaStepCache {
     store: LatticeCaBaoStore,
 }
 
-#[derive(Clone, Copy, Debug)]
-struct ParentPosition {
-    tree_level: u32,
-    pair_index: u64,
-}
-
-#[derive(Clone, Copy, Debug)]
-struct ChunkTarget {
-    total_bytes: u64,
-    chunk_index: u64,
-}
-
 /// Return `true` iff `value` is exactly 64 lowercase hexadecimal ASCII characters.
 #[must_use]
 pub const fn is_canonical_blake3_hex(value: &str) -> bool {
-    let bytes = value.as_bytes();
-    if bytes.len() != 64 {
-        return false;
-    }
-    let mut index = 0;
-    while index < 64 {
-        if !matches!(bytes[index], b'0'..=b'9' | b'a'..=b'f') {
-            return false;
-        }
-        index += 1;
-    }
-    true
+    onix_ca_bao_core::merkle::is_canonical_blake3_hex(value)
 }
 
 /// Compute the canonical `ca-bao.16k.v1` leaf digest for a single 16 KiB chunk.
 #[must_use]
 pub fn compute_bao_leaf_hash(chunk_index: u64, chunk: &[u8]) -> blake3::Hash {
-    let mut hasher = blake3::Hasher::new();
-    hasher.update(BAO_LEAF_DOMAIN);
-    let chunk_len = u64::try_from(chunk.len()).unwrap_or(u64::MAX);
-    hasher.update(&chunk_index.to_le_bytes());
-    hasher.update(&chunk_len.to_le_bytes());
-    hasher.update(chunk);
-    hasher.finalize()
+    blake3::Hash::from_bytes(onix_ca_bao_core::merkle::hash_bao_leaf(chunk_index, chunk))
 }
 
-fn compute_bao_parent_hash(pos: ParentPosition, children: [blake3::Hash; 2]) -> blake3::Hash {
-    let mut hasher = blake3::Hasher::new();
-    hasher.update(BAO_PARENT_DOMAIN);
-    hasher.update(&pos.tree_level.to_le_bytes());
-    hasher.update(&pos.pair_index.to_le_bytes());
-    hasher.update(children[0].as_bytes());
-    hasher.update(children[1].as_bytes());
-    hasher.finalize()
-}
-
-fn compute_bao_root_hash(total_bytes: u64, chunk_count: u64, top: Option<&blake3::Hash>) -> blake3::Hash {
-    let mut hasher = blake3::Hasher::new();
-    hasher.update(BAO_ROOT_DOMAIN);
-    hasher.update(&total_bytes.to_le_bytes());
-    hasher.update(&chunk_count.to_le_bytes());
-    if let Some(top_hash) = top {
-        hasher.update(top_hash.as_bytes());
+fn map_bao_proof_error(err: onix_ca_bao_core::BaoCoreError) -> CaPlaneError {
+    match err {
+        onix_ca_bao_core::BaoCoreError::InvalidDigestHex {
+            field: "leaf_hexes", ..
+        } => CaPlaneError::InvalidDigest("chunk leaf hash must be 64 lowercase hex chars"),
+        onix_ca_bao_core::BaoCoreError::InvalidDigestHex {
+            field: "siblings.hash_hex",
+            ..
+        } => CaPlaneError::InvalidDigest("sibling_hash_blake3 must be 64 hex chars"),
+        onix_ca_bao_core::BaoCoreError::InvalidDigestHex {
+            field: "bao_root_hex", ..
+        } => CaPlaneError::InvalidProof("proof bao_root_blake3 must be 64 lowercase hex chars".to_string()),
+        onix_ca_bao_core::BaoCoreError::InvalidDigestHex { field, .. } => CaPlaneError::InvalidDigest(field),
+        onix_ca_bao_core::BaoCoreError::ChunkLengthMismatch { .. }
+        | onix_ca_bao_core::BaoCoreError::ProofRootMismatch { .. } => CaPlaneError::VerificationFailed(err.to_string()),
+        onix_ca_bao_core::BaoCoreError::LimitExceeded { .. } => CaPlaneError::LimitExceeded(err.to_string()),
+        onix_ca_bao_core::BaoCoreError::InvalidCaUri { .. } => CaPlaneError::InvalidCaUri(err.to_string()),
+        other => CaPlaneError::InvalidProof(other.to_string()),
     }
-    hasher.finalize()
-}
-
-fn expected_chunk_count(total_bytes: u64) -> u64 {
-    total_bytes.div_ceil(BAO_CHUNK_BYTES as u64)
-}
-
-fn expected_chunk_len(target: ChunkTarget, chunk_count: u64) -> Result<usize, CaPlaneError> {
-    if chunk_count == 0 || target.chunk_index >= chunk_count {
-        return Err(CaPlaneError::InvalidProof(format!(
-            "chunk_index {} out of bounds for chunk_count {chunk_count}",
-            target.chunk_index
-        )));
-    }
-    if target.chunk_index + 1 < chunk_count {
-        return Ok(BAO_CHUNK_BYTES);
-    }
-    let remainder = target.total_bytes % (BAO_CHUNK_BYTES as u64);
-    let len = if remainder == 0 {
-        BAO_CHUNK_BYTES as u64
-    } else {
-        remainder
-    };
-    usize::try_from(len).map_err(|_| CaPlaneError::LimitExceeded("chunk length exceeds usize".to_string()))
-}
-
-fn parse_hash_hex(hex: &str, field: &'static str) -> Result<blake3::Hash, CaPlaneError> {
-    if !is_canonical_blake3_hex(hex) {
-        return Err(CaPlaneError::InvalidDigest(field));
-    }
-    blake3::Hash::from_hex(hex).map_err(|_| CaPlaneError::InvalidDigest(field))
 }
 
 /// Compute ordered 16 KiB `ca-bao.16k.v1` leaf hashes for `bytes`.
 #[must_use]
 pub fn compute_bao_chunk_hashes(bytes: &[u8]) -> Vec<String> {
-    let mut hashes = Vec::with_capacity(bytes.len().div_ceil(BAO_CHUNK_BYTES));
-    for (idx, chunk) in bytes.chunks(BAO_CHUNK_BYTES).enumerate() {
-        let chunk_index = u64::try_from(idx).unwrap_or(u64::MAX);
-        hashes.push(compute_bao_leaf_hash(chunk_index, chunk).to_hex().to_string());
-    }
-    hashes
-}
-
-fn fold_level_once(level: &[blake3::Hash], tree_level: u32) -> Vec<blake3::Hash> {
-    let mut next_level = Vec::with_capacity(level.len().div_ceil(2));
-    let (pairs, remainder) = level.as_chunks::<2>();
-    for (pair_idx, &[left, right]) in pairs.iter().enumerate() {
-        let pos = ParentPosition {
-            tree_level,
-            pair_index: u64::try_from(pair_idx).unwrap_or(u64::MAX),
-        };
-        next_level.push(compute_bao_parent_hash(pos, [left, right]));
-    }
-    if let Some(unpaired) = remainder.first() {
-        next_level.push(*unpaired);
-    }
-    next_level
+    onix_ca_bao_core::merkle::compute_bao_leaf_hexes(bytes)
 }
 
 /// Fold ordered 16 KiB `ca-bao.16k.v1` leaf hashes into the canonical root digest.
 pub fn fold_bao_root_from_chunk_hashes(chunk_hashes: &[String], total_bytes: u64) -> Result<String, CaPlaneError> {
-    let expected = expected_chunk_count(total_bytes);
-    let actual = u64::try_from(chunk_hashes.len()).unwrap_or(u64::MAX);
-    if actual != expected {
-        return Err(CaPlaneError::VerificationFailed(format!(
-            "chunk count {actual} does not match expected {expected} for total_bytes={total_bytes}"
-        )));
-    }
-    let mut level = Vec::with_capacity(chunk_hashes.len());
-    for digest in chunk_hashes {
-        level.push(parse_hash_hex(digest, "chunk leaf hash must be 64 lowercase hex chars")?);
-    }
-    let mut tree_level: u32 = 0;
-    while level.len() > 1 {
-        level = fold_level_once(&level, tree_level);
-        tree_level = tree_level.saturating_add(1);
-    }
-    let root = compute_bao_root_hash(total_bytes, actual, level.first());
-    Ok(root.to_hex().to_string())
+    onix_ca_bao_core::merkle::fold_bao_root_from_leaf_hexes(chunk_hashes, total_bytes).map_err(|err| match err {
+        onix_ca_bao_core::BaoCoreError::InvalidDigestHex { .. } => {
+            CaPlaneError::InvalidDigest("chunk leaf hash must be 64 lowercase hex chars")
+        }
+        onix_ca_bao_core::BaoCoreError::ProofDepthExceeded { .. }
+        | onix_ca_bao_core::BaoCoreError::LimitExceeded { .. } => CaPlaneError::LimitExceeded(err.to_string()),
+        other => CaPlaneError::VerificationFailed(other.to_string()),
+    })
 }
 
 /// Compute the canonical 16 KiB `ca-bao.16k.v1` Merkle root digest as 64 lowercase hex chars.
 #[must_use]
 pub fn compute_canonical_bao_root_hex(bytes: &[u8]) -> String {
-    let total_bytes = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
-    let mut level: Vec<blake3::Hash> = bytes
-        .chunks(BAO_CHUNK_BYTES)
-        .enumerate()
-        .map(|(idx, chunk)| compute_bao_leaf_hash(u64::try_from(idx).unwrap_or(u64::MAX), chunk))
-        .collect();
-    let chunk_count = u64::try_from(level.len()).unwrap_or(u64::MAX);
-    let mut tree_level: u32 = 0;
-    while level.len() > 1 {
-        level = fold_level_once(&level, tree_level);
-        tree_level = tree_level.saturating_add(1);
-    }
-    compute_bao_root_hash(total_bytes, chunk_count, level.first()).to_hex().to_string()
+    onix_ca_bao_core::merkle::compute_bao_root_hex(bytes)
 }
 
 /// Validate wire invariants for a [`BaoBlobRef`].
@@ -532,57 +427,66 @@ pub fn verify_bao_blob_ref_bytes(blob_ref: &BaoBlobRef, bytes: &[u8]) -> Result<
     Ok(())
 }
 
+fn to_core_sibling(step: &BaoProofSibling) -> Result<onix_ca_bao_core::merkle::BaoProofSibling, CaPlaneError> {
+    let tree_level = u8::try_from(step.tree_level).map_err(|_| {
+        CaPlaneError::InvalidProof(format!("inclusion proof step mismatch at tree_level={}", step.tree_level))
+    })?;
+    Ok(onix_ca_bao_core::merkle::BaoProofSibling {
+        tree_level,
+        pair_index: step.pair_index,
+        is_left_sibling: step.is_left_sibling,
+        hash_hex: step.sibling_hash_blake3.clone(),
+    })
+}
+
+fn to_core_inclusion_proof(
+    proof: &BaoInclusionProof,
+) -> Result<onix_ca_bao_core::merkle::BaoInclusionProofCore, CaPlaneError> {
+    if proof.siblings.len() > MAX_INCLUSION_PROOF_SIBLINGS {
+        return Err(CaPlaneError::InvalidProof(format!(
+            "inclusion proof sibling count {} exceeds maximum depth of {MAX_INCLUSION_PROOF_SIBLINGS}",
+            proof.siblings.len()
+        )));
+    }
+    if !is_canonical_blake3_hex(&proof.bao_root_blake3) {
+        return Err(CaPlaneError::InvalidProof("proof bao_root_blake3 must be 64 lowercase hex chars".to_string()));
+    }
+    let siblings = proof.siblings.iter().map(to_core_sibling).collect::<Result<Vec<_>, _>>()?;
+    Ok(onix_ca_bao_core::merkle::BaoInclusionProofCore {
+        bao_root_hex: proof.bao_root_blake3.clone(),
+        total_bytes: proof.total_bytes,
+        total_chunks: proof.chunk_count,
+        chunk_index: proof.chunk_index,
+        siblings,
+    })
+}
+
 /// Build an `O(log N)` [`BaoInclusionProof`] for `chunk_index` from ordered leaf hashes.
 pub fn build_inclusion_proof(
     chunk_hashes: &[String],
     total_bytes: u64,
     chunk_index: usize,
 ) -> Result<BaoInclusionProof, CaPlaneError> {
-    let chunk_count = expected_chunk_count(total_bytes);
-    if total_bytes == 0 || chunk_count == 0 {
-        return Err(CaPlaneError::InvalidProof("empty blob has no chunks to prove".to_string()));
-    }
-    if u64::try_from(chunk_hashes.len()).unwrap_or(u64::MAX) != chunk_count {
-        return Err(CaPlaneError::InvalidProof("chunk_hashes length does not match total_bytes".to_string()));
-    }
-    if chunk_index >= chunk_hashes.len() {
-        return Err(CaPlaneError::InvalidProof(format!(
-            "chunk_index {chunk_index} out of bounds for {chunk_count} chunks"
-        )));
-    }
-    let mut level = Vec::with_capacity(chunk_hashes.len());
-    for digest in chunk_hashes {
-        level.push(parse_hash_hex(digest, "chunk leaf hash must be 64 lowercase hex chars")?);
-    }
-    let mut siblings = Vec::new();
-    let mut idx = chunk_index;
-    let mut tree_level: u32 = 0;
-    while level.len() > 1 {
-        if idx % 2 == 1 {
-            siblings.push(BaoProofSibling {
-                tree_level,
-                pair_index: u64::try_from(idx / 2).unwrap_or(u64::MAX),
-                is_left_sibling: true,
-                sibling_hash_blake3: level[idx - 1].to_hex().to_string(),
-            });
-        } else if idx + 1 < level.len() {
-            siblings.push(BaoProofSibling {
-                tree_level,
-                pair_index: u64::try_from(idx / 2).unwrap_or(u64::MAX),
-                is_left_sibling: false,
-                sibling_hash_blake3: level[idx + 1].to_hex().to_string(),
-            });
-        }
-        level = fold_level_once(&level, tree_level);
-        idx /= 2;
-        tree_level = tree_level.saturating_add(1);
-    }
-    let bao_root_blake3 = compute_bao_root_hash(total_bytes, chunk_count, level.first()).to_hex().to_string();
+    let chunk_index_u64 =
+        u64::try_from(chunk_index).map_err(|_| CaPlaneError::InvalidProof("chunk_index exceeds u64".to_string()))?;
+    let core_proof =
+        onix_ca_bao_core::merkle::build_inclusion_proof_from_leaf_hexes(chunk_hashes, total_bytes, chunk_index_u64)
+            .map_err(map_bao_proof_error)?;
+    let siblings = core_proof
+        .siblings
+        .into_iter()
+        .map(|step| BaoProofSibling {
+            tree_level: step.tree_level_u32(),
+            pair_index: step.pair_index,
+            is_left_sibling: step.is_left_sibling,
+            sibling_hash_blake3: step.hash_hex,
+        })
+        .collect();
     Ok(BaoInclusionProof {
-        bao_root_blake3,
-        total_bytes,
-        chunk_count,
-        chunk_index: u64::try_from(chunk_index).unwrap_or(u64::MAX),
+        bao_root_blake3: core_proof.bao_root_hex,
+        total_bytes: core_proof.total_bytes,
+        chunk_count: core_proof.total_chunks,
+        chunk_index: core_proof.chunk_index,
         siblings,
     })
 }
@@ -596,93 +500,22 @@ pub fn build_inclusion_proof_from_bytes(bytes: &[u8], chunk_index: usize) -> Res
 }
 
 fn validate_inclusion_proof_geometry(proof: &BaoInclusionProof) -> Result<usize, CaPlaneError> {
-    if proof.siblings.len() > MAX_INCLUSION_PROOF_SIBLINGS {
-        return Err(CaPlaneError::InvalidProof(format!(
-            "inclusion proof sibling count {} exceeds maximum depth of {MAX_INCLUSION_PROOF_SIBLINGS}",
-            proof.siblings.len()
-        )));
-    }
-    if !is_canonical_blake3_hex(&proof.bao_root_blake3) {
-        return Err(CaPlaneError::InvalidProof("proof bao_root_blake3 must be 64 lowercase hex chars".to_string()));
-    }
-    if proof.total_bytes == 0 || proof.chunk_count == 0 {
-        return Err(CaPlaneError::InvalidProof("inclusion proof requires non-empty blob".to_string()));
-    }
-    if expected_chunk_count(proof.total_bytes) != proof.chunk_count {
-        return Err(CaPlaneError::InvalidProof("proof chunk_count does not match total_bytes".to_string()));
-    }
-    let target = ChunkTarget {
-        total_bytes: proof.total_bytes,
-        chunk_index: proof.chunk_index,
-    };
-    let expected_len = expected_chunk_len(target, proof.chunk_count)?;
-    let mut width = proof.chunk_count;
-    let mut idx = proof.chunk_index;
-    let mut tree_level: u32 = 0;
-    let mut sibling_iter = proof.siblings.iter();
-    while width > 1 {
-        let is_unpaired_promotion = idx.is_multiple_of(2) && idx + 1 == width;
-        if !is_unpaired_promotion {
-            let step = sibling_iter
-                .next()
-                .ok_or_else(|| CaPlaneError::InvalidProof("inclusion proof missing sibling step".to_string()))?;
-            let expected_left = idx % 2 == 1;
-            let expected_pair = idx / 2;
-            if step.tree_level != tree_level
-                || step.pair_index != expected_pair
-                || step.is_left_sibling != expected_left
-            {
-                return Err(CaPlaneError::InvalidProof(format!(
-                    "inclusion proof step mismatch at tree_level={tree_level}"
-                )));
-            }
-            if !is_canonical_blake3_hex(&step.sibling_hash_blake3) {
-                return Err(CaPlaneError::InvalidDigest("sibling_hash_blake3 must be 64 hex chars"));
-            }
-        }
-        idx /= 2;
-        width = width.div_ceil(2);
-        tree_level = tree_level.saturating_add(1);
-    }
-    if sibling_iter.next().is_some() {
-        return Err(CaPlaneError::InvalidProof(
-            "inclusion proof contains unexpected trailing sibling steps".to_string(),
-        ));
-    }
-    Ok(expected_len)
+    let core_proof = to_core_inclusion_proof(proof)?;
+    onix_ca_bao_core::merkle::validate_inclusion_proof_geometry(
+        core_proof.total_bytes,
+        core_proof.total_chunks,
+        core_proof.chunk_index,
+        &core_proof.siblings,
+    )
+    .map_err(map_bao_proof_error)?;
+    onix_ca_bao_core::merkle::expected_chunk_len(core_proof.total_bytes, core_proof.chunk_index)
+        .map_err(map_bao_proof_error)
 }
 
 /// Verify an `O(log N)` [`BaoInclusionProof`] against `chunk_bytes` fail-closed.
 pub fn verify_inclusion_proof(proof: &BaoInclusionProof, chunk_bytes: &[u8]) -> Result<(), CaPlaneError> {
-    let expected_len = validate_inclusion_proof_geometry(proof)?;
-    if chunk_bytes.len() != expected_len {
-        return Err(CaPlaneError::VerificationFailed(format!(
-            "chunk length mismatch for chunk {}: expected {expected_len}, got {}",
-            proof.chunk_index,
-            chunk_bytes.len()
-        )));
-    }
-    let mut current = compute_bao_leaf_hash(proof.chunk_index, chunk_bytes);
-    for step in &proof.siblings {
-        let sibling_hash = parse_hash_hex(&step.sibling_hash_blake3, "sibling_hash_blake3 must be 64 hex chars")?;
-        let children = if step.is_left_sibling {
-            [sibling_hash, current]
-        } else {
-            [current, sibling_hash]
-        };
-        let pos = ParentPosition {
-            tree_level: step.tree_level,
-            pair_index: step.pair_index,
-        };
-        current = compute_bao_parent_hash(pos, children);
-    }
-    let computed_root = compute_bao_root_hash(proof.total_bytes, proof.chunk_count, Some(&current));
-    if computed_root.to_hex().as_str() != proof.bao_root_blake3 {
-        return Err(CaPlaneError::VerificationFailed(
-            "computed inclusion proof root does not match bao_root_blake3".to_string(),
-        ));
-    }
-    Ok(())
+    let core_proof = to_core_inclusion_proof(proof)?;
+    onix_ca_bao_core::merkle::verify_inclusion_proof_bytes(&core_proof, chunk_bytes).map_err(map_bao_proof_error)
 }
 
 /// Compute the canonical BLAKE3 `step_key` for [`CaStepCache`].
@@ -767,22 +600,6 @@ fn is_valid_non_blob_ref_bao_object(
     false
 }
 
-fn is_leading_ca_uri_obfuscation(c: char) -> bool {
-    c.is_whitespace()
-        || c.is_control()
-        || matches!(
-            c,
-            '\u{00AD}'
-                | '\u{034F}'
-                | '\u{061C}'
-                | '\u{180E}'
-                | '\u{200B}'..='\u{200F}'
-                | '\u{202A}'..='\u{202E}'
-                | '\u{2060}'..='\u{206F}'
-                | '\u{FEFF}'
-        )
-}
-
 fn scan_json_for_ca_refs(
     value: &serde_json::Value,
     depth: usize,
@@ -793,23 +610,24 @@ fn scan_json_for_ca_refs(
     }
     match value {
         serde_json::Value::String(text) => {
-            let trimmed = text.trim_start_matches(is_leading_ca_uri_obfuscation);
-            if trimmed
-                .as_bytes()
-                .get(..CA_URI_PREFIX.len())
-                .is_some_and(|prefix| prefix.eq_ignore_ascii_case(CA_URI_PREFIX.as_bytes()))
+            if let Some(root) = onix_ca_bao_core::uri::parse_canonical_ca_uri(text)
+                .map_err(|err| CaPlaneError::InvalidCaUri(format!("{err}: '{text}'")))?
             {
-                let Some(root) = text.strip_prefix(CA_URI_PREFIX) else {
+                out.push(CaJsonRef::UriRoot(root.to_string()));
+            } else {
+                // Also reject leading U+034F (Combining Grapheme Joiner, Default_Ignorable) smuggling.
+                let stripped = text
+                    .trim_start_matches(|c| onix_ca_bao_core::uri::is_leading_ca_uri_obfuscation(c) || c == '\u{034F}');
+                if stripped.len() != text.len()
+                    && stripped
+                        .as_bytes()
+                        .get(..CA_URI_PREFIX.len())
+                        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(CA_URI_PREFIX.as_bytes()))
+                {
                     return Err(CaPlaneError::InvalidCaUri(format!(
                         "ca:// URI must begin with exact lowercase 'ca://' without leading whitespace/control/format characters, got '{text}'"
                     )));
-                };
-                if !is_canonical_blake3_hex(root) {
-                    return Err(CaPlaneError::InvalidCaUri(format!(
-                        "ca:// URI must reference a 64-char lowercase hex bao_root_blake3, got '{text}'"
-                    )));
                 }
-                out.push(CaJsonRef::UriRoot(root.to_string()));
             }
         }
         serde_json::Value::Array(items) => {
@@ -1776,7 +1594,8 @@ impl LatticeCaBaoStore {
     pub fn put_bytes(&self, bytes: &[u8]) -> Result<BaoBlobRef, CaPlaneError> {
         let total_bytes = u64::try_from(bytes.len())
             .map_err(|_| CaPlaneError::LimitExceeded("payload length exceeds u64".to_string()))?;
-        let chunk_count = bytes.len().div_ceil(BAO_CHUNK_BYTES);
+        let chunk_count = usize::try_from(onix_ca_bao_core::merkle::expected_chunk_count(total_bytes))
+            .map_err(|_| CaPlaneError::LimitExceeded("blob chunk count exceeds usize".to_string()))?;
         if chunk_count > MAX_MANIFEST_CHUNKS {
             return Err(CaPlaneError::LimitExceeded(format!(
                 "blob chunk count {chunk_count} exceeds manifest limit of {MAX_MANIFEST_CHUNKS}"
@@ -1787,9 +1606,10 @@ impl LatticeCaBaoStore {
         let mut content_hasher = blake3::Hasher::new();
 
         for (idx, chunk) in bytes.chunks(BAO_CHUNK_BYTES).enumerate() {
-            let chunk_index = u64::try_from(idx).unwrap_or(u64::MAX);
-            let leaf_hex = compute_bao_leaf_hash(chunk_index, chunk).to_hex().to_string();
-            let content_hex = blake3::hash(chunk).to_hex().to_string();
+            let chunk_index =
+                u64::try_from(idx).map_err(|_| CaPlaneError::LimitExceeded("chunk index exceeds u64".to_string()))?;
+            let leaf_hex = onix_ca_bao_core::merkle::hash_bao_leaf_hex(chunk_index, chunk);
+            let content_hex = onix_ca_bao_core::merkle::blake3_hex(chunk);
             content_hasher.update(chunk);
             chunk_hashes.push(leaf_hex);
             chunk_content_hashes.push(content_hex);
@@ -1941,7 +1761,6 @@ impl LatticeCaBaoStore {
         mut collector: Option<&mut Vec<u8>>,
     ) -> Result<(), CaPlaneError> {
         let chunks_dir = self.open_verified_chunks_dir()?;
-        let chunk_count = expected_chunk_count(manifest.total_bytes);
         let mut recomputed_leaves = Vec::with_capacity(manifest.chunk_hashes.len());
         let mut content_hasher = blake3::Hasher::new();
         let mut observed_bytes: u64 = 0;
@@ -1949,12 +1768,10 @@ impl LatticeCaBaoStore {
         for (idx, (expected_leaf, content_hash)) in
             manifest.chunk_hashes.iter().zip(&manifest.chunk_content_hashes).enumerate()
         {
-            let chunk_index = u64::try_from(idx).unwrap_or(u64::MAX);
-            let target = ChunkTarget {
-                total_bytes: manifest.total_bytes,
-                chunk_index,
-            };
-            let expected_len = expected_chunk_len(target, chunk_count)?;
+            let chunk_index =
+                u64::try_from(idx).map_err(|_| CaPlaneError::LimitExceeded("chunk index exceeds u64".to_string()))?;
+            let expected_len = onix_ca_bao_core::merkle::expected_chunk_len(manifest.total_bytes, chunk_index)
+                .map_err(map_bao_proof_error)?;
             let chunk_name = Self::chunk_filename(content_hash)?;
             let chunk_bytes = read_private_file_bounded_in_dir(&chunks_dir, &chunk_name, BAO_CHUNK_BYTES)?;
             if chunk_bytes.len() != expected_len {
@@ -1967,18 +1784,21 @@ impl LatticeCaBaoStore {
                     "chunk {chunk_index} content hash mismatch on disk"
                 )));
             }
-            let actual_leaf = compute_bao_leaf_hash(chunk_index, &chunk_bytes).to_hex().to_string();
-            if actual_leaf != *expected_leaf {
+            let actual_leaf_bytes = onix_ca_bao_core::merkle::hash_bao_leaf(chunk_index, &chunk_bytes);
+            if onix_ca_bao_core::merkle::encode_blake3_hex(&actual_leaf_bytes) != *expected_leaf {
                 return Err(CaPlaneError::VerificationFailed(format!(
                     "chunk {chunk_index} failed ca-bao.16k.v1 leaf hash verification"
                 )));
             }
             content_hasher.update(&chunk_bytes);
-            observed_bytes = observed_bytes.saturating_add(u64::try_from(chunk_bytes.len()).unwrap_or(u64::MAX));
+            observed_bytes = observed_bytes.saturating_add(
+                u64::try_from(chunk_bytes.len())
+                    .map_err(|_| CaPlaneError::LimitExceeded("chunk length exceeds u64".to_string()))?,
+            );
             if let Some(buf) = collector.as_deref_mut() {
                 buf.extend_from_slice(&chunk_bytes);
             }
-            recomputed_leaves.push(actual_leaf);
+            recomputed_leaves.push(actual_leaf_bytes);
         }
 
         if observed_bytes != manifest.total_bytes {
@@ -1987,7 +1807,10 @@ impl LatticeCaBaoStore {
         if content_hasher.finalize().to_hex().as_str() != manifest.content_blake3 {
             return Err(CaPlaneError::VerificationFailed("reconstructed content_blake3 mismatch".to_string()));
         }
-        let folded_root = fold_bao_root_from_chunk_hashes(&recomputed_leaves, manifest.total_bytes)?;
+        let folded_root =
+            onix_ca_bao_core::merkle::fold_bao_root_from_leaf_digests(&recomputed_leaves, manifest.total_bytes)
+                .map(|root| onix_ca_bao_core::merkle::encode_blake3_hex(&root))
+                .map_err(|err| CaPlaneError::VerificationFailed(err.to_string()))?;
         if folded_root != manifest.bao_root_blake3 {
             return Err(CaPlaneError::VerificationFailed("folded ca-bao.16k.v1 Merkle root mismatch".to_string()));
         }
@@ -2671,19 +2494,16 @@ fn verify_bundle_manifest_with_collector(
             )));
         }
     }
-    let chunk_count = expected_chunk_count(manifest.total_bytes);
     let mut content_hasher = blake3::Hasher::new();
     let mut observed_bytes: u64 = 0;
 
     for (idx, (expected_leaf, content_hash)) in
         manifest.chunk_hashes.iter().zip(&manifest.chunk_content_hashes).enumerate()
     {
-        let chunk_index = u64::try_from(idx).unwrap_or(u64::MAX);
-        let target = ChunkTarget {
-            total_bytes: manifest.total_bytes,
-            chunk_index,
-        };
-        let expected_len = expected_chunk_len(target, chunk_count)?;
+        let chunk_index =
+            u64::try_from(idx).map_err(|_| CaPlaneError::LimitExceeded("chunk index exceeds u64".to_string()))?;
+        let expected_len = onix_ca_bao_core::merkle::expected_chunk_len(manifest.total_bytes, chunk_index)
+            .map_err(map_bao_proof_error)?;
         let local_bytes;
         let chunk_slice: &[u8] = if let Some(bytes) = bundle_chunks.get(content_hash) {
             bytes.as_slice()
@@ -2700,14 +2520,17 @@ fn verify_bundle_manifest_with_collector(
         if chunk_slice.len() != expected_len {
             return Err(CaPlaneError::VerificationFailed(format!("bundle chunk {chunk_index} byte length mismatch")));
         }
-        let actual_leaf = compute_bao_leaf_hash(chunk_index, chunk_slice).to_hex().to_string();
+        let actual_leaf = onix_ca_bao_core::merkle::hash_bao_leaf_hex(chunk_index, chunk_slice);
         if actual_leaf != *expected_leaf {
             return Err(CaPlaneError::VerificationFailed(format!(
                 "bundle chunk {chunk_index} failed ca-bao.16k.v1 leaf hash verification"
             )));
         }
         content_hasher.update(chunk_slice);
-        observed_bytes = observed_bytes.saturating_add(u64::try_from(chunk_slice.len()).unwrap_or(u64::MAX));
+        observed_bytes = observed_bytes.saturating_add(
+            u64::try_from(chunk_slice.len())
+                .map_err(|_| CaPlaneError::LimitExceeded("chunk length exceeds u64".to_string()))?,
+        );
         if let Some((buf, _)) = collector.as_mut() {
             buf.extend_from_slice(chunk_slice);
         }

@@ -128,6 +128,7 @@ hardened-wasmtime-shell = { path = "vendor-cargo-deps/hardened-wasmtime-runtime/
 mantle-build-contract = { path = "vendor-cargo-deps/mantle/crates/mantle-build-contract", default-features = false }
 mantle-wasm-consumer-verifier = { path = "vendor-cargo-deps/mantle/crates/mantle-wasm-consumer-verifier" }
 valence-core = { git = "https://github.com/OnixResearch/valence.git", rev = "d21f41db12e772a111e276b2aec8ea06a4a1c82b" }
+onix-ca-bao-core = { git = "https://github.com/OnixResearch/onix-ca-bao.git", rev = "783cd2a2cd815f3ce4dc9f9824d7bc7cd4828537", default-features = false }
 zeroize = "1"
 molten-render-pilot = { path = "vendor-cargo-deps/aspen-render/source/render" }
 molten-batch-core = { path = "vendor-cargo-deps/aspen-render/source/batch-core" }

@@ -290,6 +290,9 @@ name = "arrayvec"
 version = "0.7.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7c02d123df017efcdfbd739ef81735b36c5ba83ec3c59c80a9d7ecc718f92e50"
+dependencies = [
+ "zeroize",
+]
 
 [[package]]
 name = "artifact-auth-core"
@@ -511,6 +514,7 @@ dependencies = [
  "cfg-if",
  "constant_time_eq",
  "cpufeatures 0.3.0",
+ "zeroize",
 ]
 
 [[package]]
@@ -2741,6 +2745,7 @@ dependencies = [
  "nickel-eval",
  "nickel-lang-core",
  "nix 0.31.3",
+ "onix-ca-bao-core",
  "parking_lot",
  "portable-pty",
  "pretty_assertions",
@@ -3522,6 +3527,16 @@ name = "once_cell_polyfill"
 version = "1.70.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "384b8ab6d37215f3c5301a95a4accb5d64aa607f1fcb26a11b5303878451b4fe"
+
+[[package]]
+name = "onix-ca-bao-core"
+version = "0.1.0"
+source = "git+https://github.com/OnixResearch/onix-ca-bao.git?rev=783cd2a2cd815f3ce4dc9f9824d7bc7cd4828537#783cd2a2cd815f3ce4dc9f9824d7bc7cd4828537"
+dependencies = [
+ "blake3",
+ "serde",
+ "zeroize",
+]
 
 [[package]]
 name = "ordered-float"
@@ -7164,6 +7179,20 @@ name = "zeroize"
 version = "1.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e13c156562582aa81c60cb29407084cdb54c4164760106ab78e6c5b0858cf64e"
+dependencies = [
+ "zeroize_derive",
+]
+
+[[package]]
+name = "zeroize_derive"
+version = "1.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3c50655cbb0fe3fc43170059e702f1ce5e19b84cec58dc87b037a09935c2f328"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.117",
+]
 
 [[package]]
 name = "zerotrie"
