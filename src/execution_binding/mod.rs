@@ -13,7 +13,9 @@
 // r[impl lattice.execution_binding.port_boundary.scenario.read_only]
 
 pub mod aspen;
+pub mod aspen_iroh_exec;
 pub mod format;
+pub mod fs_cas_proof_store;
 mod port;
 pub mod serving;
 
@@ -21,6 +23,21 @@ pub use aspen::AllocationLifecycleReply;
 pub use aspen::AspenComputeAllocationPort;
 pub use aspen::AspenEndpoint;
 pub use aspen::AspenPortConfig;
+pub use aspen_iroh_exec::AspenIrohActionRequest;
+pub use aspen_iroh_exec::AspenIrohCommandPlan;
+pub use aspen_iroh_exec::AspenIrohExecError;
+pub use aspen_iroh_exec::AspenIrohExecOutcome;
+pub use aspen_iroh_exec::AspenIrohExecutionMode;
+pub use aspen_iroh_exec::AspenIrohExecutorBridge;
+pub use aspen_iroh_exec::BoundedCommandOutput;
+pub use aspen_iroh_exec::BoundedCommandRunner;
+pub use aspen_iroh_exec::ProcessBoundedCommandRunner;
+pub use aspen_iroh_exec::build_aspen_iroh_command_plan;
+pub use fs_cas_proof_store::DEFAULT_KILN2_CAS_DIR;
+pub use fs_cas_proof_store::FsCasProofStore;
+pub use fs_cas_proof_store::LATTICE_CAS_DIR_ENV;
+pub use fs_cas_proof_store::fs_cas_proof_cache;
+pub use fs_cas_proof_store::fs_cas_proof_cache_from_env;
 
 /// The pure decision core, re-exported from `lattice-core`.
 pub mod core {
