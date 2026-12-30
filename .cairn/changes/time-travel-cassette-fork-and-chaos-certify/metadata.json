@@ -1,0 +1,11 @@
+{
+  "depends_on": [
+    "modularize-core-cli-and-plugin-packs",
+    "p2p-ca-fleet-execution"
+  ],
+  "workflow_profile": {
+    "id": "spec-driven",
+    "source": "change_create",
+    "version": 1
+  }
+}

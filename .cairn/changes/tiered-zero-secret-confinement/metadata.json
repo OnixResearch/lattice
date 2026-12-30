@@ -1,0 +1,11 @@
+{
+  "depends_on": [
+    "add-wasm-component-operation-pack-runtime",
+    "bind-vm-execution-profile"
+  ],
+  "workflow_profile": {
+    "id": "spec-driven",
+    "source": "change_create",
+    "version": 1
+  }
+}

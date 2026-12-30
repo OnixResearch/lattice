@@ -1,0 +1,12 @@
+{
+  "depends_on": [
+    "bind-workflow-agent-revisions",
+    "tiered-zero-secret-confinement",
+    "time-travel-cassette-fork-and-chaos-certify"
+  ],
+  "workflow_profile": {
+    "id": "spec-driven",
+    "source": "change_create",
+    "version": 1
+  }
+}
