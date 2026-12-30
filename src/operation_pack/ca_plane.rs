@@ -1995,7 +1995,8 @@ impl LatticeCaBaoStore {
     }
 }
 
-fn validate_manifest_structure(manifest: &CaBlobManifest, expected_bao_root: &str) -> Result<(), CaPlaneError> {
+/// Structurally validate a [`CaBlobManifest`] against `expected_bao_root` fail-closed.
+pub fn validate_manifest_structure(manifest: &CaBlobManifest, expected_bao_root: &str) -> Result<(), CaPlaneError> {
     if manifest.schema != CA_MANIFEST_SCHEMA {
         return Err(CaPlaneError::InvalidManifest(format!("unexpected manifest schema '{}'", manifest.schema)));
     }
