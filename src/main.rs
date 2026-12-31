@@ -793,8 +793,17 @@ enum OrchestrationOutputFormat {
     Json,
 }
 
+fn install_post_quantum_tls_provider() {
+    if rustls::crypto::CryptoProvider::get_default().is_none()
+        && let Err(_already_installed) = rustls::crypto::aws_lc_rs::default_provider().install_default()
+    {
+        // Another thread initialized the process-wide TLS crypto provider concurrently.
+    }
+}
+
 #[tokio::main]
 async fn main() -> ExitCode {
+    install_post_quantum_tls_provider();
     match run_main().await {
         Ok(exit_code) => exit_code,
         Err(error) => {
@@ -5133,5 +5142,17 @@ mod tests {
         };
         let bad_cas_opts = super::CliCasExecutionOptions::from_run_args(&bad_cas_args).expect("parse opts");
         assert!(bad_cas_opts.apply_to_executor(lattice::engine::Executor::new()).is_err());
+    }
+
+    #[test]
+    fn post_quantum_tls_provider_prefers_x25519_mlkem768_and_installs_default() {
+        let provider = rustls::crypto::aws_lc_rs::default_provider();
+        let first_kx = provider.kx_groups.first().expect("aws-lc-rs provider exposes kx groups");
+        assert_eq!(first_kx.name(), rustls::NamedGroup::X25519MLKEM768);
+
+        super::install_post_quantum_tls_provider();
+        let installed = rustls::crypto::CryptoProvider::get_default().expect("default provider installed");
+        let installed_first_kx = installed.kx_groups.first().expect("installed provider exposes kx groups");
+        assert_eq!(installed_first_kx.name(), rustls::NamedGroup::X25519MLKEM768);
     }
 }

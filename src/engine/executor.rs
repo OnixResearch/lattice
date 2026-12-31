@@ -663,9 +663,17 @@ fn update_ordered_string_list_hash(hasher: &mut blake3::Hasher, tag: &[u8], valu
     }
 }
 
+fn usize_to_u64_exact(value: usize) -> u64 {
+    const { assert!(size_of::<usize>() <= size_of::<u64>()) };
+    let mut le_bytes = [0_u8; size_of::<u64>()];
+    for (dst, src) in le_bytes.iter_mut().zip(value.to_le_bytes()) {
+        *dst = src;
+    }
+    u64::from_le_bytes(le_bytes)
+}
+
 fn update_usize(hasher: &mut blake3::Hasher, tag: &[u8], value: usize) {
-    let encoded_value = u64::try_from(value).expect("hash input value fits in u64");
-    update_u64(hasher, tag, encoded_value);
+    update_u64(hasher, tag, usize_to_u64_exact(value));
 }
 
 fn file_operation_label(operation: FileOperationKind) -> &'static str {
@@ -788,8 +796,7 @@ fn update_u64(hasher: &mut blake3::Hasher, tag: &[u8], value: u64) {
 }
 
 fn update_len(hasher: &mut blake3::Hasher, value: usize) {
-    let encoded_len = u64::try_from(value).expect("hash input length fits in u64");
-    hasher.update(&encoded_len.to_le_bytes());
+    hasher.update(&usize_to_u64_exact(value).to_le_bytes());
 }
 
 fn shell_stdin_value<'a>(
@@ -1262,13 +1269,12 @@ fn merge_inputs_by_label(
     node: &Node,
     inputs: &HashMap<PortId, crate::engine::value::Value>,
 ) -> Vec<control_flow::MergeInputValue> {
-    node.input_ports
-        .iter()
-        .enumerate()
+    (0_u64..)
+        .zip(&node.input_ports)
         .filter_map(|(sequence, port)| {
             inputs.get(&port.id).cloned().map(|value| control_flow::MergeInputValue {
                 label: port.label.clone(),
-                sequence: u64::try_from(sequence).expect("input port sequence fits in u64"),
+                sequence,
                 value,
             })
         })
@@ -1295,9 +1301,14 @@ fn merge_output_value(
     if policy == control_flow::MergePolicy::Settled && selected.is_empty() {
         return crate::engine::value::Value::from_string(String::new());
     }
-    if policy != control_flow::MergePolicy::Collect && selected.len() == 1 {
-        return selected.into_iter().next().expect("selected merge value exists").value;
-    }
+    let selected = if policy != control_flow::MergePolicy::Collect {
+        match <[control_flow::MergeInputValue; 1]>::try_from(selected) {
+            Ok([single]) => return single.value,
+            Err(selected) => selected,
+        }
+    } else {
+        selected
+    };
     let sensitive_fragments =
         selected.iter().flat_map(|input| input.value.sensitive_fragments.clone()).collect::<Vec<_>>();
     let values = selected

@@ -220,10 +220,11 @@ const HASH_TAG_SUBWORKFLOW_EFFECTIVE_REVISION: &[u8] = b"lattice.subworkflow-eff
 const HASH_TAG_SUBWORKFLOW_CHILD_NODE: &[u8] = b"child-subworkflow-node";
 const HASH_TAG_SUBWORKFLOW_CHILD_ROOT: &[u8] = b"child-root-binding";
 
-fn hash_bytes_with_len(hasher: &mut blake3::Hasher, bytes: &[u8]) {
-    let encoded_len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+fn hash_bytes_with_len(hasher: &mut blake3::Hasher, bytes: &[u8]) -> Option<()> {
+    let encoded_len = u64::try_from(bytes.len()).ok()?;
     hasher.update(&encoded_len.to_le_bytes());
     hasher.update(bytes);
+    Some(())
 }
 
 /// Compute a deterministic content hash of the effective resolved child workflow (recursively),
@@ -258,7 +259,7 @@ fn effective_subworkflow_hash_inner<R: WorkflowRepository + ?Sized>(
         let revision = crate::orchestration::workflow_revision(&workflow).ok()?;
         let mut hasher = blake3::Hasher::new();
         hasher.update(HASH_TAG_SUBWORKFLOW_EFFECTIVE_REVISION);
-        hash_bytes_with_len(&mut hasher, revision.content_hash.as_str().as_bytes());
+        hash_bytes_with_len(&mut hasher, revision.content_hash.as_str().as_bytes())?;
 
         let mut child_nodes = Vec::new();
         let mut child_roots: OrderedMap<String, std::path::PathBuf> = OrderedMap::new();
@@ -293,14 +294,14 @@ fn effective_subworkflow_hash_inner<R: WorkflowRepository + ?Sized>(
         }
         for (root_id, path) in &child_roots {
             hasher.update(HASH_TAG_SUBWORKFLOW_CHILD_ROOT);
-            hash_bytes_with_len(&mut hasher, root_id.as_bytes());
-            hash_bytes_with_len(&mut hasher, path.as_os_str().as_encoded_bytes());
+            hash_bytes_with_len(&mut hasher, root_id.as_bytes())?;
+            hash_bytes_with_len(&mut hasher, path.as_os_str().as_encoded_bytes())?;
         }
         child_nodes.sort_by_key(|(node_id, _)| *node_id);
         for (node_id, child_name) in child_nodes {
             hasher.update(HASH_TAG_SUBWORKFLOW_CHILD_NODE);
             hasher.update(&node_id.to_le_bytes());
-            hash_bytes_with_len(&mut hasher, child_name.as_bytes());
+            hash_bytes_with_len(&mut hasher, child_name.as_bytes())?;
             match effective_subworkflow_hash_inner(repository, &child_name, env_overrides, root_bindings, visiting) {
                 Some(nested_hash) => {
                     hasher.update(b"some");

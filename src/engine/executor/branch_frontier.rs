@@ -344,12 +344,13 @@ impl<'a> BranchState<'a> {
             self.has_waived_merge_edges = true;
         }
         if let Some(session) = self.product_session.as_ref() {
-            let mut locked = session.lock();
-            if let Err(error) = locked
-                .waive_merge_predecessors(node_id, ready.waive_behavior, &ready.waived_merge_predecessors)
-                .and_then(|()| locked.mark_ready(node_id))
-            {
-                drop(locked);
+            let ready_result = {
+                let mut locked = session.lock();
+                locked
+                    .waive_merge_predecessors(node_id, ready.waive_behavior, &ready.waived_merge_predecessors)
+                    .and_then(|()| locked.mark_ready(node_id))
+            };
+            if let Err(error) = ready_result {
                 let step = failed_product_step(node_id, input_hash, &choregraph_execution_error(error));
                 self.record_terminal_without_session(step, None);
                 return DispatchOutcome::SettledSynchronously;
@@ -534,9 +535,13 @@ pub(super) async fn run(request: BranchFrontierRequest<'_>) -> BranchFrontierOut
         let (mut ready_nodes, pending_approval) = state.settle_and_collect_ready();
 
         if let Some(suspension) = pending_approval {
-            let gate_pos = state.topo_index.get(&suspension.node_id.0).copied().unwrap_or(usize::MAX);
-            ready_nodes
-                .retain(|ready| state.topo_index.get(&ready.node_id.0).copied().unwrap_or(usize::MAX) < gate_pos);
+            if let Some(gate_pos) = state.topo_index.get(&suspension.node_id.0).copied() {
+                ready_nodes.retain(|ready| {
+                    state.topo_index.get(&ready.node_id.0).copied().is_some_and(|ready_pos| ready_pos < gate_pos)
+                });
+            } else {
+                ready_nodes.retain(|ready| state.topo_index.contains_key(&ready.node_id.0));
+            }
             if ready_nodes.is_empty() {
                 if let Some((step, reservation, duration_millis)) = in_flight.next().await {
                     let step: StepResult = step;

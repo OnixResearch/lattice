@@ -18,7 +18,6 @@ use std::path::PathBuf;
 use std::process::Command;
 use std::process::ExitCode;
 use std::sync::Arc;
-use std::sync::OnceLock;
 use std::time::Instant;
 use std::time::SystemTime;
 use std::time::UNIX_EPOCH;
@@ -1426,7 +1425,7 @@ async fn run_pre_commit_pass(ctx: &PreCommitExecContext<'_>) -> Result<PreCommit
                     error: detail,
                 });
             }
-            let _ = write_failure_incident(&cache_dir, caller_env, FailureIncidentInput {
+            if let Err(incident_err) = write_failure_incident(&cache_dir, caller_env, FailureIncidentInput {
                 tree_oid,
                 staged_key,
                 workflow_path: primary_path,
@@ -1437,7 +1436,9 @@ async fn run_pre_commit_pass(ctx: &PreCommitExecContext<'_>) -> Result<PreCommit
                 violations: Vec::new(),
                 raw_logs: None,
                 replay_hint: "lattice pre-commit --no-run-workflow --json".to_owned(),
-            });
+            }) {
+                tracing::warn!(error = %incident_err, "failed to persist step1 pre-commit failure incident");
+            }
         }
         return Ok(PreCommitPassOutcome {
             file_reports,
@@ -1508,7 +1509,7 @@ fn path_to_posix_string(path: &Path) -> String {
     path.components()
         .filter_map(|c| match c {
             Component::Normal(os) => Some(os.to_string_lossy().into_owned()),
-            _ => None,
+            Component::Prefix(_) | Component::RootDir | Component::CurDir | Component::ParentDir => None,
         })
         .collect::<Vec<_>>()
         .join("/")
@@ -2169,6 +2170,11 @@ fn write_json_atomic_with_mode<T: Serialize>(path: &Path, value: &T, unix_mode: 
     write_bytes_atomic_with_mode(path, &bytes, unix_mode)
 }
 
+fn push_line(buf: &mut String, line: impl AsRef<str>) {
+    buf.push_str(line.as_ref());
+    buf.push('\n');
+}
+
 fn remove_stale_receipt(
     cache_dir: &Path,
     shared_cas: Option<&SharedPreCommitCas>,
@@ -2177,7 +2183,11 @@ fn remove_stale_receipt(
     workflow_revision: Option<&str>,
 ) {
     let receipt_path = cache_dir.join("receipts").join(format!("{tree_oid}.json"));
-    let _ = fs::remove_file(receipt_path);
+    if let Err(error) = fs::remove_file(&receipt_path)
+        && error.kind() != std::io::ErrorKind::NotFound
+    {
+        tracing::warn!(path = %receipt_path.display(), %error, "failed to remove stale pre-commit receipt");
+    }
     if let Some(cas) = shared_cas {
         cas.remove_receipt(tree_oid, workflow_path, workflow_revision);
     }
@@ -2230,8 +2240,7 @@ fn write_failure_incident(
         None => {
             let mut summary = String::new();
             for node in &scrubbed_nodes {
-                use std::fmt::Write as _;
-                let _ = writeln!(summary, "[node {} {}] {}", node.node_id, node.label, node.error);
+                push_line(&mut summary, format!("[node {} {}] {}", node.node_id, node.label, node.error));
             }
             summary
         }
@@ -2455,7 +2464,7 @@ async fn execute_pre_commit_workflow(
                     Some(&rel_display),
                     None,
                 );
-                let _ = write_failure_incident(&cache_dir, caller_env, FailureIncidentInput {
+                if let Err(incident_err) = write_failure_incident(&cache_dir, caller_env, FailureIncidentInput {
                     tree_oid: staged_identity.tree_oid,
                     staged_key: staged_identity.staged_key,
                     workflow_path: rel_display.clone(),
@@ -2470,7 +2479,9 @@ async fn execute_pre_commit_workflow(
                     violations: Vec::new(),
                     raw_logs: None,
                     replay_hint,
-                });
+                }) {
+                    tracing::warn!(error = %incident_err, "failed to persist step2 load failure incident");
+                }
                 return Err(error);
             }
         };
@@ -2502,7 +2513,7 @@ async fn execute_pre_commit_workflow(
             Some(&rel_display),
             rev_for_cleanup.as_deref(),
         );
-        let _ = write_failure_incident(&cache_dir, caller_env, FailureIncidentInput {
+        if let Err(incident_err) = write_failure_incident(&cache_dir, caller_env, FailureIncidentInput {
             tree_oid: staged_identity.tree_oid,
             staged_key: staged_identity.staged_key,
             workflow_path: rel_display.clone(),
@@ -2517,7 +2528,9 @@ async fn execute_pre_commit_workflow(
             violations: Vec::new(),
             raw_logs: None,
             replay_hint,
-        });
+        }) {
+            tracing::warn!(error = %incident_err, "failed to persist step2 static failure incident");
+        }
         return Err(msg);
     }
 
@@ -2525,20 +2538,7 @@ async fn execute_pre_commit_workflow(
     // deterministically compare against the committed workflow blob in `<tree_oid>`.
     let raw_workflow_revision = check.workflow_revision.unwrap_or_default();
 
-    // Prepare a LAZY on-demand staged-index shadow worktree guard whenever any node runs in
-    // shadow mode (global `--staged-sandbox` when `!fix_mode`, or explicit per-node
-    // `LATTICE_STAGED_WORKTREE=1` in both `--fix` and verify passes).
-    // ZERO disk I/O or git commands happen unless a shadow-isolated shell node actually misses
-    // cache and is about to spawn!
-    let lazy_shadow = if workflow_needs_shadow_worktree(&workflow, args.staged_sandbox, fix_mode) {
-        Some(Arc::new(LazyShadowWorktree::new(
-            repo_root.to_path_buf(),
-            staged_identity.tree_oid.clone(),
-            git_env.clone(),
-        )))
-    } else {
-        None
-    };
+    let needs_shadow_worktree = workflow_needs_shadow_worktree(&workflow, args.staged_sandbox, fix_mode);
 
     let dirty_nodes = inject_pre_commit_shell_context(&mut workflow, &ShellContextInput {
         repo_root,
@@ -2588,63 +2588,80 @@ async fn execute_pre_commit_workflow(
         total_slots: slots,
         lane_slots: crate::engine::frontier::uniform_lane_limits(slots),
     };
-    let mut executor = Executor::new()
-        .with_frontier_policy(frontier_policy)
-        .map_err(|error| format!("invalid pre-commit frontier policy: {error:?}"))?
-        .with_required_shell_success()
-        .with_subworkflow_runner_shell(Box::new(subworkflow_shell))
-        .with_operation_pack_app_config(op_pack_app_config)
-        .with_operation_pack_store(store.clone())
-        .with_in_process_shell_hook(Arc::new(execute_builtin_pre_commit_in_process));
-
-    // When executing inside `lattice-guardd`, scrub caller-passthrough and git/Mantle/Lattice
-    // env keys from the daemon's ambient environment whenever absent from the node's own env map.
-    if daemon_cache.is_some() {
-        executor = executor.with_shell_env_remove(daemon_scrub_env_keys());
-    }
-
-    if let Some(lazy) = lazy_shadow.clone() {
-        let shadow_repo_root = repo_root.to_path_buf();
-        let staged_sandbox = args.staged_sandbox;
-        executor = executor
-            .with_exclusive_shell_predicate(Arc::new(move |env| {
-                node_uses_shadow_worktree(env, staged_sandbox, fix_mode)
-            }))
-            .with_pre_spawn_shell_hook(Arc::new(move |cwd, env| {
-                if !node_uses_shadow_worktree(env, staged_sandbox, fix_mode) {
-                    return Ok(None);
-                }
-                let paths = lazy.ensure_synced_and_clean()?;
-                let rebased_cwd = StagedShadowWorktree::rebase_node_cwd_onto(&paths.shadow_dir, &shadow_repo_root, cwd);
-                let mut updated_env = env.clone();
-                updated_env.insert(PRE_COMMIT_SHADOW_DIR_ENV.to_owned(), paths.shadow_dir.display().to_string());
-                updated_env.insert("GIT_DIR".to_owned(), paths.git_dir.display().to_string());
-                updated_env.insert("GIT_INDEX_FILE".to_owned(), paths.git_index_file.display().to_string());
-                updated_env.insert("GIT_WORK_TREE".to_owned(), paths.shadow_dir.display().to_string());
-                Ok(Some(ShellSpawnContext {
-                    cwd: Some(rebased_cwd),
-                    env: updated_env,
-                }))
-            }));
-    }
-
     // Side-effecting `--fix` passes must NEVER read from or write to the content-addressed cache.
     let disable_cache = args.no_cache || fix_mode;
-    let cache = if disable_cache {
-        HashMap::new()
-    } else {
-        if let Some(cas) = shared_cas.clone() {
-            let wf_rev = raw_workflow_revision.clone();
-            executor =
-                executor.with_cache_fallback(Arc::new(move |input_hash| cas.get_node_outputs(&wf_rev, input_hash)));
-        }
-        store.load_all_cache(MAX_PRE_COMMIT_CACHE_ENTRIES).unwrap_or_default()
-    };
 
-    let outcome = executor.run_authorized_until_approval(&workflow, &cache, &authority).await;
-    let failed_shell_outputs = executor.take_failed_shell_outputs();
-    drop(executor);
-    drop(lazy_shadow);
+    // Prepare a LAZY on-demand staged-index shadow worktree guard whenever any node runs in
+    // shadow mode (global `--staged-sandbox` when `!fix_mode`, or explicit per-node
+    // `LATTICE_STAGED_WORKTREE=1` in both `--fix` and verify passes).
+    // ZERO disk I/O or git commands happen unless a shadow-isolated shell node actually misses
+    // cache and is about to spawn! Scoped so `executor` drops before `lazy_shadow`.
+    let (outcome, failed_shell_outputs) = {
+        let lazy_shadow = if needs_shadow_worktree {
+            Some(Arc::new(LazyShadowWorktree::new(
+                repo_root.to_path_buf(),
+                staged_identity.tree_oid.clone(),
+                git_env.clone(),
+            )))
+        } else {
+            None
+        };
+        let mut executor = Executor::new()
+            .with_frontier_policy(frontier_policy)
+            .map_err(|error| format!("invalid pre-commit frontier policy: {error:?}"))?
+            .with_required_shell_success()
+            .with_subworkflow_runner_shell(Box::new(subworkflow_shell))
+            .with_operation_pack_app_config(op_pack_app_config)
+            .with_operation_pack_store(store.clone())
+            .with_in_process_shell_hook(Arc::new(execute_builtin_pre_commit_in_process));
+
+        // When executing inside `lattice-guardd`, scrub caller-passthrough and git/Mantle/Lattice
+        // env keys from the daemon's ambient environment whenever absent from the node's own env map.
+        if daemon_cache.is_some() {
+            executor = executor.with_shell_env_remove(daemon_scrub_env_keys());
+        }
+
+        if let Some(lazy) = lazy_shadow.clone() {
+            let shadow_repo_root = repo_root.to_path_buf();
+            let staged_sandbox = args.staged_sandbox;
+            executor = executor
+                .with_exclusive_shell_predicate(Arc::new(move |env| {
+                    node_uses_shadow_worktree(env, staged_sandbox, fix_mode)
+                }))
+                .with_pre_spawn_shell_hook(Arc::new(move |cwd, env| {
+                    if !node_uses_shadow_worktree(env, staged_sandbox, fix_mode) {
+                        return Ok(None);
+                    }
+                    let paths = lazy.ensure_synced_and_clean()?;
+                    let rebased_cwd =
+                        StagedShadowWorktree::rebase_node_cwd_onto(&paths.shadow_dir, &shadow_repo_root, cwd);
+                    let mut updated_env = env.clone();
+                    updated_env.insert(PRE_COMMIT_SHADOW_DIR_ENV.to_owned(), paths.shadow_dir.display().to_string());
+                    updated_env.insert("GIT_DIR".to_owned(), paths.git_dir.display().to_string());
+                    updated_env.insert("GIT_INDEX_FILE".to_owned(), paths.git_index_file.display().to_string());
+                    updated_env.insert("GIT_WORK_TREE".to_owned(), paths.shadow_dir.display().to_string());
+                    Ok(Some(ShellSpawnContext {
+                        cwd: Some(rebased_cwd),
+                        env: updated_env,
+                    }))
+                }));
+        }
+
+        let cache = if disable_cache {
+            HashMap::new()
+        } else {
+            if let Some(cas) = shared_cas.clone() {
+                let wf_rev = raw_workflow_revision.clone();
+                executor =
+                    executor.with_cache_fallback(Arc::new(move |input_hash| cas.get_node_outputs(&wf_rev, input_hash)));
+            }
+            store.load_all_cache(MAX_PRE_COMMIT_CACHE_ENTRIES).unwrap_or_default()
+        };
+
+        let outcome = executor.run_authorized_until_approval(&workflow, &cache, &authority).await;
+        let failed_shell_outputs = executor.take_failed_shell_outputs();
+        (outcome, failed_shell_outputs)
+    };
 
     let mut nodes_completed = 0usize;
     let mut nodes_skipped = 0usize;
@@ -2680,11 +2697,14 @@ async fn execute_pre_commit_workflow(
                 if *cached {
                     cache_hits += 1;
                 } else if !disable_cache && !node_is_dirty {
-                    let _ = store.put_cache(&step.input_hash, outputs);
+                    if let Err(error) = store.put_cache(&step.input_hash, outputs) {
+                        tracing::warn!(node_id = step.node_id.0, %error, "failed to persist pre-commit step cache");
+                    }
                     if let Some(cas) = &shared_cas
                         && shell_outputs_exit_zero(&workflow, step.node_id, outputs)
+                        && let Err(error) = cas.put_node_outputs(&raw_workflow_revision, &step.input_hash, outputs)
                     {
-                        let _ = cas.put_node_outputs(&raw_workflow_revision, &step.input_hash, outputs);
+                        tracing::warn!(node_id = step.node_id.0, %error, "failed to persist shared CAS node outputs");
                     }
                 }
             }
@@ -2855,8 +2875,9 @@ async fn execute_pre_commit_workflow(
             && run_sim
             && worktree_clean
             && let Some(cas) = &shared_cas
+            && let Err(error) = cas.put_keyed_receipt(&tree_oid, &rel_display, &raw_workflow_revision, &receipt)
         {
-            let _ = cas.put_keyed_receipt(&tree_oid, &rel_display, &raw_workflow_revision, &receipt);
+            tracing::warn!(workflow = %rel_display, %error, "failed to persist shared CAS pre-commit receipt");
         }
         receipt_path_str = Some(receipt_path.display().to_string());
     } else {
@@ -2875,13 +2896,12 @@ async fn execute_pre_commit_workflow(
                 .map(|(out, err)| (out.as_str(), err.as_str()))
                 .unwrap_or(("", ""));
             if !stdout.is_empty() || !stderr.is_empty() {
-                use std::fmt::Write as _;
-                let _ = writeln!(combined_logs, "=== node {} ({}) ===", failed.node_id, failed.label);
+                push_line(&mut combined_logs, format!("=== node {} ({}) ===", failed.node_id, failed.label));
                 if !stdout.is_empty() {
-                    let _ = writeln!(combined_logs, "--- stdout ---\n{stdout}");
+                    push_line(&mut combined_logs, format!("--- stdout ---\n{stdout}"));
                 }
                 if !stderr.is_empty() {
-                    let _ = writeln!(combined_logs, "--- stderr ---\n{stderr}");
+                    push_line(&mut combined_logs, format!("--- stderr ---\n{stderr}"));
                 }
             }
             parsed_violations.extend(parse_node_violations(
@@ -3251,23 +3271,25 @@ fn execute_schema_diff_captured(
         stdout.push_str(&text);
         stdout.push('\n');
     } else if failed {
-        use std::fmt::Write as _;
         for change in report.changes.iter().filter(|c| c.breaking) {
-            let _ = writeln!(
-                stderr,
-                "lattice pre-commit schema-diff [FAIL] {} {} [{}]: {}",
-                change.file, change.pointer, change.kind, change.detail
+            push_line(
+                &mut stderr,
+                format!(
+                    "lattice pre-commit schema-diff [FAIL] {} {} [{}]: {}",
+                    change.file, change.pointer, change.kind, change.detail
+                ),
             );
         }
     } else {
-        use std::fmt::Write as _;
-        let _ = writeln!(
-            stdout,
-            "lattice pre-commit schema-diff: {} ({} file(s), {} breaking, {} non-breaking)",
-            report.status.to_uppercase(),
-            report.checked_files.len(),
-            report.breaking_count,
-            report.non_breaking_count
+        push_line(
+            &mut stdout,
+            format!(
+                "lattice pre-commit schema-diff: {} ({} file(s), {} breaking, {} non-breaking)",
+                report.status.to_uppercase(),
+                report.checked_files.len(),
+                report.breaking_count,
+                report.non_breaking_count
+            ),
         );
     }
     Ok(CapturedBuiltinOutput {
@@ -3302,25 +3324,26 @@ fn execute_claim_fence_captured(
         stdout.push_str(&text);
         stdout.push('\n');
     } else if !report.active {
-        use std::fmt::Write as _;
         if let Some(note) = &report.note {
-            let _ = writeln!(stdout, "lattice pre-commit claim-fence: INACTIVE ({note})");
+            push_line(&mut stdout, format!("lattice pre-commit claim-fence: INACTIVE ({note})"));
         } else {
             stdout.push_str("lattice pre-commit claim-fence: INACTIVE (no scopes or KILN_SESSION_ID set)\n");
         }
     } else if report.passed {
-        use std::fmt::Write as _;
-        let _ = writeln!(
-            stdout,
-            "lattice pre-commit claim-fence: PASS ({} staged file(s) inside {} scope(s))",
-            report.staged_count,
-            report.scopes.len()
+        push_line(
+            &mut stdout,
+            format!(
+                "lattice pre-commit claim-fence: PASS ({} staged file(s) inside {} scope(s))",
+                report.staged_count,
+                report.scopes.len()
+            ),
         );
     } else {
-        use std::fmt::Write as _;
         for path in &report.outside_fence {
-            let _ =
-                writeln!(stderr, "lattice pre-commit claim-fence [FAIL]: staged file outside claimed fence: {path}");
+            push_line(
+                &mut stderr,
+                format!("lattice pre-commit claim-fence [FAIL]: staged file outside claimed fence: {path}"),
+            );
         }
     }
     Ok(CapturedBuiltinOutput {
@@ -4273,11 +4296,12 @@ fn execute_hygiene_captured(
     let passed = violations.is_empty();
     let mut stderr = String::new();
     for violation in &violations {
-        use std::fmt::Write as _;
-        let _ = writeln!(
-            stderr,
-            "lattice pre-commit hygiene [FAIL] {}:{} [{}]: {}",
-            violation.path, violation.line, violation.rule, violation.message
+        push_line(
+            &mut stderr,
+            format!(
+                "lattice pre-commit hygiene [FAIL] {}:{} [{}]: {}",
+                violation.path, violation.line, violation.rule, violation.message
+            ),
         );
     }
 
@@ -5287,9 +5311,8 @@ fn execute_nickel_check_captured(
         let (passed, error) = match outcome {
             Ok(()) => (true, None),
             Err(err) => {
-                use std::fmt::Write as _;
                 failed += 1;
-                let _ = writeln!(stderr, "lattice pre-commit nickel-check [FAIL] {rel} (typecheck): {err}");
+                push_line(&mut stderr, format!("lattice pre-commit nickel-check [FAIL] {rel} (typecheck): {err}"));
                 (false, Some(err))
             }
         };
@@ -5313,9 +5336,8 @@ fn execute_nickel_check_captured(
         let (passed, error) = match outcome {
             Ok(()) => (true, None),
             Err(err) => {
-                use std::fmt::Write as _;
                 failed += 1;
-                let _ = writeln!(stderr, "lattice pre-commit nickel-check [FAIL] {rel} (eval): {err}");
+                push_line(&mut stderr, format!("lattice pre-commit nickel-check [FAIL] {rel} (eval): {err}"));
                 (false, Some(err))
             }
         };
@@ -5446,14 +5468,28 @@ fn matching_workflow_dir<'a>(rel_path: &str, dirs: &'a [String]) -> Option<&'a s
     None
 }
 
+fn contains_nickel_import_literal(source: &str) -> bool {
+    let keyword = "import";
+    for (start, _) in source.match_indices(keyword) {
+        let preceded_by_word = source[..start].chars().next_back().is_some_and(|ch| ch.is_alphanumeric() || ch == '_');
+        if preceded_by_word {
+            continue;
+        }
+        let after = &source[start + keyword.len()..];
+        if after.trim_start().starts_with('"') {
+            return true;
+        }
+    }
+    false
+}
+
 fn source_needs_filesystem_context(source: &str) -> bool {
-    static IMPORT_RE: OnceLock<Regex> = OnceLock::new();
-    let import_re = IMPORT_RE.get_or_init(|| Regex::new(r#"\bimport\s*""#).expect("valid import regex"));
-    import_re.is_match(source) || source.contains("agent_prompt_file") || source.contains("operation_pack")
+    contains_nickel_import_literal(source) || source.contains("agent_prompt_file") || source.contains("operation_pack")
 }
 
 fn elapsed_millis(started: Instant) -> u64 {
-    u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX)
+    let elapsed = started.elapsed();
+    elapsed.as_secs().saturating_mul(1_000).saturating_add(u64::from(elapsed.subsec_millis()))
 }
 
 fn resolve_repo_root(explicit: Option<&Path>) -> Result<PathBuf, String> {
@@ -5882,7 +5918,11 @@ impl StagedSnapshotDir {
         static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let path = std::env::temp_dir().join(format!("lattice-pre-commit-snapshot-{}-{seq}", std::process::id()));
-        let _ = fs::remove_dir_all(&path);
+        if let Err(error) = fs::remove_dir_all(&path)
+            && error.kind() != std::io::ErrorKind::NotFound
+        {
+            return Err(format!("failed to clear stale staged snapshot tempdir {}: {error}", path.display()));
+        }
         fs::create_dir_all(&path)
             .map_err(|error| format!("failed to create staged snapshot tempdir {}: {error}", path.display()))?;
         Ok(Self { path })
@@ -5952,7 +5992,9 @@ fn materialize_patterns_with_git_env(
         std::thread::spawn(move || {
             use std::io::Read as _;
             let mut buf = Vec::new();
-            let _ = stderr_pipe.read_to_end(&mut buf);
+            if let Err(error) = stderr_pipe.read_to_end(&mut buf) {
+                tracing::warn!(%error, "failed to drain git checkout-index stderr");
+            }
             buf
         })
     });
@@ -6848,5 +6890,18 @@ fi
             node_uses_shadow_worktree(injected_verify_env, false, true),
             "explicit LATTICE_STAGED_WORKTREE=1 node must match shadow predicate under --fix without --staged-sandbox"
         );
+    }
+
+    #[test]
+    fn nickel_import_literal_detection_matches_word_boundary_without_regex() {
+        assert!(source_needs_filesystem_context(r#"let x = import "foo.ncl" in x"#));
+        assert!(source_needs_filesystem_context(r#"import"foo.ncl""#));
+        assert!(source_needs_filesystem_context("import\t\n \"foo.ncl\""));
+        assert!(source_needs_filesystem_context("let a = agent_prompt_file in a"));
+        assert!(source_needs_filesystem_context("let o = operation_pack in o"));
+        assert!(!source_needs_filesystem_context(r#"let reimport = "foo.ncl" in reimport"#));
+        assert!(!source_needs_filesystem_context(r#"let import_path = "foo.ncl" in import_path"#));
+        assert!(!source_needs_filesystem_context(r#"let x = import_fn "foo.ncl" in x"#));
+        assert!(!source_needs_filesystem_context("let x = 42 in x"));
     }
 }
