@@ -321,7 +321,7 @@ pub(super) fn admitted_pack_bindings_from_source(
         canonical_pack_root.to_str().ok_or(super::super::Error::Invalid("pack root path"))?.to_string();
     let decoded_catalog = crate::operation::format::decode_catalog_from_source(catalog_source)?;
     let manifest = &admitted.candidate.manifest;
-    let mut bindings = Vec::new();
+    let mut bindings = Vec::with_capacity(manifest.operations.len());
     for binding in &manifest.operations {
         if binding.catalog_content_id != catalog_content_id {
             continue;

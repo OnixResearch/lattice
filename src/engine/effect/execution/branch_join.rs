@@ -125,7 +125,7 @@ pub(super) fn prune_restored_merge_edges(
             continue;
         };
         let mut completed_count = 0usize;
-        let mut merge_waivers = Vec::new();
+        let mut merge_waivers = Vec::with_capacity(dependencies.len());
         for dependency in dependencies {
             match state.state(dependency) {
                 Some(LocalState::Completed) => {

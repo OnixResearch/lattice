@@ -323,12 +323,42 @@ pub const fn is_canonical_blake3_hex(value: &str) -> bool {
     true
 }
 
+/// Lossless, compile-time-verified widening of `usize` to `u64` without fallback sentinels.
+const fn usize_to_u64_exact(value: usize) -> u64 {
+    const { assert!(size_of::<usize>() <= size_of::<u64>()) };
+    let mut le_bytes = [0_u8; size_of::<u64>()];
+    let src = value.to_le_bytes();
+    let mut index = 0;
+    while index < src.len() {
+        le_bytes[index] = src[index];
+        index += 1;
+    }
+    u64::from_le_bytes(le_bytes)
+}
+
+fn remove_temp_file_logged(dir: &cap_std::fs::Dir, filename: &str) {
+    if let Err(err) = dir.remove_file(filename)
+        && err.kind() != std::io::ErrorKind::NotFound
+    {
+        tracing::warn!(%filename, %err, "failed to remove temporary CA plane file");
+    }
+}
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn remove_temp_dir_logged(parent_dir: &cap_std::fs::Dir, dirname: &str) {
+    if let Err(err) = parent_dir.remove_dir(dirname)
+        && err.kind() != std::io::ErrorKind::NotFound
+    {
+        tracing::warn!(%dirname, %err, "failed to remove temporary CA plane directory");
+    }
+}
+
 /// Compute the canonical `ca-bao.16k.v1` leaf digest for a single 16 KiB chunk.
 #[must_use]
 pub fn compute_bao_leaf_hash(chunk_index: u64, chunk: &[u8]) -> blake3::Hash {
     let mut hasher = blake3::Hasher::new();
     hasher.update(BAO_LEAF_DOMAIN);
-    let chunk_len = u64::try_from(chunk.len()).unwrap_or(u64::MAX);
+    let chunk_len = usize_to_u64_exact(chunk.len());
     hasher.update(&chunk_index.to_le_bytes());
     hasher.update(&chunk_len.to_le_bytes());
     hasher.update(chunk);
@@ -391,7 +421,7 @@ fn parse_hash_hex(hex: &str, field: &'static str) -> Result<blake3::Hash, CaPlan
 pub fn compute_bao_chunk_hashes(bytes: &[u8]) -> Vec<String> {
     let mut hashes = Vec::with_capacity(bytes.len().div_ceil(BAO_CHUNK_BYTES));
     for (idx, chunk) in bytes.chunks(BAO_CHUNK_BYTES).enumerate() {
-        let chunk_index = u64::try_from(idx).unwrap_or(u64::MAX);
+        let chunk_index = usize_to_u64_exact(idx);
         hashes.push(compute_bao_leaf_hash(chunk_index, chunk).to_hex().to_string());
     }
     hashes
@@ -403,7 +433,7 @@ fn fold_level_once(level: &[blake3::Hash], tree_level: u32) -> Vec<blake3::Hash>
     for (pair_idx, &[left, right]) in pairs.iter().enumerate() {
         let pos = ParentPosition {
             tree_level,
-            pair_index: u64::try_from(pair_idx).unwrap_or(u64::MAX),
+            pair_index: usize_to_u64_exact(pair_idx),
         };
         next_level.push(compute_bao_parent_hash(pos, [left, right]));
     }
@@ -416,7 +446,7 @@ fn fold_level_once(level: &[blake3::Hash], tree_level: u32) -> Vec<blake3::Hash>
 /// Fold ordered 16 KiB `ca-bao.16k.v1` leaf hashes into the canonical root digest.
 pub fn fold_bao_root_from_chunk_hashes(chunk_hashes: &[String], total_bytes: u64) -> Result<String, CaPlaneError> {
     let expected = expected_chunk_count(total_bytes);
-    let actual = u64::try_from(chunk_hashes.len()).unwrap_or(u64::MAX);
+    let actual = usize_to_u64_exact(chunk_hashes.len());
     if actual != expected {
         return Err(CaPlaneError::VerificationFailed(format!(
             "chunk count {actual} does not match expected {expected} for total_bytes={total_bytes}"
@@ -438,13 +468,13 @@ pub fn fold_bao_root_from_chunk_hashes(chunk_hashes: &[String], total_bytes: u64
 /// Compute the canonical 16 KiB `ca-bao.16k.v1` Merkle root digest as 64 lowercase hex chars.
 #[must_use]
 pub fn compute_canonical_bao_root_hex(bytes: &[u8]) -> String {
-    let total_bytes = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+    let total_bytes = usize_to_u64_exact(bytes.len());
     let mut level: Vec<blake3::Hash> = bytes
         .chunks(BAO_CHUNK_BYTES)
         .enumerate()
-        .map(|(idx, chunk)| compute_bao_leaf_hash(u64::try_from(idx).unwrap_or(u64::MAX), chunk))
+        .map(|(idx, chunk)| compute_bao_leaf_hash(usize_to_u64_exact(idx), chunk))
         .collect();
-    let chunk_count = u64::try_from(level.len()).unwrap_or(u64::MAX);
+    let chunk_count = usize_to_u64_exact(level.len());
     let mut tree_level: u32 = 0;
     while level.len() > 1 {
         level = fold_level_once(&level, tree_level);
@@ -542,7 +572,7 @@ pub fn build_inclusion_proof(
     if total_bytes == 0 || chunk_count == 0 {
         return Err(CaPlaneError::InvalidProof("empty blob has no chunks to prove".to_string()));
     }
-    if u64::try_from(chunk_hashes.len()).unwrap_or(u64::MAX) != chunk_count {
+    if usize_to_u64_exact(chunk_hashes.len()) != chunk_count {
         return Err(CaPlaneError::InvalidProof("chunk_hashes length does not match total_bytes".to_string()));
     }
     if chunk_index >= chunk_hashes.len() {
@@ -554,21 +584,21 @@ pub fn build_inclusion_proof(
     for digest in chunk_hashes {
         level.push(parse_hash_hex(digest, "chunk leaf hash must be 64 lowercase hex chars")?);
     }
-    let mut siblings = Vec::new();
+    let mut siblings = Vec::with_capacity(MAX_INCLUSION_PROOF_SIBLINGS);
     let mut idx = chunk_index;
     let mut tree_level: u32 = 0;
     while level.len() > 1 {
         if idx % 2 == 1 {
             siblings.push(BaoProofSibling {
                 tree_level,
-                pair_index: u64::try_from(idx / 2).unwrap_or(u64::MAX),
+                pair_index: usize_to_u64_exact(idx / 2),
                 is_left_sibling: true,
                 sibling_hash_blake3: level[idx - 1].to_hex().to_string(),
             });
         } else if idx + 1 < level.len() {
             siblings.push(BaoProofSibling {
                 tree_level,
-                pair_index: u64::try_from(idx / 2).unwrap_or(u64::MAX),
+                pair_index: usize_to_u64_exact(idx / 2),
                 is_left_sibling: false,
                 sibling_hash_blake3: level[idx + 1].to_hex().to_string(),
             });
@@ -582,7 +612,7 @@ pub fn build_inclusion_proof(
         bao_root_blake3,
         total_bytes,
         chunk_count,
-        chunk_index: u64::try_from(chunk_index).unwrap_or(u64::MAX),
+        chunk_index: usize_to_u64_exact(chunk_index),
         siblings,
     })
 }
@@ -702,14 +732,14 @@ pub fn compute_step_key(input: &CaStepKeyInput) -> Result<String, CaPlaneError> 
         input.method.as_str(),
         input.arguments_identity.as_str(),
     ] {
-        let len = u64::try_from(field.len()).unwrap_or(u64::MAX);
+        let len = usize_to_u64_exact(field.len());
         hasher.update(&len.to_le_bytes());
         hasher.update(field.as_bytes());
     }
-    let root_count = u64::try_from(input.input_bao_roots.len()).unwrap_or(u64::MAX);
+    let root_count = usize_to_u64_exact(input.input_bao_roots.len());
     hasher.update(&root_count.to_le_bytes());
     for root in &input.input_bao_roots {
-        let len = u64::try_from(root.len()).unwrap_or(u64::MAX);
+        let len = usize_to_u64_exact(root.len());
         hasher.update(&len.to_le_bytes());
         hasher.update(root.as_bytes());
     }
@@ -1227,31 +1257,31 @@ fn ensure_verified_root_dir(root: &Path) -> Result<cap_std::fs::Dir, CaPlaneErro
                 let staged_fd = match parent_dir.open_with(&tmp_name, &open_opts) {
                     Ok(fd) => fd.into_std(),
                     Err(err) => {
-                        let _ = parent_dir.remove_dir(&tmp_name);
+                        remove_temp_dir_logged(&parent_dir, &tmp_name);
                         return Err(CaPlaneError::UnsafePath(format!("failed to open staged CA root safely: {err}")));
                     }
                 };
                 if let Err(err) = staged_fd.set_permissions(fs::Permissions::from_mode(0o700)) {
                     drop(staged_fd);
-                    let _ = parent_dir.remove_dir(&tmp_name);
+                    remove_temp_dir_logged(&parent_dir, &tmp_name);
                     return Err(CaPlaneError::Io(format!("failed to set 0700 permissions on staged CA root: {err}")));
                 }
                 let fstat = match staged_fd.metadata() {
                     Ok(meta) => meta,
                     Err(err) => {
                         drop(staged_fd);
-                        let _ = parent_dir.remove_dir(&tmp_name);
+                        remove_temp_dir_logged(&parent_dir, &tmp_name);
                         return Err(CaPlaneError::Io(format!("failed to stat staged CA root: {err}")));
                     }
                 };
                 if !fstat.is_dir() {
                     drop(staged_fd);
-                    let _ = parent_dir.remove_dir(&tmp_name);
+                    remove_temp_dir_logged(&parent_dir, &tmp_name);
                     return Err(CaPlaneError::UnsafePath("staged CA root is not a directory".to_string()));
                 }
                 if let Err(err) = check_dir_private_owner(&fstat) {
                     drop(staged_fd);
-                    let _ = parent_dir.remove_dir(&tmp_name);
+                    remove_temp_dir_logged(&parent_dir, &tmp_name);
                     return Err(err);
                 }
                 drop(staged_fd);
@@ -1269,11 +1299,11 @@ fn ensure_verified_root_dir(root: &Path) -> Result<cap_std::fs::Dir, CaPlaneErro
                         Ok(root_dir)
                     }
                     Err(nix::errno::Errno::EEXIST | nix::errno::Errno::ENOTEMPTY) => {
-                        let _ = parent_dir.remove_dir(&tmp_name);
+                        remove_temp_dir_logged(&parent_dir, &tmp_name);
                         open_verified_root_dir(root)
                     }
                     Err(err) => {
-                        let _ = parent_dir.remove_dir(&tmp_name);
+                        remove_temp_dir_logged(&parent_dir, &tmp_name);
                         Err(CaPlaneError::Io(format!("failed to atomically publish CA root directory: {err}")))
                     }
                 }
@@ -1465,14 +1495,16 @@ fn read_private_file_bounded_in_dir(
 ) -> Result<Vec<u8>, CaPlaneError> {
     let file = open_private_file_read_in_dir(dir, filename)?;
     let meta = file.metadata().map_err(|err| CaPlaneError::Io(format!("failed to stat CA file: {err}")))?;
-    let max_u64 = u64::try_from(max_bytes).unwrap_or(u64::MAX);
+    let max_u64 = usize_to_u64_exact(max_bytes);
     if meta.len() > max_u64 {
         return Err(CaPlaneError::LimitExceeded(format!(
             "CA file size {} exceeds limit of {max_bytes} bytes",
             meta.len()
         )));
     }
-    let mut bytes = Vec::with_capacity(usize::try_from(meta.len()).unwrap_or(0));
+    let initial_cap = usize::try_from(meta.len())
+        .map_err(|_| CaPlaneError::LimitExceeded(format!("CA file size {} exceeds usize", meta.len())))?;
+    let mut bytes = Vec::with_capacity(initial_cap);
     file.take(max_u64.saturating_add(1))
         .read_to_end(&mut bytes)
         .map_err(|err| CaPlaneError::Io(format!("failed to read CA file: {err}")))?;
@@ -1527,14 +1559,14 @@ fn stage_private_temp_file_in_dir(
         use std::os::unix::fs::PermissionsExt as _;
         if let Err(err) = file.set_permissions(fs::Permissions::from_mode(0o600)) {
             drop(file);
-            let _ = dir.remove_file(&tmp_name);
+            remove_temp_file_logged(dir, &tmp_name);
             return Err(CaPlaneError::Io(format!("failed to set 0600 permissions: {err}")));
         }
     }
     let write_res = file.write_all(bytes).and_then(|()| file.sync_all());
     drop(file);
     if let Err(err) = write_res {
-        let _ = dir.remove_file(&tmp_name);
+        remove_temp_file_logged(dir, &tmp_name);
         return Err(CaPlaneError::Io(format!("failed to write staged CA file: {err}")));
     }
     Ok(tmp_name)
@@ -1543,7 +1575,7 @@ fn stage_private_temp_file_in_dir(
 fn write_private_file_atomic_in_dir(dir: &cap_std::fs::Dir, filename: &str, bytes: &[u8]) -> Result<(), CaPlaneError> {
     let tmp_name = stage_private_temp_file_in_dir(dir, filename, bytes)?;
     if let Err(err) = dir.rename(&tmp_name, dir, filename) {
-        let _ = dir.remove_file(&tmp_name);
+        remove_temp_file_logged(dir, &tmp_name);
         return Err(CaPlaneError::Io(format!("failed to atomically commit CA file: {err}")));
     }
     sync_cap_dir(dir)
@@ -1560,11 +1592,11 @@ where
 {
     let tmp_name = stage_private_temp_file_in_dir(dir, filename, bytes)?;
     let link_res = dir.hard_link(&tmp_name, dir, filename);
-    let _ = dir.remove_file(&tmp_name);
+    remove_temp_file_logged(dir, &tmp_name);
     match link_res {
         Ok(()) => {
             if let Err(err) = sync_dir(dir) {
-                let _ = dir.remove_file(filename);
+                remove_temp_file_logged(dir, filename);
                 return Err(err);
             }
             Ok(true)
@@ -1591,7 +1623,9 @@ struct StepCacheLockGuard {
 
 impl Drop for StepCacheLockGuard {
     fn drop(&mut self) {
-        let _ = self.file.unlock();
+        if let Err(err) = self.file.unlock() {
+            tracing::warn!(%err, "failed to unlock CA step cache lockfile on drop");
+        }
     }
 }
 
@@ -1787,7 +1821,7 @@ impl LatticeCaBaoStore {
         let mut content_hasher = blake3::Hasher::new();
 
         for (idx, chunk) in bytes.chunks(BAO_CHUNK_BYTES).enumerate() {
-            let chunk_index = u64::try_from(idx).unwrap_or(u64::MAX);
+            let chunk_index = usize_to_u64_exact(idx);
             let leaf_hex = compute_bao_leaf_hash(chunk_index, chunk).to_hex().to_string();
             let content_hex = blake3::hash(chunk).to_hex().to_string();
             content_hasher.update(chunk);
@@ -1876,14 +1910,15 @@ impl LatticeCaBaoStore {
     /// Read and fully verify all bytes for `bao_root`, bounded strictly by `max_bytes`.
     pub fn read_verified_bytes(&self, bao_root: &str, max_bytes: usize) -> Result<Vec<u8>, CaPlaneError> {
         let manifest = self.read_manifest(bao_root)?;
-        let max_u64 = u64::try_from(max_bytes).unwrap_or(u64::MAX);
+        let max_u64 = usize_to_u64_exact(max_bytes);
         if manifest.total_bytes > max_u64 {
             return Err(CaPlaneError::LimitExceeded(format!(
                 "blob size {} exceeds read_verified_bytes cap of {max_bytes}",
                 manifest.total_bytes
             )));
         }
-        let capacity = usize::try_from(manifest.total_bytes).unwrap_or(0);
+        let capacity = usize::try_from(manifest.total_bytes)
+            .map_err(|_| CaPlaneError::LimitExceeded(format!("blob size {} exceeds usize", manifest.total_bytes)))?;
         let mut out = Vec::with_capacity(capacity);
         self.verify_manifest_chunks_on_disk(&manifest, Some(&mut out))?;
         Ok(out)
@@ -1949,7 +1984,7 @@ impl LatticeCaBaoStore {
         for (idx, (expected_leaf, content_hash)) in
             manifest.chunk_hashes.iter().zip(&manifest.chunk_content_hashes).enumerate()
         {
-            let chunk_index = u64::try_from(idx).unwrap_or(u64::MAX);
+            let chunk_index = usize_to_u64_exact(idx);
             let target = ChunkTarget {
                 total_bytes: manifest.total_bytes,
                 chunk_index,
@@ -1974,7 +2009,7 @@ impl LatticeCaBaoStore {
                 )));
             }
             content_hasher.update(&chunk_bytes);
-            observed_bytes = observed_bytes.saturating_add(u64::try_from(chunk_bytes.len()).unwrap_or(u64::MAX));
+            observed_bytes = observed_bytes.saturating_add(usize_to_u64_exact(chunk_bytes.len()));
             if let Some(buf) = collector.as_deref_mut() {
                 buf.extend_from_slice(&chunk_bytes);
             }
@@ -2361,12 +2396,14 @@ fn commit_step_cache_entries_with_rollback(
     existing_step_keys: &BTreeSet<String>,
 ) -> Result<(), CaPlaneError> {
     let _lock = cache.store.lock_step_cache()?;
-    let mut newly_written: Vec<String> = Vec::new();
+    let mut newly_written: Vec<String> = Vec::with_capacity(entry_commits.len());
     let rollback = |newly_written: &[String]| {
         for created in newly_written.iter().rev() {
-            let _ = step_cache_dir.remove_file(created);
+            remove_temp_file_logged(step_cache_dir, created);
         }
-        let _ = sync_cap_dir(step_cache_dir);
+        if let Err(err) = sync_cap_dir(step_cache_dir) {
+            tracing::warn!(%err, "failed to sync CA step cache dir after rollback");
+        }
     };
     for (step_key, (entry, bytes)) in entry_commits {
         if existing_step_keys.contains(step_key) {
@@ -2662,7 +2699,7 @@ fn verify_bundle_manifest_with_collector(
     let _ = serialize_manifest_bounded(manifest)?;
     validate_manifest_structure(manifest, bao_root)?;
     if let Some((_, max_bytes)) = collector.as_ref() {
-        let max_u64 = u64::try_from(*max_bytes).unwrap_or(u64::MAX);
+        let max_u64 = usize_to_u64_exact(*max_bytes);
         if manifest.total_bytes > max_u64 {
             return Err(CaPlaneError::LimitExceeded(format!(
                 "bundle blob size {} exceeds limit of {max_bytes} bytes",
@@ -2677,7 +2714,7 @@ fn verify_bundle_manifest_with_collector(
     for (idx, (expected_leaf, content_hash)) in
         manifest.chunk_hashes.iter().zip(&manifest.chunk_content_hashes).enumerate()
     {
-        let chunk_index = u64::try_from(idx).unwrap_or(u64::MAX);
+        let chunk_index = usize_to_u64_exact(idx);
         let target = ChunkTarget {
             total_bytes: manifest.total_bytes,
             chunk_index,
@@ -2706,7 +2743,7 @@ fn verify_bundle_manifest_with_collector(
             )));
         }
         content_hasher.update(chunk_slice);
-        observed_bytes = observed_bytes.saturating_add(u64::try_from(chunk_slice.len()).unwrap_or(u64::MAX));
+        observed_bytes = observed_bytes.saturating_add(usize_to_u64_exact(chunk_slice.len()));
         if let Some((buf, _)) = collector.as_mut() {
             buf.extend_from_slice(chunk_slice);
         }
@@ -2777,7 +2814,7 @@ fn verify_bundle_entries_and_closure(
     let mut verified_bundle_manifests: BTreeSet<String> = BTreeSet::new();
     let mut verified_local_manifests: BTreeMap<String, CaBlobManifest> = BTreeMap::new();
     let mut decoded_output_refs: BTreeMap<String, Vec<CaJsonRef>> = BTreeMap::new();
-    let mut all_embedded_refs: Vec<CaJsonRef> = Vec::new();
+    let mut all_embedded_refs: Vec<CaJsonRef> = Vec::with_capacity(bundle.entries.len());
 
     for entry in &bundle.entries {
         let root = &entry.output_json_bao_root;
@@ -2786,7 +2823,10 @@ fn verify_bundle_entries_and_closure(
             continue;
         }
         let output_bytes = if let Some(manifest) = bundle.manifests.get(root) {
-            let mut buf = Vec::with_capacity(usize::try_from(manifest.total_bytes).unwrap_or(0).min(1024 * 1024));
+            let capped_len = manifest.total_bytes.min(1024 * 1024);
+            let initial_cap = usize::try_from(capped_len)
+                .map_err(|_| CaPlaneError::LimitExceeded("bundle output allocation exceeds usize".to_string()))?;
+            let mut buf = Vec::with_capacity(initial_cap);
             verify_bundle_manifest_with_collector(
                 &chunks_dir,
                 root,
@@ -2798,14 +2838,17 @@ fn verify_bundle_entries_and_closure(
             buf
         } else {
             let manifest = store.read_manifest(root)?;
-            let max_u64 = u64::try_from(MAX_BUNDLE_TOTAL_BYTES).unwrap_or(u64::MAX);
+            let max_u64 = usize_to_u64_exact(MAX_BUNDLE_TOTAL_BYTES);
             if manifest.total_bytes > max_u64 {
                 return Err(CaPlaneError::LimitExceeded(format!(
                     "step output JSON blob size {} exceeds limit of {MAX_BUNDLE_TOTAL_BYTES} bytes",
                     manifest.total_bytes
                 )));
             }
-            let mut buf = Vec::with_capacity(usize::try_from(manifest.total_bytes).unwrap_or(0).min(1024 * 1024));
+            let capped_len = manifest.total_bytes.min(1024 * 1024);
+            let initial_cap = usize::try_from(capped_len)
+                .map_err(|_| CaPlaneError::LimitExceeded("step output allocation exceeds usize".to_string()))?;
+            let mut buf = Vec::with_capacity(initial_cap);
             store.verify_manifest_chunks_on_disk(&manifest, Some(&mut buf))?;
             verified_local_manifests.insert(root.clone(), manifest);
             buf

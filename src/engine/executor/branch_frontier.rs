@@ -127,10 +127,10 @@ impl<'a> BranchState<'a> {
         let predecessors = direct_predecessors_map(request.runner_plan, request.topo);
         let mut results_by_node = BTreeMap::new();
         let mut observed_completion_order = Vec::with_capacity(max_steps);
-        let mut port_values = HashMap::new();
+        let mut port_values = HashMap::with_capacity(max_steps);
         let mut runner_states = BTreeMap::new();
         let mut checkpoint_nodes = HashSet::with_capacity(request.control.checkpoint.len());
-        let mut branch_skipped_nodes = HashSet::new();
+        let mut branch_skipped_nodes = HashSet::with_capacity(request.topo.len());
         for step in request.control.checkpoint {
             checkpoint_nodes.insert(step.node_id);
             runner_states.insert(step.node_id.0, runner_step_state(&step.status));
@@ -192,7 +192,7 @@ impl<'a> BranchState<'a> {
     fn settle_and_collect_ready(&mut self) -> (Vec<ReadyNode>, Option<ApprovalSuspensionPoint>) {
         loop {
             let mut progressed = false;
-            let mut ready_nodes = Vec::new();
+            let mut ready_nodes = Vec::with_capacity(self.topo.len());
             let mut pending_approval = None;
             for &node_id in self.topo {
                 if self.results_by_node.contains_key(&node_id.0) || self.running.contains_key(&node_id.0) {

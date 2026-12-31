@@ -22,7 +22,7 @@ fn profile() -> Profile {
     }
 }
 
-fn binding(admitted: &AdmittedProfile) -> authority::IntentBinding {
+fn binding(admitted: &AdmittedProfile) -> serde_json::Result<authority::IntentBinding> {
     serde_json::from_value(serde_json::json!({
         "schema": authority::CHOREGRAPH_EFFECT_AUTHORITY_BINDING_SCHEMA,
         "machine": admitted.profile.machine_identity,
@@ -40,14 +40,13 @@ fn binding(admitted: &AdmittedProfile) -> authority::IntentBinding {
         "intent": "intent",
         "scope": {"kind": "unscoped"},
     }))
-    .unwrap()
 }
 
 // r[verify lattice.standalone_effect_authority.currentness.scenario.expired]
 #[test]
 fn exact_grant_is_current_only_before_expiry() {
     let admitted = admit(profile(), NOW).unwrap();
-    let binding = binding(&admitted);
+    let binding = binding(&admitted).unwrap();
     assert_eq!(check_binding(&admitted, &binding, RUN, EXPIRY - 1), Ok(&admitted.profile.grants[0]));
     assert_eq!(check_binding(&admitted, &binding, RUN, EXPIRY), Err(ProfileError::Expired));
     assert_eq!(admit(profile(), EXPIRY).unwrap_err(), ProfileError::Expired);
@@ -56,7 +55,7 @@ fn exact_grant_is_current_only_before_expiry() {
 #[test]
 fn every_identity_and_scope_boundary_is_required() {
     let admitted = admit(profile(), NOW).unwrap();
-    let original = binding(&admitted);
+    let original = binding(&admitted).unwrap();
     let mutations: &[fn(&mut authority::IntentBinding)] = &[
         |b| b.schema = "other".to_owned(),
         |b| b.machine = authority::MachineIdentity::new("other").unwrap(),
@@ -196,7 +195,7 @@ fn semantic_edits_revoke_pinned_identity_but_source_formatting_does_not() {
         mutate(&mut changed);
         let changed = admit(changed, NOW).unwrap();
         assert_ne!(original.identity, changed.identity);
-        assert_eq!(check_binding(&changed, &binding(&original), RUN, NOW), Err(ProfileError::BindingMismatch));
+        assert_eq!(check_binding(&changed, &binding(&original).unwrap(), RUN, NOW), Err(ProfileError::BindingMismatch));
     }
 }
 

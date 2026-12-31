@@ -19,12 +19,10 @@ use std::io::Write as _;
 use std::path::Path;
 use std::path::PathBuf;
 use std::process::Command;
-use std::sync::OnceLock;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 
 use clap::Args;
-use regex::Regex;
 use serde::Deserialize;
 use serde::Serialize;
 use serde_json::Value;
@@ -281,8 +279,8 @@ pub fn evaluate_schema_diff_with_env(
     let normalized_filters: Vec<String> =
         args.paths.iter().map(|p| normalize_prefix(p)).filter(|p| !p.is_empty()).collect();
 
-    let mut checked_files = Vec::new();
-    let mut changes = Vec::new();
+    let mut checked_files = Vec::with_capacity(staged.len());
+    let mut changes = Vec::with_capacity(staged.len());
 
     for (status, rel) in staged {
         if !matches_schema_filter(&rel, &normalized_filters) {
@@ -1123,9 +1121,18 @@ fn body_ends_with_trailer_block(body: &[&str]) -> bool {
 }
 
 fn is_git_trailer_line(line: &str) -> bool {
-    static TRAILER_RE: OnceLock<Regex> = OnceLock::new();
-    let re = TRAILER_RE.get_or_init(|| Regex::new(r"^[A-Za-z][A-Za-z0-9-]*:\s+\S").expect("valid git trailer regex"));
-    re.is_match(line.trim_end())
+    let trimmed = line.trim_end();
+    let Some((key, rest)) = trimmed.split_once(':') else {
+        return false;
+    };
+    let mut key_bytes = key.bytes();
+    let Some(first) = key_bytes.next() else {
+        return false;
+    };
+    if !first.is_ascii_alphabetic() || !key_bytes.all(|b| b.is_ascii_alphanumeric() || b == b'-') {
+        return false;
+    }
+    rest.starts_with(char::is_whitespace) && !rest.trim_start().is_empty()
 }
 
 fn receipt_is_valid_for_tree(receipt: &PreCommitReceipt, tree_oid: &str) -> bool {
@@ -1244,18 +1251,50 @@ pub fn analyze_impact_tests(repo_root: &Path) -> Result<ImpactTestsReport> {
     Ok(parse_rust_diff_impact(repo_root, &diff_text))
 }
 
+fn is_rust_ident_start(byte: u8) -> bool {
+    byte.is_ascii_alphabetic() || byte == b'_'
+}
+
+fn is_rust_ident_continue(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || byte == b'_'
+}
+
+fn extract_rust_fn_names(text: &str) -> Vec<&str> {
+    let bytes = text.as_bytes();
+    let mut names = Vec::with_capacity(2);
+    let mut idx = 0;
+    while idx + 3 < bytes.len() {
+        if bytes[idx] == b'f'
+            && bytes[idx + 1] == b'n'
+            && (idx == 0 || !is_rust_ident_continue(bytes[idx - 1]))
+            && bytes[idx + 2].is_ascii_whitespace()
+        {
+            let mut pos = idx + 2;
+            while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
+                pos += 1;
+            }
+            if pos < bytes.len() && is_rust_ident_start(bytes[pos]) {
+                let start = pos;
+                pos += 1;
+                while pos < bytes.len() && is_rust_ident_continue(bytes[pos]) {
+                    pos += 1;
+                }
+                if let Some(name) = text.get(start..pos) {
+                    names.push(name);
+                }
+                idx = pos;
+                continue;
+            }
+        }
+        idx += 1;
+    }
+    names
+}
+
 /// Pure parser turning `git diff --cached -U0 -- '*.rs'` output into deterministic
 /// crate/module/function impact filters.
 #[must_use]
 pub fn parse_rust_diff_impact(repo_root: &Path, diff_text: &str) -> ImpactTestsReport {
-    static FN_RE: OnceLock<Regex> = OnceLock::new();
-    let fn_re = FN_RE.get_or_init(|| {
-        Regex::new(
-            r#"(?:\bpub(?:\([^)]*\))?\s+)?(?:default\s+)?(?:const\s+)?(?:async\s+)?(?:unsafe\s+)?(?:extern\s+(?:"[^"]*"\s+)?)?\bfn\s+([A-Za-z_][A-Za-z0-9_]*)\b"#,
-        )
-        .expect("valid rust fn regex")
-    });
-
     let mut crate_cache: BTreeMap<PathBuf, Option<(String, PathBuf)>> = BTreeMap::new();
     let mut changed_files = BTreeSet::new();
     let mut touched_crates = BTreeSet::new();
@@ -1322,35 +1361,31 @@ pub fn parse_rust_diff_impact(repo_root: &Path, diff_text: &str) -> ImpactTestsR
         };
 
         if let Some(hunk_ctx) = extract_hunk_context(line) {
-            for caps in fn_re.captures_iter(hunk_ctx) {
-                if let Some(m) = caps.get(1) {
-                    touched_functions.insert(TouchedRustFunction {
-                        crate_name: crate_name.clone(),
-                        module_path: module_path.clone(),
-                        file: file.clone(),
-                        function: m.as_str().to_owned(),
-                    });
-                }
+            for fn_name in extract_rust_fn_names(hunk_ctx) {
+                touched_functions.insert(TouchedRustFunction {
+                    crate_name: crate_name.clone(),
+                    module_path: module_path.clone(),
+                    file: file.clone(),
+                    function: fn_name.to_owned(),
+                });
             }
             continue;
         }
 
         if (line.starts_with('+') && !line.starts_with("+++")) || (line.starts_with('-') && !line.starts_with("---")) {
             let body = &line[1..];
-            for caps in fn_re.captures_iter(body) {
-                if let Some(m) = caps.get(1) {
-                    touched_functions.insert(TouchedRustFunction {
-                        crate_name: crate_name.clone(),
-                        module_path: module_path.clone(),
-                        file: file.clone(),
-                        function: m.as_str().to_owned(),
-                    });
-                }
+            for fn_name in extract_rust_fn_names(body) {
+                touched_functions.insert(TouchedRustFunction {
+                    crate_name: crate_name.clone(),
+                    module_path: module_path.clone(),
+                    file: file.clone(),
+                    function: fn_name.to_owned(),
+                });
             }
         }
     }
 
-    let mut recommended_commands = Vec::new();
+    let mut recommended_commands = Vec::with_capacity(touched_crates.len().saturating_add(integration_tests.len()));
     for crate_name in &touched_crates {
         if crate_full_lib.contains(crate_name) {
             recommended_commands.push(format!("cargo test --locked -p {crate_name} --lib"));
@@ -1546,7 +1581,8 @@ fn list_staged_file_names_with_env(repo_root: &Path, git_env: &BTreeMap<String, 
             ),
         });
     }
-    let mut files = Vec::new();
+    let nul_count = output.stdout.iter().filter(|&&b| b == 0).count();
+    let mut files = Vec::with_capacity(nul_count);
     for entry in output.stdout.split(|&b| b == 0) {
         if entry.is_empty() {
             continue;
@@ -1582,7 +1618,8 @@ fn list_staged_paths_with_status_with_env(
             ),
         });
     }
-    let mut out = Vec::new();
+    let pair_cap = output.stdout.iter().filter(|&&b| b == 0).count() / 2;
+    let mut out = Vec::with_capacity(pair_cap);
     let mut iter = output.stdout.split(|&b| b == 0).filter(|s| !s.is_empty());
     while let Some(status_bytes) = iter.next() {
         let Some(path_bytes) = iter.next() else {

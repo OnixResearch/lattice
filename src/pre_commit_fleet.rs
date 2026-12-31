@@ -910,8 +910,12 @@ fn discover_git_repos(dir: &Path, depth: usize, max_depth: usize, out: &mut BTre
         Err(source) => return Err(Error::Io { source }),
     };
 
-    let mut children = Vec::new();
+    const MAX_DISCOVERY_CHILDREN: usize = 4_096;
+    let mut children = Vec::with_capacity(64);
     for entry_res in entries {
+        if children.len() >= MAX_DISCOVERY_CHILDREN {
+            break;
+        }
         let Ok(entry) = entry_res else {
             continue;
         };
@@ -1299,8 +1303,8 @@ pub fn ingest_mneme_observations_dir(
         });
     }
 
-    let mut ingested = Vec::new();
-    let mut failed = Vec::new();
+    let mut ingested = Vec::with_capacity(pending.len());
+    let mut failed = Vec::with_capacity(pending.len());
     for bundle_path in pending {
         let name = bundle_path.file_name().and_then(|n| n.to_str()).unwrap_or("bundle.json").to_owned();
         match invoke_mneme_lab_ingest(&mneme_bin, &vault_root, &bundle_path, caller_env) {
@@ -1480,7 +1484,11 @@ fn invoke_mneme_lab_ingest(
         Ok(())
     })();
 
-    let _ = fs::remove_dir_all(&run_dir);
+    if let Err(err) = fs::remove_dir_all(&run_dir)
+        && err.kind() != std::io::ErrorKind::NotFound
+    {
+        tracing::warn!(path = %run_dir.display(), %err, "failed to clean up mneme ingest temp run directory");
+    }
     result
 }
 
@@ -1494,7 +1502,9 @@ fn move_bundle_to_ingested(bundle_path: &Path) -> std::result::Result<PathBuf, S
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt as _;
-        let _ = fs::set_permissions(&ingested_dir, fs::Permissions::from_mode(0o700));
+        if let Err(error) = fs::set_permissions(&ingested_dir, fs::Permissions::from_mode(0o700)) {
+            return Err(format!("failed to chmod 0700 {}: {error}", ingested_dir.display()));
+        }
     }
     let file_name = bundle_path
         .file_name()

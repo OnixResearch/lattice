@@ -354,10 +354,11 @@ pub struct Bottleneck {
 
 // r[impl n8nclone.workflow_execution.runner_core.plan_ir]
 pub fn build_runner_plan(workflow: &Workflow) -> RunnerPlanBuild {
-    let mut diagnostics = Vec::new();
-    let mut nodes = Vec::new();
+    let graph_nodes: Vec<_> = workflow.graph.nodes().collect();
+    let mut diagnostics = Vec::with_capacity(graph_nodes.len().saturating_add(workflow.configs.len()));
+    let mut nodes = Vec::with_capacity(graph_nodes.len());
 
-    for node in workflow.graph.nodes() {
+    for node in graph_nodes {
         let Some(config) = workflow.node_config(node.id) else {
             diagnostics.push(runner_diagnostic(
                 RunnerDiagnosticCode::MissingNodeConfig,
@@ -520,8 +521,9 @@ fn runner_port_from_graph_port(port: &crate::engine::workflow::Port) -> RunnerPo
 }
 
 fn runner_edges_from_workflow(workflow: &Workflow, diagnostics: &mut Vec<RunnerDiagnostic>) -> Vec<RunnerEdge> {
-    let mut edges = Vec::new();
-    for edge in workflow.graph.edges() {
+    let graph_edges = workflow.graph.edges();
+    let mut edges = Vec::with_capacity(graph_edges.len());
+    for edge in graph_edges {
         let Some(source_port) = workflow.graph.port(edge.source) else {
             diagnostics.push(runner_diagnostic(
                 RunnerDiagnosticCode::EdgePortMissing,

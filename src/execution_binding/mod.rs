@@ -35,11 +35,18 @@ pub use aspen_iroh_exec::BoundedCommandRunner;
 pub use aspen_iroh_exec::ProcessBoundedCommandRunner;
 pub use aspen_iroh_exec::SharedBoundedCommandRunner;
 pub use aspen_iroh_exec::build_aspen_iroh_command_plan;
+pub use fs_cas_proof_store::CA_BAO_16K_CHUNK_BYTES;
+pub use fs_cas_proof_store::CA_BAO_16K_V1_SCHEME;
+pub use fs_cas_proof_store::CaBao16kV1Outboard;
 pub use fs_cas_proof_store::DEFAULT_KILN2_CAS_DIR;
 pub use fs_cas_proof_store::FsCasProofStore;
 pub use fs_cas_proof_store::LATTICE_CAS_DIR_ENV;
+pub use fs_cas_proof_store::build_ca_bao_16k_v1_chunk_proof;
+pub use fs_cas_proof_store::compute_ca_bao_16k_v1_outboard;
 pub use fs_cas_proof_store::fs_cas_proof_cache;
 pub use fs_cas_proof_store::fs_cas_proof_cache_from_env;
+pub use fs_cas_proof_store::verify_ca_bao_16k_v1_chunk;
+pub use fs_cas_proof_store::verify_ca_bao_16k_v1_outboard;
 pub use lattice_workflow_contract::aspen_iroh::AspenIrohExecutorSpec;
 pub use lattice_workflow_contract::aspen_iroh::AspenIrohSpecError;
 

@@ -336,8 +336,8 @@ fn collect_json_refs(
 /// edges due to an unrelated malformed binding.
 #[must_use]
 pub fn collect_binding_refs_lossy(config: &OperationPackNodeConfig) -> (Vec<FieldBinding>, Vec<FieldBindingError>) {
-    let mut bindings = Vec::new();
-    let mut errors = Vec::new();
+    let mut bindings = Vec::with_capacity(config.input_bindings.len().saturating_add(2));
+    let mut errors = Vec::with_capacity(config.input_bindings.len().saturating_add(2));
     for (arg_name, binding) in &config.input_bindings {
         let path = format!("operation_pack.input_bindings.{arg_name}");
         if let Err(message) = validate_source_port_name(&binding.source_port) {
@@ -387,7 +387,7 @@ pub fn collect_binding_refs(config: &OperationPackNodeConfig) -> Result<Vec<Fiel
 /// Validate pure configuration invariants for an `OperationPackNodeConfig`.
 #[must_use]
 pub fn validate_node_config(config: &OperationPackNodeConfig) -> Vec<String> {
-    let mut issues = Vec::new();
+    let mut issues = Vec::with_capacity(config.input_bindings.len().saturating_add(16));
     if !is_clean_workflow_path(&config.pack_path) {
         issues.push("operation pack pack_path must be a clean relative or absolute path without traversal".to_string());
     }

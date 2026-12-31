@@ -698,8 +698,8 @@ impl SharedPreCommitCas {
             timestamp_epoch_secs: current_epoch_secs(),
         };
         write_json_atomic_0600(&self.root, &path, &entry)?;
-        if self.mantle_mirror_enabled {
-            let _ = mirror_to_mantle_store_with_env(&path, &self.mantle_env);
+        if self.mantle_mirror_enabled && mirror_to_mantle_store_with_env(&path, &self.mantle_env).is_none() {
+            tracing::debug!(path = %path.display(), "CAS node entry not mirrored to mantle store");
         }
         Ok(path)
     }
@@ -764,8 +764,8 @@ impl SharedPreCommitCas {
     ) -> Result<PathBuf, String> {
         let path = self.keyed_receipt_path(tree_oid, workflow_path, workflow_revision)?;
         write_json_atomic_0600(&self.root, &path, receipt)?;
-        if self.mantle_mirror_enabled {
-            let _ = mirror_to_mantle_store_with_env(&path, &self.mantle_env);
+        if self.mantle_mirror_enabled && mirror_to_mantle_store_with_env(&path, &self.mantle_env).is_none() {
+            tracing::debug!(path = %path.display(), "CAS receipt not mirrored to mantle store");
         }
         Ok(path)
     }
@@ -784,7 +784,7 @@ impl SharedPreCommitCas {
             && !wf_rev.trim().is_empty()
             && let Ok(keyed) = self.keyed_receipt_path(tree_oid, wf_path, wf_rev)
         {
-            let _ = fs::remove_file(keyed);
+            remove_file_if_present(&keyed);
         }
 
         // Remove legacy `<tree_oid>.json` if it matches the target workflow (or when workflow is unknown).
@@ -802,7 +802,7 @@ impl SharedPreCommitCas {
                     }),
             };
             if should_remove {
-                let _ = fs::remove_file(legacy);
+                remove_file_if_present(&legacy);
             }
         }
 
@@ -831,10 +831,18 @@ impl SharedPreCommitCas {
                     {
                         continue;
                     }
-                    let _ = fs::remove_file(path);
+                    remove_file_if_present(&path);
                 }
             }
         }
+    }
+}
+
+fn remove_file_if_present(path: &Path) {
+    if let Err(err) = fs::remove_file(path)
+        && err.kind() != std::io::ErrorKind::NotFound
+    {
+        tracing::warn!(path = %path.display(), %err, "failed to remove stale CAS file");
     }
 }
 
@@ -1215,7 +1223,7 @@ fn write_file_json_atomic_0600<T: Serialize>(path: &Path, value: &T) -> Result<(
         .map_err(|error| format!("failed to create {}: {error}", tmp_path.display()))?;
     if let Err(error) = file.write_all(&bytes) {
         drop(file);
-        let _ = fs::remove_file(&tmp_path);
+        remove_file_if_present(&tmp_path);
         return Err(format!("failed to write {}: {error}", tmp_path.display()));
     }
     drop(file);
@@ -1223,12 +1231,12 @@ fn write_file_json_atomic_0600<T: Serialize>(path: &Path, value: &T) -> Result<(
     {
         use std::os::unix::fs::PermissionsExt as _;
         if let Err(error) = fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600)) {
-            let _ = fs::remove_file(&tmp_path);
+            remove_file_if_present(&tmp_path);
             return Err(format!("failed to chmod 0600 {}: {error}", tmp_path.display()));
         }
     }
     if let Err(error) = fs::rename(&tmp_path, path) {
-        let _ = fs::remove_file(&tmp_path);
+        remove_file_if_present(&tmp_path);
         return Err(format!("failed to rename {} to {}: {error}", tmp_path.display(), path.display()));
     }
     Ok(())

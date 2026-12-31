@@ -74,78 +74,67 @@ pub struct MnemeLabBundle {
     pub replay_hint: Option<String>,
 }
 
-/// Defense-in-depth secret marker scrubber matching `lattice pre-commit` incident redaction rules.
-#[must_use]
-pub fn scrub_secret_markers(text: &str) -> String {
-    static PEM_BLOCK_RE: OnceLock<Regex> = OnceLock::new();
-    static PEM_UNCLOSED_RE: OnceLock<Regex> = OnceLock::new();
-    static AWS_KEY_RE: OnceLock<Regex> = OnceLock::new();
-    static GH_TOKEN_RE: OnceLock<Regex> = OnceLock::new();
-    static SLACK_TOKEN_RE: OnceLock<Regex> = OnceLock::new();
-    static AGE_KEY_RE: OnceLock<Regex> = OnceLock::new();
-    static API_KEY_RE: OnceLock<Regex> = OnceLock::new();
-    static AUTH_SCHEME_RE: OnceLock<Regex> = OnceLock::new();
-    static BEARER_RE: OnceLock<Regex> = OnceLock::new();
-    static JWT_RE: OnceLock<Regex> = OnceLock::new();
-    static SECRET_ENV_ASSIGN_RE: OnceLock<Regex> = OnceLock::new();
-    static URL_CREDS_RE: OnceLock<Regex> = OnceLock::new();
+struct SecretRedactionRegexes {
+    pem_block: Regex,
+    pem_unclosed: Regex,
+    aws_key: Regex,
+    gh_token: Regex,
+    slack_token: Regex,
+    age_key: Regex,
+    api_key: Regex,
+    auth_scheme: Regex,
+    bearer: Regex,
+    jwt: Regex,
+    secret_env_assign: Regex,
+    url_creds: Regex,
+}
 
-    let pem_block_re = PEM_BLOCK_RE.get_or_init(|| {
-        Regex::new(concat!(
+fn compile_secret_redaction_regexes() -> std::result::Result<SecretRedactionRegexes, regex::Error> {
+    Ok(SecretRedactionRegexes {
+        pem_block: Regex::new(concat!(
             "-----BEGIN[ \\t]+[A-Z0-9 \\t]*",
             "PRIVATE[ \\t]+KEY(?:[ \\t]+BLOCK)?-----[\\s\\S]*?-----END[ \\t]+[A-Z0-9 \\t]*",
             "PRIVATE[ \\t]+KEY(?:[ \\t]+BLOCK)?-----"
-        ))
-        .expect("valid PEM block regex")
-    });
-    let pem_unclosed_re = PEM_UNCLOSED_RE.get_or_init(|| {
-        Regex::new(concat!(
+        ))?,
+        pem_unclosed: Regex::new(concat!(
             "-----BEGIN[ \\t]+[A-Z0-9 \\t]*",
             "PRIVATE[ \\t]+KEY(?:[ \\t]+BLOCK)?-----[^\\n]*(?:\\r?\\n[ \\t]*\\S[^\\n]*)*"
-        ))
-        .expect("valid unclosed PEM regex")
-    });
-    let aws_key_re = AWS_KEY_RE
-        .get_or_init(|| Regex::new(concat!("(?:AK", "IA|AS", "IA)[0-9A-Z]{16}")).expect("valid AWS key regex"));
-    let gh_token_re = GH_TOKEN_RE.get_or_init(|| {
-        Regex::new(concat!("(?:gh[pousr]_", "[A-Za-z0-9_]{10,}|github_pat_", "[A-Za-z0-9_]{10,})"))
-            .expect("valid GitHub token regex")
-    });
-    let slack_token_re = SLACK_TOKEN_RE
-        .get_or_init(|| Regex::new(concat!("xox", "[baprs]-[A-Za-z0-9-]{10,}")).expect("valid Slack token regex"));
-    let age_key_re = AGE_KEY_RE
-        .get_or_init(|| Regex::new(concat!("AGE-SECRET-", "KEY-1[0-9A-Z]{40,}")).expect("valid Age secret key regex"));
-    let api_key_re = API_KEY_RE
-        .get_or_init(|| Regex::new(concat!("sk", "-(?:ant-|proj-)?[A-Za-z0-9_-]{20,}")).expect("valid API key regex"));
-    let auth_scheme_re = AUTH_SCHEME_RE.get_or_init(|| {
-        Regex::new(r"(?i)(Authorization\s*:\s*(?:Basic|Token)\s+)[A-Za-z0-9._~+/=-]{8,}")
-            .expect("valid Authorization Basic/Token regex")
-    });
-    let bearer_re = BEARER_RE
-        .get_or_init(|| Regex::new(r"(?i)Bearer\s+[A-Za-z0-9._~+/=-]{16,}").expect("valid Bearer token regex"));
-    let jwt_re = JWT_RE
-        .get_or_init(|| Regex::new(r"eyJ[A-Za-z0-9_-]+\.eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+").expect("valid JWT regex"));
-    let secret_env_assign_re = SECRET_ENV_ASSIGN_RE.get_or_init(|| {
-        Regex::new(concat!(
+        ))?,
+        aws_key: Regex::new(concat!("(?:AK", "IA|AS", "IA)[0-9A-Z]{16}"))?,
+        gh_token: Regex::new(concat!("(?:gh[pousr]_", "[A-Za-z0-9_]{10,}|github_pat_", "[A-Za-z0-9_]{10,})"))?,
+        slack_token: Regex::new(concat!("xox", "[baprs]-[A-Za-z0-9-]{10,}"))?,
+        age_key: Regex::new(concat!("AGE-SECRET-", "KEY-1[0-9A-Z]{40,}"))?,
+        api_key: Regex::new(concat!("sk", "-(?:ant-|proj-)?[A-Za-z0-9_-]{20,}"))?,
+        auth_scheme: Regex::new(r"(?i)(Authorization\s*:\s*(?:Basic|Token)\s+)[A-Za-z0-9._~+/=-]{8,}")?,
+        bearer: Regex::new(r"(?i)Bearer\s+[A-Za-z0-9._~+/=-]{16,}")?,
+        jwt: Regex::new(r"eyJ[A-Za-z0-9_-]+\.eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+")?,
+        secret_env_assign: Regex::new(concat!(
             r#"(?i)(["']?\b(?:[a-z0-9_-]+[-_])*(?:api[-_]?key|auth[-_]?token|access[-_]?token|"#,
             r#"refresh[-_]?token|client[-_]?secret|secret[-_]?key|private[-_]?key|password|passwd|token|secret|"#,
             r#"aws_secret_access_key)(?:["']?\s*[:=]\s*))(?:"(?:[^"\\\r\n]|\\.){4,}"|'(?:[^'\\\r\n]|\\.){4,}'|[^\s"'`<>]{4,})"#
-        ))
-        .expect("valid secret env assignment regex")
-    });
-    let url_creds_re =
-        URL_CREDS_RE.get_or_init(|| Regex::new(r"://[^:/@\s]+:[^/@\s]+@").expect("valid URL credentials regex"));
-    let s = pem_block_re.replace_all(text, "[REDACTED_PRIVATE_KEY]");
-    let s = pem_unclosed_re.replace_all(&s, "[REDACTED_PRIVATE_KEY]");
-    let s = aws_key_re.replace_all(&s, "[REDACTED_AWS_KEY]");
-    let s = gh_token_re.replace_all(&s, "[REDACTED_GH_TOKEN]");
-    let s = slack_token_re.replace_all(&s, "[REDACTED_SLACK_TOKEN]");
-    let s = age_key_re.replace_all(&s, "[REDACTED_AGE_KEY]");
-    let s = api_key_re.replace_all(&s, "[REDACTED_API_KEY]");
-    let s = auth_scheme_re.replace_all(&s, "${1}[REDACTED_TOKEN]");
-    let s = bearer_re.replace_all(&s, "Bearer [REDACTED_TOKEN]");
-    let s = jwt_re.replace_all(&s, "[REDACTED_JWT]");
-    let s = secret_env_assign_re.replace_all(&s, |caps: &regex::Captures<'_>| {
+        ))?,
+        url_creds: Regex::new(r"://[^:/@\s]+:[^/@\s]+@")?,
+    })
+}
+
+/// Defense-in-depth secret marker scrubber matching `lattice pre-commit` incident redaction rules.
+#[must_use]
+pub fn scrub_secret_markers(text: &str) -> String {
+    static REGEXES: OnceLock<std::result::Result<SecretRedactionRegexes, String>> = OnceLock::new();
+    let Ok(re) = REGEXES.get_or_init(|| compile_secret_redaction_regexes().map_err(|err| err.to_string())) else {
+        return "[REDACTED_ENGINE_ERROR]".to_owned();
+    };
+    let s = re.pem_block.replace_all(text, "[REDACTED_PRIVATE_KEY]");
+    let s = re.pem_unclosed.replace_all(&s, "[REDACTED_PRIVATE_KEY]");
+    let s = re.aws_key.replace_all(&s, "[REDACTED_AWS_KEY]");
+    let s = re.gh_token.replace_all(&s, "[REDACTED_GH_TOKEN]");
+    let s = re.slack_token.replace_all(&s, "[REDACTED_SLACK_TOKEN]");
+    let s = re.age_key.replace_all(&s, "[REDACTED_AGE_KEY]");
+    let s = re.api_key.replace_all(&s, "[REDACTED_API_KEY]");
+    let s = re.auth_scheme.replace_all(&s, "${1}[REDACTED_TOKEN]");
+    let s = re.bearer.replace_all(&s, "Bearer [REDACTED_TOKEN]");
+    let s = re.jwt.replace_all(&s, "[REDACTED_JWT]");
+    let s = re.secret_env_assign.replace_all(&s, |caps: &regex::Captures<'_>| {
         let full = caps.get(0).map(|m| m.as_str()).unwrap_or_default();
         if full.contains("[REDACTED_") {
             return full.to_owned();
@@ -161,7 +150,7 @@ pub fn scrub_secret_markers(text: &str) -> String {
         };
         format!("{prefix}{quote}[REDACTED_SECRET]{quote}")
     });
-    url_creds_re.replace_all(&s, "://[REDACTED_CREDENTIALS]@").into_owned()
+    re.url_creds.replace_all(&s, "://[REDACTED_CREDENTIALS]@").into_owned()
 }
 
 /// Parse structured JSON or text diagnostics from a failed pre-commit node into
@@ -303,7 +292,7 @@ fn extract_incident_violations(incident_json: &Value) -> Vec<RemediationViolatio
         .or_else(|| incident_json.get("remediation_violations"))
         .and_then(Value::as_array)
     {
-        let mut parsed = Vec::new();
+        let mut parsed = Vec::with_capacity(arr.len());
         for item in arr {
             if let Ok(v) = serde_json::from_value::<RemediationViolation>(item.clone()) {
                 parsed.push(v);
@@ -364,7 +353,8 @@ fn first_non_empty_fallback(error: &str, stderr: &str, stdout: &str) -> String {
 }
 
 fn extract_json_values(text: &str) -> Vec<Value> {
-    let mut values = Vec::new();
+    const MAX_EXTRACTED_JSON_VALUES: usize = 4_096;
+    let mut values = Vec::with_capacity(16);
     let trimmed = text.trim();
     if trimmed.is_empty() {
         return values;
@@ -374,6 +364,9 @@ fn extract_json_values(text: &str) -> Vec<Value> {
         let mut parsed_any = false;
         let stream = serde_json::Deserializer::from_str(trimmed).into_iter::<Value>();
         for item in stream {
+            if values.len() >= MAX_EXTRACTED_JSON_VALUES {
+                break;
+            }
             match item {
                 Ok(val) => {
                     parsed_any = true;
@@ -390,7 +383,7 @@ fn extract_json_values(text: &str) -> Vec<Value> {
     // Mixed log + JSON lines or embedded JSON blocks.
     let bytes = text.as_bytes();
     let mut offset = 0usize;
-    while offset < bytes.len() {
+    while offset < bytes.len() && values.len() < MAX_EXTRACTED_JSON_VALUES {
         let line_start = offset;
         let line_end = bytes[offset..].iter().position(|&b| b == b'\n').map_or(bytes.len(), |rel| offset + rel);
         let line = text[line_start..line_end].trim();
@@ -985,12 +978,46 @@ fn spans_have_machine_applicable(spans: Option<&Value>) -> bool {
     })
 }
 
+struct RemediationParserRegexes {
+    hygiene: Regex,
+    nickel_check: Regex,
+    schema_diff: Regex,
+    claim_fence: Regex,
+    octet_colon: Regex,
+    octet_bracket: Regex,
+    line_hint: Regex,
+}
+
+fn compile_remediation_parser_regexes() -> std::result::Result<RemediationParserRegexes, regex::Error> {
+    Ok(RemediationParserRegexes {
+        hygiene: Regex::new(r"^lattice pre-commit hygiene \[FAIL\] (.+):(\d+) \[([^\]]+)\]:\s*(.+)$")?,
+        nickel_check: Regex::new(r"^lattice pre-commit nickel-check \[FAIL\] (\S+) \((typecheck|eval)\):\s*(.+)$")?,
+        schema_diff: Regex::new(r"^lattice pre-commit schema-diff \[FAIL\] (\S+) (\S+) \[([^\]]+)\]:\s*(.+)$")?,
+        claim_fence: Regex::new(
+            r"^lattice pre-commit claim-fence \[FAIL\]:\s*staged file outside claimed fence:\s*(.+)$",
+        )?,
+        octet_colon: Regex::new(
+            r"^([^\s:]+):(\d+)(?::\d+)?:\s*(?:error|warning|finding)?\s*\[?(?:octet::)?([a-zA-Z0-9_:-]+)\]?:\s*(.+)$",
+        )?,
+        octet_bracket: Regex::new(
+            r"^(?:cargo-octet|octet)\s+\[([^\]]+)\]\s+([^\s:]+):(\d+)(?::\d+)?\s*(?::|-)\s*(.+)$",
+        )?,
+        line_hint: Regex::new(r"(?:line\s+|:)(\d+)(?::\d+|\b)")?,
+    })
+}
+
+fn remediation_parser_regexes() -> Option<&'static RemediationParserRegexes> {
+    static PARSER_REGEXES: OnceLock<std::result::Result<RemediationParserRegexes, String>> = OnceLock::new();
+    PARSER_REGEXES
+        .get_or_init(|| compile_remediation_parser_regexes().map_err(|err| err.to_string()))
+        .as_ref()
+        .ok()
+}
+
 fn parse_hygiene_text(node_label: &str, text: &str, out: &mut Vec<RemediationViolation>) {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    let re = RE.get_or_init(|| {
-        Regex::new(r"^lattice pre-commit hygiene \[FAIL\] (.+):(\d+) \[([^\]]+)\]:\s*(.+)$")
-            .expect("valid hygiene text regex")
-    });
+    let Some(re) = remediation_parser_regexes().map(|regexes| &regexes.hygiene) else {
+        return;
+    };
     for line in text.lines() {
         let trimmed = line.trim();
         let Some(caps) = re.captures(trimmed) else {
@@ -1013,11 +1040,9 @@ fn parse_hygiene_text(node_label: &str, text: &str, out: &mut Vec<RemediationVio
 }
 
 fn parse_nickel_check_text(node_label: &str, text: &str, out: &mut Vec<RemediationViolation>) {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    let re = RE.get_or_init(|| {
-        Regex::new(r"^lattice pre-commit nickel-check \[FAIL\] (\S+) \((typecheck|eval)\):\s*(.+)$")
-            .expect("valid nickel-check text regex")
-    });
+    let Some(re) = remediation_parser_regexes().map(|regexes| &regexes.nickel_check) else {
+        return;
+    };
     for line in text.lines() {
         let trimmed = line.trim();
         let Some(caps) = re.captures(trimmed) else {
@@ -1040,11 +1065,9 @@ fn parse_nickel_check_text(node_label: &str, text: &str, out: &mut Vec<Remediati
 }
 
 fn parse_schema_diff_text(node_label: &str, text: &str, out: &mut Vec<RemediationViolation>) {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    let re = RE.get_or_init(|| {
-        Regex::new(r"^lattice pre-commit schema-diff \[FAIL\] (\S+) (\S+) \[([^\]]+)\]:\s*(.+)$")
-            .expect("valid schema-diff text regex")
-    });
+    let Some(re) = remediation_parser_regexes().map(|regexes| &regexes.schema_diff) else {
+        return;
+    };
     for line in text.lines() {
         let trimmed = line.trim();
         let Some(caps) = re.captures(trimmed) else {
@@ -1067,11 +1090,9 @@ fn parse_schema_diff_text(node_label: &str, text: &str, out: &mut Vec<Remediatio
 }
 
 fn parse_claim_fence_text(node_label: &str, text: &str, out: &mut Vec<RemediationViolation>) {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    let re = RE.get_or_init(|| {
-        Regex::new(r"^lattice pre-commit claim-fence \[FAIL\]:\s*staged file outside claimed fence:\s*(.+)$")
-            .expect("valid claim-fence text regex")
-    });
+    let Some(re) = remediation_parser_regexes().map(|regexes| &regexes.claim_fence) else {
+        return;
+    };
     for line in text.lines() {
         let trimmed = line.trim();
         let Some(caps) = re.captures(trimmed) else {
@@ -1095,19 +1116,11 @@ fn parse_claim_fence_text(node_label: &str, text: &str, out: &mut Vec<Remediatio
 }
 
 fn parse_octet_text(node_label: &str, text: &str, out: &mut Vec<RemediationViolation>) {
-    static COLON_RE: OnceLock<Regex> = OnceLock::new();
-    static BRACKET_RE: OnceLock<Regex> = OnceLock::new();
-
-    let colon_re = COLON_RE.get_or_init(|| {
-        Regex::new(
-            r"^([^\s:]+):(\d+)(?::\d+)?:\s*(?:error|warning|finding)?\s*\[?(?:octet::)?([a-zA-Z0-9_:-]+)\]?:\s*(.+)$",
-        )
-        .expect("valid octet colon regex")
-    });
-    let bracket_re = BRACKET_RE.get_or_init(|| {
-        Regex::new(r"^(?:cargo-octet|octet)\s+\[([^\]]+)\]\s+([^\s:]+):(\d+)(?::\d+)?\s*(?::|-)\s*(.+)$")
-            .expect("valid octet bracket regex")
-    });
+    let Some(regexes) = remediation_parser_regexes() else {
+        return;
+    };
+    let colon_re = &regexes.octet_colon;
+    let bracket_re = &regexes.octet_bracket;
 
     for line in text.lines() {
         let trimmed = line.trim();
@@ -1160,8 +1173,7 @@ fn parse_octet_text(node_label: &str, text: &str, out: &mut Vec<RemediationViola
 }
 
 fn extract_line_hint(text: &str) -> Option<u64> {
-    static LINE_RE: OnceLock<Regex> = OnceLock::new();
-    let re = LINE_RE.get_or_init(|| Regex::new(r"(?:line\s+|:)(\d+)(?::\d+|\b)").expect("valid line regex"));
+    let re = &remediation_parser_regexes()?.line_hint;
     re.captures(text)
         .and_then(|caps| caps.get(1))
         .and_then(|m| m.as_str().parse::<u64>().ok())
@@ -1415,12 +1427,12 @@ mod tests {
         let stdout = serde_json::json!({
             "schema": VEIN_PRE_COMMIT_SCHEMA,
             "mode": "pre-commit",
-            "repo": "/home/runner/work/repo",
+            "repo": "/workspace/repo",
             "status": "fail",
             "blocking_count": 1,
             "files": [
                 {
-                    "file": "/home/runner/work/repo/src/lib.rs",
+                    "file": "/workspace/repo/src/lib.rs",
                     "rel_path": "src/lib.rs",
                     "findings": [
                         {
@@ -1637,5 +1649,11 @@ mod tests {
         assert!(!is_vein_entry_blocking(&serde_json::json!({"severity": "error", "mneme_severity": "warning"})));
         assert!(!is_vein_entry_blocking(&serde_json::json!({"blocking": false, "severity": "error"})));
         assert!(!is_vein_entry_blocking(&serde_json::json!({"severity": "warning", "mneme_severity": "  "})));
+    }
+
+    #[test]
+    fn static_remediation_and_redaction_regexes_compile_cleanly() {
+        assert!(compile_secret_redaction_regexes().is_ok());
+        assert!(compile_remediation_parser_regexes().is_ok());
     }
 }

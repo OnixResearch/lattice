@@ -52,11 +52,14 @@ pub(super) fn invoke(
                         RUNNING
                     };
                     if reason != RUNNING {
-                        let _ = interruption.compare_exchange(RUNNING, reason, Ordering::AcqRel, Ordering::Acquire);
-                        // Store construction captures the engine's current epoch.
-                        // Keep advancing until return so an interrupt requested
-                        // just before that capture cannot be lost.
-                        prepared.epoch_service.advance();
+                        match interruption.compare_exchange(RUNNING, reason, Ordering::AcqRel, Ordering::Acquire) {
+                            Ok(_) | Err(_) => {
+                                // Store construction captures the engine's current epoch.
+                                // Keep advancing until return so an interrupt requested
+                                // just before that capture cannot be lost.
+                                prepared.epoch_service.advance();
+                            }
+                        }
                     }
                     std::thread::park_timeout(OBSERVER_INTERVAL);
                 }

@@ -583,7 +583,8 @@ pub fn resolve_default_signing_key_path() -> Result<PathBuf> {
 /// Parse comma- and whitespace-separated trusted Ed25519 public key hex entries.
 #[must_use]
 pub fn parse_trusted_pubkeys_env(raw: &str) -> Vec<String> {
-    let mut out = Vec::new();
+    let estimated = raw.split(|c: char| c == ',' || c.is_ascii_whitespace()).filter(|t| !t.trim().is_empty()).count();
+    let mut out = Vec::with_capacity(estimated);
     for token in raw.split(|c: char| c == ',' || c.is_ascii_whitespace()) {
         let trimmed = token.trim();
         if !trimmed.is_empty() && !out.iter().any(|existing: &String| existing.eq_ignore_ascii_case(trimmed)) {
@@ -1284,7 +1285,7 @@ fn maybe_sign_with_aspen(
     // Pre-create tmp_out with 0600 + create_new so Aspen never writes to a world-readable file or
     // symlink.
     if let Err(source) = create_new_file_0600(&tmp_out, &[]) {
-        let _ = fs::remove_file(&tmp_payload);
+        remove_temp_file_logged(&tmp_payload);
         return Err(Error::Io { source });
     }
 
@@ -1303,17 +1304,17 @@ fn maybe_sign_with_aspen(
     apply_caller_path_env(&mut cmd, caller_env);
 
     let output = run_command_with_timeout(&mut cmd, SUBPROCESS_TIMEOUT);
-    let _ = fs::remove_file(&tmp_payload);
+    remove_temp_file_logged(&tmp_payload);
 
     let output = match output {
         Ok(out) => out,
         Err(err) => {
-            let _ = fs::remove_file(&tmp_out);
+            remove_temp_file_logged(&tmp_out);
             return Err(err);
         }
     };
     if !output.status.success() {
-        let _ = fs::remove_file(&tmp_out);
+        remove_temp_file_logged(&tmp_out);
         let stderr = String::from_utf8_lossy(&output.stderr);
         let stdout = String::from_utf8_lossy(&output.stdout);
         return Err(Error::Config {
@@ -1327,11 +1328,11 @@ fn maybe_sign_with_aspen(
     }
 
     if let Err(err) = set_file_mode_0600(&tmp_out) {
-        let _ = fs::remove_file(&tmp_out);
+        remove_temp_file_logged(&tmp_out);
         return Err(err);
     }
     if let Err(source) = fs::rename(&tmp_out, &out_path) {
-        let _ = fs::remove_file(&tmp_out);
+        remove_temp_file_logged(&tmp_out);
         return Err(Error::Io { source });
     }
     Ok(Some(out_path.display().to_string()))
@@ -1475,9 +1476,10 @@ pub fn compute_bao_manifest(data: &[u8]) -> BaoChunkManifest {
 /// Streamingly compute a 16 KiB Bao-tree chunked BLAKE3 manifest (and standard `content_blake3`)
 /// from any [`std::io::Read`].
 pub fn compute_bao_manifest_from_reader<R: std::io::Read>(reader: &mut R) -> Result<BaoChunkManifest> {
+    const MAX_STREAMED_BAO_CHUNKS: usize = 65_536;
     let mut buf = vec![0u8; BAO_CHUNK_BYTES];
-    let mut leaf_digests = Vec::new();
-    let mut chunk_hashes = Vec::new();
+    let mut leaf_digests = Vec::with_capacity(64);
+    let mut chunk_hashes = Vec::with_capacity(64);
     let mut content_hasher = blake3::Hasher::new();
     let mut total_bytes: u64 = 0;
     let mut chunk_index: u64 = 0;
@@ -1493,6 +1495,11 @@ pub fn compute_bao_manifest_from_reader<R: std::io::Read>(reader: &mut R) -> Res
         }
         if filled == 0 {
             break;
+        }
+        if leaf_digests.len() >= MAX_STREAMED_BAO_CHUNKS {
+            return Err(Error::Config {
+                message: format!("Bao manifest exceeds maximum chunk limit of {MAX_STREAMED_BAO_CHUNKS}"),
+            });
         }
         content_hasher.update(&buf[..filled]);
         let digest = bao_leaf_digest(chunk_index, &buf[..filled]);
@@ -2144,8 +2151,8 @@ pub fn share_cas_bundle(args: &PreCommitCasShareArgs, bundle_path: &Path) -> Res
             std::thread::sleep(Duration::from_millis(50));
         }
         child.kill_and_wait();
-    } else {
-        let _ = child.wait();
+    } else if let Err(err) = child.wait() {
+        tracing::warn!(%err, "failed waiting on mantle share child process");
     }
 
     Ok(report)
@@ -2182,7 +2189,7 @@ fn emit_cas_share_report(report: &CasShareReport, as_json: bool) -> Result<()> {
             report.iroh_ticket.as_deref().unwrap_or("none")
         );
     }
-    let _ = std::io::stdout().flush();
+    std::io::stdout().flush().map_err(|source| Error::Io { source })?;
     Ok(())
 }
 
@@ -2218,8 +2225,14 @@ impl KillOnDropChild {
 
     fn kill_and_wait(&mut self) {
         if let Some(mut c) = self.child.take() {
-            let _ = c.kill();
-            let _ = c.wait();
+            if let Err(err) = c.kill()
+                && err.kind() != std::io::ErrorKind::InvalidInput
+            {
+                tracing::debug!(%err, "failed to kill subprocess");
+            }
+            if let Err(err) = c.wait() {
+                tracing::debug!(%err, "failed to reap subprocess");
+            }
         }
     }
 }
@@ -2227,6 +2240,30 @@ impl KillOnDropChild {
 impl Drop for KillOnDropChild {
     fn drop(&mut self) {
         self.kill_and_wait();
+    }
+}
+
+fn drain_pipe_to_vec<R: std::io::Read>(mut pipe: R, label: &'static str) -> Vec<u8> {
+    let mut buf = Vec::new();
+    if let Err(err) = pipe.read_to_end(&mut buf) {
+        tracing::debug!(stream = label, %err, "subprocess pipe drain ended with error");
+    }
+    buf
+}
+
+fn join_drain_handle(handle: std::thread::JoinHandle<Vec<u8>>, label: &'static str) -> Vec<u8> {
+    match handle.join() {
+        Ok(bytes) => bytes,
+        Err(_) => {
+            tracing::warn!(stream = label, "subprocess pipe drain thread panicked");
+            Vec::new()
+        }
+    }
+}
+
+fn join_and_discard_drain_handle(handle: std::thread::JoinHandle<Vec<u8>>, label: &'static str) {
+    if handle.join().is_err() {
+        tracing::warn!(stream = label, "subprocess pipe drain thread panicked");
     }
 }
 
@@ -2239,20 +2276,10 @@ pub fn run_command_with_timeout(cmd: &mut Command, timeout: Duration) -> Result<
     let stderr_pipe = raw_child.stderr.take();
     let mut child = KillOnDropChild::new(raw_child);
 
-    let stdout_handle = std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        if let Some(mut pipe) = stdout_pipe {
-            let _ = pipe.read_to_end(&mut buf);
-        }
-        buf
-    });
-    let stderr_handle = std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        if let Some(mut pipe) = stderr_pipe {
-            let _ = pipe.read_to_end(&mut buf);
-        }
-        buf
-    });
+    let stdout_handle =
+        std::thread::spawn(move || stdout_pipe.map_or_else(Vec::new, |pipe| drain_pipe_to_vec(pipe, "stdout")));
+    let stderr_handle =
+        std::thread::spawn(move || stderr_pipe.map_or_else(Vec::new, |pipe| drain_pipe_to_vec(pipe, "stderr")));
 
     let deadline = Instant::now() + timeout;
     let status = loop {
@@ -2261,8 +2288,8 @@ pub fn run_command_with_timeout(cmd: &mut Command, timeout: Duration) -> Result<
         }
         if Instant::now() >= deadline {
             child.kill_and_wait();
-            let _ = stdout_handle.join();
-            let _ = stderr_handle.join();
+            join_and_discard_drain_handle(stdout_handle, "stdout");
+            join_and_discard_drain_handle(stderr_handle, "stderr");
             return Err(Error::Config {
                 message: format!("subprocess timed out after {}s", timeout.as_secs()),
             });
@@ -2270,8 +2297,8 @@ pub fn run_command_with_timeout(cmd: &mut Command, timeout: Duration) -> Result<
         std::thread::sleep(Duration::from_millis(10));
     };
 
-    let stdout = stdout_handle.join().unwrap_or_default();
-    let stderr = stderr_handle.join().unwrap_or_default();
+    let stdout = join_drain_handle(stdout_handle, "stdout");
+    let stderr = join_drain_handle(stderr_handle, "stderr");
     Ok(Output { status, stdout, stderr })
 }
 
@@ -2341,30 +2368,27 @@ fn spawn_mantle_share_and_read_ticket(bundle_path: &Path) -> Result<(String, Kil
 
     // Drain stderr continuously on a background thread so `mantle share` can never deadlock on a
     // full 64 KiB pipe buffer during long serves.
-    let stderr_handle = std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        if let Some(mut pipe) = stderr {
-            let _ = pipe.read_to_end(&mut buf);
-        }
-        buf
-    });
+    let stderr_handle =
+        std::thread::spawn(move || stderr.map_or_else(Vec::new, |pipe| drain_pipe_to_vec(pipe, "stderr")));
 
     let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || {
         let res = read_first_json_object_from_reader(stdout);
-        let _ = tx.send(res);
+        if tx.send(res).is_err() {
+            tracing::debug!("mantle share JSON reader receiver already dropped");
+        }
     });
 
     let json_buf = match rx.recv_timeout(SUBPROCESS_TIMEOUT) {
         Ok(Ok(buf)) => buf,
         Ok(Err(source)) => {
             child.kill_and_wait();
-            let _ = stderr_handle.join();
+            join_and_discard_drain_handle(stderr_handle, "stderr");
             return Err(Error::Io { source });
         }
         Err(_) => {
             child.kill_and_wait();
-            let stderr_bytes = stderr_handle.join().unwrap_or_default();
+            let stderr_bytes = join_drain_handle(stderr_handle, "stderr");
             return Err(Error::Config {
                 message: format!(
                     "mantle share --json timed out waiting for ticket after {}s: {}",
@@ -2379,7 +2403,7 @@ fn spawn_mantle_share_and_read_ticket(bundle_path: &Path) -> Result<(String, Kil
         Ok(val) => val,
         Err(error) => {
             child.kill_and_wait();
-            let stderr_bytes = stderr_handle.join().unwrap_or_default();
+            let stderr_bytes = join_drain_handle(stderr_handle, "stderr");
             return Err(Error::Config {
                 message: format!(
                     "failed to parse mantle share --json output: {error} (stderr: {})",
@@ -2399,7 +2423,7 @@ fn spawn_mantle_share_and_read_ticket(bundle_path: &Path) -> Result<(String, Kil
         Some(t) => t,
         None => {
             child.kill_and_wait();
-            let _ = stderr_handle.join();
+            join_and_discard_drain_handle(stderr_handle, "stderr");
             return Err(Error::Config {
                 message: "mantle share --json output missing 'ticket'".to_owned(),
             });
@@ -2893,17 +2917,25 @@ fn create_new_file_0600(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     Ok(())
 }
 
+fn remove_temp_file_logged(path: &Path) {
+    if let Err(err) = fs::remove_file(path)
+        && err.kind() != std::io::ErrorKind::NotFound
+    {
+        tracing::warn!(path = %path.display(), %err, "failed to remove temporary mesh file");
+    }
+}
+
 fn write_bytes_atomic_0600(path: &Path, bytes: &[u8]) -> Result<()> {
     let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
     fs::create_dir_all(parent).map_err(|source| Error::Io { source })?;
     let stem = path.file_name().and_then(|n| n.to_str()).unwrap_or("mesh");
     let tmp = unique_temp_path(parent, stem, "tmp");
     if let Err(source) = create_new_file_0600(&tmp, bytes) {
-        let _ = fs::remove_file(&tmp);
+        remove_temp_file_logged(&tmp);
         return Err(Error::Io { source });
     }
     if let Err(source) = fs::rename(&tmp, path) {
-        let _ = fs::remove_file(&tmp);
+        remove_temp_file_logged(&tmp);
         return Err(Error::Io { source });
     }
     Ok(())

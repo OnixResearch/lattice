@@ -261,9 +261,10 @@ fn effective_subworkflow_hash_inner<R: WorkflowRepository + ?Sized>(
         hasher.update(HASH_TAG_SUBWORKFLOW_EFFECTIVE_REVISION);
         hash_bytes_with_len(&mut hasher, revision.content_hash.as_str().as_bytes())?;
 
-        let mut child_nodes = Vec::new();
+        let workflow_nodes: Vec<_> = workflow.graph.nodes().collect();
+        let mut child_nodes = Vec::with_capacity(workflow_nodes.len());
         let mut child_roots: OrderedMap<String, std::path::PathBuf> = OrderedMap::new();
-        for node in workflow.graph.nodes() {
+        for node in workflow_nodes {
             match workflow.node_config(node.id) {
                 Some(crate::engine::workflow::NodeConfig::Subworkflow(config)) => {
                     child_nodes.push((node.id.0, config.workflow_name.clone()));

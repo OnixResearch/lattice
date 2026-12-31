@@ -152,7 +152,10 @@ impl HttpClient for Client {
         cancellation: Option<&AtomicBool>,
     ) -> Result<HttpResponse, HttpError> {
         if matches!(self.outcome, Outcome::Cancellation) {
-            cancellation.unwrap().store(true, Ordering::Release);
+            let Some(flag) = cancellation else {
+                return Err(HttpError::Transport("missing cancellation flag".to_owned()));
+            };
+            flag.store(true, Ordering::Release);
         }
         self.execute(request)
     }

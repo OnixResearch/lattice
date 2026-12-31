@@ -1718,8 +1718,13 @@ fn portable_to_runtime_admitted(
 
     reject_unwired_temporal_policies(&portable)?;
 
-    let mut node_id_map = HashMap::new();
-    let mut port_id_map = HashMap::new();
+    let mut node_id_map = HashMap::with_capacity(portable.nodes.len());
+    let total_ports: usize = portable
+        .nodes
+        .iter()
+        .map(|node| node.input_ports.len().saturating_add(node.output_ports.len()))
+        .sum();
+    let mut port_id_map = HashMap::with_capacity(total_ports);
 
     for portable_node in &portable.nodes {
         let input_specs = portable_node
