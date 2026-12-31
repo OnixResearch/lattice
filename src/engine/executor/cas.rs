@@ -649,6 +649,32 @@ mod tests {
         found
     }
 
+    fn list_sharded_proof_files(dir: &Path) -> Vec<PathBuf> {
+        let mut found = Vec::new();
+        for entry in fs::read_dir(dir).unwrap().filter_map(Result::ok) {
+            let shard_path = entry.path();
+            if !shard_path.is_dir() {
+                continue;
+            }
+            let Some(shard_name) = shard_path.file_name().and_then(|name| name.to_str()) else {
+                continue;
+            };
+            if shard_name.len() != 2 || !shard_name.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+                continue;
+            }
+            for proof_entry in fs::read_dir(&shard_path).unwrap().filter_map(Result::ok) {
+                let proof_path = proof_entry.path();
+                if proof_path.is_file()
+                    && proof_path.file_name().and_then(|name| name.to_str()).is_some_and(|name| name.ends_with(".json"))
+                {
+                    found.push(proof_path);
+                }
+            }
+        }
+        found.sort();
+        found
+    }
+
     fn sample_aspen_spec(cas_dir: &Path, fallback_local: bool) -> AspenIrohExecutorSpec {
         AspenIrohExecutorSpec {
             target_host: "aspen3".to_owned(),
@@ -693,7 +719,8 @@ mod tests {
         assert_eq!(run1_spawns.load(Ordering::SeqCst), 2);
         assert_eq!(fs::read_to_string(&producer_ticks).unwrap().lines().count(), 1);
         assert_eq!(fs::read_to_string(&consumer_ticks).unwrap().lines().count(), 1);
-        assert_eq!(list_files_with_prefix(cas_dir.path(), "lattice-proof-").len(), 2);
+        assert_eq!(list_sharded_proof_files(cas_dir.path()).len(), 2);
+        assert!(list_files_with_prefix(cas_dir.path(), "lattice-proof-").is_empty());
         assert_eq!(list_files_with_prefix(cas_dir.path(), "lattice-stdout-").len(), 2);
 
         // Run 2: brand-new Executor, empty in-memory cache -> hits FsCasProofStore with 0 subprocesses.
@@ -811,17 +838,15 @@ mod tests {
         let (_, steps1) = Executor::new().with_cas_proof_dir(cas_dir.path()).unwrap().run(&wf, &HashMap::new()).await;
         assert_eq!(step_stdout(&wf, &steps1[0]), ("trusted-output".to_owned(), false));
 
-        let proof_paths = list_files_with_prefix(cas_dir.path(), "lattice-proof-");
+        let proof_paths = list_sharded_proof_files(cas_dir.path());
         assert_eq!(proof_paths.len(), 1);
         let original_proof = fs::read(&proof_paths[0]).unwrap();
 
-        // Tamper A: flip 1 byte in persisted proof JSON -> must fail closed with 0 subprocesses.
+        // Tamper A: flip 1 byte in persisted sharded proof JSON -> must fail closed with 0 subprocesses.
         let mut tampered_proof = original_proof.clone();
-        let idx = tampered_proof
-            .windows(b"\"exit_code\": 0".len())
-            .position(|window| window == b"\"exit_code\": 0")
-            .expect("exit_code present");
-        tampered_proof[idx + b"\"exit_code\": ".len()] = b'9';
+        let needle = br#"\"exit_code\": 0"#;
+        let idx = tampered_proof.windows(needle.len()).position(|window| window == needle).expect("exit_code present");
+        tampered_proof[idx + needle.len() - 1] = b'9';
         fs::write(&proof_paths[0], &tampered_proof).unwrap();
 
         let spawns_tampered_proof = Arc::new(AtomicUsize::new(0));
@@ -904,10 +929,11 @@ mod tests {
         assert_eq!(runner2.calls().len(), 0);
 
         // Tamper proof on disk -> fails closed with 0 runner calls.
-        let proof_path = list_files_with_prefix(cas_dir.path(), "lattice-proof-").pop().unwrap();
+        let proof_path = list_sharded_proof_files(cas_dir.path()).pop().unwrap();
         let mut raw = fs::read(&proof_path).unwrap();
-        let idx = raw.windows(b"\"exit_code\": 0".len()).position(|window| window == b"\"exit_code\": 0").unwrap();
-        raw[idx + b"\"exit_code\": ".len()] = b'7';
+        let needle = br#"\"exit_code\": 0"#;
+        let idx = raw.windows(needle.len()).position(|window| window == needle).unwrap();
+        raw[idx + needle.len() - 1] = b'7';
         fs::write(&proof_path, &raw).unwrap();
 
         let runner3 = ScriptedRunner::ok(b"should-not-run");
@@ -960,6 +986,7 @@ mod tests {
         assert_eq!(runner.calls().len(), 1, "only molten compute reserve should have been attempted");
         assert_eq!(local_spawns.load(Ordering::SeqCst), 0, "local shell runner must never execute in strict mode");
         assert!(!marker.exists(), "local side-effect command must never run on strict remote failure");
+        assert!(list_sharded_proof_files(cas_dir.path()).is_empty());
         assert!(list_files_with_prefix(cas_dir.path(), "lattice-proof-").is_empty());
 
         // Strict mode also refuses piped-stdin nodes without silent local fallback.

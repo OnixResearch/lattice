@@ -685,14 +685,12 @@ mod tests {
         assert_eq!(third.execution_mode, AspenIrohExecutionMode::RemoteIroh);
         assert_eq!(bridge.runner.call_count(), 4);
 
-        // 4. 1-byte disk corruption in persisted proof file -> fail-closed TamperedProof error.
-        let proof_path = bridge.cache().proof_path(&first.proof.input_b3).unwrap();
+        // 4. 1-byte disk corruption in persisted sharded proof file -> fail-closed TamperedProof error.
+        let proof_path = bridge.cache().store().sharded_proof_path(&first.proof.input_b3).unwrap();
         let mut bytes = fs::read(&proof_path).unwrap();
-        let idx = bytes
-            .windows(b"\"exit_code\": 0".len())
-            .position(|window| window == b"\"exit_code\": 0")
-            .expect("exit_code field present");
-        bytes[idx + b"\"exit_code\": ".len()] = b'9';
+        let needle = br#"\"exit_code\": 0"#;
+        let idx = bytes.windows(needle.len()).position(|window| window == needle).expect("exit_code field present");
+        bytes[idx + needle.len() - 1] = b'9';
         fs::write(&proof_path, &bytes).unwrap();
 
         let err = bridge.execute(&spec, &req_v1).unwrap_err();
