@@ -1,0 +1,12 @@
+{
+  "depends_on": [
+    "tiered-zero-secret-confinement",
+    "time-travel-cassette-fork-and-chaos-certify",
+    "unify-mantle-iroh-mesh-and-ca-store"
+  ],
+  "workflow_profile": {
+    "id": "spec-driven",
+    "source": "change_create",
+    "version": 1
+  }
+}
